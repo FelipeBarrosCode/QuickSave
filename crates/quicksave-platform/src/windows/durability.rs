@@ -1,15 +1,32 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! A rename is not a durability barrier. Flush the actual local NTFS/ReFS
 //! volume, not an arbitrary directory handle or an assumed write-through flag.
-//! Windows may require elevation for this operation; that denial propagates.
+//! The shared volume-flush client handles privilege fallback and propagates failure.
 
 use super::*;
-use windows_sys::Win32::Storage::FileSystem::{
-    FlushFileBuffers, GetFinalPathNameByHandleW, FILE_FLAG_WRITE_THROUGH, VOLUME_NAME_GUID,
-};
+use quicksave_volume_flush::{VolumeFlush, VolumeGuid};
+use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
+
+/// Redacted classification for callers reporting why durable writes are unavailable.
+#[derive(Clone, Copy, Debug)]
+pub enum WindowsVolumeFlushError {
+    OpenVolume,
+    FlushVolume,
+}
+
+impl std::fmt::Display for WindowsVolumeFlushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::OpenVolume => "cannot obtain actual NTFS/ReFS namespace durability barrier (volume flush permission required)",
+            Self::FlushVolume => "actual native volume flush failed; durability not established",
+        })
+    }
+}
+
+impl std::error::Error for WindowsVolumeFlushError {}
 
 pub(super) struct Barrier {
-    volume: File,
+    volume: VolumeFlush,
     _root: File,
     expected_volume: u64,
     expected_serial: u32,
@@ -67,28 +84,11 @@ impl Barrier {
             metadata(&root, true)?.device == stamp.device,
             "native volume identity mismatch"
         );
-        let volume_name: Vec<u16> = root_name[..root_name.len() - 1]
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
-        let volume = unsafe {
-            CreateFileW(
-                volume_name.as_ptr(),
-                0x8000_0000 | 0x4000_0000,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                ptr::null(),
-                OPEN_EXISTING,
-                FILE_FLAG_WRITE_THROUGH,
-                ptr::null_mut(),
-            )
-        };
-        ensure!(
-            volume != INVALID_HANDLE_VALUE && !volume.is_null(),
-            "cannot obtain actual NTFS/ReFS namespace durability barrier (volume flush permission required): {}",
-            io::Error::last_os_error()
-        );
+        let volume = VolumeGuid::parse_device_name(&text[..end - 1])
+            .and_then(|guid| VolumeFlush::open(guid, &filesystem, expected_serial, stamp.device))
+            .context(WindowsVolumeFlushError::OpenVolume)?;
         let barrier = Self {
-            volume: unsafe { File::from_raw_handle(volume) },
+            volume,
             _root: root,
             expected_volume: stamp.device,
             expected_serial,
@@ -109,11 +109,9 @@ impl Barrier {
 
     pub(super) fn flush(&self) -> Result<()> {
         self.check()?;
-        ensure!(
-            unsafe { FlushFileBuffers(self.volume.as_raw_handle()) } != 0,
-            "actual native volume flush failed; durability not established: {}",
-            io::Error::last_os_error()
-        );
+        self.volume
+            .flush()
+            .context(WindowsVolumeFlushError::FlushVolume)?;
         self.check()
     }
 }

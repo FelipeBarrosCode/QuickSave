@@ -22,6 +22,20 @@ beforeEach(() => {
 })
 
 describe('workspace gateway and native consent', () => {
+  it('projects actual source DB counts independently of unsupported process observation', async () => {
+    const sourceGraph = { indexedBundles: 2, sourceIndexedInstances: 1, sourceCanonicalApps: 1,
+      sourceIndexedNodes: 0, incomplete: true, omittedDiagnostics: 12 }
+    vi.mocked(invoke).mockResolvedValue({ ...appTracking,
+      observation: { state: 'unsupported', sourceGraph: { ...sourceGraph, privateBody: 'discard', saved: true } } })
+    expect((await api.appTracking()).observation).toEqual({ state: 'unsupported', sourceGraph })
+    expect(normalizeAppTracking(appTracking).observation).toBeUndefined()
+    for (const invalid of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, '0']) {
+      expect(() => normalizeAppTracking({ ...appTracking, observation: { state: 'unsupported',
+        sourceGraph: { ...sourceGraph, sourceIndexedNodes: invalid } } })).toThrow()
+    }
+    expect(() => normalizeAppTracking({ ...appTracking, observation: { sourceGraph: {
+      ...sourceGraph, sourceIndexedInstances: 3 } } })).toThrow()
+  })
   it('checks local readiness without preparing consent and drops untrusted diagnostic details', async () => {
     expect(await api.vaultReadiness()).toEqual({ ready: true })
     expect(calls).toEqual([{ command: 'workspace_query', args: { query: 'vault_readiness', params: {} } }])
@@ -102,17 +116,22 @@ describe('workspace gateway and native consent', () => {
     })
     expect(calls[1].args).toEqual({ ticketId: 'test-ticket' })
   })
-  it('prepares a provider-scoped read-only health check and executes only its ticket', async () => {
+  it('prepares a connection check for one provider and executes only its ticket', async () => {
     await api.action('verify_provider', { providerId: provider.id })
     expect(calls).toEqual([
       { command: 'workspace_prepare', args: { action: 'verify_provider', params: { providerId: provider.id } } },
       { command: 'workspace_execute', args: { ticketId: 'test-ticket' } },
     ])
   })
-  it('does not execute a provider health check after native consent is cancelled', async () => {
-    vi.mocked(invoke).mockRejectedValueOnce(new Error('Native health-check confirmation cancelled'))
+  it('does not execute a connection check after native consent is cancelled', async () => {
+    vi.mocked(invoke).mockImplementationOnce(async (command, args) => {
+      calls.push({ command, args: structuredClone(args ?? {}) as Record<string, unknown> })
+      throw new Error('Native provider confirmation cancelled')
+    })
     await expect(api.action('verify_provider', { providerId: provider.id })).rejects.toThrow('cancelled')
-    expect(vi.mocked(invoke).mock.calls.map(([command]) => command)).toEqual(['workspace_prepare'])
+    expect(calls).toEqual([
+      { command: 'workspace_prepare', args: { action: 'verify_provider', params: { providerId: provider.id } } },
+    ])
   })
   it('reads app tracking only through the native workspace query', async () => {
     expect(await api.appTracking()).toEqual(appTracking)
@@ -273,18 +292,93 @@ describe('bounded, sanitized workspace DTOs', () => {
       ...dashboard, software: [{ ...dashboard.software[0], roots: [{ id: 'test', role: 'config' }] }],
     })).toThrow()
   })
+  it('preserves the native browse-only flag without promoting pending rows', () => {
+    const ready = { ...dashboard.software[0], startupReadOnly: true }
+    const pending = { ...ready, id: 'pending', verificationPending: true }
+    const parsed = normalizeDashboard({ ...dashboard, software: [ready, pending] })
+    expect(parsed.software[0]).toMatchObject({ startupReadOnly: true, tracked: true, status: 'needs_backup' })
+    expect(parsed.software[1]).toMatchObject({ verificationPending: true, tracked: false, status: 'checking' })
+    expect(parsed.software[1].roots).toBeUndefined()
+    expect(() => normalizeDashboard({ ...dashboard, software: [{ ...ready, startupReadOnly: 'true' }] })).toThrow()
+  })
+  it('keeps index history only on pending rows without exposing file details or readiness', () => {
+    const row = dashboard.software[0]
+    const pending = { ...row, verificationPending: true, status: 'saved', autosave: true,
+      startupReadOnly: true, localIndexReady: true, manualUploadReady: true }
+    const normalizeRow = (raw: unknown) => normalizeDashboard({ ...dashboard, software: [raw] }).software[0]
+    const bounded = { id: row.id, name: row.name, status: 'checking', verificationPending: true,
+      tracked: false, autosave: false, dirty: false }
+    expect(normalizeRow(pending)).toEqual(bounded)
+    expect(normalizeRow({ ...pending, previouslyIndexed: true })).toEqual({ ...bounded, previouslyIndexed: true })
+    expect(normalizeRow({ ...pending, previouslyIndexed: false })).toEqual({ ...bounded, previouslyIndexed: false })
+    expect(normalizeRow({ ...pending, previouslyIndexed: 'true' })).toEqual(bounded)
+    expect(normalizeRow({ ...row, previouslyIndexed: true })).not.toHaveProperty('previouslyIndexed')
+  })
+  it('keeps only the native full-scope capture boolean without altering manual upload readiness', () => {
+    const row = { ...dashboard.software[0], manualUploadReady: true }
+    const normalizeRow = (raw: unknown) => normalizeDashboard({ ...dashboard, software: [raw] }).software[0]
+    const blocked = normalizeRow({ ...row, fullScopeCaptureBlocked: true,
+      autoEnrollment: { unresolvedRoots: [{ nativeError: 'private details' }] },
+    })
+    expect(blocked).toMatchObject({ fullScopeCaptureBlocked: true, manualUploadReady: true })
+    expect(blocked).not.toHaveProperty('autoEnrollment')
+    expect(normalizeRow({ ...row, fullScopeCaptureBlocked: false }).fullScopeCaptureBlocked).toBe(false)
+    expect(normalizeRow({ ...row, tracked: false, fullScopeCaptureBlocked: true }).fullScopeCaptureBlocked).toBe(true)
+    expect(normalizeRow(row).fullScopeCaptureBlocked).toBeUndefined()
+    expect(normalizeRow({ ...row, verificationPending: true, fullScopeCaptureBlocked: true }).fullScopeCaptureBlocked).toBeUndefined()
+    expect(() => normalizeRow({ ...row, fullScopeCaptureBlocked: 'true' })).toThrow('invalid setting')
+  })
   it('validates native tracking progress and bounded diagnostics without generating bundle rows', () => {
     const result = normalizeAppTracking({
       enabled: true, scanning: true, completedApps: 3, totalApps: 8,
+      indexedApplications: 2, softwareRevision: 9, currentApp: 'Synthetic app',
       diagnostics: [{ appId: 'actual-app', code: 'missing_permission', message: 'Permission is missing.', secret: 'not-public' }],
     })
     expect(result.completedApps).toBe(3)
     expect(result.totalApps).toBe(8)
+    expect(result.indexedApplications).toBe(2)
+    expect(result.softwareRevision).toBe(9)
+    expect(result.currentApp).toBe('Synthetic app')
+    for (const fields of [{ indexedApplications: 4 }, { indexedApplications: -1 },
+      { softwareRevision: -1 }, { softwareRevision: 0.5 }, { softwareRevision: Number.MAX_SAFE_INTEGER + 1 },
+      { currentApp: 'é'.repeat(257) }, { currentApp: 'unsafe\nname' }]) {
+      expect(() => normalizeAppTracking({ ...result, ...fields })).toThrow()
+    }
     expect(result.diagnostics).toHaveLength(1)
     expect(JSON.stringify(result)).not.toContain('not-public')
     expect(() => normalizeAppTracking({ ...appTracking, completedApps: 2, totalApps: 1 })).toThrow()
     expect(() => normalizeAppTracking({ ...appTracking, scanning: 'clock-progress' })).toThrow()
     expect(() => normalizeAppTracking({ ...appTracking, diagnostics: Array.from({ length: 257 }, () => ({ message: 'test' })) })).toThrow('bounded')
+  })
+  it('preserves public scan failure fields and rejects malformed or unbounded status', () => {
+    const status = { ...appTracking, state: 'error', phase: 'reconciliation_required',
+      error: 'Native application indexing could not complete safely. Existing revisions are retained; no placeholder bundles were created.', incomplete: true }
+    expect(normalizeAppTracking({ ...status, rawError: 'private worker output' })).toEqual(status)
+    for (const fields of [
+      { state: 'invented' }, { state: {} }, { error: {} }, { error: 'x'.repeat(100_000) },
+      { phase: 'x'.repeat(100_000) }, { phase: 'unsafe\nphase' }, { incomplete: 'true' },
+    ]) expect(() => normalizeAppTracking({ ...status, ...fields })).toThrow()
+    expect(normalizeAppTracking({ ...appTracking, state: null, error: null, phase: null, incomplete: null })).toEqual(appTracking)
+  })
+  it.each([
+    'Some saved local indexes could not be verified. Existing records are retained.',
+    'App tracking policy could not be verified. Source database registration was not started.',
+    'No application indexes could be verified. Review the discovery diagnostics before refreshing.',
+  ])('only exposes the exact public reconciliation message: %s', (error) => {
+    const status = { ...appTracking, state: 'failed', phase: 'reconciliation_required', error }
+    expect(normalizeAppTracking(status).error).toBe(error)
+    for (const modified of [`${error} private worker details`, ` ${error}`]) {
+      expect(normalizeAppTracking({ ...status, error: modified }).error)
+        .toBe('Native app scanning could not complete safely. Review native permissions and approved roots before refreshing.')
+    }
+  })
+  it('does not expose arbitrary bounded scan errors or phase text', () => {
+    const result = normalizeAppTracking({ ...appTracking, error: 'private-path secret-token worker failure' })
+    expect(result.error).toBe('Native app scanning could not complete safely. Review native permissions and approved roots before refreshing.')
+    expect(JSON.stringify(result)).not.toContain('secret-token')
+    expect(() => normalizeAppTracking({ ...appTracking, phase: 'secret-token' })).toThrow('unsupported state')
+    const error = 'Native indexing or persistence failed. Existing revisions are retained; review approved roots and filesystem permissions.'
+    expect(normalizeAppTracking({ ...appTracking, error, phase: 'materializing_real_file_indices' }).error).toBe(error)
   })
   it('accepts bounded discovery candidates but never guesses a source from missing data', () => {
     expect(normalizeNoLandDiscovery(importDiscovery).candidates[0].id).toBe('noland-source-test')

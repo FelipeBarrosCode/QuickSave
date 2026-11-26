@@ -3,7 +3,9 @@ use super::backend::{validate_path, NativeFilesystemBackend};
 use super::*;
 use crate::parsers::{desktop, macos, steam};
 use anyhow::{ensure, Result};
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 /// Ambient read-only metadata inventory. The caller is responsible for native
@@ -19,7 +21,7 @@ pub fn discover_software_bundles_in_scope(
 ) -> Result<serde_json::Value> {
     ensure!(
         cfg!(any(target_os = "macos", target_os = "linux")),
-        "native Windows registry/package/Known Folder discovery and no-reparse inventory handles are not implemented; supply an explicit native adapter"
+        "ambient Windows discovery is unsupported; use discover_software_bundles_with_approved_bases with retained native consent roots"
     );
     discover_software_bundles_with_backend(
         &mut NativeFilesystemBackend,
@@ -217,6 +219,37 @@ enum NativeProbe {
     Rejected,
 }
 
+/// Planner-local proof of lexical validation and exclusion screening. This is
+/// never filesystem authority; native backends independently validate and open
+/// the path through retained capabilities.
+struct ValidatedPlannerPath<'a>(&'a Path);
+
+struct CountingWriter {
+    bytes: usize,
+    limit: usize,
+}
+
+impl Write for CountingWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes.len())
+            .filter(|bytes| *bytes <= self.limit)
+            .ok_or_else(|| io::Error::other("serialized plan exceeds its bounded budget"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_size<T: Serialize>(value: &T, limit: usize) -> Option<usize> {
+    let mut writer = CountingWriter { bytes: 0, limit };
+    serde_json::to_writer(&mut writer, value).ok()?;
+    Some(writer.bytes)
+}
+
 impl<'a> Planner<'a> {
     fn new(
         backend: &'a mut dyn SoftwareBundleBackend,
@@ -314,7 +347,7 @@ impl<'a> Planner<'a> {
         self.protected.iter().any(|p| path.starts_with(p))
             || path.components().any(|part| {
                 let part = part.as_os_str().to_string_lossy().to_ascii_lowercase();
-                exclusion_components().contains(&part.as_str())
+                EXCLUSION_COMPONENTS.contains(&part.as_str())
             })
     }
 
@@ -453,13 +486,17 @@ impl<'a> Planner<'a> {
         if self.excluded(path) {
             return NativeProbe::Rejected;
         }
-        match self.backend.inspect_native(path) {
+        self.probe_validated(ValidatedPlannerPath(path))
+    }
+
+    fn probe_validated(&mut self, path: ValidatedPlannerPath<'_>) -> NativeProbe {
+        match self.backend.inspect_native(path.0) {
             Ok(Some(node)) => NativeProbe::Verified(node),
             Ok(None) => NativeProbe::Missing,
             Err(error) if permission_denied(&error) => {
                 self.diagnostic(
                     "native_permission_denied",
-                    Some(path),
+                    Some(path.0),
                     "Native OS permission denied this exact path; its contents are not scanned or treated as saved.",
                 );
                 NativeProbe::PermissionDenied
@@ -467,7 +504,7 @@ impl<'a> Planner<'a> {
             Err(_) => {
                 self.diagnostic(
                     "unsafe_or_denied_native_identity",
-                    Some(path),
+                    Some(path.0),
                     "Native identity could not be verified; no path/exists fallback is allowed.",
                 );
                 NativeProbe::Rejected
@@ -497,7 +534,7 @@ impl<'a> Planner<'a> {
 
     fn exclusions(&self) -> RootExclusions {
         RootExclusions {
-            case_insensitive_path_components: exclusion_components(),
+            case_insensitive_path_components: EXCLUSION_COMPONENTS.to_vec(),
             protected_root_policy: "exclude_report_protected_source_roots_and_descendants",
             symlink_and_reparse_traversal: true,
             credential_and_vault_material: true,
@@ -640,9 +677,7 @@ impl<'a> Planner<'a> {
     fn append_root(&mut self, plan: &mut SoftwareBundlePlan, root: PlannedSoftwareRoot) -> bool {
         // Bound the serialized expansion, not just the number of inputs. Paths,
         // evidence and policy strings can be repeated across many app plans.
-        let cost = serde_json::to_vec(&root)
-            .map(|bytes| bytes.len())
-            .unwrap_or(usize::MAX);
+        let cost = serialized_size(&root, self.remaining_plan_bytes).unwrap_or(usize::MAX);
         if self.planned_roots >= self.report.limits.max_total_planned_roots
             || cost > self.remaining_plan_bytes
         {
@@ -677,11 +712,11 @@ impl<'a> Planner<'a> {
         confidence: IdentityConfidence,
         evidence: Vec<IdentityEvidence>,
         ownership: &'static str,
-    ) -> bool {
+    ) -> Option<NativeIdentity> {
         if validate_path(path).is_err() {
             self.missing(plan, None, classification, "invalid_source_path",
                 "The exact mapped path is invalid or exceeds the path bound; no source root was granted.");
-            return false;
+            return None;
         }
         if plan.source_roots.len() + plan.unresolved_roots.len()
             >= self.report.limits.max_roots_per_application
@@ -696,7 +731,7 @@ impl<'a> Planner<'a> {
                 Some(path),
                 "Root bound reached; coverage is incomplete.",
             );
-            return false;
+            return None;
         }
         if self.excluded(path) {
             add_reason(
@@ -718,24 +753,24 @@ impl<'a> Planner<'a> {
                 "excluded",
             );
             self.append_root(plan, root);
-            return false;
+            return None;
         }
-        let node = match self.probe(path) {
+        let node = match self.probe_validated(ValidatedPlannerPath(path)) {
             NativeProbe::Verified(node) => node,
             NativeProbe::Missing => {
                 self.missing(plan, Some(path.to_owned()), classification, "exact_root_absent",
                     "The exact identity-bound path is absent; it is not counted as a verified source root.");
-                return false;
+                return None;
             }
             NativeProbe::PermissionDenied => {
                 self.missing(plan, Some(path.to_owned()), classification, "native_permission_denied",
                     "Native OS permission denied this exact root. Tracking policy does not bypass the permission gap.");
-                return false;
+                return None;
             }
             NativeProbe::Rejected => {
                 self.missing(plan, Some(path.to_owned()), classification, "root_identity_rejected",
                     "The root is linked, outside scope, unsafe or otherwise unverifiable; it is not counted as a source root.");
-                return false;
+                return None;
             }
         };
         if node.identity.kind() != expected_kind {
@@ -746,7 +781,7 @@ impl<'a> Planner<'a> {
                 "root_type_mismatch",
                 "The native source type does not match its exact mapping.",
             );
-            return false;
+            return None;
         }
         if classification == RootClassification::Install
             && plan
@@ -756,7 +791,7 @@ impl<'a> Planner<'a> {
         {
             self.missing(plan, Some(path.to_owned()), classification, "installation_identity_changed",
                 "The verified native installation changed during planning; the replacement is not adopted.");
-            return false;
+            return None;
         }
         if classification == RootClassification::Runtime
             && plan
@@ -766,7 +801,7 @@ impl<'a> Planner<'a> {
         {
             self.missing(plan, Some(path.to_owned()), classification, "executable_identity_changed",
                 "The verified native executable changed during planning; the replacement is not adopted.");
-            return false;
+            return None;
         }
         if evidence.iter().any(|item| {
             item.kind == "native_mapping_root_handle"
@@ -779,15 +814,19 @@ impl<'a> Planner<'a> {
                 "mapping_root_identity_changed",
                 "The native root changed after ownership metadata inspection.",
             );
-            return false;
+            return None;
         }
-        if plan
+        if let Some(identity) = plan
             .source_roots
             .iter()
-            .any(|root| root.path.as_deref() == Some(path) && root.classification == classification)
+            .find(|root| {
+                root.path.as_deref() == Some(path) && root.classification == classification
+            })
+            .and_then(|root| root.native_identity.clone())
         {
-            return true;
+            return Some(identity);
         }
+        let admitted_identity = node.identity.clone();
         let root = self.root(
             Some(path.to_owned()),
             classification,
@@ -798,7 +837,7 @@ impl<'a> Planner<'a> {
             None,
             ownership,
         );
-        self.append_root(plan, root)
+        self.append_root(plan, root).then_some(admitted_identity)
     }
 
     fn retain(&mut self, mut plan: SoftwareBundlePlan) {
@@ -811,9 +850,7 @@ impl<'a> Planner<'a> {
         plan.source_identity = verified_source_identity(&plan);
         let sources = std::mem::take(&mut plan.source_roots);
         let unresolved = std::mem::take(&mut plan.unresolved_roots);
-        let cost = serde_json::to_vec(&plan)
-            .map(|bytes| bytes.len())
-            .unwrap_or(usize::MAX);
+        let cost = serialized_size(&plan, self.remaining_plan_bytes).unwrap_or(usize::MAX);
         plan.source_roots = sources;
         plan.unresolved_roots = unresolved;
         if cost > self.remaining_plan_bytes {
@@ -1319,15 +1356,18 @@ impl<'a> Planner<'a> {
         } else {
             IdentityConfidence::ExactPlatformIdentifier
         };
-        if !self.candidate(
-            plan,
-            container,
-            classification,
-            NativeNodeKind::Directory,
-            confidence,
-            evidence.clone(),
-            ownership,
-        ) {
+        if self
+            .candidate(
+                plan,
+                container,
+                classification,
+                NativeNodeKind::Directory,
+                confidence,
+                evidence.clone(),
+                ownership,
+            )
+            .is_none()
+        {
             return;
         }
         if group {
@@ -1719,22 +1759,57 @@ impl<'a> Planner<'a> {
     fn scan_windows(&mut self) -> Result<()> {
         // Native Windows backends must source these records from Windows APIs.
         // On Unix, only an explicit portable/fixture adapter can supply them.
-        let installations = self
+        let inventory = self
             .backend
-            .windows_installations(self.report.limits.max_applications)?;
+            .windows_inventory(self.report.limits.max_applications)?;
+        if inventory.rejected_entries != 0 {
+            self.diagnostic("windows_registry_entries_rejected", None,
+                "Some native registry records were malformed, denied or disappeared; valid records were retained.");
+        }
+        if inventory.unavailable_sources != 0 {
+            self.diagnostic(
+                "windows_registry_sources_unavailable",
+                None,
+                "Some registry sources could not be enumerated; inventory coverage is incomplete.",
+            );
+        }
+        if inventory.truncated {
+            self.diagnostic("windows_registry_inventory_limit", None,
+                "A native registry key or application limit was reached; inventory coverage is incomplete.");
+        }
+        let installations = inventory.installations;
         ensure!(
             installations.len() <= self.report.limits.max_applications,
             "Windows adapter exceeded inventory bound"
         );
+        let installations = installations
+            .into_iter()
+            .map(|installation| {
+                let identity = installation.identity.stable_key();
+                (installation, identity)
+            })
+            .collect::<Vec<_>>();
         let mut identity_counts = BTreeMap::<String, usize>::new();
-        for installation in &installations {
-            if let Ok(identity) = installation.identity.stable_key() {
-                *identity_counts.entry(identity).or_default() += 1;
+        for (_, identity) in &installations {
+            if let Ok(identity) = identity {
+                *identity_counts.entry(identity.clone()).or_default() += 1;
             }
         }
         let mut seen = BTreeSet::new();
-        for installation in installations {
-            let identity = installation.identity.stable_key();
+        for (mut installation, identity) in installations {
+            let mut registry_outside_scope = false;
+            if matches!(
+                installation.identity,
+                WindowsProductIdentity::UninstallRegistry { .. }
+            ) {
+                if let Some(path) = installation.installation_path.take() {
+                    installation.installation_path = registry_installation_path(&path, self.scope);
+                    registry_outside_scope = installation.installation_path.is_none();
+                    if registry_outside_scope {
+                        installation.executable_path = None;
+                    }
+                }
+            }
             let path = installation
                 .installation_path
                 .as_ref()
@@ -1769,13 +1844,7 @@ impl<'a> Planner<'a> {
             }];
             plan.identity_evidence = evidence.clone();
             if let Some(path) = installation.installation_path {
-                if let Some(node) = self
-                    .inspect(&path)
-                    .filter(|n| n.identity.kind() == NativeNodeKind::Directory)
-                {
-                    plan.installation_identity = Some(node.identity);
-                }
-                self.candidate(
+                if let Some(native) = self.candidate(
                     &mut plan,
                     &path,
                     RootClassification::Install,
@@ -1783,10 +1852,15 @@ impl<'a> Planner<'a> {
                     IdentityConfidence::NativeInstallation,
                     evidence.clone(),
                     "exact_windows_registry_or_package_identity",
-                );
-                if let Some(native) = &plan.installation_identity {
+                ) {
                     plan.app_id = format!("{identity}@{}", native.stable_key());
+                    plan.installation_identity = Some(native);
                 }
+            } else if registry_outside_scope {
+                const CODE: &str = "windows_registry_installation_outside_scope";
+                const MESSAGE: &str = "Registry/MSI InstallLocation must be a strict descendant of an approved installation-specific scope, not a generic data anchor.";
+                self.diagnostic(CODE, None, MESSAGE);
+                self.missing(&mut plan, None, RootClassification::Install, CODE, MESSAGE);
             } else {
                 self.missing(
                     &mut plan,
@@ -1839,6 +1913,12 @@ impl<'a> Planner<'a> {
                     .cloned()
                 {
                     let package = local.join("Packages").join(family_name);
+                    let package_evidence = vec![IdentityEvidence {
+                        kind: "exact_windows_package_family",
+                        identifier: identity.clone(),
+                        metadata_path: None,
+                        native_identity: None,
+                    }];
                     for (relative, classification) in [
                         ("LocalState", RootClassification::Data),
                         ("RoamingState", RootClassification::Save),
@@ -1850,7 +1930,7 @@ impl<'a> Planner<'a> {
                             classification,
                             NativeNodeKind::Directory,
                             IdentityConfidence::ExactPlatformIdentifier,
-                            evidence.clone(),
+                            package_evidence.clone(),
                             "exact_windows_package_family",
                         );
                     }
@@ -2066,30 +2146,97 @@ fn protected_mac_bundle(id: &str) -> bool {
     matches!(id, "com.noland.connect" | "app.quicksave.desktop")
 }
 
-fn exclusion_components() -> Vec<&'static str> {
-    vec![
-        "cache",
-        "caches",
-        "logs",
-        "log",
-        "keychain",
-        "com.noland.connect",
-        "keychains",
-        "vault",
-        "vaults",
-        "credentials",
-        "credentialmanager",
-        "secrets",
-        "keyrings",
-        "kwallet",
-        "kwalletd",
-        ".password-store",
-        "quicksave",
-        ".quicksave",
-        "quicksave.app",
-        ".ssh",
-        ".gnupg",
-        ".aws",
-        ".azure",
-    ]
+const EXCLUSION_COMPONENTS: &[&str] = &[
+    "cache",
+    "caches",
+    "logs",
+    "log",
+    "keychain",
+    "com.noland.connect",
+    "keychains",
+    "vault",
+    "vaults",
+    "credentials",
+    "credentialmanager",
+    "secrets",
+    "keyrings",
+    "kwallet",
+    "kwalletd",
+    ".password-store",
+    "quicksave",
+    ".quicksave",
+    "quicksave.app",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".azure",
+];
+
+// Registry values are hints, not authority to repurpose a retained data root.
+// Normalize the approved prefix so case-sensitive downstream policy containment
+// sees exactly the scope spelling, while preserving the untrusted child suffix.
+fn registry_installation_path(path: &Path, scope: &BundleInventoryScope) -> Option<PathBuf> {
+    fn prefix(path: &Path, base: &Path) -> bool {
+        let mut parts = path.components();
+        base.components().all(|part| {
+            parts.next().is_some_and(|candidate| {
+                candidate
+                    .as_os_str()
+                    .to_str()
+                    .zip(part.as_os_str().to_str())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
+        })
+    }
+    validate_path(path).ok()?;
+    let base = scope
+        .application_directories
+        .iter()
+        .filter(|base| prefix(path, base))
+        .max_by_key(|base| base.components().count())?;
+    validate_path(base).ok()?;
+    let count = base.components().count();
+    if path.components().count() <= count {
+        return None;
+    }
+    for anchor in scope.windows_known_folders.values() {
+        if prefix(path, anchor)
+            && (!prefix(base, anchor) || base.components().count() <= anchor.components().count())
+        {
+            return None;
+        }
+    }
+    let mut normalized = base.clone();
+    for part in path.components().skip(count) {
+        normalized.push(part.as_os_str());
+    }
+    Some(normalized)
+}
+
+#[cfg(test)]
+mod performance_tests {
+    use super::*;
+
+    #[test]
+    fn counting_writer_matches_json_size_without_allocating_a_byte_buffer() {
+        let value = serde_json::json!({
+            "root": "C:\\Synthetic\\Application",
+            "roles": ["installation", "runtime"],
+            "evidence": [{"kind":"native_handle","identifier":"fixture"}],
+        });
+        let expected = serde_json::to_vec(&value).unwrap().len();
+        assert_eq!(serialized_size(&value, expected), Some(expected));
+        assert_eq!(serialized_size(&value, expected - 1), None);
+    }
+
+    #[test]
+    fn exclusion_components_are_static_and_complete() {
+        assert!(EXCLUSION_COMPONENTS.contains(&"credentials"));
+        assert!(EXCLUSION_COMPONENTS.contains(&"quicksave"));
+        assert!(EXCLUSION_COMPONENTS.contains(&".ssh"));
+        assert_eq!(
+            EXCLUSION_COMPONENTS.iter().collect::<BTreeSet<_>>().len(),
+            EXCLUSION_COMPONENTS.len()
+        );
+    }
 }

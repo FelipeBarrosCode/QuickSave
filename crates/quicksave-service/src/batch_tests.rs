@@ -1398,6 +1398,15 @@ impl Fixture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn all_app_batch_runs_actual_service_capture_and_finalization_with_fixed_ids() {
     let fixture = Fixture::new(3);
+    fixture.service.app_tracking.lock().unwrap()["scanning"] = json!(true);
+    for params in [
+        json!({"providerId":"fixture-provider"}),
+        json!({"providerId":"fixture-provider","softwareIds":["software-0"]}),
+    ] {
+        assert!(fixture.batch.preview_upload_all(params).await.is_err());
+    }
+    assert!(fixture.engine.submissions.lock().unwrap().is_empty());
+    fixture.service.app_tracking.lock().unwrap()["scanning"] = json!(false);
     let preview = fixture.preview(None).await;
     assert_eq!(preview["softwareCount"], 3);
     assert_eq!(preview["appCount"], 3);

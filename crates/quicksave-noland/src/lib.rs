@@ -5,17 +5,27 @@
 #[cfg(unix)]
 pub mod capture_control;
 pub mod catalog_control;
+mod drive_folder;
+pub use drive_folder::ProviderRootCreationFailure;
+#[cfg(any(unix, windows))]
+mod index_admission_control;
 #[cfg(unix)]
 mod native;
 pub mod operation_control;
 #[cfg(any(unix, windows))]
 pub mod provider_lifecycle;
+mod provider_probe;
+pub use provider_probe::{ProviderProbeClass, ProviderProbeFailure};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::capture as capture_control;
 #[cfg(windows)]
-pub use windows::{native_capture_root_token, NativeEngine, SourceRuntime};
+pub use windows::metadata_index as observation_control;
+#[cfg(windows)]
+pub use windows::{
+    native_capture_root_token, NativeEngine, SourceRuntime, WindowsRclonePackageUnavailable,
+};
 #[cfg(unix)]
 pub fn native_capture_root_token(app: &str, root: &str) -> anyhow::Result<String> {
     anyhow::ensure!(

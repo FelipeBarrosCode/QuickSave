@@ -5,9 +5,10 @@ import { open, save } from '@tauri-apps/plugin-dialog'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import App from './App'
-import { record, type AppTracking } from './api'
+import { record, type Activity, type AppTracking } from './api'
+import { POLL_INTERVAL_MS } from './useQuickSave'
 import { bytes } from './format'
-import { activity, appTracking, batchPreview, batchStatus, bundle, dashboard, files, importDiscovery, paths, preview, provider, respond, restorePreview, software, type Call } from './test/fixtures'
+import { activity, appTracking, batchPreview, batchStatus, bundle, dashboard, files, importDiscovery, paths, preview, provider, providerTypes, respond, restorePreview, software, type Call } from './test/fixtures'
 import { createLocalInventoryFixture } from './test/localInventory'
 import { catalogBackendFixture } from './test/backendFixtures'
 
@@ -41,6 +42,9 @@ beforeEach(() => {
       if (action === 'preview_restore') return nativeRestorePreview
       if (action === 'preview_upload_all') return nativeBatchPreview
       if (action === 'discover_noland_import') return nativeDiscovery
+      if (action === 'enable_app_tracking' || action === 'refresh_app_tracking') {
+        return executeResult ?? { appTracking: nativeTracking }
+      }
       return executeResult ?? nativeDashboard
     }
     if (record(args)?.query === 'dashboard') return nativeDashboard
@@ -48,8 +52,16 @@ beforeEach(() => {
     return respond(command, args as Record<string, unknown>)
   })
 })
-afterEach(cleanup)
+afterEach(() => { cleanup(); vi.useRealTimers() })
 const preparations = () => calls.filter((call) => call.command === 'workspace_prepare')
+const affectedApp = { ...software, id: 'affected-software', name: 'Affected app', verificationPending: true }
+const savedIndexWarning = 'Some saved local indexes could not be verified. Existing records are retained.'
+function mockPartialSavedIndexCheck() {
+  nativeDashboard.software = [{ ...software, appId: 'verified-app-test', localIndexReady: true }, affectedApp]
+  nativeTracking = { ...appTracking, state: 'ready', scanning: false, incomplete: true, phase: 'reconciliation_required',
+    error: savedIndexWarning, completedApps: 2, totalApps: 2, indexedApplications: 1,
+    diagnostics: [{ name: affectedApp.name, message: 'The saved source could not be verified.' }] }
+}
 function deferExecution() {
   let resolve!: (value: unknown) => void
   let reject!: (reason: Error) => void
@@ -64,6 +76,11 @@ function deferExecution() {
 async function ready() {
   render(<App />)
   await screen.findByText('Desktop')
+}
+function openTrackingDiagnostics(panel: HTMLElement) {
+  const details = within(panel).getByText(/Discovery diagnostics/).closest('details')!
+  details.open = true
+  fireEvent(details, new Event('toggle', { bubbles: true }))
 }
 async function backup() {
   await ready()
@@ -84,6 +101,27 @@ async function providers() {
   const dialog = screen.getByRole('dialog', { name: 'Connect providers' })
   await within(dialog).findByLabelText('Cloud provider')
   return dialog
+}
+const connectOperation: Activity = { id: 'connect-test', kind: 'connect', name: 'Test connection', state: 'running' }
+function mockProviderActivity() {
+  executeResult = { operationId: connectOperation.id }
+  const original = vi.mocked(invoke).getMockImplementation()!
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    const query = record(args)?.query
+    if (query === 'activity') return { activity: nativeDashboard.activity }
+    if (query === 'operation' && record(record(args)?.params)?.operationId === connectOperation.id) {
+      const operation = nativeDashboard.activity.find((item) => item.id === connectOperation.id)
+      if (!operation) throw new Error('Test operation is unavailable')
+      return operation
+    }
+    return original(command, args)
+  })
+}
+async function providersWithManualPolling() {
+  vi.useFakeTimers()
+  await act(async () => { render(<App />) })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Connect providers' })) })
+  return screen.getByRole('dialog', { name: 'Connect providers' })
 }
 
 describe('simple three-page workspace', () => {
@@ -133,23 +171,47 @@ describe('simple three-page workspace', () => {
 })
 
 describe('provider sheet and native privacy', () => {
-  it('loads provider schemas only on demand and uses native OAuth without token inputs', async () => {
+  const driveProvider = { ...provider, kind: 'google_drive' }
+
+  it('loads provider schemas on demand and connects Google Drive with its configured folder in one native ticket', async () => {
+    const original = vi.mocked(invoke).getMockImplementation()!
+    const googleDrive = { ...providerTypes[0], kind: 'google_drive', fields: [
+      ...providerTypes[0].fields,
+      { key: 'prefix', label: 'Folder / prefix', required: false, credential: false, fieldType: 'text' },
+    ] }
+    vi.mocked(invoke).mockImplementation(async (command, args) => record(args)?.query === 'provider_types'
+      ? [googleDrive, ...providerTypes.slice(1)] : original(command, args))
     await ready()
     expect(calls.some((call) => call.args.query === 'provider_types')).toBe(false)
     fireEvent.click(screen.getByRole('button', { name: 'Connect providers' }))
     const dialog = screen.getByRole('dialog', { name: 'Connect providers' })
     await within(dialog).findByLabelText('Cloud provider')
-    fireEvent.change(within(dialog).getByLabelText('Client secret (optional)'), { target: { value: 'test-private-secret' } })
+    const name = within(dialog).getByLabelText('Connection name') as HTMLInputElement
+    expect(name.readOnly).toBe(true)
+    expect(name.value).toBe('Google Drive')
+    expect(within(dialog).getByText(/With native approval, QuickSave creates the configured folder during connection if it confirms the folder is missing/)).toBeTruthy()
+    expect(within(dialog).getByText(/All other connection checks are read-only/)).toBeTruthy()
+    expect(within(dialog).queryByRole('button', { name: /create.*folder/i })).toBeNull()
+    const secret = within(dialog).getByLabelText('Client secret (optional)') as HTMLInputElement
+    const folder = within(dialog).getByLabelText('Folder / prefix (optional)') as HTMLInputElement
+    fireEvent.change(secret, { target: { value: 'test-private-secret' } })
+    fireEvent.change(folder, { target: { value: 'test-drive-folder' } })
+    // Native completion can already be in the model when the receipt reaches the dialog.
+    mockProviderActivity()
+    nativeDashboard.activity = [{ ...connectOperation, state: 'completed' }]
     fireEvent.click(within(dialog).getByRole('button', { name: 'Continue with native OAuth' }))
-    await waitFor(() => expect(preparations()).toHaveLength(1))
-    expect(preparations()[0].args).toEqual({ action: 'connect_oauth', params: {
-      kind: 'drive', name: 'Google Drive', clientSecret: 'test-private-secret', fields: {},
-    } })
-    expect((within(dialog).getByLabelText('Client secret (optional)') as HTMLInputElement).value).toBe('')
+    await waitFor(() => expect(secret.value).toBe(''))
+    expect(folder.value).toBe('')
+    expect(calls.filter((call) => call.command !== 'workspace_query')).toEqual([
+      { command: 'workspace_prepare', args: { action: 'connect_oauth', params: {
+        kind: 'google_drive', name: 'Google Drive', clientSecret: 'test-private-secret', fields: { folder: 'test-drive-folder' },
+      } } },
+      { command: 'workspace_execute', args: { ticketId: 'ticket-connect_oauth' } },
+    ])
     expect(screen.queryByText('test-private-secret')).toBeNull()
     expect(within(dialog).queryByLabelText(/token/i)).toBeNull()
   })
-  it('renders required private provider fields dynamically and clears them after a failed call', async () => {
+  it('renders required private provider fields dynamically and retains them after a failed request', async () => {
     const dialog = await providers()
     fireEvent.change(within(dialog).getByLabelText('Cloud provider'), { target: { value: 's3' } })
     for (const [label, value] of [['Bucket', 'test-bucket'], ['Access key', 'test-access'], ['Secret key', 'test-secret'], ['Region', 'isolated-test']]) {
@@ -160,7 +222,7 @@ describe('provider sheet and native privacy', () => {
     vi.mocked(invoke).mockRejectedValueOnce(new Error('backend echoed test-secret'))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Connect provider' }))
     await within(dialog).findByRole('alert')
-    expect((within(dialog).getByLabelText('Secret key') as HTMLInputElement).value).toBe('')
+    expect((within(dialog).getByLabelText('Secret key') as HTMLInputElement).value).toBe('test-secret')
     expect(dialog.textContent).not.toContain('test-secret')
     expect(calls.some((call) => call.command === 'workspace_execute')).toBe(false)
   })
@@ -178,12 +240,76 @@ describe('provider sheet and native privacy', () => {
       credentials: { type: 's3', value: { access_key_id: 'test-access', secret_access_key: 'test-secret' } },
     } })
     expect(dialog.textContent).not.toContain('test-secret')
-    expect((within(dialog).getByLabelText('Secret key') as HTMLInputElement).value).toBe('')
+    await within(dialog).findByText(/native operation ID is unavailable/)
+    expect((within(dialog).getByLabelText('Secret key') as HTMLInputElement).value).toBe('test-secret')
+  })
+  it.each(['failed', 'cancelled'] as const)('retains the draft when its accepted connection ends as %s', async (state) => {
+    const dialog = await providersWithManualPolling()
+    mockProviderActivity()
+    const unrelated = { ...connectOperation, id: 'other-connect-test', state: 'completed' as const }
+    nativeDashboard.activity = [unrelated, connectOperation]
+    const secret = within(dialog).getByLabelText('Client secret (optional)') as HTMLInputElement
+    fireEvent.change(secret, { target: { value: 'test-draft-secret' } })
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Continue with native OAuth' })) })
+    const pending = within(dialog).getByRole('button', { name: 'Awaiting native connection…' }) as HTMLButtonElement
+    expect(pending.disabled).toBe(true)
+    expect(secret.value).toBe('test-draft-secret')
+    fireEvent.submit(secret.form!)
+    expect(preparations()).toHaveLength(1)
+    const error = 'Native provider verification failed. Check the provider settings.'
+    nativeDashboard.activity = [unrelated, { ...connectOperation, state, ...(state === 'failed' ? { error } : {}) }]
+    await act(async () => { await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS) })
+    expect(within(dialog).getByRole('alert').textContent).toBe(state === 'failed' ? error : 'Connection was cancelled.')
+    expect(secret.value).toBe('test-draft-secret')
+    expect((within(dialog).getByRole('button', { name: 'Continue with native OAuth' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+  it('can check missing status again without resubmitting or discarding the draft', async () => {
+    const dialog = await providers()
+    mockProviderActivity()
+    const secret = within(dialog).getByLabelText('Client secret (optional)') as HTMLInputElement
+    fireEvent.change(secret, { target: { value: 'test-draft-secret' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue with native OAuth' }))
+    await within(dialog).findByText(/status could not be verified/)
+    expect(secret.value).toBe('test-draft-secret')
+    expect((within(dialog).getByRole('button', { name: 'Awaiting native connection…' }) as HTMLButtonElement).disabled).toBe(true)
+    nativeDashboard.activity = [{ ...connectOperation, state: 'completed' }]
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Retry' }))
+    await waitFor(() => expect(secret.value).toBe(''))
+    expect(preparations()).toHaveLength(1)
+  })
+  it('allows closing before the native receipt and starts with an empty draft on reopen', async () => {
+    const dialog = await providers()
+    const pending = deferExecution()
+    fireEvent.change(within(dialog).getByLabelText('Client secret (optional)'), { target: { value: 'test-draft-secret' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue with native OAuth' }))
+    await waitFor(() => expect(calls.some((call) => call.command === 'workspace_execute')).toBe(true))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Close connect providers' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    await act(async () => { pending.resolve({ operationId: connectOperation.id }) })
+    fireEvent.click(screen.getByRole('button', { name: 'Connect providers' }))
+    const reopened = screen.getByRole('dialog', { name: 'Connect providers' })
+    const secret = await within(reopened).findByLabelText('Client secret (optional)') as HTMLInputElement
+    expect(secret.value).toBe('')
+  })
+  it('discards the draft on a provider switch and derives the name from each schema label', async () => {
+    const dialog = await providers()
+    const providerType = within(dialog).getByLabelText('Cloud provider')
+    const name = within(dialog).getByLabelText('Connection name') as HTMLInputElement
+    fireEvent.change(within(dialog).getByLabelText('Client secret (optional)'), { target: { value: 'test-draft-secret' } })
+    fireEvent.change(providerType, { target: { value: 's3' } })
+    expect(name.value).toBe('S3')
+    expect(name.readOnly).toBe(true)
+    fireEvent.change(providerType, { target: { value: 'drive' } })
+    expect(name.value).toBe('Google Drive')
+    expect((within(dialog).getByLabelText('Client secret (optional)') as HTMLInputElement).value).toBe('')
   })
   it('automatically discovers and imports one native No Land source without asking for a file path', async () => {
     const dialog = await providers()
+    const secret = within(dialog).getByLabelText('Client secret (optional)') as HTMLInputElement
+    fireEvent.change(secret, { target: { value: 'test-draft-secret' } })
     fireEvent.click(within(dialog).getByRole('button', { name: 'Import No Land' }))
     await waitFor(() => expect(preparations()).toHaveLength(2))
+    expect(secret.value).toBe('test-draft-secret')
     expect(preparations().map((call) => call.args)).toEqual([
       { action: 'discover_noland_import', params: {} },
       { action: 'import_noland', params: { sourceId: 'noland-source-test' } },
@@ -367,6 +493,69 @@ describe('provider sheet and native privacy', () => {
     expect(within(dialog).queryByRole('button', { name: 'Check connection' })).toBeNull()
     expect(preparations()).toHaveLength(0)
   })
+  it('describes when a saved connection check can create a missing folder without offering a separate button', async () => {
+    const profiles = [
+      { name: 'Local Drive with error', status: 'error', canProvision: true },
+      { name: 'Local Drive connecting', status: 'connecting', canProvision: true },
+      { name: 'Imported Drive', status: 'error', origin: 'noland', readOnly: false, canProvision: false },
+      { name: 'Read-only local Drive', status: 'error', readOnly: true, canProvision: false },
+      { name: 'Drive of unknown origin', status: 'error', origin: undefined, canProvision: false },
+      { name: 'Local S3', status: 'error', kind: 's3', canProvision: false },
+    ] as const
+    nativeDashboard.providers = profiles.map(({ canProvision, ...profile }, index) => ({
+      ...driveProvider, ...profile, id: `provider-${index}`,
+    }))
+    const dialog = await providers()
+    for (const { name, canProvision } of profiles) {
+      const row = within(dialog).getByTitle(name).closest('li')!
+      const check = within(row).getByRole('button', { name: 'Check connection' })
+      expect(check.title).toBe(canProvision
+        ? 'Check access and, with native approval, create the configured Drive folder if confirmed missing'
+        : 'Check access without writing to the cloud')
+    }
+    expect(within(dialog).queryByRole('button', { name: /create.*folder/i })).toBeNull()
+    expect(preparations()).toHaveLength(0)
+  })
+  it('checks the selected writable Drive with one native ticket and preserves the connection draft', async () => {
+    const target = { ...driveProvider, id: 'provider-drive-target', name: 'Drive needing a folder', status: 'error' as const,
+      error: 'The configured Drive folder is missing.' }
+    nativeDashboard.providers = [{ ...driveProvider, status: 'connecting' }, target]
+    nativeDashboard.summary.connectedProviders = 0
+    const dialog = await providers()
+    const row = within(dialog).getByTitle(target.name).closest('li')!
+    const otherRow = within(dialog).getByTitle(driveProvider.name).closest('li')!
+    const secret = within(dialog).getByLabelText('Client secret (optional)') as HTMLInputElement
+    fireEvent.change(secret, { target: { value: 'test-draft-secret' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue with native OAuth' }))
+    const staleError = await within(dialog).findByText(/native operation ID is unavailable/)
+
+    const start = calls.length
+    const pending = deferExecution()
+    fireEvent.click(within(row).getByRole('button', { name: 'Check connection' }))
+    const checking = await within(row).findByRole('button', { name: 'Checking connection…' }) as HTMLButtonElement
+    await waitFor(() => expect(calls.slice(start).some((call) => call.command === 'workspace_execute')).toBe(true))
+    expect(dialog.contains(staleError)).toBe(false)
+    expect(checking.disabled).toBe(true)
+    expect(checking.getAttribute('aria-busy')).toBe('true')
+    expect((within(otherRow).getByRole('button', { name: 'Check connection' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(secret.value).toBe('test-draft-secret')
+    expect(within(row).getByText(target.error)).toBeTruthy()
+    fireEvent.click(checking)
+
+    const confirmed = structuredClone(nativeDashboard)
+    confirmed.providers[1].status = 'connected'
+    confirmed.providers[1].error = null
+    confirmed.summary.connectedProviders = 1
+    await act(async () => { pending.resolve(confirmed) })
+    await within(row).findByText('connected')
+    expect(within(row).queryByRole('button', { name: 'Check connection' })).toBeNull()
+    expect(within(otherRow).getByText('connecting')).toBeTruthy()
+    expect(secret.value).toBe('test-draft-secret')
+    expect(calls.slice(start).filter((call) => call.command !== 'workspace_query')).toEqual([
+      { command: 'workspace_prepare', args: { action: 'verify_provider', params: { providerId: target.id } } },
+      { command: 'workspace_execute', args: { ticketId: 'ticket-verify_provider' } },
+    ])
+  })
   it('traps keyboard focus, restores it on close, and preserves main scroll position', async () => {
     const dialog = await providers()
     const scroll = document.querySelector('.main-scroll')!
@@ -392,7 +581,7 @@ describe('provider reauthorization and private recovery-key export', () => {
     expect(within(dialog).getByText('error · Read-only')).toBeTruthy()
     expect(preparations().some((call) => call.args.action === 'authorize_provider_writes')).toBe(false)
   })
-  it('allows only credential fields for static reauthorization and clears them on a failed native request', async () => {
+  it('allows only credential fields for static reauthorization and retains them after a failed native request', async () => {
     nativeDashboard.providers[0].kind = 's3'
     const sheet = await providers()
     fireEvent.click(within(sheet).getByRole('button', { name: 'Reauthorize' }))
@@ -405,25 +594,34 @@ describe('provider reauthorization and private recovery-key export', () => {
     vi.mocked(invoke).mockRejectedValueOnce(new Error('native echoed synthetic-new-secret'))
     fireEvent.click(within(dialog).getByRole('button', { name: 'Reauthorize with native confirmation' }))
     await within(dialog).findByRole('alert')
-    expect((within(dialog).getByLabelText('Secret key') as HTMLInputElement).value).toBe('')
+    expect((within(dialog).getByLabelText('Secret key') as HTMLInputElement).value).toBe('synthetic-new-secret')
     expect(dialog.textContent).not.toContain('synthetic-new-secret')
     expect(calls.some((call) => call.command === 'workspace_execute')).toBe(false)
   })
-  it('sends the existing native credential type but no bucket, root, prefix or client edits', async () => {
+  it('reauthorizes only the existing credentials and closes only on confirmed completion', async () => {
     nativeDashboard.providers[0].kind = 's3'
-    const sheet = await providers()
+    const sheet = await providersWithManualPolling()
+    mockProviderActivity()
+    nativeDashboard.activity = [connectOperation]
+    fireEvent.change(within(sheet).getByLabelText('Client secret (optional)'), { target: { value: 'test-connect-draft' } })
     fireEvent.click(within(sheet).getByRole('button', { name: 'Reauthorize' }))
     const dialog = screen.getByRole('dialog', { name: 'Reauthorize provider' })
     fireEvent.change(within(dialog).getByLabelText('Access key'), { target: { value: 'synthetic-access' } })
     fireEvent.change(within(dialog).getByLabelText('Secret key'), { target: { value: 'synthetic-secret' } })
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Reauthorize with native confirmation' }))
-    await waitFor(() => expect(preparations()).toHaveLength(1))
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Reauthorize with native confirmation' })) })
+    expect(preparations()).toHaveLength(1)
     expect(preparations()[0].args).toEqual({ action: 'reauthorize_provider', params: {
       providerId: provider.id, credentials: { type: 's3', value: {
         access_key_id: 'synthetic-access', secret_access_key: 'synthetic-secret',
       } },
     } })
-    await screen.findByRole('dialog', { name: 'Connect providers' })
+    expect((within(dialog).getByLabelText('Secret key') as HTMLInputElement).value).toBe('synthetic-secret')
+    expect((within(dialog).getByRole('button', { name: 'Awaiting native reauthorization…' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(dialog).getByRole('button', { name: 'Close' }) as HTMLButtonElement).disabled).toBe(false)
+    nativeDashboard.activity = [{ ...connectOperation, state: 'completed' }]
+    await act(async () => { await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS) })
+    const returned = screen.getByRole('dialog', { name: 'Connect providers' })
+    expect((within(returned).getByLabelText('Client secret (optional)') as HTMLInputElement).value).toBe('test-connect-draft')
   })
   it('allows a disconnected provider recovery export but offers no reauthorization or reconnection shortcut', async () => {
     nativeDashboard.providers[0].status = 'disconnected'
@@ -462,9 +660,145 @@ describe('provider reauthorization and private recovery-key export', () => {
 })
 
 describe('software backup and exact file subsets', () => {
+  it.each(['error', 'failed'] as const)('keeps a terminal %s scan visible on Overview and Backup', async (state) => {
+    nativeTracking = { ...appTracking, enabled: true, scanning: false, state,
+      phase: 'reconciliation_required', error: 'Native application indexing could not complete safely. Existing revisions are retained; no placeholder bundles were created.',
+      diagnostics: [{ code: 'native_index_reconciliation_required', message: 'Review native filesystem permissions.' }] }
+    await ready()
+    for (const page of ['Overview', 'Backup']) {
+      fireEvent.click(screen.getByRole('button', { name: page }))
+      const panel = screen.getByRole('region', { name: 'App tracking' })
+      expect(within(panel).getByText('App scan failed. Local inventory coverage is not confirmed.')).toBeTruthy()
+      expect(within(panel).getByText(nativeTracking.error!)).toBeTruthy()
+      expect(within(panel).getByText('Scan phase: Reconciliation required')).toBeTruthy()
+      expect(within(panel).queryByText('Review native filesystem permissions.')).toBeNull()
+      openTrackingDiagnostics(panel)
+      expect(within(panel).getByText('Review native filesystem permissions.')).toBeTruthy()
+      expect(within(panel).queryByText('App tracking enabled. Local files stay on this device.')).toBeNull()
+      expect((within(panel).getByRole('button', { name: 'Refresh app tracking' }) as HTMLButtonElement).disabled).toBe(false)
+      expect(within(panel).queryByRole('progressbar')).toBeNull()
+    }
+  })
+  it('keeps a partial saved-index warning visible without blocking a verified single upload', async () => {
+    mockPartialSavedIndexCheck()
+    await ready()
+    for (const page of ['Overview', 'Backup']) {
+      fireEvent.click(screen.getByRole('button', { name: page }))
+      const panel = within(screen.getByRole('region', { name: 'App tracking' }))
+      const warning = panel.getByRole('status')
+      expect(within(warning).getByText(savedIndexWarning)).toBeTruthy()
+      expect(warning.textContent).toContain('Affected apps need review. Verified apps can upload when otherwise eligible.')
+      expect(panel.getByText('Scan phase: Reconciliation required')).toBeTruthy()
+      expect(panel.queryByText(/App scan failed/)).toBeNull()
+      expect(panel.queryByRole('progressbar')).toBeNull()
+    }
+
+    const list = within(screen.getByRole('region', { name: 'Software' }))
+    const affectedBrowse = list.getByRole<HTMLButtonElement>('button', { name: `Browse files for ${affectedApp.name}` })
+    const affected = within(affectedBrowse.closest('li')!)
+    expect(affected.getByText('Reconciliation required')).toBeTruthy()
+    for (const control of [affectedBrowse,
+      affected.getByRole<HTMLButtonElement>('button', { name: 'Upload' }),
+      affected.getByRole<HTMLSelectElement>('combobox', { name: `Provider for ${affectedApp.name}` }),
+      affected.getByRole<HTMLInputElement>('switch', { name: `Autosave for ${affectedApp.name}` }),
+      affected.getByRole<HTMLInputElement>('checkbox', { name: `Include app ${affectedApp.name} in batch` }),
+    ]) expect(control.disabled).toBe(true)
+    fireEvent.click(affectedBrowse)
+    fireEvent.click(affected.getByRole('button', { name: 'Upload' }))
+    expect(calls.some((call) => call.args.query === 'software_files')).toBe(false)
+    expect(preparations()).toHaveLength(0)
+
+    const verified = within(list.getByRole('button', { name: `Browse files for ${software.name}` }).closest('li')!)
+    const upload = verified.getByRole<HTMLButtonElement>('button', { name: 'Upload' })
+    expect(upload.disabled).toBe(false)
+    await act(async () => { fireEvent.click(upload) })
+    expect(calls.filter((call) => call.command !== 'workspace_query')).toEqual([
+      { command: 'workspace_prepare', args: { action: 'upload', params: { providerId: provider.id, softwareId: software.id } } },
+      { command: 'workspace_execute', args: { ticketId: 'ticket-upload' } },
+    ])
+    expect(screen.getByText(savedIndexWarning)).toBeTruthy()
+  })
+  it('reports a terminal fresh scan with zero verified indexes as a failure', async () => {
+    nativeDashboard.software = []
+    nativeTracking = { ...appTracking, scanning: false, state: 'failed', phase: 'reconciliation_required',
+      indexedApplications: 0, incomplete: true,
+      error: 'No application indexes could be verified. Review the discovery diagnostics before refreshing.',
+      diagnostics: [{ message: 'No approved roots could be verified.' }] }
+    await backup()
+    const panel = within(screen.getByRole('region', { name: 'App tracking' }))
+    expect(await panel.findByText(nativeTracking.error!)).toBeTruthy()
+    expect(panel.getByText('Apps checked: 1 / 1 · Locally indexed: 0')).toBeTruthy()
+    expect(panel.queryByRole('progressbar')).toBeNull()
+    expect(panel.queryByText('App tracking enabled. Local files stay on this device.')).toBeNull()
+    expect(screen.getByText('No tracked local bundles reported.')).toBeTruthy()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Preview upload all' }).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Preview selected apps' }).disabled).toBe(true)
+    expect(calls.every((call) => call.command === 'workspace_query')).toBe(true)
+  })
+  it.each(['incomplete', 'diagnostics', 'errorWithoutState', 'stateWithoutError'])('keeps %s scan status visible without a success claim', async (kind) => {
+    nativeTracking = { ...appTracking, enabled: true, scanning: false, diagnostics: [],
+      ...(kind === 'incomplete' ? { incomplete: true } : {}),
+      ...(kind === 'diagnostics' ? { diagnostics: [{ message: 'Some roots are unavailable.' }] } : {}),
+      ...(kind === 'errorWithoutState' ? { error: 'Native scan failed safely.' } : {}),
+      ...(kind === 'stateWithoutError' ? { state: 'error' as const } : {}),
+    }
+    await ready()
+    const panel = screen.getByRole('region', { name: 'App tracking' })
+    expect(within(panel).queryByText('App tracking enabled. Local files stay on this device.')).toBeNull()
+    expect(within(panel).getByRole('button', { name: 'Refresh app tracking' })).toBeTruthy()
+    if (kind === 'incomplete') expect(within(panel).getByText(/App scan incomplete/)).toBeTruthy()
+    if (kind === 'diagnostics') {
+      expect(within(panel).queryByText('Some roots are unavailable.')).toBeNull()
+      openTrackingDiagnostics(panel)
+      expect(within(panel).getByText('Some roots are unavailable.')).toBeTruthy()
+    }
+  })
+  it.each([false, true])('explains an empty scan without claiming useful backup coverage (diagnostics: %s)', async (withDiagnostics) => {
+    nativeDashboard.software = []
+    nativeTracking = { ...appTracking, enabled: true, scanning: false, state: 'ready',
+      completedApps: 0, totalApps: 0,
+      diagnostics: withDiagnostics ? [{ message: 'No approved save or config roots.' }] : [] }
+    await ready()
+    for (const page of ['Overview', 'Backup']) {
+      fireEvent.click(screen.getByRole('button', { name: page }))
+      const panel = screen.getByRole('region', { name: 'App tracking' })
+      expect(within(panel).getByText(/Verified saves and settings may be unavailable/)).toBeTruthy()
+      expect(within(panel).getByText(/Installation-only apps require explicit approval/)).toBeTruthy()
+      expect(within(panel).queryByText('App tracking enabled. Local files stay on this device.')).toBeNull()
+      if (withDiagnostics) {
+        expect(within(panel).queryByText('No approved save or config roots.')).toBeNull()
+        openTrackingDiagnostics(panel)
+        expect(within(panel).getByText('No approved save or config roots.')).toBeTruthy()
+      } else expect(within(panel).getByText('No verified local bundles are available for backup.')).toBeTruthy()
+    }
+    expect(preparations()).toHaveLength(0)
+  })
+  it('shows source DB registration and named failures without presenting them as backup rows', async () => {
+    nativeTracking = { ...appTracking,
+      diagnostics: [{ name: 'App with registration failure', code: 'source_db_registration', message: 'Local metadata registration failed.' },
+        ...Array.from({ length: 255 }, () => ({ code: 'existing', message: 'Existing discovery issue' }))],
+      observation: { state: 'unsupported', sourceGraph: {
+      indexedBundles: 2, sourceIndexedInstances: 1, sourceCanonicalApps: 1, sourceIndexedNodes: 0,
+      incomplete: true, omittedDiagnostics: 7,
+    } } }
+    await backup()
+    expect(screen.getByText(/Source DB registration: Incomplete/)).toBeTruthy()
+    expect(screen.getByText(/Registered instances: 1 \/ 2 · Canonical apps: 1 · Metadata nodes: 0/)).toBeTruthy()
+    expect(screen.getByText(/Process observation is unsupported/)).toBeTruthy()
+    expect(screen.getByText(/Metadata registration is not verified file content/)).toBeTruthy()
+    expect(screen.getByText(/Additional source DB diagnostics omitted: 7/)).toBeTruthy()
+    const tracking = screen.getByRole('region', { name: 'App tracking' })
+    openTrackingDiagnostics(tracking)
+    expect(within(tracking).getByText('App with registration failure')).toBeTruthy()
+    expect(within(tracking).getByText('Local metadata registration failed.')).toBeTruthy()
+    expect(within(screen.getByRole('region', { name: 'Software' })).queryByText('App with registration failure')).toBeNull()
+  })
+
   it('enables automatic app tracking for exact native roles without a per-app folder picker', async () => {
     nativeTracking.enabled = false
     await backup()
+    expect(screen.getByText(/Verified saves and settings may be unavailable/)).toBeTruthy()
+    expect((screen.getByRole('checkbox', { name: /Also include installation and runtime files/ }) as HTMLInputElement).checked).toBe(false)
     fireEvent.click(screen.getByRole('button', { name: 'Enable app tracking' }))
     await waitFor(() => expect(preparations()).toHaveLength(1))
     expect(preparations()[0].args).toEqual({ action: 'enable_app_tracking', params: {
@@ -484,6 +818,57 @@ describe('software backup and exact file subsets', () => {
       enabled: true, defaultProviderId: provider.id, roles: ['installation', 'save', 'config', 'runtime'],
     } })
   })
+  it('expands an enabled data-only policy only after explicit native approval without rebinding its provider', async () => {
+    nativeTracking = { ...appTracking, enabled: true, scanning: false,
+      diagnostics: [{ code: 'no_selected_source_roots', message: 'Installation roots omitted by the approved policy.' },
+        { code: 'unselected_role', message: 'Runtime role is not selected.' }] }
+    await backup()
+    expect(screen.getByText(/those roots remain excluded even after refresh/)).toBeTruthy()
+    expect(preparations()).toHaveLength(0)
+    fireEvent.click(screen.getByRole('button', { name: 'Include installation and runtime files and rescan' }))
+    await waitFor(() => expect(calls.filter((call) => call.command === 'workspace_execute')).toHaveLength(1))
+    expect(preparations().map((call) => call.args)).toEqual([{ action: 'enable_app_tracking', params: {
+      enabled: true, roles: ['installation', 'save', 'config', 'runtime'],
+    } }])
+    expect(calls.filter((call) => call.command === 'workspace_execute').map((call) => call.args)).toEqual([
+      { ticketId: 'ticket-enable_app_tracking' },
+    ])
+    expect(open).not.toHaveBeenCalled()
+  })
+  it('does not execute or claim expanded coverage when native reapproval is denied', async () => {
+    nativeTracking = { ...appTracking, enabled: true, scanning: false,
+      diagnostics: [{ code: 'unselected_role', message: 'Installation role is not selected.' }] }
+    await backup()
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('Native role expansion cancelled'))
+    fireEvent.click(screen.getByRole('button', { name: 'Include installation and runtime files and rescan' }))
+    await screen.findByText('Native role expansion cancelled')
+    expect(calls.filter((call) => call.command === 'workspace_execute')).toHaveLength(0)
+    const panel = screen.getByRole('region', { name: 'App tracking' })
+    openTrackingDiagnostics(panel)
+    expect(within(panel).getByText('Installation role is not selected.')).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Refresh app tracking' })).toBeTruthy()
+    expect((screen.getByRole('button', { name: 'Include installation and runtime files and rescan' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+  it('disables role expansion while another native action is busy', async () => {
+    await backup()
+    const pending = deferExecution()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh app tracking' }))
+    await waitFor(() => expect(calls.some((call) => call.command === 'workspace_execute')).toBe(true))
+    const expand = screen.getByRole('button', { name: 'Include installation and runtime files and rescan' }) as HTMLButtonElement
+    expect(expand.disabled).toBe(true)
+    fireEvent.click(expand)
+    expect(preparations().map((call) => call.args.action)).toEqual(['refresh_app_tracking'])
+    await act(async () => pending.resolve(nativeDashboard))
+    await waitFor(() => expect(expand.disabled).toBe(false))
+  })
+  it('disables role expansion during a native scan without preparing an action', async () => {
+    nativeTracking = { ...appTracking, enabled: true, scanning: true }
+    await backup()
+    const expand = screen.getByRole('button', { name: 'Include installation and runtime files and rescan' }) as HTMLButtonElement
+    expect(expand.disabled).toBe(true)
+    fireEvent.click(expand)
+    expect(preparations()).toHaveLength(0)
+  })
   it('never renders metadata-only discovery as a bundle or offers a per-app Track button', async () => {
     nativeDashboard.software[0].tracked = false
     nativeDashboard.software[0].status = 'not_tracked'
@@ -493,8 +878,11 @@ describe('software backup and exact file subsets', () => {
     expect(within(list).queryByTitle(software.name)).toBeNull()
     expect(screen.queryByRole('button', { name: 'Track' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Add software' })).toBeNull()
+    expect(screen.queryByText('Native permission is missing for this actual source.')).toBeNull()
+    const panel = screen.getByRole('region', { name: 'App tracking' })
+    openTrackingDiagnostics(panel)
     const diagnostic = screen.getByText('Native permission is missing for this actual source.')
-    expect(diagnostic.closest('details')?.open).toBe(false)
+    expect(diagnostic.closest('details')?.open).toBe(true)
     expect(open).not.toHaveBeenCalled()
     expect(preparations()).toHaveLength(0)
   })
@@ -527,7 +915,7 @@ describe('software backup and exact file subsets', () => {
       expect(screen.getAllByRole('button', { name: /^Hide files for/ })).toHaveLength(1)
       expect(screen.getAllByRole('checkbox', { name: /^Select / })).toHaveLength(fixture.files.length)
       expect(preparations().map((call) => call.args.action)).toEqual(['enable_app_tracking'])
-      expect(calls.filter((call) => call.args.query === 'app_tracking')).toHaveLength(2)
+      expect(calls.filter((call) => call.args.query === 'app_tracking')).toHaveLength(1)
       expect(open).not.toHaveBeenCalled()
     } finally { fixture.dispose() }
   })
@@ -538,14 +926,239 @@ describe('software backup and exact file subsets', () => {
     expect(preparations()[0].args).toEqual({ action: 'refresh_app_tracking', params: {} })
     expect(open).not.toHaveBeenCalled()
   })
+  it('shows saved rows as checking without claiming a new index or enabling file actions', async () => {
+    nativeDashboard.software = [{ ...software, verificationPending: true }]
+    nativeTracking = { ...appTracking, enabled: false, scanning: true, state: 'scanning',
+      completedApps: 1, totalApps: 2, phase: 'verifying_saved_indices' }
+    await backup()
+    expect(await screen.findByText('Verifying saved indexes: 1 / 2')).toBeTruthy()
+    const list = screen.getByRole('region', { name: 'Software' })
+    expect(within(list).getByText('Checking')).toBeTruthy()
+    expect(within(screen.getByRole('region', { name: 'Batch upload' }))
+      .getByText('Batch upload waits for the native inventory check to finish.')).toBeTruthy()
+    expect((within(list).getByRole('button', { name: `Browse files for ${software.name}` }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(list).getByRole('checkbox', { name: `Include app ${software.name} in batch` }) as HTMLInputElement).disabled).toBe(true)
+    expect(screen.queryByText(/Locally indexed:/)).toBeNull()
+  })
+  it.each([
+    { scanning: true, ordinaryStatus: 'Checking' },
+    { scanning: false, ordinaryStatus: 'Unverified' },
+  ])('shows index history without granting access ($ordinaryStatus)', async ({ scanning, ordinaryStatus }) => {
+    const pending = { ...software, verificationPending: true }
+    const historical = { ...pending, id: 'historical-software', name: 'Historical app', previouslyIndexed: true }
+    nativeDashboard.software = [pending, historical]
+    nativeTracking = { ...appTracking, scanning, completedApps: 0, totalApps: 2,
+      ...(scanning ? { state: 'scanning', phase: 'verifying_saved_indices' } : {}) }
+    await backup()
+
+    const list = within(screen.getByRole('region', { name: 'Software' }))
+    for (const app of [pending, historical]) {
+      const browse = list.getByRole<HTMLButtonElement>('button', { name: `Browse files for ${app.name}` })
+      const row = within(browse.closest('li')!)
+      if (app === historical) {
+        expect(row.getByText('Previously indexed').title).toBe('Saved metadata is available; current source verification is pending.')
+      } else {
+        expect(row.getByText(ordinaryStatus)).toBeTruthy()
+        expect(row.queryByText('Previously indexed')).toBeNull()
+      }
+      for (const control of [browse,
+        row.getByRole<HTMLButtonElement>('button', { name: 'Upload' }),
+        row.getByRole<HTMLInputElement>('switch', { name: `Autosave for ${app.name}` }),
+        row.getByRole<HTMLInputElement>('checkbox', { name: `Include app ${app.name} in batch` }),
+      ]) {
+        expect(control.disabled).toBe(true)
+        fireEvent.click(control)
+      }
+    }
+    expect(list.queryByText('Indexed')).toBeNull()
+    expect(list.queryByText(/\d+ files ·/)).toBeNull()
+    expect(list.queryByText(software.roots![0].path)).toBeNull()
+    expect(list.queryByRole('checkbox', { name: /^Select / })).toBeNull()
+    const batch = within(screen.getByRole('region', { name: 'Batch upload' }))
+    for (const name of ['Preview upload all', 'Preview selected apps']) {
+      expect(batch.getByRole<HTMLButtonElement>('button', { name }).disabled).toBe(true)
+    }
+    expect(calls.some((call) => call.args.query === 'software_files')).toBe(false)
+    expect(preparations()).toHaveLength(0)
+  })
+  it('lets a verified app browse local files while another app is checking, without enabling uploads or selection', async () => {
+    const pending = { ...software, id: 'pending-software', name: 'Pending app', verificationPending: true }
+    nativeDashboard.software = [{ ...software, startupReadOnly: true }, pending]
+    nativeTracking = { ...appTracking, scanning: true, state: 'scanning', completedApps: 1, totalApps: 2,
+      softwareRevision: 1, phase: 'verifying_saved_indices' }
+    await backup()
+
+    const list = within(screen.getByRole('region', { name: 'Software' }))
+    expect(list.getByText('Indexed')).toBeTruthy()
+    expect(list.getByText('Checking')).toBeTruthy()
+    expect(list.queryByText('Saved')).toBeNull()
+    const browse = list.getByRole<HTMLButtonElement>('button', { name: `Browse files for ${software.name}` })
+    expect(browse.disabled).toBe(false)
+    const pendingBrowse = list.getByRole<HTMLButtonElement>('button', { name: `Browse files for ${pending.name}` })
+    expect(pendingBrowse.disabled).toBe(true)
+    fireEvent.click(pendingBrowse)
+    expect(calls.some((call) => call.args.query === 'software_files')).toBe(false)
+    fireEvent.click(browse)
+    const browser = within(await list.findByRole('region', { name: `Files for ${software.name}` }))
+    expect(await browser.findByText(files[1].path)).toBeTruthy()
+    expect(list.getByText(/Available for browsing.*not a saved backup/)).toBeTruthy()
+    expect(calls.filter((call) => call.args.query === 'software_files').map((call) => record(call.args.params)?.softwareId))
+      .toEqual([software.id])
+
+    const locked = [
+      list.getByRole<HTMLSelectElement>('combobox', { name: `Provider for ${software.name}` }),
+      list.getByRole<HTMLInputElement>('switch', { name: `Autosave for ${software.name}` }),
+      list.getByRole<HTMLInputElement>('checkbox', { name: `Include app ${software.name} in batch` }),
+      browser.getByRole<HTMLInputElement>('checkbox', { name: `Select ${files[1].path}` }),
+      browser.getByRole<HTMLButtonElement>('button', { name: 'Upload selected' }),
+      screen.getByRole<HTMLButtonElement>('button', { name: 'Preview upload all' }),
+      screen.getByRole<HTMLButtonElement>('button', { name: 'Preview selected apps' }),
+      ...list.getAllByRole<HTMLButtonElement>('button', { name: 'Upload' }),
+    ]
+    for (const control of locked) {
+      expect(control.disabled).toBe(true)
+      fireEvent.click(control)
+    }
+    expect(preparations()).toHaveLength(0)
+  })
+  it('shows terminal reconciliation on retained rows without changing per-app access or batch gates', async () => {
+    const pending = { ...software, id: 'pending-software', name: 'Pending app', verificationPending: true }
+    const readyApp = { ...software, id: 'ready-software', name: 'Ready app', status: 'checking' as const, localIndexReady: true }
+    nativeDashboard.software = [{ ...software, startupReadOnly: true }, pending, readyApp]
+    nativeTracking = { ...appTracking, enabled: false, scanning: false, state: 'error', phase: 'reconciliation_required',
+      incomplete: true, error: 'App tracking policy could not be verified. Source database registration was not started.' }
+    await backup()
+    expect(await screen.findByText(nativeTracking.error!)).toBeTruthy()
+
+    const list = within(screen.getByRole('region', { name: 'Software' }))
+    const browseButton = (name: string) => list.getByRole<HTMLButtonElement>('button', { name: `Browse files for ${name}` })
+    const pendingBrowse = browseButton(pending.name)
+    expect(within(pendingBrowse.closest('li')!).getByText('Reconciliation required')).toBeTruthy()
+    expect(pendingBrowse.disabled).toBe(true)
+    expect(list.queryByText('Checking')).toBeNull()
+    expect(list.queryByText('Saved')).toBeNull()
+
+    const browseOnly = browseButton(software.name)
+    const browseOnlyRow = within(browseOnly.closest('li')!)
+    expect(browseOnlyRow.getByText('Indexed')).toBeTruthy()
+    expect(browseOnly.disabled).toBe(false)
+    expect(browseOnlyRow.getByRole<HTMLButtonElement>('button', { name: 'Upload' }).disabled).toBe(true)
+    expect(browseOnlyRow.getByRole<HTMLInputElement>('checkbox', { name: `Include app ${software.name} in batch` }).disabled).toBe(true)
+    fireEvent.click(browseOnly)
+    expect(list.getByText(/Available for browsing.*native inventory reconciliation is required.*not a saved backup/)).toBeTruthy()
+    expect((await list.findByRole<HTMLInputElement>('checkbox', { name: `Select ${files[1].path}` })).disabled).toBe(true)
+
+    const readyRow = within(browseButton(readyApp.name).closest('li')!)
+    expect(readyRow.getByText('Indexed')).toBeTruthy()
+    expect(readyRow.getByRole<HTMLButtonElement>('button', { name: 'Upload' }).disabled).toBe(false)
+    const select = readyRow.getByRole<HTMLInputElement>('checkbox', { name: `Include app ${readyApp.name} in batch` })
+    expect(select.disabled).toBe(false)
+    fireEvent.click(select)
+    const batch = within(screen.getByRole('region', { name: 'Batch upload' }))
+    expect(batch.getByText(/Batch upload is unavailable because native inventory reconciliation is required/)).toBeTruthy()
+    expect(batch.queryByText(/Batch upload waits/)).toBeNull()
+    for (const name of ['Preview upload all', 'Preview selected apps (1)']) {
+      const preview = batch.getByRole<HTMLButtonElement>('button', { name })
+      expect(preview.disabled).toBe(true)
+      fireEvent.click(preview)
+    }
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(calls.every((call) => call.command === 'workspace_query')).toBe(true)
+  })
+  it('keeps history read-only during a provider diagnostics launch', async () => {
+    nativeDashboard.software = [{ ...software, verificationPending: true, previouslyIndexed: true }]
+    nativeTracking = { ...appTracking, enabled: false, scanning: false, state: 'disabled',
+      phase: 'provider_diagnostics_only' }
+    await backup()
+    expect(screen.getByText(/App checks are paused for this provider diagnostics launch/)).toBeTruthy()
+    expect(screen.getByText('Previously indexed')).toBeTruthy()
+    for (const name of ['Add files', 'Preview upload all', 'Upload']) {
+      expect(screen.getByRole<HTMLButtonElement>('button', { name }).disabled).toBe(true)
+    }
+    expect(screen.queryByRole('button', { name: 'Enable app tracking' })).toBeNull()
+    expect(preparations()).toHaveLength(0)
+  })
+  it('does not claim a scan is running while retained rows are unverified without a reported failure', async () => {
+    nativeDashboard.software = [{ ...software, verificationPending: true }]
+    await backup()
+    expect(within(screen.getByRole('region', { name: 'Software' })).getByText('Unverified')).toBeTruthy()
+    const batch = within(screen.getByRole('region', { name: 'Batch upload' }))
+    expect(batch.getByText('Batch upload is unavailable until the native inventory is verified.')).toBeTruthy()
+    expect(batch.getByRole<HTMLButtonElement>('button', { name: 'Preview upload all' }).disabled).toBe(true)
+  })
+  it('offers only explicit manual upload for an acknowledged app while another app is still scanning', async () => {
+    const other = { ...software, id: 'pending-software', name: 'App B' }
+    nativeDashboard.software = [{ ...software, name: 'App A', manualUploadReady: true }, other]
+    nativeDashboard.activity = []
+    nativeTracking = { ...appTracking, scanning: true, state: 'scanning', completedApps: 1, totalApps: 2,
+      indexedApplications: 1, manualUploadRevision: 1, phase: 'materializing_real_file_indices' }
+    await backup()
+    await screen.findByText('Apps checked: 1 / 2 · Locally indexed: 1')
+    const list = within(screen.getByRole('region', { name: 'Software' }))
+    const a = within(list.getByRole('button', { name: 'Browse files for App A' }).closest('li')!)
+    const b = within(list.getByRole('button', { name: 'Browse files for App B' }).closest('li')!)
+    const upload = a.getByRole<HTMLButtonElement>('button', { name: 'Upload' })
+    expect(upload.disabled).toBe(false)
+    expect(b.getByRole<HTMLButtonElement>('button', { name: 'Upload' }).disabled).toBe(true)
+    expect(a.getByRole<HTMLSelectElement>('combobox', { name: 'Provider for App A' }).disabled).toBe(true)
+    expect(a.getByRole<HTMLInputElement>('switch', { name: 'Autosave for App A' }).disabled).toBe(true)
+    expect(a.getByRole<HTMLInputElement>('checkbox', { name: 'Include app App A in batch' }).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Preview upload all' }).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Preview selected apps' }).disabled).toBe(true)
+    expect(preparations()).toHaveLength(0)
+    expect(calls.some((call) => call.command === 'workspace_execute')).toBe(false)
+
+    fireEvent.click(upload)
+    await waitFor(() => expect(calls.filter((call) => call.command === 'workspace_execute')).toHaveLength(1))
+    expect(preparations().map((call) => call.args)).toEqual([
+      { action: 'upload', params: { softwareId: software.id, providerId: provider.id } },
+    ])
+  })
+  it('shows upload preparation while waiting for native approval, then explains rejection', async () => {
+    await backup()
+    let rejectApproval!: (error: Error) => void
+    const original = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'workspace_prepare' && record(args)?.action === 'upload') {
+        return new Promise((_, reject) => { rejectApproval = reject })
+      }
+      return original(command, args)
+    })
+    const list = within(screen.getByRole('region', { name: 'Software' }))
+    const upload = list.getByRole<HTMLButtonElement>('button', { name: 'Upload' })
+    fireEvent.click(upload)
+    expect(list.getByText(/Preparing upload.*native confirmation/)).toBeTruthy()
+    expect(upload.disabled).toBe(true)
+    expect(calls.some((call) => call.command === 'workspace_execute')).toBe(false)
+
+    await act(async () => rejectApproval(new Error('Native authorization canceled; no new access was granted')))
+    expect(await screen.findByText('Native authorization canceled; no new access was granted')).toBeTruthy()
+    expect(list.queryByText(/Preparing upload/)).toBeNull()
+    expect(upload.disabled).toBe(false)
+  })
+  it('shows indeterminate phase progress until native discovery reports a total', async () => {
+    nativeTracking = { ...appTracking, scanning: true, state: 'scanning', completedApps: 0, totalApps: 0,
+      indexedApplications: 0, phase: 'discovering_verified_roots' }
+    await backup()
+    const tracking = screen.getByRole('region', { name: 'App tracking' })
+    expect(within(tracking).getByText('Discovering verified application roots…')).toBeTruthy()
+    expect(within(tracking).getByText('Scan phase: Discovering verified application roots')).toBeTruthy()
+    const progress = within(tracking).getByRole('progressbar', { name: 'App scan progress' }) as HTMLProgressElement
+    expect(progress.hasAttribute('value')).toBe(false)
+    expect(within(tracking).getByText('Apps checked: 0 · Locally indexed: 0')).toBeTruthy()
+  })
+
   it('shows only native scan counts and keeps diagnostics separate from local bundle rows', async () => {
     nativeTracking = {
       enabled: true, scanning: true, completedApps: 2, totalApps: 7,
+      indexedApplications: 1, currentApp: 'Synthetic current app',
       diagnostics: [{ name: 'Diagnostic-only app', code: 'missing_permission', message: 'Actual root permission was denied.' }],
     }
     await backup()
     const tracking = screen.getByRole('region', { name: 'App tracking' })
     expect(within(tracking).getByText('Checking apps: 2 / 7')).toBeTruthy()
+    expect(within(tracking).getByText('Apps checked: 2 / 7 · Locally indexed: 1')).toBeTruthy()
+    expect(within(tracking).getByText('Current app: Synthetic current app')).toBeTruthy()
     const progress = within(tracking).getByRole('progressbar', { name: 'Apps checked' }) as HTMLProgressElement
     expect(progress.value).toBe(2)
     expect(progress.max).toBe(7)
@@ -591,6 +1204,54 @@ describe('software backup and exact file subsets', () => {
       softwareId: software.id, providerId: provider.id, enabled: true,
     } })
     expect(toggle.checked).toBe(false)
+  })
+  it('blocks whole-app controls while allowing an exact partial upload from the file browser', async () => {
+    nativeDashboard.software = [{ ...software, fullScopeCaptureBlocked: true }]
+    await backup()
+    const list = within(screen.getByRole('region', { name: 'Software' }))
+    const guidance = /Browse and select files to make a partial backup\. It cannot reinstall the app\./
+    const note = list.getByText(guidance)
+    const wholeApp = list.getByRole<HTMLButtonElement>('button', { name: 'Upload' })
+    const include = list.getByRole<HTMLInputElement>('checkbox', { name: `Include app ${software.name} in batch` })
+    const autosave = list.getByRole<HTMLInputElement>('switch', { name: `Autosave for ${software.name}` })
+    expect(wholeApp.title).toBe(note.textContent)
+    expect(include.checked).toBe(false)
+    expect(autosave.checked).toBe(false)
+    for (const control of [wholeApp, include, autosave]) {
+      expect(control.disabled).toBe(true)
+      fireEvent.click(control)
+    }
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Preview selected apps' }).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Preview upload all' }).disabled).toBe(false)
+    expect(preparations()).toHaveLength(0)
+
+    fireEvent.click(list.getByRole('button', { name: `Browse files for ${software.name}`, description: guidance }))
+    const browser = within(list.getByRole('region', { name: `Files for ${software.name}` }))
+    const file = await browser.findByRole<HTMLInputElement>('checkbox', { name: `Select ${files[1].path}` })
+    expect(file.disabled).toBe(false)
+    expect(browser.getByRole<HTMLButtonElement>('button', { name: 'Upload selected' }).disabled).toBe(true)
+    fireEvent.click(file)
+    fireEvent.click(browser.getByRole('button', { name: 'Upload selected (1)' }))
+    await waitFor(() => expect(calls.filter((call) => call.command === 'workspace_execute').map((call) => call.args))
+      .toEqual([{ ticketId: 'ticket-upload' }]))
+    expect(preparations().map((call) => call.args)).toEqual([{ action: 'upload', params: {
+      softwareId: software.id, providerId: provider.id, fileIds: [files[1].id],
+    } }])
+  })
+  it('lets a blocked app turn existing Autosave off, but not back on', async () => {
+    nativeDashboard.software = [{ ...software, fullScopeCaptureBlocked: true, autosave: true }]
+    await backup()
+    const toggle = screen.getByRole<HTMLInputElement>('switch', { name: `Autosave for ${software.name}` })
+    expect(toggle.checked).toBe(true)
+    expect(toggle.disabled).toBe(false)
+    executeResult = { ...nativeDashboard, software: [{ ...nativeDashboard.software[0], autosave: false }] }
+    fireEvent.click(toggle)
+    await waitFor(() => expect(toggle.checked).toBe(false))
+    expect(toggle.disabled).toBe(true)
+    fireEvent.click(toggle)
+    expect(preparations().map((call) => call.args)).toEqual([{ action: 'set_autosave', params: {
+      softwareId: software.id, providerId: provider.id, enabled: false,
+    } }])
   })
   it('loads files lazily and sends only checked fileIds for an individual upload', async () => {
     await backup()
@@ -650,6 +1311,27 @@ describe('provider-based restore and frozen deletion', () => {
     expect(preparations().some((call) => call.args.action === 'download')).toBe(false)
     fireEvent.click(within(dialog).getByRole('button', { name: 'Restore with native confirmation' }))
     await waitFor(() => expect(preparations()).toHaveLength(2))
+    expect(preparations()[1].args).toEqual({ action: 'download', params: {
+      restorePreviewId: restorePreview.previewId, overwriteAcknowledgement: false,
+    } })
+    expect(calls.filter((call) => call.command === 'workspace_execute').map((call) => call.args))
+      .toEqual([{ ticketId: 'ticket-preview_restore' }, { ticketId: 'ticket-download' }])
+  })
+  it('keeps the same tracking warning while restoring an affected app through native preview and confirmation', async () => {
+    mockPartialSavedIndexCheck()
+    await restore()
+    const warning = screen.getByRole('status')
+    expect(within(warning).getByText(savedIndexWarning)).toBeTruthy()
+    expect(warning.textContent).toContain('Restores use their own native preview and confirmation.')
+
+    vi.mocked(open).mockResolvedValueOnce(paths.destination)
+    fireEvent.click(screen.getByRole('button', { name: 'Download backup' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Review restore' })
+    expect(preparations().map((call) => call.args)).toEqual([{ action: 'preview_restore', params: {
+      providerId: provider.id, bundleId: bundle.id, appId: affectedApp.appId, destination: paths.destination, mode: 'create_new',
+    } }])
+    expect(within(dialog).getByTitle(paths.destination)).toBeTruthy()
+    await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: 'Restore with native confirmation' })) })
     expect(preparations()[1].args).toEqual({ action: 'download', params: {
       restorePreviewId: restorePreview.previewId, overwriteAcknowledgement: false,
     } })
@@ -873,6 +1555,81 @@ describe('frozen all-app and selected-app uploads', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(calls.some((call) => call.args.action === 'upload_all')).toBe(false)
   })
+  it('allows only exact selected-app review during partial reconciliation and revalidates the frozen selection', async () => {
+    mockPartialSavedIndexCheck()
+    nativeBatchPreview = { ...batchPreview, selection: 'selected_apps' }
+    vi.useFakeTimers()
+    await act(async () => { render(<App />) })
+    fireEvent.click(screen.getByRole('button', { name: 'Backup' }))
+
+    const batch = within(screen.getByRole('region', { name: 'Batch upload' }))
+    expect(batch.getByText(/Upload all is unavailable until the native inventory is reconciled/)).toBeTruthy()
+    const all = batch.getByRole<HTMLButtonElement>('button', { name: 'Preview upload all' })
+    expect(all.disabled).toBe(true)
+    fireEvent.click(all)
+    expect(preparations()).toHaveLength(0)
+
+    const include = screen.getByRole<HTMLInputElement>('checkbox', { name: `Include app ${software.name} in batch` })
+    fireEvent.click(include)
+    const selected = batch.getByRole<HTMLButtonElement>('button', { name: 'Preview selected apps (1)' })
+    expect(selected.disabled).toBe(false)
+    await act(async () => { fireEvent.click(selected) })
+    const dialog = within(screen.getByRole('dialog', { name: 'Review batch upload' }))
+    expect(dialog.getByText('1 apps · Selected apps')).toBeTruthy()
+    expect(preparations().map((call) => call.args)).toEqual([{ action: 'preview_upload_all', params: {
+      providerId: provider.id, softwareIds: [software.id],
+    } }])
+    const confirm = dialog.getByRole<HTMLButtonElement>('button', { name: 'Upload frozen app set' })
+    expect(confirm.disabled).toBe(false)
+
+    nativeDashboard.software = [{ ...nativeDashboard.software[0], startupReadOnly: true }, affectedApp]
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(include.disabled).toBe(true)
+    expect(include.checked).toBe(false)
+    expect(confirm.disabled).toBe(true)
+    expect(dialog.getByText(/Some apps in this plan are no longer available/)).toBeTruthy()
+    fireEvent.click(confirm)
+    expect(preparations().map((call) => call.args.action)).toEqual(['preview_upload_all'])
+
+    nativeDashboard.software = [{ ...nativeDashboard.software[0], startupReadOnly: false }, affectedApp]
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    expect(include.disabled).toBe(false)
+    expect(include.checked).toBe(false)
+    expect(confirm.disabled).toBe(true)
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }))
+    expect(batch.getByRole<HTMLButtonElement>('button', { name: 'Preview selected apps' }).disabled).toBe(true)
+    expect(all.disabled).toBe(true)
+  })
+  it('rejects an all-app response to an exact selected-app request even when the app counts match', async () => {
+    mockPartialSavedIndexCheck()
+    await backup()
+    fireEvent.click(screen.getByRole('checkbox', { name: `Include app ${software.name} in batch` }))
+    fireEvent.click(screen.getByRole('button', { name: 'Preview selected apps (1)' }))
+    await screen.findByText('The native frozen app selection does not match this batch.')
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(preparations().map((call) => call.args.action)).toEqual(['preview_upload_all'])
+  })
+  it('omits an already-selected app from the next batch preview when whole-app capture becomes blocked', async () => {
+    const eligible = { ...software, id: 'eligible-app-test', name: 'Eligible test app', fullScopeCaptureBlocked: false }
+    nativeDashboard.software = [software, eligible]
+    nativeBatchPreview = { ...batchPreview, selection: 'selected_apps', sampleNames: [eligible.name] }
+    await backup()
+    const include = screen.getByRole<HTMLInputElement>('checkbox', { name: `Include app ${software.name} in batch` })
+    fireEvent.click(include)
+    fireEvent.click(screen.getByRole('checkbox', { name: `Include app ${eligible.name} in batch` }))
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Preview selected apps (2)' }).disabled).toBe(false)
+
+    nativeDashboard.software = [{ ...software, fullScopeCaptureBlocked: true }, eligible]
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh app tracking' }))
+    const preview = await screen.findByRole<HTMLButtonElement>('button', { name: 'Preview selected apps (1)' })
+    expect(include.disabled).toBe(true)
+    expect(include.checked).toBe(false)
+    await waitFor(() => expect(preview.disabled).toBe(false))
+    fireEvent.click(preview)
+    await screen.findByRole('dialog', { name: 'Review batch upload' })
+    expect(preparations().filter((call) => call.args.action === 'preview_upload_all').map((call) => call.args.params))
+      .toEqual([{ providerId: provider.id, softwareIds: [eligible.id] }])
+  })
   it('does not turn selected apps into a wildcard or the current filter when requesting upload all', async () => {
     nativeDashboard.software = Array.from({ length: 21 }, (_, index) => ({
       ...software, id: `native-software-${index}`, name: `Native app ${index}`,
@@ -885,10 +1642,13 @@ describe('frozen all-app and selected-app uploads', () => {
     expect(preparations()[0].args.params).toEqual({ providerId: provider.id })
     expect(JSON.stringify(preparations())).not.toContain('*')
   })
-  it('never substitutes per-row uploads if the native all-app planner is unsupported', async () => {
+  it.each(['all apps', 'selected apps'] as const)('never substitutes per-row uploads when native planning is unsupported for %s', async (scope) => {
+    const selected = scope === 'selected apps'
+    if (selected) mockPartialSavedIndexCheck()
     await backup()
+    if (selected) fireEvent.click(screen.getByRole('checkbox', { name: `Include app ${software.name} in batch` }))
     vi.mocked(invoke).mockRejectedValueOnce(new Error('Native frozen all-app planning is unavailable'))
-    fireEvent.click(screen.getByRole('button', { name: 'Preview upload all' }))
+    fireEvent.click(screen.getByRole('button', { name: selected ? 'Preview selected apps (1)' : 'Preview upload all' }))
     await screen.findByText('Native frozen all-app planning is unavailable')
     expect(screen.queryByRole('dialog')).toBeNull()
     expect(calls.some((call) => call.args.action === 'upload' || call.args.action === 'upload_all')).toBe(false)

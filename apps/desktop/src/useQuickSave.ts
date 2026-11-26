@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  api, nativeRuntime, normalizeDashboard, record, safeError, terminal,
+  api, nativeRuntime, normalizeAppTracking, normalizeDashboard, record, safeError, terminal,
   type Action, type ActionParams, type Activity, type AppTracking, type BatchReference, type Dashboard,
 } from './api'
 
 export const POLL_INTERVAL_MS = 2_000
 export const MAX_POLL_REQUESTS = 600
+export const MAX_TRACKING_POLL_INTERVAL_MS = 15_000
+const TRACKING_POLL_MEDIUM_INTERVAL_MS = 5_000
+const TRACKING_POLL_FAST_WINDOW_MS = 60_000
+const TRACKING_POLL_MEDIUM_WINDOW_MS = 10 * 60_000
 const MAX_POLL_ERRORS = 3
+
+function trackingPollInterval(elapsedMs: number) {
+  if (elapsedMs < TRACKING_POLL_FAST_WINDOW_MS) return POLL_INTERVAL_MS
+  if (elapsedMs < TRACKING_POLL_MEDIUM_WINDOW_MS) return TRACKING_POLL_MEDIUM_INTERVAL_MS
+  return MAX_TRACKING_POLL_INTERVAL_MS
+}
 
 function mergeActivity(previous: Activity[], next: Activity[]) {
   const missing = previous.filter((item) => !terminal(item.state)
@@ -36,7 +46,8 @@ export function useQuickSave() {
   const mounted = useRef(false)
   const lock = useRef(false)
   const pendingConsent = useRef<AbortController | null>(null)
-  const refreshPromise = useRef<Promise<void> | null>(null)
+  const dashboardRefresh = useRef({ pending: null as Promise<void> | null, queued: false, superseded: false })
+  const lastTracking = useRef<AppTracking | null>(null)
   const trackingPromise = useRef<Promise<AppTracking> | null>(null)
   const activityPromise = useRef<Promise<Activity[]> | null>(null)
   const lastActivity = useRef<Activity[]>([])
@@ -80,30 +91,75 @@ export function useQuickSave() {
     activityPromise.current = pending
     return pending
   }, [])
+  const refresh = useCallback(async (kind: 'shared' | 'progress' | 'fresh' = 'shared') => {
+    if (!native || !mounted.current) return
+    const work = dashboardRefresh.current
+    if (work.pending) {
+      if (kind !== 'shared') work.queued = true
+      if (kind === 'fresh') work.superseded = true
+      return work.pending
+    }
+    work.pending = (async () => {
+      try {
+        do {
+          // Coalesce progress into one follow-up. A terminal transition fences off
+          // any request started before it, even if that request has not resolved yet.
+          work.queued = false
+          work.superseded = false
+          try {
+            const next = await api.dashboard()
+            if (!work.superseded) acceptDashboard(next)
+          } catch (reason) {
+            if (mounted.current && !work.superseded) setError(safeError(reason))
+          } finally {
+            if (mounted.current) setLoading(false)
+          }
+        } while (mounted.current && work.queued)
+      } finally {
+        work.pending = null
+      }
+    })()
+    return work.pending
+  }, [acceptDashboard, native])
+  const acceptTracking = useCallback((next: AppTracking, newScan = false) => {
+    if (!mounted.current) return
+    const previous = lastTracking.current
+    lastTracking.current = next
+    setTracking(next)
+    setTrackingError(null)
+    if (!next.scanning) {
+      if (newScan || previous?.scanning || (!previous && next.softwareRevision !== undefined)) void refresh('fresh')
+      return
+    }
+    const scanStarted = newScan || previous?.scanning === false
+    const baseline = !scanStarted && previous?.scanning ? previous : null
+    // Revision catches changes that leave the count unchanged. Older native scans
+    // can signal growth with the indexed count; checked apps alone are not inventory.
+    const changed = next.softwareRevision !== undefined
+      ? next.softwareRevision > (baseline?.softwareRevision ?? 0)
+      : next.indexedApplications !== undefined && next.indexedApplications !== (baseline?.indexedApplications ?? 0)
+    const ackChanged = next.manualUploadRevision !== undefined
+      && next.manualUploadRevision !== (baseline?.manualUploadRevision ?? 0)
+    if (scanStarted && next.manualUploadRevision !== undefined) {
+      // An explicit scan resets native acknowledgements. Progress within that
+      // scan does not, and the next dashboard carries the per-app changes.
+      setDashboard((current) => current?.software.some((app) => app.manualUploadReady === true)
+        ? { ...current, software: current.software.map((app) => app.manualUploadReady
+          ? { ...app, manualUploadReady: false } : app) }
+        : current)
+      void refresh('fresh')
+    } else if (ackChanged || changed) {
+      void refresh('progress')
+    }
+  }, [refresh])
   const refreshTracking = useCallback(async () => {
     if (!native || !mounted.current) return
     try {
-      const next = await readTracking()
-      if (mounted.current) { setTracking(next); setTrackingError(null) }
+      acceptTracking(await readTracking())
     } catch (reason) {
       if (mounted.current) setTrackingError(safeError(reason))
     }
-  }, [native, readTracking])
-  const refresh = useCallback(async () => {
-    if (!native || !mounted.current) return
-    if (refreshPromise.current) return refreshPromise.current
-    const pending = (async () => {
-      try {
-        acceptDashboard(await api.dashboard())
-      } catch (reason) {
-        if (mounted.current) setError(safeError(reason))
-      } finally {
-        if (mounted.current) setLoading(false)
-      }
-    })()
-    refreshPromise.current = pending
-    try { await pending } finally { refreshPromise.current = null }
-  }, [acceptDashboard, native])
+  }, [native, readTracking, acceptTracking])
 
   useEffect(() => { void refresh() }, [refresh])
   // The initial dashboard may be waiting on native Keychain consent. Do not
@@ -116,24 +172,18 @@ export function useQuickSave() {
   useEffect(() => {
     if (!native || !tracking?.scanning) return
     let disposed = false
-    let requests = 0
     let errors = 0
     let timer: ReturnType<typeof setTimeout> | undefined
+    const startedAt = Date.now()
     async function poll() {
       if (disposed) return
-      if (requests >= MAX_POLL_REQUESTS) {
-        setTrackingPollIssue('App-tracking checks paused after 600 requests. Resume to check native scanning; nothing was cancelled.')
-        return
-      }
-      requests += 1
       try {
         const next = await readTracking()
         if (disposed) return
         errors = 0
-        setTracking(next)
-        setTrackingError(null)
+        acceptTracking(next)
         setTrackingPollIssue(null)
-        if (!next.scanning) { await refresh(); return }
+        if (!next.scanning) return
       } catch (reason) {
         if (disposed) return
         errors += 1
@@ -142,14 +192,16 @@ export function useQuickSave() {
           return
         }
       }
-      if (!disposed) timer = setTimeout(() => { void poll() }, POLL_INTERVAL_MS)
+      // Keep long native scans observable without maintaining a hot two-second loop forever.
+      // Scheduling happens only after the previous request settles, so checks never overlap.
+      if (!disposed) timer = setTimeout(() => { void poll() }, trackingPollInterval(Date.now() - startedAt))
     }
-    timer = setTimeout(() => { void poll() }, POLL_INTERVAL_MS)
+    timer = setTimeout(() => { void poll() }, trackingPollInterval(0))
     return () => {
       disposed = true
       if (timer !== undefined) clearTimeout(timer)
     }
-  }, [native, tracking?.scanning, trackingRound, refresh, readTracking])
+  }, [native, tracking?.scanning, trackingRound, acceptTracking, readTracking])
 
   const hasActiveActivity = activity.some((item) => !terminal(item.state))
   useEffect(() => {
@@ -180,7 +232,7 @@ export function useQuickSave() {
         rememberBatches(next.filter((item) => item.planSetId).map((item) => ({
           planSetId: item.planSetId!, operationId: item.id, providerId: item.providerId,
         })))
-        if (completed) await refresh()
+        if (completed) await refresh('fresh')
         if (merged.missing) {
           setPollIssue('Some unfinished work is absent from the latest status. Its last known state is retained; resume checks to review it. Nothing was cancelled.'
             + (merged.truncated ? ' The display is limited to 128 rows; native history is retained.' : ''))
@@ -231,6 +283,21 @@ export function useQuickSave() {
       // A newly accepted user operation gets its own bounded status budget.
       setPollIssue(null)
       setPollRound((round) => round + 1)
+      if (action === 'enable_app_tracking' || action === 'refresh_app_tracking') {
+        setTrackingPollIssue(null)
+        setTrackingRound((round) => round + 1)
+        try {
+          const returned = record(result)?.appTracking
+          if (returned === undefined) throw new Error('The native tracking action did not return scan status.')
+          acceptTracking(normalizeAppTracking(returned), true)
+        } catch (reason) {
+          setTrackingError(safeError(reason))
+          // Execution was accepted, so recover from the authoritative lightweight endpoint without
+          // blocking this action on the full software inventory.
+          void refreshTracking()
+        }
+        return result
+      }
       if (action === 'upload_all') {
         const operationId = record(result)?.operationId
         if (typeof operationId === 'string' && operationId.length > 0 && operationId.length <= 4_096
@@ -240,11 +307,14 @@ export function useQuickSave() {
         } else {
           reportError('The batch request was accepted, but its original operation ID is unavailable. Check native Activity; do not resubmit the plan.')
         }
-        await refresh()
+        await refresh('fresh')
         return result
       }
-      if (record(result)?.summary) acceptDashboard(normalizeDashboard(result))
-      else {
+      if (record(result)?.summary) {
+        const next = normalizeDashboard(result)
+        acceptDashboard(next)
+        if (dashboardRefresh.current.pending) void refresh('fresh')
+      } else {
         const id = record(result)?.operationId
         const batchControl = (action === 'cancel' || action === 'retry')
           && batches.some((batch) => batch.operationId === (params as ActionParams['cancel']).operationId)
@@ -261,20 +331,21 @@ export function useQuickSave() {
             reportError(`The request was accepted; its status is unknown. ${safeError(reason)}`)
           }
         }
-        await refresh()
-      }
-      if (action === 'enable_app_tracking' || action === 'refresh_app_tracking') {
-        setTrackingPollIssue(null)
-        setTrackingRound((round) => round + 1)
-        await refreshTracking()
+        await refresh('fresh')
       }
       return result
     } catch (reason) {
       reportError(reason)
+      if (action === 'enable_app_tracking' || action === 'refresh_app_tracking') {
+        // Tracking failures may follow policy changes; recover lightweight native status without
+        // retaining global UI busy state behind a full inventory read.
+        void refreshTracking()
+        return undefined
+      }
       // A native failure can follow configuration but precede health verification.
       // Refresh sanitized state so an unverified profile is shown as such, not
       // hidden or optimistically treated as connected.
-      await refresh()
+      await refresh('fresh')
       return undefined
     } finally {
       lock.current = false
@@ -294,8 +365,20 @@ export function useQuickSave() {
     finally { lock.current = false; if (mounted.current) setBusy(null) }
   }
 
+  const trackedSoftware = useMemo(() => dashboard?.software.filter((item) =>
+    item.verificationPending || item.startupReadOnly || (item.tracked && item.status !== 'not_tracked')) ?? [], [dashboard?.software])
+
+  // The tracker may still be busy reconciling after startup hydration settles.
+  // Re-read the display-only fallback without blocking the existing dashboard.
+  useEffect(() => {
+    if (tracking?.state !== 'ready' || tracking.scanning || error
+        || !trackedSoftware.some((item) => item.verificationPending || item.startupReadOnly)) return
+    const timer = setTimeout(() => { void refresh() }, 5000)
+    return () => clearTimeout(timer)
+  }, [tracking, error, trackedSoftware, refresh])
+
   return {
-    native, dashboard, activity, batches, tracking, trackingError, trackingPollIssue,
+    native, dashboard, trackedSoftware, activity, batches, tracking, trackingError, trackingPollIssue,
     loading, error, notice, busy, pollIssue,
     ready: native && !loading && !error && dashboard !== null,
     refresh, refreshTracking, run, pick, reportError,

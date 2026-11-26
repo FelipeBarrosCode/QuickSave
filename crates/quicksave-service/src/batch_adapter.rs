@@ -599,11 +599,7 @@ impl OriginalRecoveryController {
             full_scope,
             receipt_seal,
             work_id: dto::id(work, "workId")?.into(),
-            app_id: work
-                .pointer("/sourceIdentity/app_id")
-                .and_then(Value::as_str)
-                .unwrap_or(dto::id(work, "appId")?)
-                .into(),
+            app_id: crate::capture::source_app_key(work)?.into(),
             metadata_identity: dto::text(
                 &work["captureSource"]["metadataSelection"],
                 "metadataIdentity",

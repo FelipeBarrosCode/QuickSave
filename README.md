@@ -94,6 +94,41 @@ The desktop exposes only `workspace_query`, `workspace_prepare` and
 `workspace_execute`. Legacy local-repository/discovery commands are not a UI
 fallback; selected filesystem/provider operations require exact native tickets.
 
+### Windows scanning in this revision
+
+The desktop approval flow now uses native Known Folder enrollment bases,
+bounded Win32 uninstall-registry inventory, and retained-handle filesystem
+inspection. Installation paths must be below an approved installation base;
+registry names do not authorize unrelated AppData or save folders. Partial or
+failed scans remain visible with diagnostics rather than appearing as successful
+backup setup.
+
+The default **save/config-only** policy can still produce no bundles: native
+package enumeration and reviewed Win32 save mappings are not implemented. To
+index eligible installation-only applications, explicitly select installation/
+runtime inclusion when approving tracking. This is not a complete-app backup or
+an upload grant. The legacy CLI `discover` remains unsupported on Windows; it
+must not bypass the desktop consent flow.
+
+Local tracking-index persistence and Shared Storage source-database import are
+separate stages. The Windows bridge imports authenticated frozen metadata in
+bounded groups, with one checked transaction per group. It preserves full-width
+native file identities and records imported file states as `VERIFY_REQUIRED`.
+The locally indexed and source-registered counts are separate: neither proves
+content was captured or uploaded, and Windows process observation remains
+unsupported.
+
+Scan progress reports settled candidates (including rejections) separately from
+successful local indices, retaining the total across completion. The current-app
+label identifies the candidate being processed, not per-file progress. Existing
+safety audits may take time within one large installation.
+
+Windows durable state/index writes currently require permission to flush the
+actual NTFS/ReFS volume. A normal user session can fail with `volume flush
+permission required`; QuickSave must not treat that failure as saved. See
+[Windows validation limits](docs/WINDOWS-BUILD-PIPELINE.md#local-discovery-validation)
+before relying on this preview.
+
 ## Explicit CLI workflow
 
 This is the **legacy local format**, not the provider workspace/No Land bundle

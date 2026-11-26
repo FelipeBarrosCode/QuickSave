@@ -7,7 +7,7 @@ use noland_state_core::{Result, StateError};
 use std::{
     ffi::c_void,
     fs::File,
-    io,
+    io::{self, Write},
     mem::{offset_of, size_of},
     os::windows::io::AsRawHandle,
     ptr,
@@ -156,9 +156,53 @@ impl User {
     }
 }
 
+fn log_verify_failure(
+    mut output: impl Write,
+    directory: bool,
+    check: &'static str,
+    ace_flags: Option<u8>,
+    error: &StateError,
+) -> io::Result<()> {
+    let (reason, code) = match error {
+        StateError::Io(error) => ("os_error", error.raw_os_error().unwrap_or(0)),
+        StateError::UnsafePath(_) => ("policy_rejected", 0),
+        _ => ("check_failed", 0),
+    };
+    let object = if directory {
+        "session_directory"
+    } else {
+        "file"
+    };
+    write!(output,
+        "[QuickSave credential ACL] object={object} check={check} outcome=failed reason={reason} os_code={code}")?;
+    if let Some(flags) = ace_flags {
+        write!(output, " ace_flags={flags}")?;
+    }
+    writeln!(output)
+}
+
 pub(crate) fn verify(file: &File, directory: bool) -> Result<()> {
+    // Only static check names and numeric OS error codes cross the log boundary.
+    // Keep exactly the same checks and return the original error to the caller.
+    let mut stage = "filesystem";
+    let mut ace_flags = None;
+    let result = verify_inner(file, directory, &mut stage, &mut ace_flags);
+    if let Err(error) = &result {
+        let _ = log_verify_failure(io::stderr().lock(), directory, stage, ace_flags, error);
+    }
+    result
+}
+
+fn verify_inner(
+    file: &File,
+    directory: bool,
+    stage: &mut &'static str,
+    ace_flags: &mut Option<u8>,
+) -> Result<()> {
     super::native_windows::verify_filesystem(file)?;
+    *stage = "file_metadata";
     let before = WindowsMetadata::from_file(file)?;
+    *stage = "entry_kind";
     check(
         before.kind
             == if directory {
@@ -167,8 +211,11 @@ pub(crate) fn verify(file: &File, directory: bool) -> Result<()> {
                 NativeEntryKind::File
             },
     )?;
+    *stage = "link_count";
     check(directory || before.number_of_links == 1)?;
+    *stage = "current_user";
     let user = User::current()?;
+    *stage = "descriptor_size";
     let mut needed = 0;
     let status = unsafe {
         GetKernelObjectSecurity(file.as_raw_handle(), 1 | 4, ptr::null_mut(), 0, &mut needed)
@@ -180,9 +227,11 @@ pub(crate) fn verify(file: &File, directory: bool) -> Result<()> {
     )?;
     let mut storage = vec![0u64; (needed as usize).div_ceil(8)];
     let descriptor = storage.as_mut_ptr().cast();
+    *stage = "descriptor_read";
     win(unsafe {
         GetKernelObjectSecurity(file.as_raw_handle(), 1 | 4, descriptor, needed, &mut needed)
     })?;
+    *stage = "descriptor_validity";
     check(unsafe { IsValidSecurityDescriptor(descriptor) } != 0)?;
     let mut owner = ptr::null_mut();
     let mut defaulted = 0;
@@ -190,21 +239,26 @@ pub(crate) fn verify(file: &File, directory: bool) -> Result<()> {
     let mut revision = 0;
     let mut present = 0;
     let mut acl = ptr::null_mut();
+    *stage = "owner_read";
     win(unsafe { GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted) })?;
+    *stage = "control_read";
     win(unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) })?;
+    *stage = "dacl_read";
     win(unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut acl, &mut defaulted) })?;
+    *stage = "owner_match";
     check(
         !owner.is_null()
             && unsafe { IsValidSid(owner) } != 0
-            && unsafe { EqualSid(owner, user.sid) } != 0
-            && present != 0
-            && defaulted == 0
-            && !acl.is_null(),
+            && unsafe { EqualSid(owner, user.sid) } != 0,
     )?;
+    *stage = "dacl_present";
+    check(present != 0 && defaulted == 0 && !acl.is_null())?;
     let header = unsafe { &*acl };
+    *stage = "dacl_layout";
     check(header.revision == 2 && header.count == if directory { 2 } else { 1 })?;
     // Directory: protected normal user ACE + file-only/inherit-only user ACE.
     // Rclone replacement: exactly its one inherited user ACE, no other grant.
+    *stage = "dacl_protection";
     check(if directory {
         control & 4096 != 0
     } else {
@@ -213,12 +267,16 @@ pub(crate) fn verify(file: &File, directory: bool) -> Result<()> {
     let mut flags_seen = 0u32;
     for index in 0..header.count as u32 {
         let mut raw = ptr::null_mut();
+        *stage = "ace_read";
         win(unsafe { GetAce(acl, index, &mut raw) })?;
         check(!raw.is_null())?;
         let ace = unsafe { &*raw.cast::<AllowedAce>() };
+        *stage = "ace_kind_mask_size";
         check(
             ace.kind == 0 && ace.mask == 0x1f01ff && ace.size as usize >= size_of::<AllowedAce>(),
         )?;
+        *stage = "ace_inheritance";
+        *ace_flags = Some(ace.flags);
         let bit = match (directory, ace.flags) {
             (true, 0) => 1,
             (true, 9) => 2,   // OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE
@@ -227,7 +285,9 @@ pub(crate) fn verify(file: &File, directory: bool) -> Result<()> {
         };
         check(flags_seen & bit == 0)?;
         flags_seen |= bit;
+        *ace_flags = None;
         let sid = ptr::addr_of!(ace.sid).cast_mut().cast();
+        *stage = "ace_principal";
         check(
             unsafe { IsValidSid(sid) } != 0
                 && unsafe { EqualSid(sid, user.sid) } != 0
@@ -235,7 +295,9 @@ pub(crate) fn verify(file: &File, directory: bool) -> Result<()> {
                     == ace.size as usize,
         )?;
     }
+    *stage = "ace_set";
     check(flags_seen == if directory { 3 } else { 4 })?;
+    *stage = "file_changed";
     check(before.same_file_state(&WindowsMetadata::from_file(file)?))
 }
 
@@ -274,4 +336,115 @@ pub(crate) fn enable_config_inheritance(directory: &File) -> Result<()> {
     check(WindowsMetadata::from_file(&control)?.identity == expected)?;
     verify(&control, true)?;
     noland_snapshot::native_metadata::flush_directory(directory)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    struct AclFixture(PathBuf);
+
+    impl AclFixture {
+        fn new() -> io::Result<Self> {
+            let root = std::env::temp_dir()
+                .join(format!("quicksave-acl-fixture-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir(&root)?;
+            Ok(Self(root))
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for AclFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn acl_diagnostics_do_not_format_private_error_bodies() {
+        let mut output = Vec::new();
+        log_verify_failure(
+            &mut output,
+            false,
+            "owner_match",
+            None,
+            &StateError::UnsafePath("synthetic-private-path-and-token".into()),
+        )
+        .unwrap();
+        log_verify_failure(
+            &mut output,
+            true,
+            "descriptor_read",
+            None,
+            &StateError::Io(io::Error::from_raw_os_error(5)),
+        )
+        .unwrap();
+        assert_eq!(String::from_utf8(output).unwrap(), concat!(
+            "[QuickSave credential ACL] object=file check=owner_match outcome=failed reason=policy_rejected os_code=0\n",
+            "[QuickSave credential ACL] object=session_directory check=descriptor_read outcome=failed reason=os_error os_code=5\n",
+        ));
+    }
+
+    #[test]
+    fn file_alias_rejection_reports_the_link_check() -> Result<()> {
+        let temp = AclFixture::new()?;
+        let path = temp.path().join("synthetic-config");
+        std::fs::write(&path, b"fixture")?;
+        std::fs::hard_link(&path, temp.path().join("alias"))?;
+        let file = File::open(&path)?;
+        let mut stage = "filesystem";
+        assert!(matches!(
+            verify_inner(&file, false, &mut stage, &mut None),
+            Err(StateError::UnsafePath(_))
+        ));
+        assert_eq!(stage, "link_count");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the packaged Windows rclone executable and a native private temp directory"]
+    fn local_rclone_rewrite_uses_an_accepted_config_acl() -> Result<()> {
+        use crate::native_fs;
+        use std::process::{Command, Stdio};
+        let exe = PathBuf::from(
+            std::env::var_os("QUICKSAVE_TEST_RCLONE_EXE")
+                .expect("set an absolute path to the verified packaged helper"),
+        );
+        assert!(exe.is_absolute() && exe.is_file());
+        let temp = AclFixture::new()?;
+        let session = temp.path().join("session");
+        native_fs::create_private_directory(&session)?;
+        let directory = native_fs::directory_handle(&session)?;
+        enable_config_inheritance(&directory)?;
+        let config = session.join("rclone.conf");
+        {
+            // Use the same explicit private-file creation as the real session.
+            let mut file = noland_snapshot::SourcePath::new(&config)?.open_partial_private(true)?;
+            file.write_all(b"[first_fixture]\ntype = local\n")?;
+            file.sync_all()?;
+        }
+        native_fs::verify_private_file(&File::open(&config)?)
+            .expect("initial private config must pass before starting rclone");
+        let status = Command::new(exe)
+            .env_clear()
+            .env(
+                "SystemRoot",
+                std::env::var_os("SystemRoot").expect("Windows system root"),
+            )
+            .args(["config", "create", "second_fixture", "local", "--config"])
+            .arg(&config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        assert!(status.success(), "local-only config rewrite failed");
+        native_fs::verify_private_file(&File::open(&config)?)
+            .expect("config ACL after the packaged rclone rewrite");
+        let rewritten = std::fs::read_to_string(config)?;
+        assert!(rewritten.contains("[second_fixture]"));
+        Ok(())
+    }
 }

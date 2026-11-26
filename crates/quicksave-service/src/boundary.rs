@@ -20,10 +20,21 @@ pub const READ_ONLY_PROVIDER: &str =
 pub const NATIVE_FAILURE: &str =
     "The requested native engine operation is unavailable or failed safely.";
 pub const OAUTH_STORAGE_UNAVAILABLE: &str = "Native OAuth storage is unavailable until refreshed tokens can be durably persisted; no browser was opened and no credentials were stored.";
+#[cfg(windows)]
+pub const WINDOWS_RCLONE_PACKAGE_UNAVAILABLE: &str = "This Windows build cannot verify its packaged rclone. Use a QuickSave build with the verified rclone resource before connecting storage.";
+pub const OAUTH_SIGN_IN_FAILED: &str = "OAuth sign-in did not complete. Check the browser result and the registered client credentials. For Google Drive, use a Desktop app client and an account allowed by its consent settings.";
+pub const OAUTH_REFRESH_TOKEN_REQUIRED: &str = "The provider did not issue a refresh token. Approve offline access in a new sign-in; QuickSave has not saved the connection.";
 
 /// Inspect a bounded prefix only to select a fixed category. Source error text
 /// is never returned, logged, attached to errors or retained in operation DTOs.
 pub fn engine_error(error: &anyhow::Error) -> &'static str {
+    if let Some(message) = crate::provider_health_diagnostic(error) {
+        return message;
+    }
+    #[cfg(windows)]
+    if error.is::<quicksave_noland::WindowsRclonePackageUnavailable>() {
+        return WINDOWS_RCLONE_PACKAGE_UNAVAILABLE;
+    }
     struct Prefix(String);
     impl std::fmt::Write for Prefix {
         fn write_str(&mut self, text: &str) -> std::fmt::Result {
@@ -38,6 +49,10 @@ pub fn engine_error(error: &anyhow::Error) -> &'static str {
     }
     let mut prefix = Prefix(String::new());
     let _ = std::fmt::write(&mut prefix, format_args!("{error}"));
+    #[cfg(windows)]
+    if prefix.0 == WINDOWS_RCLONE_PACKAGE_UNAVAILABLE {
+        return WINDOWS_RCLONE_PACKAGE_UNAVAILABLE;
+    }
     let prefix = prefix.0.to_ascii_lowercase();
     if prefix.contains("rclone is not installed") || prefix.contains("rclone executable is missing")
     {
@@ -54,11 +69,18 @@ pub fn engine_error(error: &anyhow::Error) -> &'static str {
 }
 
 fn public_activity_error(error: &str) -> &'static str {
+    if let Some(message) = quicksave_noland::ProviderProbeFailure::approved_message(error) {
+        return message;
+    }
     match error {
         MISSING_RCLONE => MISSING_RCLONE,
         UNSUPPORTED_PLATFORM => UNSUPPORTED_PLATFORM,
         READ_ONLY_PROVIDER => READ_ONLY_PROVIDER,
         OAUTH_STORAGE_UNAVAILABLE => OAUTH_STORAGE_UNAVAILABLE,
+        OAUTH_SIGN_IN_FAILED => OAUTH_SIGN_IN_FAILED,
+        OAUTH_REFRESH_TOKEN_REQUIRED => OAUTH_REFRESH_TOKEN_REQUIRED,
+        #[cfg(windows)]
+        WINDOWS_RCLONE_PACKAGE_UNAVAILABLE => WINDOWS_RCLONE_PACKAGE_UNAVAILABLE,
         _ => "The native operation did not complete safely. Review access and retry the original plan.",
     }
 }
@@ -525,6 +547,14 @@ pub fn provider(value: &Value, verified: bool) -> Result<Value> {
 pub fn software(value: &Value) -> Result<Value> {
     id(value, "id")?;
     text(value, "name", 512)?;
+    if value["verificationPending"] == true {
+        let mut output = json!({"id":value["id"],"name":value["name"],"status":"checking",
+            "verificationPending":true,"tracked":false,"autosave":false,"dirty":false});
+        if let Some(previously_indexed) = value["previouslyIndexed"].as_bool() {
+            output["previouslyIndexed"] = json!(previously_indexed);
+        }
+        return Ok(output);
+    }
     let tracked = value["tracked"].as_bool().unwrap_or(false);
     let status = match value["status"].as_str() {
         Some("needs_backup" | "saved" | "checking" | "uploading" | "error") if tracked => {
@@ -539,6 +569,21 @@ pub fn software(value: &Value) -> Result<Value> {
         "dirty":tracked && value["dirty"].as_bool().unwrap_or(true),
         "error":if value.get("error").is_some_and(|v| !v.is_null()) { json!("Source reconciliation or new native approval is required.") } else { Value::Null },
     });
+    if tracked && value["startupReadOnly"] == true {
+        output["startupReadOnly"] = json!(true);
+    }
+    if tracked && value["localIndexReady"] == true {
+        output["localIndexReady"] = json!(true);
+    }
+    if let Some(blocked) = value["fullScopeCaptureBlocked"]
+        .as_bool()
+        .filter(|_| tracked)
+    {
+        output["fullScopeCaptureBlocked"] = json!(blocked);
+    }
+    if tracked && value["startupReadOnly"] != true && value["manualUploadReady"] == true {
+        output["manualUploadReady"] = json!(true);
+    }
     for field in ["appId", "providerId", "lastSavedAt"] {
         if let Some(text) = clean_text(value.get(field), 1024) {
             output[field] = text;
@@ -914,4 +959,59 @@ pub fn noland_discovery(raw: &Value) -> Result<Value> {
         result["rejectedCandidates"] = json!(rejected);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_projects_index_history_only_while_verification_is_pending() -> Result<()> {
+        let mut native = json!({
+            "id": "app-test", "name": "Test app", "status": "saved", "previouslyIndexed": true,
+            "tracked": true, "autosave": true, "dirty": true, "localIndexReady": true,
+            "manualUploadReady": true, "providerId": "provider-test", "fileCount": 25,
+            "logicalBytes": 4096,
+        });
+        assert!(software(&native)?.get("previouslyIndexed").is_none());
+
+        native["verificationPending"] = json!(true);
+        native["startupReadOnly"] = json!(true);
+        native["roots"] = json!([{"id": "root-test", "path": "private-path"}]);
+        assert_eq!(
+            software(&native)?,
+            json!({
+                "id": "app-test", "name": "Test app", "status": "checking",
+                "verificationPending": true, "previouslyIndexed": true,
+                "tracked": false, "autosave": false, "dirty": false,
+            })
+        );
+        native["previouslyIndexed"] = json!(false);
+        assert_eq!(software(&native)?["previouslyIndexed"], false);
+        native["previouslyIndexed"] = json!("true");
+        assert!(software(&native)?.get("previouslyIndexed").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn software_projects_only_the_full_scope_capture_boolean() -> Result<()> {
+        let mut native = json!({
+            "id": "app-test", "name": "Test app", "tracked": true,
+            "fullScopeCaptureBlocked": true, "manualUploadReady": true,
+            "autoEnrollment": {"unresolvedRoots": [{"nativeError": "private details"}]},
+        });
+        let projected = software(&native)?;
+        assert_eq!(projected["fullScopeCaptureBlocked"], true);
+        assert_eq!(projected["manualUploadReady"], true);
+        assert!(projected.get("autoEnrollment").is_none());
+
+        native["fullScopeCaptureBlocked"] = json!(false);
+        assert_eq!(software(&native)?["fullScopeCaptureBlocked"], false);
+        native["fullScopeCaptureBlocked"] = json!({"nativeError": "private details"});
+        assert!(software(&native)?.get("fullScopeCaptureBlocked").is_none());
+        native["fullScopeCaptureBlocked"] = json!(true);
+        native["verificationPending"] = json!(true);
+        assert!(software(&native)?.get("fullScopeCaptureBlocked").is_none());
+        Ok(())
+    }
 }

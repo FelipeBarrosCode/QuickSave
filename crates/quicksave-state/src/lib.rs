@@ -2,6 +2,8 @@
 //! Native workspace settings and vault-bound authority. See README.md for the
 //! cross-component API and explicit native-consent requirements.
 
+mod admission;
+mod cold_grants;
 mod discovery;
 mod encrypted_vault;
 mod grant;
@@ -21,20 +23,26 @@ pub fn is_legacy_credential_deferred(error: &anyhow::Error) -> bool {
 mod provider;
 mod secret_store;
 mod state_file;
+mod tracking_reconcile;
 mod vault;
 
+pub use admission::{WorkspaceAdmission, MAX_GRANT_BATCH};
+pub use cold_grants::NewTrackingBundleGrants;
 pub use discovery::{KnownDataDirs, NativeNolandSourceProof, NOLAND_APP_IDENTIFIER};
 pub use import::{
     dynamic_profile_account, NOLAND_DOCUMENT_ACCOUNT, NOLAND_DOCUMENT_SERVICE, NOLAND_STATE_SERVICE,
 };
 pub use lifecycle::{NativeOAuthProfile, NativeRecoveryExport};
 pub use metadata_verification::MetadataProjectionChanged;
+#[cfg(windows)]
+pub use migration::WindowsStorageInspection;
 pub use migration::{migration_error_message, MigrationStage};
 pub use model::{
     AppTrackingBaseDirectory, AppTrackingIdentityPolicy, AppTrackingPolicyScope,
     AppTrackingSettings, NativeFileStampID, ProviderRecord, ScopeProviderId, StateAutoEnrollment,
     StateRoot, StateSoftware, WorkspaceDocument, WorkspaceSettings,
 };
+pub use tracking_reconcile::{TrackingReconcileBuilder, TrackingReconcileSigner};
 pub use vault::{
     CredentialVault, MemoryVault, NativeVault, DEVICE_KEY_ACCOUNT, QUICKSAVE_VAULT_SERVICE,
     REPOSITORY_KEY_ACCOUNT,
@@ -204,6 +212,10 @@ impl WorkspaceReadSnapshot {
             )
         })
     }
+    pub fn software_records(&self) -> &[StateSoftware] {
+        &self.document.software
+    }
+
     pub fn verify_tracking_grant(&self, software_id: &str) -> Result<bool> {
         let software = self
             .document
@@ -328,6 +340,15 @@ impl WorkspaceStore {
         &self,
         update: impl FnOnce(&mut WorkspaceDocument, &dyn SecretAccess) -> Result<R>,
     ) -> Result<R> {
+        self.transaction_with_secrets_if(&|| true, update)?
+            .context("unconditional workspace commit was rejected")
+    }
+
+    fn transaction_with_secrets_if<R>(
+        &self,
+        is_current: &dyn Fn() -> bool,
+        update: impl FnOnce(&mut WorkspaceDocument, &dyn SecretAccess) -> Result<R>,
+    ) -> Result<Option<R>> {
         let _operation = self
             .inner
             .operation
@@ -383,21 +404,33 @@ impl WorkspaceStore {
                 .context("state generation exhausted")?;
             if let Some(access) = access {
                 // Merges the freshest durable slots, never the closure's old copy.
-                access.publish_metadata(&document)?;
+                if !access.publish_metadata_if(&document, is_current)? {
+                    return Ok(None);
+                }
             } else {
                 // A new read is mandatory before every state-file replacement.
                 ensure!(
                     locked.read()?.as_deref() == Some(bytes.as_slice()),
                     "workspace state changed during transaction"
                 );
-                locked.replace(&encode_document(&document)?)?;
+                let encoded = encode_document(&document)?;
+                if !is_current() {
+                    return Ok(None);
+                }
+                locked.replace(&encoded)?;
             }
+        } else if !is_current() {
+            return Ok(None);
         }
-        Ok(result)
+        Ok(Some(result))
     }
 
     pub(crate) fn encrypted_workspace_binding(&self) -> Result<[u8; 32]> {
-        let identity = self.inner.data_root.identity()?;
+        Self::encrypted_workspace_binding_for(&self.inner.data_root)
+    }
+
+    fn encrypted_workspace_binding_for(root: &quicksave_platform::SafeRoot) -> Result<[u8; 32]> {
+        let identity = root.identity()?;
         let mut digest = Sha256::new();
         digest.update(b"QuickSave/encrypted-secrets/workspace/v1\0");
         digest.update(identity.device.to_le_bytes());
@@ -1110,6 +1143,27 @@ impl WorkspaceStore {
     /// Trusted native health evidence only; never a user-supplied success flag.
     /// Raw provider error text is deliberately not retained or returned.
     pub fn record_provider_health(&self, id: &str, report: &Value) -> Result<()> {
+        self.record_provider_health_inner(id, report, None)
+    }
+
+    /// Folder-creation readback belongs to the exact profile approved before
+    /// the remote operation. Compare again inside the health transaction.
+    pub fn record_drive_folder_health(
+        &self,
+        id: &str,
+        profile: &Value,
+        report: &Value,
+    ) -> Result<()> {
+        bounded_json(profile, 256 * 1024)?;
+        self.record_provider_health_inner(id, report, Some(profile))
+    }
+
+    fn record_provider_health_inner(
+        &self,
+        id: &str,
+        report: &Value,
+        expected_profile: Option<&Value>,
+    ) -> Result<()> {
         validate_id(id)?;
         bounded_json(report, 16 * 1024)?;
         if let Some(provider_id) = report.get("providerId").and_then(Value::as_str) {
@@ -1143,6 +1197,15 @@ impl WorkspaceStore {
                 provider.status != "disconnected",
                 "provider is disconnected"
             );
+            if let Some(expected) = expected_profile {
+                ensure!(
+                    provider.kind == "google_drive"
+                        && provider.origin == "quicksave"
+                        && !provider.read_only
+                        && serde_json::to_value(&*provider)? == *expected,
+                    "The approved Drive profile changed before health readback"
+                );
+            }
             // A modified prefix/ref/read-only flag cannot be legitimized by a
             // health report for some other native credential binding.
             let secret = self.read_secret_with_access(vault, provider)?;
@@ -1629,7 +1692,11 @@ impl WorkspaceStore {
     pub fn grant_seal(&self, scope: &Value) -> Result<Value> {
         self.transaction_with_secrets(|document, vault| {
             let (kind, scope) = normalize_scope(scope)?;
-            self.issue_bound(vault, document, &kind, scope)
+            if matches!(kind.as_str(), "bundle_index" | "bundle_manifest") {
+                self.seal_bundle_sidecar(vault, document, &kind, scope, true)
+            } else {
+                self.issue_bound(vault, document, &kind, scope)
+            }
         })
     }
 
@@ -1727,7 +1794,6 @@ impl WorkspaceStore {
         scope: &Value,
         signature: &Value,
     ) -> Result<bool> {
-        // Malformed/missing grants must not cause key creation or vault reads.
         if !grant_signature_well_formed(signature)? {
             return Ok(false);
         }
@@ -1735,19 +1801,36 @@ impl WorkspaceStore {
             Ok(value) => value,
             Err(_) => return Ok(false),
         };
-        let payload = match signature_payload(document, &kind, scope, signature) {
-            Ok(value) => value,
-            Err(_) => return Ok(false),
-        };
-        let Some(key) = self.device_key(vault, false)? else {
+        let Some(payload) = Self::verified_bound_payload(vault, document, &kind, scope, signature)?
+        else {
             return Ok(false);
+        };
+        self.remember_verified(&payload, signature)?;
+        Ok(true)
+    }
+
+    // Shared by the single and batch paths after signature validation and
+    // scope normalization, without access to the legacy dashboard cache.
+    fn verified_bound_payload(
+        vault: &dyn SecretAccess,
+        document: &WorkspaceDocument,
+        kind: &str,
+        scope: &Value,
+        signature: &Value,
+    ) -> Result<Option<Value>> {
+        let payload = match signature_payload(document, kind, scope, signature) {
+            Ok(value) => value,
+            Err(_) => return Ok(None),
+        };
+        let Some(key) = read_device_key(vault)? else {
+            return Ok(None);
         };
         if !grant::verify(&key, &payload, signature)? {
-            return Ok(false);
+            return Ok(None);
         }
-        let account = authority_account(&kind, scope)?;
+        let account = authority_account(kind, scope)?;
         let Some(stored) = vault.read(QUICKSAVE_VAULT_SERVICE, &account)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let authority: Value = serde_json::from_str(&stored)
             .map_err(|_| anyhow::anyhow!("native authority registry is invalid"))?;
@@ -1755,10 +1838,9 @@ impl WorkspaceStore {
             || authority.get("active").and_then(Value::as_bool) != Some(true)
             || authority.get("nonce") != signature.get("nonce")
         {
-            return Ok(false);
+            return Ok(None);
         }
-        self.remember_verified(&payload, signature)?;
-        Ok(true)
+        Ok(Some(payload))
     }
 
     fn issue_bound(
@@ -1777,11 +1859,7 @@ impl WorkspaceStore {
             .map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;
         let nonce = hex::encode(random.as_ref());
         let account = authority_account(kind, scope)?;
-        let payload = json!({"scope":bind_scope(document,scope)?,"kind":kind,"nonce":nonce});
-        let mut signature = grant::seal(&key, &payload)?;
-        signature["kind"] = json!(kind);
-        signature["nonce"] = json!(nonce);
-        signature["authorityRef"] = json!(account);
+        let (payload, signature) = seal_bound_grant(&key, document, kind, scope, &nonce, &account)?;
         let registry = Zeroizing::new(serde_json::to_string(
             &json!({"version":1,"active":true,"nonce":nonce}),
         )?);
@@ -1864,8 +1942,8 @@ impl WorkspaceStore {
         vault: &dyn SecretAccess,
         create: bool,
     ) -> Result<Option<Zeroizing<[u8; 32]>>> {
-        let key = match vault.read(QUICKSAVE_VAULT_SERVICE, DEVICE_KEY_ACCOUNT)? {
-            Some(encoded) => decode_key(&encoded)?,
+        let key = match read_device_key(vault)? {
+            Some(key) => key,
             None if create => {
                 let mut key = Zeroizing::new([0u8; 32]);
                 OsRng
@@ -1962,6 +2040,14 @@ impl WorkspaceStore {
     }
 }
 
+fn read_device_key(vault: &dyn SecretAccess) -> Result<Option<Zeroizing<[u8; 32]>>> {
+    vault
+        .read(QUICKSAVE_VAULT_SERVICE, DEVICE_KEY_ACCOUNT)?
+        .as_deref()
+        .map(|encoded| decode_key(encoded))
+        .transpose()
+}
+
 fn grant_signature_well_formed(signature: &Value) -> Result<bool> {
     bounded_json(signature, 1024)?;
     Ok(signature.get("version").and_then(Value::as_u64) == Some(1)
@@ -2020,6 +2106,22 @@ fn authority_account(kind: &str, scope: &Value) -> Result<String> {
         "authority.{}",
         hex::encode(Sha256::digest(serde_json::to_vec(&(kind, subject))?))
     ))
+}
+
+fn seal_bound_grant(
+    key: &[u8; 32],
+    document: &WorkspaceDocument,
+    kind: &str,
+    scope: &Value,
+    nonce: &str,
+    account: &str,
+) -> Result<(Value, Value)> {
+    let payload = json!({"scope":bind_scope(document,scope)?,"kind":kind,"nonce":nonce});
+    let mut signature = grant::seal(key, &payload)?;
+    signature["kind"] = json!(kind);
+    signature["nonce"] = json!(nonce);
+    signature["authorityRef"] = json!(account);
+    Ok((payload, signature))
 }
 
 fn signature_payload(
@@ -2242,6 +2344,39 @@ pub(crate) fn zeroize_json(value: &mut Value) {
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, any(unix, windows)))]
+mod drive_folder_health_tests {
+    use super::*;
+
+    #[test]
+    fn drive_folder_health_readback_requires_the_same_durable_provider_profile() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let store = WorkspaceStore::open_with_vault(
+            &temporary.path().join("workspace"),
+            Arc::new(MemoryVault::default()),
+        )?;
+        let configured = store.connect_provider(&json!({
+            "kind":"google_drive","name":"Google Drive","prefix":"synthetic-root",
+            "fields":{"client_id":"synthetic-desktop-client"},
+            "credentials":{"type":"o_auth2","value":{"access_token":"PRIVATE-ACCESS",
+                "refresh_token":"PRIVATE-REFRESH","expires_at":1900000000}},
+        }))?;
+        let id = configured["providers"][0]["id"].as_str().unwrap();
+        let prior = serde_json::to_value(&store.document()?.providers[0])?;
+        store.record_provider_health(id, &json!({"canList":false}))?;
+        let report = json!({"providerId":id,"canList":true,"canRead":false,
+            "repositoryAccessible":true,"repositoryEmpty":true,"keyVerified":false});
+        assert!(store
+            .record_drive_folder_health(id, &prior, &report)
+            .is_err());
+        let current = serde_json::to_value(&store.document()?.providers[0])?;
+        assert_eq!(current["status"], "error");
+        store.record_drive_folder_health(id, &current, &report)?;
+        assert_eq!(store.document()?.providers[0].status, "connected");
+        Ok(())
+    }
+}
 
 #[cfg(all(test, unix))]
 mod locked_secret_integration_tests {

@@ -40,11 +40,7 @@ impl CaptureController {
             tracking,
             full_scope,
             work_id: dto::id(work, "workId")?.into(),
-            app_id: work
-                .pointer("/sourceIdentity/app_id")
-                .and_then(Value::as_str)
-                .unwrap_or(dto::id(work, "appId")?)
-                .into(),
+            app_id: source_app_key(work)?.into(),
             metadata_identity: dto::text(
                 &work["captureSource"]["metadataSelection"],
                 "metadataIdentity",
@@ -53,6 +49,15 @@ impl CaptureController {
             .into(),
         })
     }
+}
+
+pub(super) fn source_app_key(work: &Value) -> Result<&str> {
+    if let Some(identity) = work.get("sourceIdentity").filter(|value| !value.is_null()) {
+        // Registry product keys can contain backslashes. The frozen instance
+        // field is not a fallback when an exact canonical identity exists.
+        return dto::text(identity, "app_id", 512);
+    }
+    dto::id(work, "appId")
 }
 
 struct FullScopeOwner {

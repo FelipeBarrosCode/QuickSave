@@ -3,6 +3,31 @@
 //! tool discovery, live No Land state or network is accessed by these tests.
 use super::*;
 
+#[test]
+fn provider_probe_preflight_keeps_safe_types_without_private_causes() {
+    let private = "private resource path or account identifier";
+    let missing =
+        probe_preflight_failure(anyhow::anyhow!(private).context(WindowsRclonePackageUnavailable));
+    assert!(missing.is::<WindowsRclonePackageUnavailable>());
+    assert!(!format!("{missing:#}").contains(private));
+
+    let blocked = probe_preflight_failure(
+        anyhow::anyhow!(ProviderProbeFailure::TransportFinalization).context(private),
+    );
+    assert_eq!(
+        blocked.downcast_ref::<ProviderProbeFailure>(),
+        Some(&ProviderProbeFailure::TransportFinalization)
+    );
+    assert!(!format!("{blocked:#}").contains(private));
+
+    let setup = probe_preflight_failure(anyhow::anyhow!(private));
+    assert_eq!(
+        setup.downcast_ref::<ProviderProbeFailure>(),
+        Some(&ProviderProbeFailure::TransportSetup)
+    );
+    assert!(!format!("{setup:#}").contains(private));
+}
+
 pub(super) struct Fixture {
     pub(super) root: PathBuf,
 }
@@ -36,6 +61,24 @@ async fn native_windows_engine_journals_open_without_credentials_and_joins_shutd
         "a second native owner must fail nonblocking rather than share SQLite admission"
     );
     engine.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires verified packaged rclone beside the test executable, a compiled pin, and native durability"]
+async fn native_windows_oauth_preflight_requires_a_workspace_refresh_lifecycle() -> Result<()> {
+    let fixture = Fixture::new();
+    let data = fixture.root.join("data");
+    let store =
+        WorkspaceStore::open_with_vault(&data, Arc::new(quicksave_state::MemoryVault::default()))?;
+    let engine = NativeEngine::open(&data, &fixture.root.join("home"))?;
+    let standalone = engine.preflight().await?;
+    assert_eq!(standalone["available"], true);
+    assert_eq!(standalone["oauthRefreshPersistence"], false);
+    let engine = engine.with_workspace(store)?;
+    let bound = engine.preflight().await?;
+    assert_eq!(bound["available"], true);
+    assert_eq!(bound["oauthRefreshPersistence"], true);
+    engine.shutdown().await
 }
 
 #[tokio::test]

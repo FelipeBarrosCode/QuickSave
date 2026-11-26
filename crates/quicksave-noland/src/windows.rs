@@ -9,6 +9,7 @@ mod completion;
 mod deletion;
 mod full_scope;
 mod lock;
+pub mod metadata_index;
 mod pipeline;
 mod plan;
 mod provider;
@@ -17,6 +18,7 @@ mod runtime;
 #[cfg(test)]
 mod tests;
 
+use crate::{provider_probe::probe_repository, ProviderProbeFailure};
 use anyhow::{bail, ensure, Context, Result};
 use noland_crypto::MasterKey;
 use noland_rclone_adapter::{
@@ -41,7 +43,7 @@ use quicksave_platform::{
     RootIdentity, SafeRoot,
 };
 use quicksave_state::{ProviderAccess, WorkspaceStore};
-pub use runtime::SourceRuntime;
+pub use runtime::{SourceRuntime, WindowsRclonePackageUnavailable};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -64,7 +66,7 @@ type PublishGuard = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 pub type NativeAuthorityGuard = Arc<dyn Fn(&str, bool) -> Result<()> + Send + Sync>;
 pub type NativeOperationAuthority = Arc<dyn Fn(&[u8]) -> Result<[u8; 32]> + Send + Sync>;
 pub fn native_capture_root_token(app: &str, root: &str) -> Result<String> {
-    validate_id(app)?;
+    validate_app_id(app)?;
     validate_id(root)?;
     Ok(logical_token(app, root))
 }
@@ -72,6 +74,73 @@ const MAX_QUEUE: usize = 8;
 const MAX_ACTIVE: usize = 2;
 const MAX_SESSION: usize = 2 * 1024 * 1024;
 const MAX_REATTACH: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+enum UploadPhase {
+    PersistPlan,
+    Enqueue,
+    WorkerAdmission,
+    ProviderSetup,
+    LocalAdmission,
+    RecoverRepositoryClaims,
+    ReserveRepository,
+    LocalStaging,
+    InheritedIndex,
+    CapturePipeline,
+    SourceCapture,
+    PreparePack,
+    UploadPacks,
+    VerifyPacks,
+    AcceptCapture,
+    CommitManifest,
+    PublishCatalog,
+    CommittedReceipt,
+    ReleaseRepository,
+    PublicationProof,
+    FinalizeSession,
+    InvalidateAccess,
+    DrainedReceipt,
+    TerminalJournal,
+    CompletionCache,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UploadReason {
+    Started,
+    Failed,
+    GateRejected,
+    SessionCreateFailed,
+    AdapterInitFailed,
+}
+
+#[derive(Clone, Copy)]
+struct UploadLog(Option<Uuid>);
+
+impl UploadLog {
+    fn for_plan(plan: &FrozenPlan) -> Self {
+        Self(matches!(&plan.work, Work::Upload { .. }).then_some(plan.operation))
+    }
+
+    fn write(self, mut sink: impl Write, phase: UploadPhase, reason: UploadReason) {
+        if let Some(operation) = self.0 {
+            let _ = writeln!(
+                sink,
+                "[QuickSave Windows upload] operation={} phase={phase:?} reason={reason:?}",
+                operation.as_u128(),
+            );
+        }
+    }
+
+    fn event(self, phase: UploadPhase, reason: UploadReason) {
+        if self.0.is_some() {
+            self.write(std::io::stderr().lock(), phase, reason);
+        }
+    }
+
+    fn on_failure<E>(self, phase: UploadPhase) -> impl FnOnce(&E) {
+        move |_| self.event(phase, UploadReason::Failed)
+    }
+}
 
 struct BoundRoot {
     spec: RootSpec,
@@ -162,6 +231,7 @@ struct Inner {
     _owner: lock::EngineOwner,
     repository: tokio::sync::Mutex<()>,
     software: Mutex<BTreeMap<String, Arc<SoftwareBinding>>>,
+    metadata_indices: Mutex<metadata_index::IndexState>,
     reattached: Mutex<HashMap<Uuid, Reattachment>>,
     previews: Mutex<HashMap<Uuid, Preview>>,
     active: Mutex<HashMap<Uuid, Arc<AtomicBool>>>,
@@ -266,6 +336,7 @@ impl NativeEngine {
             _owner: owner,
             repository: tokio::sync::Mutex::new(()),
             software: Mutex::new(BTreeMap::new()),
+            metadata_indices: Mutex::new(metadata_index::IndexState::default()),
             reattached: Mutex::new(HashMap::new()),
             previews: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
@@ -412,8 +483,9 @@ impl NativeEngine {
     }
 
     pub async fn preflight(&self) -> Result<Value> {
-        ensure!(!self.inner.finalization_failed.load(Ordering::Acquire),
-            "native transport finalization is unverified; retain artifacts and recover/restart the native owner before new work");
+        if self.inner.finalization_failed.load(Ordering::Acquire) {
+            return Err(ProviderProbeFailure::TransportFinalization.into());
+        }
         ensure!(
             !self.inner.stopping.load(Ordering::Acquire),
             "native engine is stopping"
@@ -427,7 +499,11 @@ impl NativeEngine {
             .await?;
         runtime.check()?;
         self.inner._owner.check()?;
-        Ok(runtime.sanitized())
+        let mut report = runtime.sanitized();
+        // Only a workspace-bound engine installs the operation-scoped vault CAS
+        // and recovery lifecycle in private_access. A bare rclone pin is not enough.
+        report["oauthRefreshPersistence"] = json!(self.workspace.is_some());
+        Ok(report)
     }
 
     /// Metadata indexing is explicit and cached. Dashboard/status/file-page
@@ -451,7 +527,7 @@ impl NativeEngine {
             _ => AppIdentity::new(AppId(instance.clone()), &name),
         };
         let app = source_identity.app_id.0.clone();
-        validate_id(&app)?;
+        validate_app_id(&app)?;
         if let Some(steam) = app.strip_prefix("steam:") {
             ensure!(steam.parse::<u32>().ok().is_some_and(|steam| app == AppId::steam(steam).0),
                 "Steam source identity must retain its original canonical product ID, not an installation instance");
@@ -681,51 +757,73 @@ impl NativeEngine {
     }
 
     pub async fn probe(&self, access: &ProviderAccess) -> Result<Value> {
-        self.preflight().await?;
+        use ProviderProbeFailure as Failure;
+
+        self.preflight().await.map_err(probe_preflight_failure)?;
         let _slot = self
             .inner
             .reads
             .try_acquire()
-            .context("native metadata reader is at capacity")?;
-        let private = self.private_access(access, None)?;
-        let session = self.session(&private, None, Arc::new(AtomicBool::new(false)), false)?;
-        let result = async {
-            let observed = chrono::Utc::now();
-            let health = session.provider.health_check().await.map_err(source_error)?;
-            ensure!(health.ok, "provider listing failed; private provider output withheld");
-            let head = session.provider.stat(&noland_storage::RemoteKey::new(
-                noland_state_core::catalog_latest_key(),
-            )).await.map_err(source_error)?;
-            if head.is_none() {
-                for prefix in ["catalog", "bundles", "packs", "checkpoints", "instances", "maintenance", "deletions"] {
-                    let entries = session.provider.list_prefix(&noland_storage::RemoteKey::new(prefix))
-                        .await.map_err(source_error)?;
-                    if entries.iter().any(|entry| !entry.is_prefix) {
-                        return Ok(json!({
-                            "providerId":private.provider,"canList":true,"canRead":false,
-                            "repositoryAccessible":false,"repositoryEmpty":false,"keyVerified":false,
-                            "observedAt":observed,"evidence":"missing_catalog_head_with_existing_repository_objects",
-                            "error":"Existing repository lacks a verifiable catalog head; recovery is required.",
-                        }));
-                    }
-                }
-                return Ok(json!({
-                    "providerId":private.provider,"canList":true,"canRead":false,
-                    "repositoryAccessible":true,"repositoryEmpty":true,"keyVerified":false,
-                    "observedAt":observed,"evidence":"provider_root_list_and_empty_repository_namespace_inventory",
-                    "error":null,
-                }));
-            }
-            let verified = load_catalog(&session.provider, &private.master).await.is_ok();
-            Ok(json!({
-                "providerId":private.provider,"canList":true,"canRead":verified,
-                "repositoryAccessible":verified,"repositoryEmpty":false,"keyVerified":verified,
-                "observedAt":observed,
-                "evidence":if verified {"authenticated_live_catalog"} else {"catalog_authentication_or_read_failed"},
-                "error":if verified {None} else {Some("Existing repository could not be authenticated with this key.")},
-            }))
-        }.await;
-        session.finish(result)
+            .map_err(|_| Failure::TransportSetup)?;
+        let private = self
+            .private_access(access, None)
+            .map_err(|_| Failure::TransportSetup)?;
+        let session = self
+            .session(&private, None, Arc::new(AtomicBool::new(false)), false)
+            .map_err(|_| Failure::TransportSetup)?;
+        let result = probe_repository(&session.provider, &private.master, &private.provider).await;
+        // Finalization must still run after probe failure, and uncertain
+        // credential persistence or cleanup takes precedence for diagnostics.
+        session
+            .finalize()
+            .map_err(|_| Failure::TransportFinalization)?;
+        Ok(result?)
+    }
+
+    pub async fn create_drive_folder(
+        &self,
+        access: &ProviderAccess,
+        guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<Value> {
+        use crate::drive_folder;
+        use ProviderProbeFailure as Failure;
+
+        drive_folder::authorize_scope(self.workspace.as_ref(), access, guard.as_ref())?;
+        self.preflight().await.map_err(probe_preflight_failure)?;
+        let _slot = self
+            .inner
+            .reads
+            .try_acquire()
+            .map_err(|_| Failure::TransportSetup)?;
+        drive_folder::check_authority(guard.as_ref())?;
+        let private = self
+            .private_access(access, None)
+            .map_err(|_| Failure::TransportSetup)?;
+        // Use the existing owner/stop/authority fence, but do not acquire general
+        // write authority. The exact caller guard authorizes only the mkdir below.
+        let mut session = self
+            .session(
+                &private,
+                Some(guard),
+                Arc::new(AtomicBool::new(false)),
+                false,
+            )
+            .map_err(probe_preflight_failure)?;
+        session.provider.read_only = true;
+        let fence = session.provider.check.clone();
+        let check = || fence().map_err(anyhow::Error::from);
+        let authorized = || check().is_ok();
+        let result = drive_folder::create_missing_root(
+            &check,
+            || probe_repository(&session.provider, &private.master, &private.provider),
+            || session.provider.inner.create_configured_root(&authorized),
+        )
+        .await;
+        session
+            .finalize()
+            .map_err(|_| Failure::TransportFinalization)?;
+        drive_folder::check_authority(&check)?;
+        result
     }
 
     pub async fn health(&self, access: &ProviderAccess) -> Result<Value> {
@@ -963,7 +1061,7 @@ impl NativeEngine {
                 &session.provider,
                 &private.master,
                 &[(
-                    AppId(identifier(&selection, "appId")?),
+                    AppId(app_identifier(&selection, "appId")?),
                     parse_uuid(&selection, "bundleId")?,
                 )],
                 id,
@@ -979,7 +1077,7 @@ impl NativeEngine {
         .await;
         let plan = session.finish(result)?;
         let requested = vec![crate::catalog_control::DeletionSelection {
-            app_id: identifier(&selection, "appId")?,
+            app_id: app_identifier(&selection, "appId")?,
             bundle_id: parse_uuid(&selection, "bundleId")?.to_string(),
         }];
         let frozen = deletion::projection(&plan, &requested)?;
@@ -1527,27 +1625,37 @@ impl NativeEngine {
                 .is_none(),
             "operation ID already exists; retry its original authenticated frozen plan"
         );
-        let bytes = plan.seal(&access.master)?;
+        let upload = UploadLog::for_plan(&plan);
+        let bytes = plan
+            .seal(&access.master)
+            .inspect_err(upload.on_failure(UploadPhase::PersistPlan))?;
         let authority = self
             .inner
             .operation_authority
             .lock()
             .map_err(poison)?
             .clone()
-            .context("native operation plans require the installed device-key HMAC authority")?;
-        let device_mac = authority(&bytes)?;
+            .context("native operation plans require the installed device-key HMAC authority")
+            .inspect_err(upload.on_failure(UploadPhase::PersistPlan))?;
+        let device_mac =
+            authority(&bytes).inspect_err(upload.on_failure(UploadPhase::PersistPlan))?;
         let name = format!("{}.plan", plan.operation);
-        self.inner.plans.write_new(&name, |file| {
-            file.write_all(&bytes)?;
-            Ok(())
-        })?;
+        self.inner
+            .plans
+            .write_new(&name, |file| {
+                file.write_all(&bytes)?;
+                Ok(())
+            })
+            .inspect_err(upload.on_failure(UploadPhase::PersistPlan))?;
         self.inner
             .plans
             .write_new(&format!("{}.device", plan.operation), |file| {
                 file.write_all(&device_mac)?;
                 Ok(())
-            })?;
+            })
+            .inspect_err(upload.on_failure(UploadPhase::PersistPlan))?;
         self.enqueue(Arc::new(plan), access, guard, false, controller, restore)
+            .inspect_err(upload.on_failure(UploadPhase::Enqueue))
     }
 
     fn enqueue(
@@ -1814,18 +1922,50 @@ impl Inner {
         stop: Arc<AtomicBool>,
         write: bool,
     ) -> Result<Session> {
+        self.session_observed(access, guard, stop, write, UploadLog(None))
+    }
+
+    fn session_observed(
+        self: &Arc<Self>,
+        access: &PrivateAccess,
+        guard: Option<PublishGuard>,
+        stop: Arc<AtomicBool>,
+        write: bool,
+        upload: UploadLog,
+    ) -> Result<Session> {
+        upload.event(UploadPhase::ProviderSetup, UploadReason::Started);
         let stream_stop = Arc::clone(&stop);
         let check = self.check(access.provider.clone(), write, guard, stop);
-        check().map_err(source_error)?;
+        check()
+            .inspect_err(|_| {
+                upload.event(UploadPhase::ProviderSetup, UploadReason::GateRejected);
+            })
+            .map_err(source_error)?;
         let (config, session) =
             write_guarded_ephemeral_session(&self.paths.run_root, &access.session)
+                .inspect_err(|_| {
+                    upload.event(
+                        UploadPhase::ProviderSetup,
+                        UploadReason::SessionCreateFailed,
+                    );
+                })
                 .map_err(source_error)?;
-        let kind = ProviderKind::parse(&access.session.provider)
-            .context("native provider kind missing")?;
-        let tuning = TransferTuning::automatic(kind, TransferWorkload::Throughput);
-        let inner = RcloneStorage::try_from_session(&access.session, &config)
-            .map_err(source_error)?
-            .with_transfer_tuning(tuning);
+        let inner = match RcloneStorage::try_from_session(&access.session, &config) {
+            Ok(inner) => inner,
+            Err(error) => {
+                upload.event(UploadPhase::ProviderSetup, UploadReason::AdapterInitFailed);
+                upload.event(UploadPhase::FinalizeSession, UploadReason::Started);
+                finalize_provider_transport(
+                    access.lifecycle.as_deref(),
+                    session,
+                    &self.finalization_failed,
+                )
+                .inspect_err(upload.on_failure(UploadPhase::FinalizeSession))?;
+                return Err(source_error(error));
+            }
+        };
+        let tuning = TransferTuning::automatic(inner.provider_kind(), TransferWorkload::Throughput);
+        let inner = inner.with_transfer_tuning(tuning);
         Ok(Session {
             provider: CheckedProvider {
                 inner,
@@ -1882,28 +2022,58 @@ struct Session {
     finalization_failed: Arc<AtomicBool>,
 }
 impl Session {
-    fn finish<T>(mut self, result: Result<T>) -> Result<T> {
-        // All actual transport futures/workers have drained before this call.
-        let checkpoint = self
-            .provider
-            .lifecycle
-            .as_ref()
-            .map(|lifecycle| lifecycle.checkpoint())
-            .transpose();
-        let finish = self
-            .guard
-            .take()
-            .context("native session already finalized")
-            .and_then(|guard| guard.finish().map_err(source_error));
-        if checkpoint.is_err() || finish.is_err() {
-            // A failed guard can mean an unconfirmed child reap. Do not treat
-            // an empty Rust work queue as proof that native execution stopped.
-            self.finalization_failed.store(true, Ordering::Release);
-        }
+    fn finish<T>(self, result: Result<T>) -> Result<T> {
+        self.finish_observed(result, UploadLog(None))
+    }
+
+    fn finish_observed<T>(self, result: Result<T>, upload: UploadLog) -> Result<T> {
+        upload.event(UploadPhase::FinalizeSession, UploadReason::Started);
+        let finalized = self
+            .finalize()
+            .inspect_err(upload.on_failure(UploadPhase::FinalizeSession));
         let value = result?;
-        checkpoint?;
-        finish?;
+        finalized?;
         Ok(value)
+    }
+
+    fn finalize(mut self) -> Result<()> {
+        // All actual transport futures/workers have drained before this call.
+        finalize_provider_transport(
+            self.provider.lifecycle.as_deref(),
+            self.guard
+                .take()
+                .context("native session already finalized")?,
+            &self.finalization_failed,
+        )
+    }
+}
+
+fn finalize_provider_transport(
+    lifecycle: Option<&crate::provider_lifecycle::NativeProviderLifecycle>,
+    guard: EphemeralSessionGuard,
+    finalization_failed: &AtomicBool,
+) -> Result<()> {
+    let checkpoint = lifecycle
+        .map(|lifecycle| lifecycle.checkpoint())
+        .transpose();
+    let finish = guard.finish();
+    if checkpoint.is_err() || finish.is_err() {
+        // A failed guard can mean an unconfirmed child reap. Do not treat
+        // an empty Rust work queue as proof that native execution stopped.
+        finalization_failed.store(true, Ordering::Release);
+        return Err(ProviderProbeFailure::TransportFinalization.into());
+    }
+    Ok(())
+}
+
+fn probe_preflight_failure(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<WindowsRclonePackageUnavailable>() {
+        // Keep the existing package classification, not its private causes.
+        WindowsRclonePackageUnavailable.into()
+    } else if let Some(failure) = error.downcast_ref::<ProviderProbeFailure>() {
+        (*failure).into()
+    } else {
+        ProviderProbeFailure::TransportSetup.into()
     }
 }
 
@@ -1957,13 +2127,17 @@ impl NativeRecoveryAuthority for WorkspaceRecovery {
 
 async fn run_owned(inner: Arc<Inner>, job: Job) {
     let id = job.plan.operation;
-    let result = execute(&inner, &job).await;
+    let upload = UploadLog::for_plan(&job.plan);
+    let result = execute(&inner, &job, upload).await;
     // execute has drained native workers and finalized the real session, on
     // success AND failure. Only now may registrations be invalidated; doing so
     // while a child can still rotate its token would prevent its checked handoff.
     let invalidated = (|| {
         ensure!(!inner.finalization_failed.load(Ordering::Acquire),
             "native execution finalization is unverified; retained handoffs require checked recovery");
+        if job.access.lifecycle.is_some() || job.access._sink.is_some() {
+            upload.event(UploadPhase::InvalidateAccess, UploadReason::Started);
+        }
         if let Some(lifecycle) = &job.access.lifecycle {
             lifecycle.invalidate()?;
         }
@@ -1976,8 +2150,11 @@ async fn run_owned(inner: Arc<Inner>, job: Job) {
         inner.finalization_failed.store(true, Ordering::Release);
     }
     let result = result
-        .and(invalidated)
-        .and_then(|()| completion::finalize(&inner, &job));
+        .and(invalidated.inspect_err(upload.on_failure(UploadPhase::InvalidateAccess)))
+        .and_then(|()| {
+            completion::finalize(&inner, &job)
+                .inspect_err(upload.on_failure(UploadPhase::DrainedReceipt))
+        });
     let cancelled = job.stop.load(Ordering::Acquire) || inner.stopping.load(Ordering::Acquire);
     let terminal = if result.is_ok() {
         "COMPLETED"
@@ -1989,13 +2166,18 @@ async fn run_owned(inner: Arc<Inner>, job: Job) {
     let recorded = inner.state(id, terminal, result.as_ref().err().map(|_| {
         "Native storage operation stopped; private provider details withheld. Resume only the original frozen plan with fresh native access."
     }));
+    let recorded = recorded.inspect_err(upload.on_failure(UploadPhase::TerminalJournal));
     // Only joined success retains bounded, original completion-only access.
     // It cannot create a transport/retry and is never serialized to native state.
-    if recorded.is_ok() && result.is_ok() {
-        if completion::retain(&inner, &job).is_err() {
-            inner.finalization_failed.store(true, Ordering::Release);
-        }
-    } else if completion::discard_pending(&inner, id).is_err() {
+    let cached = if recorded.is_ok() && result.is_ok() {
+        completion::retain(&inner, &job)
+    } else {
+        completion::discard_pending(&inner, id)
+    };
+    if cached
+        .inspect_err(upload.on_failure(UploadPhase::CompletionCache))
+        .is_err()
+    {
         inner.finalization_failed.store(true, Ordering::Release);
     }
     drop(job);
@@ -2009,19 +2191,27 @@ async fn run_owned(inner: Arc<Inner>, job: Job) {
     }
 }
 
-async fn execute(inner: &Arc<Inner>, job: &Job) -> Result<()> {
-    deletion::check_guard(&job.plan, job.guard.as_ref())?;
-    check_access(&job.plan, &job.access, inner.instance)?;
+async fn execute(inner: &Arc<Inner>, job: &Job, upload: UploadLog) -> Result<()> {
+    upload.event(UploadPhase::WorkerAdmission, UploadReason::Started);
+    deletion::check_guard(&job.plan, job.guard.as_ref())
+        .inspect_err(upload.on_failure(UploadPhase::WorkerAdmission))?;
+    check_access(&job.plan, &job.access, inner.instance)
+        .inspect_err(upload.on_failure(UploadPhase::WorkerAdmission))?;
     let write = !matches!(job.plan.work, Work::Download { .. });
     let publication_guard = match &job.guard {
-        Some(guard) => Some(inner.bound_upload_guard(&job.plan, Arc::clone(guard))?),
+        Some(guard) => Some(
+            inner
+                .bound_upload_guard(&job.plan, Arc::clone(guard))
+                .inspect_err(upload.on_failure(UploadPhase::WorkerAdmission))?,
+        ),
         None => None,
     };
-    let mut session = inner.session(
+    let mut session = inner.session_observed(
         &job.access,
         publication_guard.clone(),
         Arc::clone(&job.stop),
         write,
+        upload,
     )?;
     if let Some(controller) = &job.controller {
         let controller = Arc::clone(controller);
@@ -2034,22 +2224,31 @@ async fn execute(inner: &Arc<Inner>, job: &Job) -> Result<()> {
         }));
     }
     let result = async {
+        upload.event(UploadPhase::LocalAdmission, UploadReason::Started);
         let _repository = inner.repository.lock().await;
-        let _local = inner.state.lock("repository-admission.lock")?;
+        let _local = inner
+            .state
+            .lock("repository-admission.lock")
+            .inspect_err(upload.on_failure(UploadPhase::LocalAdmission))?;
         let owner = owner(&job.access.master, inner.instance);
+        upload.event(UploadPhase::RecoverRepositoryClaims, UploadReason::Started);
         recover_own_claims(
             &session.provider,
             &job.access.master,
             inner.instance,
             &owner,
         )
-        .await?;
-        inner.state(job.plan.operation, "RUNNING", None)?;
+        .await
+        .inspect_err(upload.on_failure(UploadPhase::RecoverRepositoryClaims))?;
+        inner
+            .state(job.plan.operation, "RUNNING", None)
+            .inspect_err(upload.on_failure(UploadPhase::LocalAdmission))?;
         let scope = if write {
             RepositoryAccess::Exclusive
         } else {
             RepositoryAccess::RestoreRead
         };
+        upload.event(UploadPhase::ReserveRepository, UploadReason::Started);
         let lease = RepositoryGuard::acquire_for_instance(
             &session.provider,
             &job.access.master,
@@ -2059,9 +2258,10 @@ async fn execute(inner: &Arc<Inner>, job: &Job) -> Result<()> {
             scope,
         )
         .await
-        .map_err(source_error)?;
+        .map_err(source_error)
+        .inspect_err(upload.on_failure(UploadPhase::ReserveRepository))?;
         let result = match &job.plan.work {
-            Work::Upload { .. } => pipeline::upload(inner, job, &session.provider).await,
+            Work::Upload { .. } => pipeline::upload(inner, job, &session.provider, upload).await,
             Work::Download { .. } => pipeline::download(inner, job, &session.provider).await,
             Work::Delete { plan, .. } => {
                 let observer = pipeline::DeletionProgressSink { inner, job };
@@ -2077,7 +2277,12 @@ async fn execute(inner: &Arc<Inner>, job: &Job) -> Result<()> {
         };
         // Borrowed portable transfer windows and native workers have all drained
         // before releasing this execution's unique repository claim.
-        let released = lease.release().await.map_err(source_error);
+        upload.event(UploadPhase::ReleaseRepository, UploadReason::Started);
+        let released = lease
+            .release()
+            .await
+            .map_err(source_error)
+            .inspect_err(upload.on_failure(UploadPhase::ReleaseRepository));
         if released.is_err() {
             inner
                 .db
@@ -2092,14 +2297,22 @@ async fn execute(inner: &Arc<Inner>, job: &Job) -> Result<()> {
         }
         result?;
         released?;
-        (session.provider.check)().map_err(source_error)?;
+        let proof_failed = || upload.on_failure(UploadPhase::PublicationProof);
+        (session.provider.check)()
+            .map_err(source_error)
+            .inspect_err(proof_failed())?;
         if let Work::Upload { roots, .. } = &job.plan.work {
-            check_roots(roots)?;
+            check_roots(roots).inspect_err(proof_failed())?;
             let guard = publication_guard
                 .clone()
-                .context("native publication guard missing")?;
-            guard()?;
-            let mut proofs = inner.proofs.lock().map_err(poison)?;
+                .context("native publication guard missing")
+                .inspect_err(proof_failed())?;
+            guard().inspect_err(proof_failed())?;
+            let mut proofs = inner
+                .proofs
+                .lock()
+                .map_err(poison)
+                .inspect_err(proof_failed())?;
             if proofs.len() >= 128 {
                 proofs.clear();
             }
@@ -2111,7 +2324,8 @@ async fn execute(inner: &Arc<Inner>, job: &Job) -> Result<()> {
                     capture: inner
                         .captures
                         .lock()
-                        .map_err(poison)?
+                        .map_err(poison)
+                        .inspect_err(proof_failed())?
                         .get(&job.plan.operation)
                         .map(|(_, receipt)| Weak::clone(receipt)),
                 },
@@ -2120,7 +2334,7 @@ async fn execute(inner: &Arc<Inner>, job: &Job) -> Result<()> {
         Ok(())
     }
     .await;
-    session.finish(result)
+    session.finish_observed(result, upload)
 }
 
 fn freeze_files(binding: &SoftwareBinding, selection: &Value) -> Result<Vec<ExpectedFile>> {
@@ -2317,7 +2531,7 @@ async fn manifest(
     let manifest = read_committed_manifest(
         provider,
         master,
-        &AppId(identifier(selection, "appId")?),
+        &AppId(app_identifier(selection, "appId")?),
         parse_uuid(selection, "bundleId")?,
     )
     .await

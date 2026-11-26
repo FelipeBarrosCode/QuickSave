@@ -35,6 +35,12 @@ Additional service/tracker APIs:
   nonce registry slot per software/purpose; revocation/reissue persists across
   restart and invalidates rolled-back JSON/signatures. These are not stateless
   HMACs that an old settings file could reactivate.
+- `verify_grant_batch(&[(&str, &Value, &Value)]) -> Result<Vec<bool>>` verifies
+  up to `MAX_GRANT_BATCH` exact `(kind, scope, signature)` tuples in input order
+  under one fresh workspace lock and document read. It rechecks the HMAC and
+  durable nonce for each grant and returns no partial results on error. Results
+  do not replace commit or publication guards. Inside `with_metadata_admission`,
+  use `WorkspaceAdmission::verify_grant_batch` to verify without relocking.
 - `mark_dirty(id) -> Result<u64>` advances the dirty generation.
   `mark_saved(id, captured_generation, version, saved_at)` only clears dirty when
   the generation still matches. It preserves changes arriving during upload.
@@ -278,3 +284,49 @@ must match the actual decoded document. A changed projection is discarded via
 `MetadataProjectionChanged`; replay is caller-owned and bounded. Never wrap
 prepares, receipts, worker operations or publication/write guards. See
 [`METADATA-VERIFICATION.md`](METADATA-VERIFICATION.md).
+
+### Cold scan authority batching (native only)
+
+`verify_grant_batch(&[(&str, &Value, &Value)]) -> Result<Vec<bool>>` and the
+`WorkspaceAdmission` variant still check every exact MAC and current nonce. In
+an encrypted workspace they open the fresh anchor-selected envelope once and
+reread the native anchor before returning, under the same workspace/state-file
+locks. Legacy nonces still use individual native reads. This does not change
+unlocked projection or publication-guard behavior.
+
+The opt-in issuance wire for a **new** software ID (no durable record) is:
+
+```rust,ignore
+fn issue_new_tracking_bundle_grants(
+    &self,
+    tracking: &serde_json::Value,
+    build: &mut TrackingReconcileBuilder<'_>,
+) -> anyhow::Result<Option<NewTrackingBundleGrants>>;
+// TrackingReconcileBuilder = dyn FnMut(&TrackingReconcileSigner<'_>) -> Result<Value>
+// TrackingReconcileSigner  = dyn Fn(&str, &Value) -> Result<Value>
+// NewTrackingBundleGrants { tracking_grant: Value, bundle_index_source: Value }
+```
+
+The adapter should stage Tracker's index outside the workspace lock, then pass a
+builder that finishes the staged bundle with the supplied signer. Request
+`bundle_index` first, embed that exact grant in the durable immutable manifest,
+then request `bundle_manifest`. Return the serialized `bundleIndexSource` with
+both signed references. These are the existing v1 scopes and signatures, not a
+new IPC or grant format. Do not expose provisional signatures or reenter the
+workspace/Tracker in the callback. This API does **not** save the software row,
+validate native root handles, or replace approval/policy/source-epoch checks.
+Tracker still owns those checks, final guarded row publication, and disposal of
+unreferenced staging files. The Windows native Tracker adapter uses this path
+for newly enrolled apps; existing app revisions keep their existing grant path.
+
+`Ok(None)` is the only automatic legacy fallback and invokes no callback. An
+existing row, incomplete slot set, revoked slot, deferred legacy entry, or
+conflicting approval is an error, not permission to rotate or reissue. Three
+absent slots (and an absent device key, if needed) are encrypted into one
+candidate, durably replaced/read back, then selected by one verified native
+anchor update. A crash before selection leaves the old grants intact and none of
+the new grants active. After selection, an exact tracking-scope retry can reuse
+all three marked active slots without writes or nonce rotation, including after
+an ambiguous anchor result. It may rebuild a fresh immutable sidecar pair for
+that same scope. Ordinary issuance, revocation, and metadata publication keep
+their existing independent durability semantics.

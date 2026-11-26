@@ -164,15 +164,23 @@ fn v6_upgrade_adds_only_the_partial_index_and_receipt_and_is_idempotent() {
     let mut index_rootpage = None;
     let mut upgraded_versions = None;
     for _ in 0..2 {
-        let db = StateDb::open(&f.path).unwrap();
-        let conn = db.lock().unwrap();
+        // Test migration 7 itself, independently of the latest production schema.
+        let mut conn = Connection::open(&f.path).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute_batch(MIGRATION_V7).unwrap();
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations VALUES (7, 7000)",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
         assert!(index_exists(&conn));
         assert_eq!(schema_without_new_index(&conn), before_schema);
         assert_eq!(user_data(&conn), before_data);
         let current_versions = versions(&conn);
         assert_eq!(&current_versions[..6], before_versions);
         assert_eq!(current_versions.len(), 7);
-        assert_eq!(current_versions[6].0, SCHEMA_VERSION);
+        assert_eq!(current_versions[6].0, 7);
         let rootpage: i64 = conn
             .query_row(
                 "SELECT rootpage FROM sqlite_master WHERE name=?1",
@@ -260,7 +268,12 @@ fn failure_recording_v7_rolls_back_the_production_migration_and_allows_retry() {
     drop(conn);
     let db = StateDb::open(&f.path).unwrap();
     assert!(index_exists(&db.lock().unwrap()));
-    assert_eq!(user_data(&db.lock().unwrap()), before);
+    let conn = db.lock().unwrap();
+    let mut expected = before;
+    expected.push(("native_metadata_v1".into(), vec![]));
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(user_data(&conn), expected);
+    assert_eq!(versions(&conn).last().unwrap().0, SCHEMA_VERSION);
 }
 
 #[test]
@@ -297,7 +310,64 @@ fn v6_sql_remains_read_write_compatible_after_the_additive_upgrade() {
     assert_eq!(conn.execute(INVALIDATE, [app]).unwrap(), 1);
     assert_eq!(conn.execute(INVALIDATE, [app]).unwrap(), 0);
     assert!(index_exists(&conn));
-    assert_eq!(versions(&conn).last().unwrap().0, 7);
+    assert_eq!(versions(&conn).last().unwrap().0, SCHEMA_VERSION);
+}
+
+#[test]
+fn normal_v7_to_latest_reopen_preserves_data_and_receipts() {
+    let f = LegacyFixture::new();
+    let conn = Connection::open(&f.path).unwrap();
+    conn.execute_batch(MIGRATION_V7).unwrap();
+    conn.execute("INSERT INTO schema_migrations VALUES (7, 7000)", [])
+        .unwrap();
+    let before_versions = versions(&conn);
+    let mut expected = user_data(&conn);
+    expected.push(("native_metadata_v1".into(), vec![]));
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
+    drop(conn);
+    let mut receipts = None;
+    for _ in 0..2 {
+        let db = StateDb::open(&f.path).unwrap();
+        let conn = db.lock().unwrap();
+        assert_eq!(user_data(&conn), expected);
+        let current = versions(&conn);
+        assert_eq!(&current[..7], before_versions);
+        assert_eq!(current.len(), SCHEMA_VERSION as usize);
+        assert_eq!(current.last().unwrap().0, SCHEMA_VERSION);
+        if let Some(old) = &receipts {
+            assert_eq!(&current, old);
+        }
+        receipts = Some(current);
+        assert!(index_exists(&conn));
+    }
+}
+
+#[test]
+fn normal_v8_to_v9_reopen_preserves_native_stamps_and_receipts() {
+    let f = LegacyFixture::new();
+    let conn = Connection::open(&f.path).unwrap();
+    conn.execute_batch(MIGRATION_V7).unwrap();
+    conn.execute_batch(MIGRATION_V8).unwrap();
+    conn.execute_batch("INSERT INTO schema_migrations VALUES (7,7000),(8,8000);
+        INSERT INTO native_metadata_v1 VALUES ('desktop:legacy','instance','revision','root','save',1,zeroblob(56));").unwrap();
+    let before = user_data(&conn);
+    let old_receipts = versions(&conn);
+    drop(conn);
+    let mut receipts = None;
+    for _ in 0..2 {
+        let db = StateDb::open(&f.path).unwrap();
+        let conn = db.lock().unwrap();
+        assert_eq!(user_data(&conn), before);
+        let current = versions(&conn);
+        assert_eq!(&current[..8], old_receipts);
+        assert_eq!(current.last().unwrap().0, SCHEMA_VERSION);
+        if let Some(old) = &receipts {
+            assert_eq!(&current, old);
+        }
+        receipts = Some(current);
+        let count: i64 = conn.query_row("SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_native_metadata_identity','idx_native_metadata_path')", [], |r| r.get(0)).unwrap();
+        assert_eq!(count, 2);
+    }
 }
 
 fn noop_update_work(conn: &Connection, app: &str) -> i32 {

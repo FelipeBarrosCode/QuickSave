@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/quicksave-platform",
+  "crates/quicksave-volume-flush",
   "crates/quicksave-content",
   "crates/quicksave-engine",
   "crates/quicksave-client",

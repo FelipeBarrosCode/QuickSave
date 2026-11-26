@@ -17,6 +17,9 @@ SPEC = importlib.util.spec_from_file_location(
 guard = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(guard)
 
+WINDOWS_DEPENDENCIES = "[target.'cfg(windows)'.dependencies]\n"
+VOLUME_FLUSH_EDGE = 'quicksave-volume-flush = { path = "../../../crates/quicksave-volume-flush" }\n'
+
 
 class RepositoryGuardTests(unittest.TestCase):
     def setUp(self):
@@ -137,16 +140,24 @@ class RepositoryGuardTests(unittest.TestCase):
     def test_pristine_reference_and_new_workspace_pass(self):
         self.assertEqual(guard.verify(self.root)["status"], "verified")
 
-    def add_native_platform(self):
-        platform = self.root / "crates/quicksave-platform"
-        (platform / "src").mkdir(parents=True)
-        (platform / "Cargo.toml").write_text(
-            '[package]\nname = "quicksave-platform"\nversion = "0.1.0"\n'
+    def add_root_library(self, name):
+        library = self.root / "crates" / name
+        (library / "src").mkdir(parents=True)
+        (library / "Cargo.toml").write_text(
+            f'[package]\nname = "{name}"\nversion = "0.1.0"\n'
             'license = "GPL-3.0-only"\n', encoding="utf-8")
-        (platform / "src/lib.rs").write_text("// Synthetic native handle boundary.\n", encoding="utf-8")
+        (library / "src/lib.rs").write_text("// Synthetic native library.\n", encoding="utf-8")
+        return library
+
+    def add_volume_flush_edge(self, source="noland-snapshot"):
+        library = self.add_root_library("quicksave-volume-flush")
+        with self.fork_manifest(source).open("a", encoding="utf-8") as stream:
+            stream.write("\n" + WINDOWS_DEPENDENCIES + VOLUME_FLUSH_EDGE)
+        self.record_fork_changes()
+        return library
 
     def test_exact_windows_sqlite_native_platform_edge_is_confined_to_repository(self):
-        self.add_native_platform()
+        self.add_root_library("quicksave-platform")
         with self.fork_manifest("noland-state-db").open("a") as stream:
             stream.write('\n[target.\'cfg(windows)\'.dependencies]\n'
                 'quicksave-platform = { path = "../../../crates/quicksave-platform" }\n')
@@ -154,7 +165,7 @@ class RepositoryGuardTests(unittest.TestCase):
         self.assertEqual(guard.verify(self.root)["status"], "verified")
 
     def test_reverse_platform_edge_cannot_be_borrowed_by_another_fork_crate(self):
-        self.add_native_platform()
+        self.add_root_library("quicksave-platform")
         with self.fork_manifest("noland-cas").open("a") as stream:
             stream.write('\n[target.\'cfg(windows)\'.dependencies]\n'
                 'quicksave-platform = { path = "../../../crates/quicksave-platform" }\n')
@@ -162,7 +173,7 @@ class RepositoryGuardTests(unittest.TestCase):
         self.assert_refused("escapes")
 
     def test_reverse_platform_edge_cannot_change_target_or_alias(self):
-        self.add_native_platform()
+        self.add_root_library("quicksave-platform")
         with self.fork_manifest("noland-state-db").open("a") as stream:
             stream.write('\n[target.\'cfg(unix)\'.dependencies]\n'
                 'quicksave-platform = { path = "../../../crates/quicksave-platform" }\n')
@@ -170,7 +181,7 @@ class RepositoryGuardTests(unittest.TestCase):
         self.assert_refused("escapes")
 
     def test_reverse_platform_edge_rejects_an_alias_even_with_the_same_package(self):
-        self.add_native_platform()
+        self.add_root_library("quicksave-platform")
         with self.fork_manifest("noland-state-db").open("a") as stream:
             stream.write('\n[target.\'cfg(windows)\'.dependencies]\n'
                 'native-platform = { package = "quicksave-platform", '
@@ -179,12 +190,58 @@ class RepositoryGuardTests(unittest.TestCase):
         self.assert_refused("escapes")
 
     def test_reverse_platform_edge_does_not_authorize_a_build_dependency(self):
-        self.add_native_platform()
+        self.add_root_library("quicksave-platform")
         with self.fork_manifest("noland-state-db").open("a") as stream:
             stream.write('\n[target.\'cfg(windows)\'.build-dependencies]\n'
                 'quicksave-platform = { path = "../../../crates/quicksave-platform" }\n')
         self.record_fork_changes()
         self.assert_refused("escapes")
+
+    def test_exact_windows_snapshot_volume_flush_edge_passes(self):
+        self.add_volume_flush_edge()
+        self.assertEqual(guard.verify(self.root)["status"], "verified")
+
+    def test_reverse_volume_flush_edge_cannot_be_borrowed_by_sqlite(self):
+        self.add_volume_flush_edge("noland-state-db")
+        self.assert_refused("escapes")
+
+    def test_reverse_volume_flush_edge_requires_exact_declaration(self):
+        self.add_root_library("quicksave-volume-flush")
+        manifest = self.fork_manifest("noland-snapshot")
+        original = manifest.read_text(encoding="utf-8")
+        windows = "target.'cfg(windows)'.dependencies"
+        for section, edge in (
+            ("dependencies", VOLUME_FLUSH_EDGE),
+            ("target.'cfg(unix)'.dependencies", VOLUME_FLUSH_EDGE),
+            ("target.'cfg(windows)'.build-dependencies", VOLUME_FLUSH_EDGE),
+            ("target.'cfg(windows)'.dev-dependencies", VOLUME_FLUSH_EDGE),
+            ("patch.crates-io", VOLUME_FLUSH_EDGE),
+            ("package.metadata", VOLUME_FLUSH_EDGE),
+            (windows, VOLUME_FLUSH_EDGE.replace("quicksave-volume-flush = {",
+                'flush = { package = "quicksave-volume-flush",')),
+            (windows, VOLUME_FLUSH_EDGE.replace("../../../crates/", "../../../crates/./")),
+            (windows, VOLUME_FLUSH_EDGE.replace(" }", ', features = ["service"] }')),
+        ):
+            with self.subTest(section=section, edge=edge):
+                manifest.write_text(f"{original}\n[{section}]\n{edge}", encoding="utf-8")
+                self.record_fork_changes()
+                self.assert_refused("escapes")
+
+    def test_volume_flush_helper_cannot_be_an_active_fork_package(self):
+        library = self.add_root_library("quicksave-volume-flush")
+        library.rename(self.fork / "crates/quicksave-volume-flush")
+        with self.fork_manifest("noland-snapshot").open("a", encoding="utf-8") as stream:
+            stream.write("\n" + WINDOWS_DEPENDENCIES + VOLUME_FLUSH_EDGE.replace("../../../crates/", "../"))
+        self.record_fork_changes()
+        self.assert_refused("exact approved library manifests")
+
+    @unittest.skipUnless(os.name == "posix", "Fixture link creation requires POSIX")
+    def test_reverse_volume_flush_edge_still_rejects_a_linked_target(self):
+        library = self.add_volume_flush_edge()
+        kept = self.root / "kept-volume-flush"
+        library.rename(kept)
+        library.symlink_to(kept, target_is_directory=True)
+        self.assert_refused("Link/reparse point")
 
     def test_changed_bytes_refused(self):
         (self.snapshot / "LICENSE").write_text("changed", encoding="utf-8")

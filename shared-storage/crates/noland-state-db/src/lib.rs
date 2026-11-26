@@ -8,6 +8,12 @@
 
 mod checkpoint;
 mod metadata_cache;
+mod native_metadata;
+pub use native_metadata::{
+    native_metadata_logical_root, NativeMetadataBatch, NativeMetadataEntry,
+    NativeMetadataImportBatch, NativeMetadataStage, NativeMetadataStageBuilder, NativeWindowsStamp,
+    MAX_NATIVE_METADATA_ENTRIES, MAX_NATIVE_METADATA_PATH_BYTES,
+};
 mod monitoring;
 mod persistence;
 mod projections;
@@ -20,7 +26,7 @@ pub use metadata_cache::CachedMetadata;
 pub use monitoring::OperationMonitoringSnapshot;
 pub use store::{DbContentionSnapshot, RestoredPathAssociationInput, StateDb};
 
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 9;
 
 #[cfg(test)]
 mod verification_index_tests;

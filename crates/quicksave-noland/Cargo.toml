@@ -36,6 +36,7 @@ sha2 = "0.10"
 noland-state-db = { path = "../../shared-storage/crates/noland-state-db" }
 noland-cas = { path = "../../shared-storage/crates/noland-cas" }
 noland-pack = { path = "../../shared-storage/crates/noland-pack" }
+quicksave-tracking = { path = "../quicksave-tracking" }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Storage_FileSystem",

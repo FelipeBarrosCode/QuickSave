@@ -17,6 +17,17 @@ use tokio::{io::AsyncReadExt, process::Command};
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
 const MAX_RCLONE_BYTES: u64 = 128 * 1024 * 1024;
 
+#[derive(Debug)]
+pub struct WindowsRclonePackageUnavailable;
+
+impl std::fmt::Display for WindowsRclonePackageUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The verified Windows rclone package is unavailable")
+    }
+}
+
+impl std::error::Error for WindowsRclonePackageUnavailable {}
+
 /// Native-private executable handle/hash; deliberately no Debug or serde.
 pub struct SourceRuntime {
     executable: PathBuf,
@@ -37,16 +48,15 @@ impl SourceRuntime {
             .join("resources")
             .join("rclone.exe");
         let digest = option_env!("QUICKSAVE_WINDOWS_RCLONE_SHA256")
-            .context("Windows rclone package lacks its compiled SHA-256 pin; package resources/rclone.exe and compile its audited digest")?;
-        ensure!(
-            digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-            "compiled Windows rclone SHA-256 pin is malformed"
-        );
+            .filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .context(WindowsRclonePackageUnavailable)?;
         let mut expected = [0; 32];
         for (index, byte) in expected.iter_mut().enumerate() {
             *byte = u8::from_str_radix(&digest[index * 2..index * 2 + 2], 16)?;
         }
-        Self::from_resource(&resource, expected).await
+        Self::from_resource(&resource, expected)
+            .await
+            .context(WindowsRclonePackageUnavailable)
     }
 
     /// Trusted native/package configuration only, never an IPC or environment
@@ -88,12 +98,12 @@ impl SourceRuntime {
         // full native identity and compatible PE architecture before execution.
         noland_storage::pin_native_rclone_resource(executable, blake3)
             .map_err(super::source_error)?;
-        let version = parse_version(&output(executable, &["version"], 64 * 1024).await?)?;
+        let version =
+            parse_version(&output(executable, &["version", "--check=false"], 64 * 1024).await?)?;
         let flags = output(executable, &["help", "flags"], 2 * 1024 * 1024).await?;
         for flag in [
             "--immutable",
             "--checksum",
-            "--checksum-choice",
             "--files-from-raw",
             "--no-traverse",
             "--error-on-no-transfer",
@@ -207,6 +217,7 @@ async fn output(executable: &Path, args: &[&str], limit: usize) -> Result<String
     let mut command = Command::new(executable);
     command
         .args(args)
+        .args(["--config", "NUL"])
         .current_dir(
             executable
                 .parent()

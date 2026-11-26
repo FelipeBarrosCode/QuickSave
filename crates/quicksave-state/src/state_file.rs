@@ -9,6 +9,12 @@ use std::path::Path;
 
 pub const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 
+#[cfg(all(test, any(unix, windows)))]
+thread_local! {
+    pub(crate) static TEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TEST_REPLACES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(unix)]
 mod native {
     use super::*;
@@ -250,6 +256,8 @@ mod native {
         }
 
         pub fn read(&self) -> Result<Option<Vec<u8>>> {
+            #[cfg(test)]
+            TEST_READS.with(|reads| reads.set(reads.get() + 1));
             let Some(mut file) = self.current_file()? else {
                 *self.observed.borrow_mut() = Some(None);
                 return Ok(None);
@@ -361,6 +369,10 @@ mod native {
                     libc::unlinkat(self.owner.directory().as_raw_fd(), temporary.as_ptr(), 0);
                 }
             }
+            #[cfg(test)]
+            if outcome.is_ok() {
+                TEST_REPLACES.with(|writes| writes.set(writes.get() + 1));
+            }
             outcome
         }
     }
@@ -383,7 +395,7 @@ mod windows {
     use super::*;
     use anyhow::Context;
     use quicksave_platform::{PrivateDirectory, PrivateFileVersion, PrivateLock};
-    use std::cell::RefCell;
+    use std::{cell::RefCell, io};
 
     pub struct StateFile {
         directory: PrivateDirectory,
@@ -395,11 +407,43 @@ mod windows {
         observed: RefCell<Option<Option<PrivateFileVersion>>>,
     }
 
+    fn if_present<T>(result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if error.downcast_ref::<io::Error>().is_some_and(|io| {
+                io.kind() == io::ErrorKind::NotFound
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     impl StateFile {
         pub fn open(path: &Path) -> Result<Self> {
             Ok(Self {
                 directory: PrivateDirectory::open(path)?,
             })
+        }
+
+        /// Read an existing document under the writer's lock without creating
+        /// any directories, files or native write capability.
+        pub(crate) fn inspect_existing<T>(
+            path: &Path,
+            inspect: impl FnOnce(&[u8]) -> Result<T>,
+        ) -> Result<Option<T>> {
+            let Some(directory) = if_present(PrivateDirectory::open_existing(path))? else {
+                return Ok(None);
+            };
+            let Some(lock) = if_present(directory.lock_existing("state.lock"))? else {
+                return Ok(None);
+            };
+            let bytes = directory.read("state.json", MAX_STATE_BYTES)?;
+            lock.check()?;
+            let Some((bytes, _)) = bytes else {
+                return Ok(None);
+            };
+            let result = inspect(&bytes)?;
+            lock.check()?;
+            Ok(Some(result))
         }
 
         pub fn lock(&self) -> Result<LockedState<'_>> {
@@ -413,6 +457,8 @@ mod windows {
 
     impl LockedState<'_> {
         pub fn read(&self) -> Result<Option<Vec<u8>>> {
+            #[cfg(test)]
+            TEST_READS.with(|reads| reads.set(reads.get() + 1));
             self.lock.check()?;
             let result = self.owner.directory.read("state.json", MAX_STATE_BYTES)?;
             self.lock.check()?;
@@ -438,7 +484,10 @@ mod windows {
             self.owner
                 .directory
                 .replace("state.json", bytes, observed.as_ref())?;
-            self.lock.check()
+            self.lock.check()?;
+            #[cfg(test)]
+            TEST_REPLACES.with(|writes| writes.set(writes.get() + 1));
+            Ok(())
         }
     }
 }
@@ -451,6 +500,40 @@ pub use windows::StateFile;
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+
+    #[test]
+    fn startup_inspection_does_not_initialize_a_missing_workspace() -> Result<()> {
+        use crate::WindowsStorageInspection;
+        use std::sync::Arc;
+
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("missing");
+        let vault = Arc::new(crate::MemoryVault::default());
+        vault.deny_access(true)?;
+        assert!(WindowsStorageInspection::Format.read_existing(&path, Some(vault))?.is_none());
+        assert!(!path.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "synthetic workspace setup requires actual Windows volume flush permission"]
+    fn startup_inspection_authenticates_only_readiness_and_leaves_state_unchanged() -> Result<()> {
+        use crate::{MemoryVault, WindowsStorageInspection, WorkspaceStore};
+        use std::sync::Arc;
+
+        let temporary = tempfile::tempdir()?;
+        let path = temporary.path().join("private");
+        let vault = Arc::new(MemoryVault::default());
+        let store = WorkspaceStore::open_with_vault(&path, vault.clone())?;
+        store.migrate_to_encrypted_state()?;
+        let before = store.document()?;
+        assert_eq!(WindowsStorageInspection::VaultReadiness.read_existing(&path, Some(vault.clone()))?.unwrap()["ready"], true);
+        vault.deny_access(true)?;
+        assert_eq!(WindowsStorageInspection::Format.read_existing(&path, Some(vault.clone()))?.unwrap()["format"], "encrypted_state");
+        assert_eq!(WindowsStorageInspection::VaultReadiness.read_existing(&path, Some(vault))?.unwrap()["ready"], false);
+        assert!(store.document()? == before);
+        Ok(())
+    }
 
     #[test]
     #[ignore = "native Windows NTFS/ReFS acceptance: requires actual volume flush permission"]

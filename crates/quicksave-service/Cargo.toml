@@ -33,6 +33,9 @@ rustix = { version = "1", features = ["fs"] }
 tempfile.workspace = true
 noland-snapshot = { path = "../../shared-storage/crates/noland-snapshot" }
 
+[target.'cfg(windows)'.dev-dependencies]
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+
 [target.'cfg(unix)'.dev-dependencies]
 bytes = "1"
 noland-state-agent = { path = "../../shared-storage/crates/noland-state-agent", default-features = false, features = ["native-host"] }

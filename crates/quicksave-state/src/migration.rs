@@ -3,8 +3,8 @@
 //! inventory, legacy deletion, or missing-entry fallback is permitted.
 use crate::{
     decode_document, encrypted_vault::VaultContents, secret_store::LockedSecretAccess,
-    secret_store::ENCRYPTED_VAULT_ACCOUNT, vault::MAX_VAULT_ACCOUNTS, WorkspaceStore,
-    QUICKSAVE_VAULT_SERVICE,
+    secret_store::ENCRYPTED_VAULT_ACCOUNT, vault::MAX_VAULT_ACCOUNTS, WorkspaceDocument,
+    WorkspaceStore, QUICKSAVE_VAULT_SERVICE,
 };
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
@@ -106,6 +106,49 @@ pub fn migration_error_message(error: &anyhow::Error) -> String {
     format!("Migration stopped while {stage}: {reason}")
 }
 
+/// Startup inspection is separate from opening the writable Windows workspace.
+#[cfg(windows)]
+pub enum WindowsStorageInspection {
+    Format,
+    VaultReadiness,
+}
+
+#[cfg(windows)]
+impl WindowsStorageInspection {
+    /// An absent workspace may still need explicit initialization. No failures
+    /// other than a missing entry are treated as absence.
+    pub fn read_existing(
+        self,
+        data_dir: &std::path::Path,
+        injected_vault: Option<std::sync::Arc<dyn crate::CredentialVault>>,
+    ) -> Result<Option<Value>> {
+        let vault = injected_vault.unwrap_or_else(|| {
+            std::sync::Arc::new(crate::vault::SessionVaultGate::new(std::sync::Arc::new(
+                crate::NativeVault,
+            )))
+        });
+        crate::state_file::StateFile::inspect_existing(data_dir, |bytes| {
+            let document = decode_document(bytes)?;
+            match self {
+                Self::Format => Ok(WorkspaceStore::project_encrypted_vault_status(
+                    &document,
+                    vault.account_inventory_supported(),
+                )),
+                Self::VaultReadiness => {
+                    let root = quicksave_platform::SafeRoot::open(data_dir)?;
+                    let binding = WorkspaceStore::encrypted_workspace_binding_for(&root)?;
+                    let result = crate::secret_store::verify_existing_encrypted_storage(
+                        &document,
+                        vault.as_ref(),
+                        &binding,
+                    );
+                    Ok(WorkspaceStore::project_encrypted_storage_readiness(result))
+                }
+            }
+        })
+    }
+}
+
 impl WorkspaceStore {
     /// Trusted native entry point ONLY after an explicit migration ticket was
     /// spent. The interactive backend is private and cannot escape into normal
@@ -126,8 +169,17 @@ impl WorkspaceStore {
     /// Pure local format status, not proof that the native vault is unlocked.
     pub fn encrypted_vault_status(&self) -> Result<Value> {
         let document = self.document()?;
-        let inventory_supported = self.inner.vault.account_inventory_supported();
-        Ok(json!({
+        Ok(Self::project_encrypted_vault_status(
+            &document,
+            self.inner.vault.account_inventory_supported(),
+        ))
+    }
+
+    fn project_encrypted_vault_status(
+        document: &WorkspaceDocument,
+        inventory_supported: bool,
+    ) -> Value {
+        json!({
             "format":if document.encrypted_secrets.is_some() {"encrypted_state"} else {"legacy"},
             "secretsInPlaintext":false,
             "nativeAuthorizationVerified":false,
@@ -140,7 +192,7 @@ impl WorkspaceStore {
             } else if !inventory_supported {
                 Some("This credential backend cannot provide a complete bounded legacy account inventory.")
             } else {None::<&str>},
-        }))
+        })
     }
 
     /// Metadata-only native approval binding. Not an unlock or authority cache.

@@ -6,8 +6,11 @@
 
 use super::backend::validate_path;
 use super::*;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 use anyhow::bail;
+#[cfg(windows)]
+#[path = "windows_approved.rs"]
+mod windows;
 use anyhow::{ensure, Context, Result};
 use quicksave_platform::{RootIdentity, SafeRoot};
 use std::collections::BTreeSet;
@@ -22,6 +25,47 @@ pub struct ApprovedDiscoveryBase {
     path: PathBuf,
     root: Arc<SafeRoot>,
     expected: RootIdentity,
+    #[cfg(windows)]
+    routing: WindowsRoutingPath,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WindowsRoutingPath {
+    components: Vec<String>,
+}
+
+#[cfg(windows)]
+impl WindowsRoutingPath {
+    fn from_validated(path: &Path) -> Result<Self> {
+        Ok(Self {
+            components: path
+                .components()
+                .map(|component| {
+                    component
+                        .as_os_str()
+                        .to_str()
+                        .context("non-UTF8 Windows routing component")
+                        .map(str::to_lowercase)
+                })
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    fn is_prefix_of(&self, candidate: &Self) -> bool {
+        self.components.len() <= candidate.components.len()
+            && self
+                .components
+                .iter()
+                .zip(&candidate.components)
+                .all(|(expected, actual)| expected == actual)
+    }
+}
+
+#[cfg(windows)]
+struct WindowsSelectedBase {
+    base: ApprovedDiscoveryBase,
+    routing: WindowsRoutingPath,
 }
 
 /// Compatibility name for the initially published native API contract.
@@ -41,10 +85,14 @@ impl ApprovedDiscoveryBase {
             named.identity()? == expected && root.same_root(&named)?,
             "discovery base path does not name the retained native root"
         );
+        #[cfg(windows)]
+        let routing = WindowsRoutingPath::from_validated(&path)?;
         let result = Self {
             path,
             root,
             expected,
+            #[cfg(windows)]
+            routing,
         };
         result.check_current()?;
         Ok(result)
@@ -68,6 +116,7 @@ impl ApprovedDiscoveryBase {
         Ok(())
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn relative<'a>(&self, path: &'a Path) -> Result<Option<&'a str>> {
         let relative = path
             .strip_prefix(&self.path)
@@ -98,10 +147,17 @@ pub fn discover_software_bundles_with_approved_bases(
 pub struct NativeApprovedBundleBackend {
     scope: BundleInventoryScope,
     bases: Vec<ApprovedDiscoveryBase>,
+    #[cfg(not(windows))]
     protected: Vec<PathBuf>,
+    #[cfg(windows)]
+    protected_routing: Vec<WindowsRoutingPath>,
     discovered_steam_libraries: BTreeSet<PathBuf>,
     #[cfg(test)]
     metadata_content_reads: usize,
+    #[cfg(all(test, windows))]
+    routing_normalizations: usize,
+    #[cfg(all(test, windows))]
+    routing_prefix_comparisons: usize,
     #[cfg(test)]
     before_content_guard: Option<Box<dyn FnMut()>>,
 }
@@ -163,51 +219,95 @@ impl NativeApprovedBundleBackend {
         }
         protected.sort();
         protected.dedup();
+        #[cfg(windows)]
+        let protected_routing = protected
+            .iter()
+            .map(|path| WindowsRoutingPath::from_validated(path))
+            .collect::<Result<_>>()?;
         Ok(Self {
             scope: scope.clone(),
             bases: proofs.to_vec(),
+            #[cfg(not(windows))]
             protected,
+            #[cfg(windows)]
+            protected_routing,
             discovered_steam_libraries: BTreeSet::new(),
             #[cfg(test)]
             metadata_content_reads: 0,
+            #[cfg(all(test, windows))]
+            routing_normalizations: 0,
+            #[cfg(all(test, windows))]
+            routing_prefix_comparisons: 0,
             #[cfg(test)]
             before_content_guard: None,
         })
     }
 
+    fn protected_component(name: &str) -> bool {
+        matches!(
+            name,
+            "com.noland.connect"
+                | "quicksave"
+                | ".quicksave"
+                | "quicksave.app"
+                | "keychain"
+                | "keychains"
+                | "keyrings"
+                | "vault"
+                | "vaults"
+                | "credentials"
+                | "credentialmanager"
+                | "secrets"
+                | ".password-store"
+                | "cache"
+                | "caches"
+                | "log"
+                | "logs"
+                | ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".azure"
+        )
+    }
+
+    #[cfg(not(windows))]
     fn is_protected(&self, path: &Path) -> bool {
         self.protected
             .iter()
             .any(|excluded| case_insensitive_prefix(path, excluded))
             || path.components().any(|part| {
                 let name = part.as_os_str().to_string_lossy().to_lowercase();
-                matches!(
-                    name.as_str(),
-                    "com.noland.connect"
-                        | "quicksave"
-                        | ".quicksave"
-                        | "quicksave.app"
-                        | "keychain"
-                        | "keychains"
-                        | "keyrings"
-                        | "vault"
-                        | "vaults"
-                        | "credentials"
-                        | "credentialmanager"
-                        | "secrets"
-                        | ".password-store"
-                        | "cache"
-                        | "caches"
-                        | "log"
-                        | "logs"
-                        | ".ssh"
-                        | ".gnupg"
-                        | ".aws"
-                        | ".azure"
-                )
+                Self::protected_component(&name)
             })
     }
 
+    #[cfg(windows)]
+    fn is_protected_routing(&mut self, routing: &WindowsRoutingPath) -> bool {
+        #[cfg(test)]
+        {
+            self.routing_prefix_comparisons += self.protected_routing.len();
+        }
+        self.protected_routing
+            .iter()
+            .any(|excluded| excluded.is_prefix_of(routing))
+            || routing
+                .components
+                .iter()
+                .any(|name| Self::protected_component(name))
+    }
+
+    #[cfg(windows)]
+    fn is_protected(&mut self, path: &Path) -> Result<bool> {
+        validate_path(path)?;
+        #[cfg(test)]
+        {
+            self.routing_normalizations += 1;
+        }
+        let routing = WindowsRoutingPath::from_validated(path)?;
+        Ok(self.is_protected_routing(&routing))
+    }
+
+    #[cfg(not(windows))]
     fn select(&self, path: &Path) -> Result<ApprovedDiscoveryBase> {
         validate_path(path)?;
         ensure!(
@@ -224,6 +324,34 @@ impl NativeApprovedBundleBackend {
             .context("metadata path has no retained native discovery base")?;
         base.check_current()?;
         Ok(base.clone())
+    }
+
+    #[cfg(windows)]
+    fn select_windows(&mut self, path: &Path) -> Result<WindowsSelectedBase> {
+        validate_path(path)?;
+        #[cfg(test)]
+        {
+            self.routing_normalizations += 1;
+            self.routing_prefix_comparisons += self.bases.len();
+        }
+        let routing = WindowsRoutingPath::from_validated(path)?;
+        ensure!(
+            !self.is_protected_routing(&routing),
+            "protected source path is excluded before native metadata access"
+        );
+        // Routing normalization selects a retained capability only. The selected
+        // SafeRoot still performs every authoritative native open and recheck.
+        let base = self
+            .bases
+            .iter()
+            .filter(|base| base.routing.is_prefix_of(&routing))
+            .max_by_key(|base| base.routing.components.len())
+            .context("metadata path has no retained native discovery base")?;
+        base.check_current()?;
+        Ok(WindowsSelectedBase {
+            base: base.clone(),
+            routing,
+        })
     }
 
     fn steamapps_known(&self, parent: &Path) -> bool {
@@ -501,7 +629,7 @@ impl SoftwareBundleBackend for NativeApprovedBundleBackend {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 impl SoftwareBundleBackend for NativeApprovedBundleBackend {
     fn platform(&self) -> crate::profiles::Platform {
         crate::profiles::Platform::current()
@@ -563,6 +691,7 @@ fn is_missing(error: &anyhow::Error) -> bool {
         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
+#[cfg(not(windows))]
 fn case_insensitive_prefix(path: &Path, excluded: &Path) -> bool {
     let mut path = path.components();
     excluded.components().all(|component| {

@@ -677,6 +677,38 @@ impl RcloneStorage {
         self.remote_root().remote_path()
     }
 
+    fn root_mkdir_args(&self) -> Vec<String> {
+        vec!["mkdir".into(), self.root_remote()]
+    }
+
+    /// Create only the configured Drive folder, not the repository namespaces.
+    /// The native caller must first establish that its exact root is missing.
+    pub async fn create_configured_root(
+        &self,
+        authorized: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
+        if self.provider_kind != ProviderKind::GoogleDrive
+            || self
+                .root
+                .trim_matches(|c: char| c == '/' || c.is_whitespace())
+                .is_empty()
+            || self.credential_handoff.is_none()
+            || !crate::native_runtime::enabled()
+        {
+            return Err(StateError::Conflict(
+                "root creation requires a guarded native Google Drive folder".into(),
+            ));
+        }
+        let mut args = self.root_mkdir_args();
+        // Do not replay a write on the strength of a probe that preceded a possibly
+        // accepted mkdir. Token handoff still uses the ordinary guarded attempt.
+        args.extend(["--retries", "1", "--low-level-retries", "1"].map(str::to_owned));
+        self.run_classified_with_deadline(args, None, Some(authorized))
+            .await
+            .map(|_| ())
+            .map_err(RcloneFailure::into_state_error)
+    }
+
     fn remote_root(&self) -> RcloneRoot {
         RcloneRoot {
             remote_name: self.remote.clone(),
@@ -717,12 +749,13 @@ impl RcloneStorage {
         self.run_classified_with_deadline(
             args,
             self.deletion_control.then_some(self.control_timeout),
+            None,
         )
         .await
     }
 
     async fn run_control(&self, args: Vec<String>) -> std::result::Result<String, RcloneFailure> {
-        self.run_classified_with_deadline(args, Some(self.control_timeout))
+        self.run_classified_with_deadline(args, Some(self.control_timeout), None)
             .await
             .map(|(output, _)| output)
     }
@@ -817,6 +850,7 @@ impl RcloneStorage {
         &self,
         args: Vec<String>,
         deadline: Option<std::time::Duration>,
+        authorize_root_creation: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> std::result::Result<(String, std::time::Duration), RcloneFailure> {
         forbid_rclone_sync(&args).map_err(|error| RcloneFailure {
             class: RemoteErrorClass::Permanent,
@@ -835,7 +869,11 @@ impl RcloneStorage {
                 ),
             });
         }
-        let max_attempts = self.tuning.max_attempts.max(1);
+        let max_attempts = if authorize_root_creation.is_some() {
+            1
+        } else {
+            self.tuning.max_attempts.max(1)
+        };
         for attempt in 1..=max_attempts {
             self.retry_gate.wait_for_turn().await;
             let publication = args.first().map(String::as_str) == Some("copyto")
@@ -850,6 +888,27 @@ impl RcloneStorage {
                         class: RemoteErrorClass::Permanent,
                         message: "native credential handoff failed; private output withheld".into(),
                     })?;
+            let mut cmd = self
+                .command(deadline.is_some())
+                .map_err(|_| RcloneFailure {
+                    class: RemoteErrorClass::Permanent,
+                    message: "installed rclone identity could not be verified".into(),
+                })?;
+            cmd.args(&self.extra_args)
+                .args(&args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if authorize_root_creation.is_some_and(|check| !check()) {
+                let message = if Self::finish_native_attempt(credential_attempt).is_err() {
+                    "native credential handoff failed; private output withheld"
+                } else {
+                    "native root creation authority changed; private output withheld"
+                };
+                return Err(RcloneFailure {
+                    class: RemoteErrorClass::Permanent,
+                    message: message.into(),
+                });
+            }
             let handoff = credential_attempt
                 .as_ref()
                 .map(|attempt| attempt.config_handoff());
@@ -862,16 +921,6 @@ impl RcloneStorage {
                     .remote_mkdir_calls
                     .fetch_add(1, Ordering::Relaxed);
             }
-            let mut cmd = self
-                .command(deadline.is_some())
-                .map_err(|_| RcloneFailure {
-                    class: RemoteErrorClass::Permanent,
-                    message: "installed rclone identity could not be verified".into(),
-                })?;
-            cmd.args(&self.extra_args)
-                .args(&args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
             let output = match deadline {
                 Some(deadline) => {
                     match tokio::time::timeout(deadline, reaped_output(&mut cmd, handoff)).await {
@@ -1559,7 +1608,7 @@ impl SharedStorageProvider for RcloneStorage {
     async fn ensure_root(&self) -> Result<()> {
         self.root_ready
             .get_or_try_init(|| async {
-                self.run(vec!["mkdir".into(), self.root_remote()]).await?;
+                self.run(self.root_mkdir_args()).await?;
                 for child in ["catalog", "bundles", "packs", "checkpoints", "instances"] {
                     let _ = self
                         .run(vec![
@@ -2129,7 +2178,9 @@ impl EphemeralSessionGuard {
         }
         #[cfg(any(unix, windows))]
         {
-            remove_pinned_session_files(&self.directory_path, &self.directory_handle)?;
+            remove_pinned_session_files(&self.directory_path, &self.directory_handle).map_err(
+                |error| crate::native_credentials::trace_handoff_failure("session_cleanup", error),
+            )?;
             if let Some(handoff) = &self.credential_handoff {
                 handoff.retire();
             }
@@ -3312,6 +3363,7 @@ mod tests {
         ] {
             let storage = RcloneStorage::new("remote", root);
             assert_eq!(storage.root_remote(), expected_root);
+            assert_eq!(storage.root_mkdir_args(), ["mkdir", expected_root]);
             assert_eq!(
                 storage.remote_path(&RemoteKey::new("packs/a")),
                 expected_key

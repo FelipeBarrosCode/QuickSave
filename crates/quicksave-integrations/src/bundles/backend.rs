@@ -234,6 +234,26 @@ pub struct WindowsInstallation {
     pub reviewed_mappings: Vec<WindowsReviewedMapping>,
 }
 
+/// Bounded aggregate diagnostics; no registry value/path text is exposed.
+#[derive(Debug, Clone, Default)]
+pub struct WindowsInventory {
+    pub installations: Vec<WindowsInstallation>,
+    pub rejected_entries: usize,
+    pub unavailable_sources: usize,
+    pub truncated: bool,
+    /// Aggregate performance counters only; no registry names or values.
+    pub examined_entries: usize,
+    pub display_name_queries: usize,
+    pub install_location_queries: usize,
+    pub value_scratch_buffers: usize,
+}
+
+impl WindowsInventory {
+    pub fn incomplete(&self) -> bool {
+        self.rejected_entries != 0 || self.unavailable_sources != 0 || self.truncated
+    }
+}
+
 /// Operations may inspect only bounded installation/platform metadata and root
 /// identities. They must never read save/config contents, accounts or vaults.
 /// `None` means confirmed missing; denial/unsafe/unsupported must return Err.
@@ -258,6 +278,12 @@ pub trait SoftwareBundleBackend {
     fn windows_installations(&mut self, _maximum: usize) -> Result<Vec<WindowsInstallation>> {
         bail!("native Windows registry/package inventory adapter is not implemented")
     }
+    fn windows_inventory(&mut self, maximum: usize) -> Result<WindowsInventory> {
+        Ok(WindowsInventory {
+            installations: self.windows_installations(maximum)?,
+            ..WindowsInventory::default()
+        })
+    }
     /// A VDF may name a library, but cannot authorize it. Native policy backends
     /// must require a separate retained native capability for external roots.
     fn require_discovered_steam_library(&mut self, _library: &Path) -> Result<()> {
@@ -277,6 +303,34 @@ pub(crate) fn validate_path(path: &Path) -> Result<()> {
             .any(|part| part == "." || part == ".."),
         "dot components are not permitted"
     );
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        ensure!(
+            matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_))),
+            "only ordinary absolute local drive paths are supported"
+        );
+        for part in text
+            .split(['/', '\\'])
+            .skip(1)
+            .filter(|part| !part.is_empty())
+        {
+            let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+            ensure!(
+                !part.ends_with(['.', ' '])
+                    && !part.contains([':', '*', '?', '"', '<', '>', '|'])
+                    && !matches!(
+                        stem.as_str(),
+                        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                    )
+                    && !(stem.len() == 4
+                        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                        && matches!(stem.as_bytes()[3], b'1'..=b'9')),
+                "ambiguous or reserved Windows path component"
+            );
+        }
+    }
     for component in path.components() {
         if let std::path::Component::Normal(name) = component {
             let name = name.to_str().context("non-UTF8 path component")?;
@@ -429,6 +483,7 @@ impl SoftwareBundleBackend for NativeFilesystemBackend {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn is_missing(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()

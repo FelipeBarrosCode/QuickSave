@@ -61,9 +61,11 @@ Fixture-injected signed evidence remains supported without live Security calls.
 No Land (`com.noland.connect`), QuickSave, vault, credential, cache, log and
 policy-protected paths are excluded before any metadata contents are read.
 
-`discover_software_bundles`, `discover_software_bundles_in_scope`, and legacy
-`discover_applications` remain explicit general read-only inventory APIs, **not
-native tracking authorization**. They must not be called by service/UI polling
+On macOS/Linux, `discover_software_bundles`, `discover_software_bundles_in_scope`,
+and legacy `discover_applications` remain general read-only inventory APIs,
+**not native tracking authorization**. Those ambient/legacy entry points remain
+unsupported on Windows; use `discover_software_bundles_with_approved_bases` with
+retained native consent proofs instead. They must not be called by service/UI polling
 or substituted for the approved entry point. Status polling reuses the native
 index/report rather than re-reading installation trees.
 
@@ -71,7 +73,7 @@ index/report rather than re-reading installation trees.
 
 The new API is a **local native inventory and root-planning layer**, not just a
 title list, a grant, or a claim that a cloud backup exists. The legacy
-`discover_applications` result remains compatible. New reports use camelCase:
+`discover_applications` result remains compatible on macOS/Linux; it errors on Windows. New reports use camelCase:
 
 - `bundlePlans`: only plans with **real verified installation/runtime/data root
   identities**. `unresolvedApplications` separately accounts for discovered apps
@@ -142,9 +144,10 @@ file identity, exact bundle-ID Application Support/preferences paths, container
 metadata's `MCMMetadataIdentifier`, and validated signed application-group
 entitlements via read-only Security APIs. Linux uses desktop IDs, literal
 absolute executable metadata and exact XDG/Flatpak IDs; a launcher never grants
-ownership of its executable's parent directory. Windows ambient discovery
-remains explicitly unsupported unless an explicit adapter provides native
-registry/package identities and Known Folder anchors. Portable Windows fixture
+ownership of its executable's parent directory. Windows consent-free discovery remains unsupported. The approved-bases backend
+provides bounded native Win32 uninstall inventory and handle-based inspection;
+package enumeration remains unsupported. The service supplies native Known Folder
+anchors; this crate does not resolve ambient data paths. Portable Windows fixture
 coverage is not Windows-native acceptance.
 
 All candidates require review. Caches, logs, vault/keychain/credential stores,
@@ -184,9 +187,9 @@ canonicalized; an independently present real known launcher root can be scanned.
 Only `steamapps/common/<explicit installdir>` is an install candidate: no scanning
 or ownership attribution of userdata, compatibility prefixes, saves or config.
 
-Windows Desktop/Start Menu/uninstall-registry enumeration is **unsupported**.
-The Windows public discovery function errors; it does not return an empty
-successful scan. Capabilities include Microsoft implementation references.
+Windows **legacy consent-free** Desktop/Start Menu/registry discovery is unsupported.
+The legacy function errors rather than returning an empty successful scan.
+Win32 uninstall enumeration is implemented only in the approved-bases bundle API. Capabilities include Microsoft implementation references.
 Pure Windows-compatible parsing/types do not imply Windows native acceptance.
 No platform packaging acceptance is asserted by this crate.
 
@@ -250,3 +253,65 @@ tracking policy. No engine index, cloud durability, or Windows/Linux packaging
 acceptance is asserted by these fixture tests.
 
 See `PROVENANCE.md` for the exact upstream Steam parser source and license caveat.
+
+
+## Windows approved inventory and parent handoff
+
+`NativeApprovedBundleBackend` reads HKCU/HKLM uninstall keys in the native and
+WOW6432Node views. It reads only bounded `REG_SZ` DisplayName/InstallLocation
+values, never commands, environment expansion, app processes or payload state.
+At most 8192 keys are examined. Malformed, denied or disappearing individual
+records are counted as rejected; unreadable/enumeration-failed registry sources
+are counted separately. Key/application limits mark inventory truncated. Valid
+records survive these failures, and the planner emits bounded aggregate diagnostics
+with `inventoryIncomplete: true`; no failure is silently converted into complete
+coverage. Invalid API limits and changed retained capabilities still fail closed.
+Missing DisplayName records are not applications; unsafe/missing install paths
+remain unresolved. Registry metadata is not an atomic installation snapshot.
+No package enumeration, executable inference, or Win32 data/save attribution is
+claimed. Package records can still be supplied by an explicit native adapter.
+
+Parent/service requirements:
+- Retain original `Arc<SafeRoot>` proofs and identities for installation scopes,
+  Steam roots/libraries, and any separately approved data/known-folder anchors.
+  Registry installation paths must also be strict descendants of an
+  `application_directories` installation scope, never the scope root itself.
+  A generic AppData/SavedGames retained capability is not an installation scope;
+  Known Folder anchors cannot be repurposed as one. Out-of-scope records remain
+  unresolved without native inspection of the rejected path. The approved scope
+  prefix is emitted with its original casing for downstream lexical containment.
+- Supply native Known Folder paths in `windows_known_folders`; do not construct
+  them from a username. No new platform API is needed: `identity`, `same_root`,
+  `file_metadata`, `read_file`, `verify_file`, `open_directory`, and
+  `clone_root_directory_handle` are used as-is. Relative paths use `/`.
+- Add `exact_windows_package_family` to the tracker ownership-evidence allowlist.
+  It is emitted only for exact package LocalState/RoamingState/Settings roots;
+  generic registry/package inventory evidence must not authorize data ownership.
+- Ordinary absolute local drive paths only: UNC/device/verbatim paths, ADS,
+  traversal, reserved names and trailing-dot/space aliases are refused. Native
+  IDs use volume serial plus 128-bit file ID. Reparse components are never
+  followed; metadata reads reject hard links and revalidate the retained root
+  and file before/after reading. Listing uses bounded immediate handle records,
+  not recursive scans or absolute-path reopening.
+
+Windows tests use temporary native filesystem fixtures and synthetic registry
+values only. Live registry enumeration is disabled in unit tests. The symlink
+fixture test requires Developer Mode/symlink privilege and reports a skip reason
+when unavailable. `cargo test -p quicksave-integrations --locked` validates the
+crate on Windows; this does not assert native packaging acceptance.
+
+
+`SoftwareBundleBackend::windows_inventory(maximum) -> Result<WindowsInventory>`
+is the diagnostic-bearing API. Its default wraps existing `windows_installations`
+implementations, preserving fixture/backend compatibility. `WindowsInventory`
+contains `installations`, `rejected_entries`, `unavailable_sources`, and `truncated`;
+its `incomplete()` summarizes coverage. The native backend legacy vector method
+fails on incomplete coverage rather than discarding diagnostic information.
+
+The Windows synthetic planner handoff test verifies real native installation IDs,
+product/source identity wire fields, exact approved-prefix casing, install-only
+root evidence, and rejection of OtherApp roaming data/SavedGames/base-self paths
+even when a broader retained capability can inspect them. It also verifies that
+partial registry diagnostics survive into the planner report. This checks the
+materializable plan shape in this crate; actual tracker integration remains the
+parent agent responsibility. Native package enumeration remains unsupported.

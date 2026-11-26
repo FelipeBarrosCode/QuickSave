@@ -110,6 +110,10 @@ jobs:
           mkdir -p artifacts/ci
           cargo test --locked --workspace --all-targets --no-fail-fast --target "${{ matrix.target }}" -- --test-threads=1 2>&1 | tee artifacts/ci/rust-workspace.log
 
+      - name: Test Windows volume-flush service protocol without elevation
+        if: runner.os == 'Windows'
+        run: cargo test --locked -p quicksave-volume-flush --features service --target "${{ matrix.target }}" -- --test-threads=1 2>&1 | tee artifacts/ci/volume-flush.log
+
       - name: Run native desktop unit tests
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target "${{ matrix.target }}" --bin quicksave-desktop -- --test-threads=1 2>&1 | tee artifacts/ci/rust-desktop.log
 

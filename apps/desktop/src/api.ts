@@ -11,9 +11,10 @@ export type Provider = {
 export type Software = {
   id: string; appId?: string; name: string; tracked: boolean; providerId?: string | null
   status: 'needs_backup' | 'saved' | 'checking' | 'uploading' | 'error' | 'not_tracked'
-  autosave: boolean; dirty?: boolean; lastSavedAt?: string | null
+  autosave: boolean; dirty?: boolean; verificationPending?: boolean; previouslyIndexed?: boolean
+  startupReadOnly?: boolean; localIndexReady?: boolean; lastSavedAt?: string | null
   fileCount?: number | null; logicalBytes?: number | null; error?: string | null
-  roots?: SoftwareRoot[]
+  manualUploadReady?: boolean; fullScopeCaptureBlocked?: boolean; roots?: SoftwareRoot[]
 }
 export type SoftwareRoot = {
   id: string; path: string; role?: string; roles?: string[]
@@ -23,9 +24,17 @@ export type TrackingRole = 'installation' | 'save' | 'config' | 'runtime'
 export type TrackingDiagnostic = {
   appId?: string; name?: string; code?: string; message: string; path?: string
 }
+export type SourceGraph = {
+  indexedBundles: number; sourceIndexedInstances: number; sourceCanonicalApps: number; sourceIndexedNodes: number
+  incomplete: boolean; omittedDiagnostics: number
+}
 export type AppTracking = {
   enabled: boolean; scanning: boolean; completedApps: number; totalApps: number
+  indexedApplications?: number; softwareRevision?: number; manualUploadRevision?: number; currentApp?: string
+  observation?: { state: 'unsupported' | 'disabled' | 'reconciliation_required' | 'unknown'; sourceGraph?: SourceGraph }
   diagnostics: TrackingDiagnostic[]
+  state?: 'disabled' | 'scanning' | 'ready' | 'error' | 'failed'
+  error?: string; phase?: typeof trackingPhases[number]; incomplete?: boolean
 }
 export type NoLandSource = {
   id: string; label: string; path: string; modifiedAt?: string; profileCount?: number
@@ -282,11 +291,20 @@ function provider(item: Record<string, unknown>): Provider {
   }
 }
 function software(item: Record<string, unknown>): Software {
+  if (item.verificationPending === true) return {
+    id: requiredText(item.id), name: requiredText(item.name), status: 'checking',
+    verificationPending: true, tracked: false, autosave: false, dirty: false,
+    ...(typeof item.previouslyIndexed === 'boolean' ? { previouslyIndexed: item.previouslyIndexed } : {}),
+  }
   return {
     id: requiredText(item.id), appId: text(item.appId), name: requiredText(item.name),
     tracked: bool(item.tracked), providerId: text(item.providerId),
     status: member(item.status, ['needs_backup', 'saved', 'checking', 'uploading', 'error', 'not_tracked']),
     autosave: bool(item.autosave), dirty: item.dirty == null ? undefined : bool(item.dirty),
+    ...(item.startupReadOnly == null ? {} : { startupReadOnly: bool(item.startupReadOnly) }),
+    ...(item.localIndexReady == null ? {} : { localIndexReady: bool(item.localIndexReady) }),
+    ...(item.tracked === true && item.startupReadOnly !== true && item.manualUploadReady === true ? { manualUploadReady: true } : {}),
+    ...(item.fullScopeCaptureBlocked == null ? {} : { fullScopeCaptureBlocked: bool(item.fullScopeCaptureBlocked) }),
     lastSavedAt: text(item.lastSavedAt), fileCount: count(item.fileCount),
     logicalBytes: count(item.logicalBytes), error: text(item.error),
     roots: item.roots == null ? undefined : list(item.roots, 64, (root) => ({
@@ -328,14 +346,64 @@ export function normalizeDashboard(value: unknown): Dashboard {
     },
   }
 }
+const trackingPhases = ['authorizing_policy', 'discovering_verified_roots', 'validating_inventory',
+  'materializing_real_file_indices', 'verifying_saved_indices', 'registering_saved_indices', 'saved_index_check_complete',
+    'provider_diagnostics_only', 'indexed', 'reconciliation_required'] as const
+// Exact public projections from the service enrollment scanner; unknown worker text is never displayed.
+const trackingErrors = [
+  'The native tracking policy could not be verified or persisted. Review approval and pinned base identities.',
+  'Native application inventory failed. Review Windows registry availability, native folder access, and approved installation bases.',
+  'Native inventory exceeded the bounded report contract. No unvalidated report was indexed.',
+  'Native indexing or persistence failed. Existing revisions are retained; review approved roots and filesystem permissions.',
+  'Native application indexing could not complete safely. Existing revisions are retained; no placeholder bundles were created.',
+  'Saved local indexes could not be verified. Existing records are retained.',
+  'Some saved local indexes could not be verified. Existing records are retained.',
+  'Some saved indexes could not be registered in the native source database. Existing records are retained.',
+  'App tracking policy could not be verified. Source database registration was not started.',
+  'No application indexes could be verified. Review the discovery diagnostics before refreshing.',
+]
+const unknownTrackingError = 'Native app scanning could not complete safely. Review native permissions and approved roots before refreshing.'
+function normalizeTrackingObservation(value: unknown): NonNullable<AppTracking['observation']> {
+  const observation = record(value)
+  if (!observation) throw new Error('The native observation response is invalid.')
+  const state = observation.state === 'unsupported' || observation.state === 'disabled' || observation.state === 'reconciliation_required'
+    ? observation.state : 'unknown'
+  if (observation.sourceGraph == null) return { state }
+  const graph = record(observation.sourceGraph)
+  if (!graph) throw new Error('The native source DB response is invalid.')
+  const sourceGraph: SourceGraph = {
+    indexedBundles: requiredCount(graph.indexedBundles),
+    sourceIndexedInstances: requiredCount(graph.sourceIndexedInstances),
+    sourceCanonicalApps: requiredCount(graph.sourceCanonicalApps),
+    sourceIndexedNodes: requiredCount(graph.sourceIndexedNodes),
+    incomplete: bool(graph.incomplete), omittedDiagnostics: requiredCount(graph.omittedDiagnostics),
+  }
+  if (sourceGraph.sourceIndexedInstances > sourceGraph.indexedBundles || sourceGraph.sourceCanonicalApps > sourceGraph.sourceIndexedInstances) {
+    throw new Error('The native source DB counts do not match.')
+  }
+  return { state, sourceGraph }
+}
 export function normalizeAppTracking(value: unknown): AppTracking {
   const item = record(value)
   if (!item) throw new Error('The native app-tracking response is invalid.')
   const completedApps = requiredCount(item.completedApps)
   const totalApps = requiredCount(item.totalApps)
-  if (completedApps > totalApps) throw new Error('The native app-tracking counts do not match.')
+  const indexedApplications = item.indexedApplications == null ? undefined : requiredCount(item.indexedApplications)
+  const softwareRevision = item.softwareRevision == null ? undefined : requiredCount(item.softwareRevision)
+  const currentApp = item.currentApp == null ? undefined : requiredText(item.currentApp)
+  if (currentApp !== undefined && new TextEncoder().encode(currentApp).length > 512) throw new Error('The native current app exceeds its bound.')
+  if (completedApps > totalApps || (indexedApplications !== undefined && indexedApplications > completedApps)) throw new Error('The native app-tracking counts do not match.')
   return {
     enabled: bool(item.enabled), scanning: bool(item.scanning), completedApps, totalApps,
+    ...(indexedApplications === undefined ? {} : { indexedApplications }),
+    ...(softwareRevision === undefined ? {} : { softwareRevision }),
+    ...(item.manualUploadRevision == null ? {} : { manualUploadRevision: requiredCount(item.manualUploadRevision) }),
+    ...(item.observation == null ? {} : { observation: normalizeTrackingObservation(item.observation) }),
+    ...(currentApp === undefined ? {} : { currentApp }),
+    ...(item.state == null ? {} : { state: member(item.state, ['disabled', 'scanning', 'ready', 'error', 'failed'] as const) }),
+    ...(item.error == null ? {} : { error: trackingErrors.includes(requiredText(item.error)) ? item.error as string : unknownTrackingError }),
+    ...(item.phase == null ? {} : { phase: member(item.phase, trackingPhases) }),
+    ...(item.incomplete == null ? {} : { incomplete: bool(item.incomplete) }),
     diagnostics: item.diagnostics == null ? [] : list(item.diagnostics, 256, (diagnostic) => ({
       appId: text(diagnostic.appId), name: text(diagnostic.name), code: text(diagnostic.code),
       message: requiredText(diagnostic.message), path: text(diagnostic.path),

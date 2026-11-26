@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Production adapters; tests inject their own boundaries instead.
 
+#[cfg(windows)]
+use crate::observation::AcknowledgedSource;
 use crate::{
     boundary as dto,
     interfaces::{
@@ -14,6 +16,8 @@ use quicksave_noland::NativeEngine;
 use quicksave_state::{ProviderAccess, WorkspaceStore};
 use quicksave_tracking::{Tracker, TrackingPolicy, TrackingStore};
 use serde_json::{json, Value};
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
@@ -50,7 +54,7 @@ pub(super) async fn open_with_vault(
     });
     let data = data_dir.to_path_buf();
     let home = home.to_path_buf();
-    let (store, engine, policy) = tokio::task::spawn_blocking(move || {
+    let (store, engine, policy, document) = tokio::task::spawn_blocking(move || {
         let store = if isolated {
             WorkspaceStore::open_with_vault(
                 &data,
@@ -83,11 +87,16 @@ pub(super) async fn open_with_vault(
         ] {
             policy.excluded_paths.push(home.join(relative));
         }
-        Ok::<_, anyhow::Error>((store, engine, policy))
+        let document = store.document()?;
+        Ok::<_, anyhow::Error>((store, engine, policy, document))
     })
     .await
     .map_err(|_| anyhow!("The native workspace initialization worker failed"))?
     .map_err(|error| {
+        #[cfg(windows)]
+        if let Some(reason) = error.downcast_ref::<quicksave_platform::WindowsVolumeFlushError>() {
+            return (*reason).into();
+        }
         let category = dto::engine_error(&error);
         if category == dto::NATIVE_FAILURE {
             anyhow!("The native QuickSave workspace could not be opened safely")
@@ -99,23 +108,60 @@ pub(super) async fn open_with_vault(
     let callback = queue.enqueue();
     let adapter = Arc::new(StoreAdapter(store.clone(), import_dirs));
     let tracking_store: Arc<dyn TrackingStore> = adapter.clone();
-    let resume_autosave = store.document()?.software.iter().any(|software| {
-        software.autosave && software.autosave_grant.is_some() && software.tracking_grant.is_some()
-    });
-    let resume_index = store
-        .document()?
-        .software
-        .iter()
-        .any(|software| software.tracking_grant.is_some() && !software.roots.is_empty());
-    let resume_tracking = store
-        .document()?
-        .settings
-        .app_tracking
-        .as_ref()
-        .is_some_and(|settings| settings.policy_scope.enabled);
+    let (resume_saved_indices, resume_tracking) = {
+        let resume_saved_indices = document.software.iter().any(|software| {
+            software.tracking_grant.is_some()
+                && (!software.roots.is_empty()
+                    || (software.autosave && software.autosave_grant.is_some()))
+        });
+        let resume_tracking = document
+            .settings
+            .app_tracking
+            .as_ref()
+            .is_some_and(|settings| settings.policy_scope.enabled);
+        (resume_saved_indices, resume_tracking)
+    };
     let engine = Arc::new(engine);
+    #[cfg(windows)]
+    let provider_diagnostics_only = !isolated
+        && cfg!(debug_assertions)
+        && std::env::var_os("QUICKSAVE_DEV_PROVIDER_DIAGNOSTICS_ONLY").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+    #[cfg(windows)]
+    let saved_index_startup = {
+        let startup = Arc::new(SavedIndexStartup {
+            provider_diagnostics_only,
+            ..SavedIndexStartup::default()
+        });
+        if resume_saved_indices && !isolated {
+            let engine = engine.clone();
+            let history_owner = startup.clone();
+            // Read already-linked SQLite rows before starting any live source
+            // verification. A historical read failure isn't a failed scan.
+            let _ = tokio::task::spawn_blocking(move || {
+                use std::io::Write;
+                let started = std::time::Instant::now();
+                let inventory = history_owner
+                    .history
+                    .get_or_init(|| StartupIndexInventory::load(&engine, &document.software));
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "[QuickSave startup progress] phase=sqlite_history total_apps={} previously_indexed={} elapsed_ms={}",
+                    inventory.pending_rows.len(),
+                    inventory.revisions.len(),
+                    started.elapsed().as_millis(),
+                );
+            })
+            .await;
+        }
+        startup
+    };
     let tracking = Arc::new(TrackingAdapter {
         tracker: Mutex::new(None),
+        #[cfg(windows)]
+        saved_index_startup,
+        #[cfg(all(test, windows))]
+        source_prepare_hook: None,
         store: store.clone(),
         engine: Some(engine.clone()),
         observation: Mutex::new(None),
@@ -126,7 +172,8 @@ pub(super) async fn open_with_vault(
             policy,
         }),
     });
-    if resume_autosave || resume_index {
+    #[cfg(not(windows))]
+    if resume_saved_indices {
         let startup = tracking.clone();
         tokio::task::spawn_blocking(move || startup.tracker())
             .await
@@ -178,6 +225,25 @@ pub(super) async fn open_with_vault(
             }
         }
     }
+    #[cfg(windows)]
+    if provider_diagnostics_only {
+        *service
+            .app_tracking
+            .lock()
+            .map_err(|_| anyhow!("Native tracking status lock failed"))? = json!({"enabled":false,"state":"disabled","scanning":false,"canRefresh":false,
+                "phase":"provider_diagnostics_only","diagnostics":[]});
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(),
+            "[QuickSave startup progress] phase=provider_diagnostics_only app_verification=deferred");
+        return Ok(service);
+    }
+    #[cfg(windows)]
+    if resume_saved_indices {
+        service.resume_saved_windows_indices(tracking, resume_tracking)?;
+        // The saved workspace already has a verification pass scheduled. New
+        // app discovery is a separate refresh, not a second startup walk.
+        return Ok(service);
+    }
     if resume_tracking {
         // Plain settings only schedule verification; they never authorize
         // inventory/content access until the native-vault policy MAC is valid.
@@ -190,6 +256,177 @@ pub(super) async fn open_with_vault(
         }
     }
     Ok(service)
+}
+
+#[cfg(windows)]
+impl WorkspaceService {
+    fn resume_saved_windows_indices(
+        &self,
+        tracking: Arc<TrackingAdapter>,
+        resume_policy: bool,
+    ) -> Result<()> {
+        let service = self.strong()?;
+        let active = super::Active::acquire(&self.lifetime, false)?;
+        // Reserve before exposing the service: another lazy Tracker caller must
+        // not start the background worker ahead of the saved-index worker.
+        let startup = tracking.saved_index_startup.reserve()?;
+        *self
+            .app_tracking
+            .lock()
+            .map_err(|_| anyhow!("Native tracking status lock failed"))? = json!({"enabled":false,"state":"scanning","scanning":true,"canRefresh":false,
+                "phase":"verifying_saved_indices","completedApplications":0,"totalApplications":0,"diagnostics":[]});
+        let task = tokio::spawn(async move {
+            let _active = active;
+            let started = std::time::Instant::now();
+            let startup_timings =
+                Arc::new(crate::observation::WindowsStartupSourceTimings::default());
+            let report_phase = move |phase: &'static str, total: usize| {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "[QuickSave startup progress] phase={phase} total_apps={total} elapsed_ms={}",
+                    started.elapsed().as_millis(),
+                );
+            };
+            if resume_policy {
+                report_phase("policy_preflight", 0);
+            }
+            let enabled = resume_policy
+                && service
+                    .tracking_call("verify_app_tracking_policy", json!({}))
+                    .await
+                    .is_ok();
+            let policy_preflight = if resume_policy {
+                started.elapsed()
+            } else {
+                Default::default()
+            };
+            #[cfg(debug_assertions)]
+            if std::env::var_os("QUICKSAVE_DEV_SCAN_DIAGNOSTICS").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                let outcome = match (resume_policy, enabled) {
+                    (false, _) => "not_requested",
+                    (true, true) => "verified",
+                    (true, false) => "unavailable",
+                };
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "[QuickSave scan diagnostics] phase=startup_policy_preflight outcome={outcome}"
+                );
+            }
+            if let Ok(mut status) = service.app_tracking.lock() {
+                status["enabled"] = json!(enabled);
+            }
+            let worker = service.clone();
+            let source_timings = startup_timings.clone();
+            let result = tokio::task::spawn_blocking(move || -> Result<Option<Value>> {
+                let _startup = startup;
+                let total_candidates = std::cell::Cell::new(0);
+                let mut verified_apps = 0usize;
+                let progress_owner = worker.clone();
+                let publish = Arc::new(move |graph: Value| {
+                    if let Ok(mut status) = progress_owner.app_tracking.lock() {
+                        let mut observation = windows_observation_status();
+                        attach_source_index_status(&mut observation, &graph);
+                        status["observation"] = observation;
+                    }
+                });
+                let mut source = tracking.engine.as_ref()
+                    .filter(|_| enabled && tracking.observation_enabled)
+                    .map(|engine| crate::observation::WindowsSourceHandoff::new(
+                        tracking.store.clone(), engine.clone(), Vec::new(), Some(publish),
+                        #[cfg(test)]
+                        tracking.source_prepare_hook.clone(),
+                    ).with_acknowledgements(tracking.saved_index_startup.acknowledgements())
+                        .with_startup_timings(source_timings));
+                let (_tracker, _background) = tracking.open_startup_tracker(
+                    &|completed, total| {
+                        total_candidates.set(total);
+                        if let Ok(mut status) = worker.app_tracking.lock() {
+                            status["completedApplications"] = json!(completed);
+                            status["totalApplications"] = json!(total);
+                        }
+                    },
+                    &mut |tracker, software, restored| {
+                        match restored {
+                            quicksave_tracking::RestoredIndex::Verified(row) => {
+                                verified_apps += 1;
+                                let name = row["name"].clone();
+                                if tracking.saved_index_startup.publish(tracker, software, row).is_ok() {
+                                    if let Ok(mut status) = worker.app_tracking.lock() {
+                                        bump_software_revision(&mut status);
+                                    }
+                                }
+                                if let Some(source) = &mut source {
+                                    source.submit(tracker, software, &name, total_candidates.get());
+                                }
+                            }
+                            quicksave_tracking::RestoredIndex::Unavailable { name, reason } => {
+                                if let Ok(mut status) = worker.app_tracking.lock() {
+                                    let diagnostics = status["diagnostics"].as_array_mut().expect("startup diagnostics");
+                                    if diagnostics.len() < 256 {
+                                        diagnostics.push(json!({"name":name,"code":"saved_index_unavailable","message":reason}));
+                                    }
+                                }
+                            }
+                        }
+                    },
+                )?;
+                if let Ok(mut status) = worker.app_tracking.lock() {
+                    status["indexedApplications"] = json!(verified_apps);
+                    bump_software_revision(&mut status);
+                }
+                if !enabled || !tracking.observation_enabled {
+                    return Ok(None);
+                }
+                if let Ok(mut status) = worker.app_tracking.lock() {
+                    status["phase"] = json!("registering_saved_indices");
+                }
+                // Keep Tracker's background guard until the source writer has
+                // drained. Only verified frozen indexes, no discovery refresh.
+                report_phase("source_registration_drain", total_candidates.get());
+                let graph = source
+                    .ok_or_else(|| anyhow!("The native source graph owner is unavailable"))
+                    .and_then(|source| source.finish_submitted());
+                let mut observation = windows_observation_status();
+                match graph {
+                    Ok(graph) => attach_source_index_status(&mut observation, &graph),
+                    Err(_) => {
+                        #[cfg(debug_assertions)]
+                        if std::env::var_os("QUICKSAVE_DEV_SCAN_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                            eprintln!("[QuickSave source-index] startup_candidate_admission_failed");
+                        }
+                        observation["sourceIndexMaterialized"] = json!(false);
+                        observation["sourceIndexStatus"] = json!("reconciliation_required");
+                    }
+                }
+                Ok(Some(observation))
+            })
+            .await;
+            startup_timings.log(started.elapsed(), policy_preflight);
+            if let Ok(mut status) = service.app_tracking.lock() {
+                finish_saved_index_check(
+                    &mut status,
+                    result
+                        .map_err(anyhow::Error::from)
+                        .and_then(|result| result),
+                    resume_policy,
+                    enabled,
+                );
+            }
+        });
+        self.remember_task(task)
+    }
+}
+
+#[cfg(windows)]
+fn bump_software_revision(status: &mut Value) {
+    status["softwareRevision"] = json!(status["softwareRevision"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(1));
 }
 
 struct StoreAdapter(WorkspaceStore, Option<quicksave_state::KnownDataDirs>);
@@ -261,6 +498,9 @@ impl ServiceStore for StoreAdapter {
     fn record_provider_health(&self, id: &str, report: &Value) -> Result<()> {
         self.0.record_provider_health(id, report)
     }
+    fn record_drive_folder_health(&self, id: &str, profile: &Value, report: &Value) -> Result<()> {
+        self.0.record_drive_folder_health(id, profile, report)
+    }
     fn grant_provider_write(&self, id: &str) -> Result<()> {
         self.0.grant_provider_write(id)
     }
@@ -320,7 +560,42 @@ impl ServiceStore for StoreAdapter {
     }
 }
 
+fn tracking_grant_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<quicksave_state::MetadataProjectionChanged>() {
+        quicksave_tracking::TrackingProjectionChanged.into()
+    } else if quicksave_state::is_legacy_credential_deferred(&error) {
+        quicksave_tracking::DeferredLegacyAuthority.into()
+    } else {
+        error
+    }
+}
+
 impl TrackingStore for StoreAdapter {
+    fn read_record(&self, software_id: &str) -> Result<Option<Value>> {
+        Ok(self
+            .0
+            .document()?
+            .software
+            .iter()
+            .find(|row| row.id == software_id)
+            .map(serde_json::to_value)
+            .transpose()?)
+    }
+
+    fn supports_guarded_reconcile(&self) -> bool {
+        true
+    }
+
+    fn commit_reconcile(
+        &self,
+        expected: &Value,
+        is_current: &dyn Fn() -> bool,
+        build: &mut quicksave_tracking::ReconcileRecordBuilder<'_>,
+    ) -> Result<bool> {
+        self.0
+            .commit_tracking_reconcile(expected, is_current, build)
+    }
+
     fn load_records(&self) -> Result<Vec<Value>> {
         Ok(self
             .0
@@ -350,19 +625,55 @@ impl TrackingStore for StoreAdapter {
         }
         Ok(())
     }
+    #[cfg(windows)]
+    fn issue_new_tracking_bundle_grants(
+        &self,
+        tracking: &Value,
+        build: &mut quicksave_tracking::ReconcileRecordBuilder<'_>,
+    ) -> Result<Option<quicksave_tracking::NewTrackingBundleGrants>> {
+        Ok(self
+            .0
+            .issue_new_tracking_bundle_grants(tracking, build)?
+            .map(|issued| quicksave_tracking::NewTrackingBundleGrants {
+                tracking_grant: issued.tracking_grant,
+                bundle_index_source: issued.bundle_index_source,
+            }))
+    }
+    #[cfg(windows)]
+    fn commit_metadata_reenrollment(
+        &self,
+        expected: &Value,
+        replacement: &Value,
+        is_current: &dyn Fn() -> bool,
+        build: &mut quicksave_tracking::ReconcileRecordBuilder<'_>,
+    ) -> Result<Option<quicksave_tracking::NewTrackingBundleGrants>> {
+        Ok(self
+            .0
+            .commit_metadata_reenrollment(expected, replacement, is_current, build)?
+            .map(|issued| quicksave_tracking::NewTrackingBundleGrants {
+                tracking_grant: issued.tracking_grant,
+                bundle_index_source: issued.bundle_index_source,
+            }))
+    }
     fn issue_grant(&self, kind: &str, scope: &Value) -> Result<Value> {
         self.0.issue_grant(kind, scope)
     }
     fn verify_grant(&self, kind: &str, scope: &Value, grant: &Value) -> Result<bool> {
-        self.0.verify_grant(kind, scope, grant).map_err(|error| {
-            if error.is::<quicksave_state::MetadataProjectionChanged>() {
-                quicksave_tracking::TrackingProjectionChanged.into()
-            } else if quicksave_state::is_legacy_credential_deferred(&error) {
-                quicksave_tracking::DeferredLegacyAuthority.into()
-            } else {
-                error
-            }
-        })
+        self.0
+            .verify_grant(kind, scope, grant)
+            .map_err(tracking_grant_error)
+    }
+    fn verify_grant_batch(&self, checks: &[(&str, &Value, &Value)]) -> Result<Vec<bool>> {
+        if self.0.has_metadata_verification_snapshot() {
+            anyhow::ensure!(checks.len() <= 256, "tracking grant batch exceeds limit");
+            return checks
+                .iter()
+                .map(|&(kind, scope, grant)| self.verify_grant(kind, scope, grant))
+                .collect();
+        }
+        self.0
+            .verify_grant_batch(checks)
+            .map_err(tracking_grant_error)
     }
     fn revoke_grant(&self, kind: &str, scope: &Value) -> Result<()> {
         self.0.revoke_grant(kind, scope)
@@ -395,8 +706,359 @@ struct TrackingBootstrap {
     enqueue: Enqueue,
     policy: TrackingPolicy,
 }
+fn prepend_source_diagnostic(diagnostics: &mut Vec<Value>, diagnostic: Value) {
+    // Discovery may have exhausted the shared display bound before DB import.
+    // The independent sourceGraph retains the full bounded import diagnostics.
+    diagnostics.truncate(255);
+    diagnostics.insert(0, diagnostic);
+}
+
+#[cfg(windows)]
+fn windows_observation_status() -> Value {
+    json!({"state":"unsupported","enabled":false,"running":false,
+        "sourceGraphBridge":"unsupported","incomplete":true,
+        "observationsAreHints":true,"coverageTrusted":false,"saved":false,"cloudWrite":false})
+}
+
+#[cfg(any(unix, windows))]
+fn attach_source_index_status(status: &mut Value, graph: &Value) {
+    status["sourceIndexMaterialized"] = json!(graph["sourceIndexedInstances"]
+        .as_u64()
+        .is_some_and(|count| count > 0));
+    status["sourceIndexStatus"] = json!(if graph["incomplete"] == true {
+        "reconciliation_required"
+    } else if graph["sourceIndexedInstances"] == 0 {
+        "empty"
+    } else {
+        "registered"
+    });
+    status["sourceGraph"] = dto::copy_fields(
+        graph,
+        &[
+            "indexedBundles",
+            "sourceIndexedInstances",
+            "sourceCanonicalApps",
+            "sourceIndexedNodes",
+            "diagnostics",
+            "omittedDiagnostics",
+            "incomplete",
+            "fileStateTrust",
+            "coverageTrusted",
+            "complete",
+            "saved",
+            "cloudWrite",
+        ],
+    );
+}
+
+#[cfg(windows)]
+fn finish_saved_index_check(
+    status: &mut Value,
+    result: Result<Option<Value>>,
+    resume_policy: bool,
+    enabled: bool,
+) {
+    let verified = status["indexedApplications"].as_u64().unwrap_or(0);
+    let unverified = status["totalApplications"]
+        .as_u64()
+        .is_some_and(|total| verified < total);
+    let tracker_failed = result.is_err();
+    let policy_failed = resume_policy && !enabled;
+    let error = match result {
+        Ok(Some(observation)) => {
+            let incomplete = observation["sourceIndexStatus"] == "reconciliation_required";
+            status["observation"] = observation;
+            incomplete.then_some("Some saved indexes could not be registered in the native source database. Existing records are retained.")
+        }
+        Ok(None) => None,
+        Err(_) => Some("Saved local indexes could not be verified. Existing records are retained."),
+    }
+    .or_else(|| policy_failed.then_some("App tracking policy could not be verified. Source database registration was not started."))
+    .or_else(|| unverified.then_some("Some saved local indexes could not be verified. Existing records are retained."));
+    // One refused app does not invalidate other authenticated apps. Keep the
+    // incomplete phase for inventory-wide actions, not as an upload/restore gate.
+    let failed = error.is_some() && (tracker_failed || policy_failed || verified == 0);
+    status["incomplete"] = json!(error.is_some());
+    status["scanning"] = json!(false);
+    status["canRefresh"] = json!(enabled);
+    status["state"] = json!(if failed { "error" } else { "ready" });
+    status["phase"] = json!(if error.is_some() {
+        "reconciliation_required"
+    } else {
+        "saved_index_check_complete"
+    });
+    if let Some(error) = error {
+        status["error"] = json!(error);
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn saved_index_warnings_preserve_partial_readiness_but_not_fatal_results() {
+    let mut partial = json!({"indexedApplications":1,"totalApplications":2,"scanning":true});
+    finish_saved_index_check(&mut partial, Ok(None), true, true);
+    assert_eq!(partial["state"], "ready");
+    assert_eq!(partial["phase"], "reconciliation_required");
+    assert_eq!(partial["incomplete"], true);
+    assert_eq!(partial["scanning"], false);
+    assert_eq!(
+        partial["error"],
+        "Some saved local indexes could not be verified. Existing records are retained."
+    );
+
+    let mut empty = json!({"indexedApplications":0,"totalApplications":2});
+    finish_saved_index_check(&mut empty, Ok(None), true, true);
+    assert_eq!(empty["state"], "error");
+    let mut worker_failed = json!({"indexedApplications":1,"totalApplications":2});
+    finish_saved_index_check(
+        &mut worker_failed,
+        Err(anyhow!("fixture worker failure")),
+        true,
+        true,
+    );
+    assert_eq!(worker_failed["state"], "error");
+    let mut policy_failed = json!({"indexedApplications":1,"totalApplications":2});
+    finish_saved_index_check(&mut policy_failed, Ok(None), true, false);
+    assert_eq!(policy_failed["state"], "error");
+}
+
+#[cfg(windows)]
+type SavedSourceRevision = (String, String, String);
+
+#[cfg(windows)]
+fn historical_source_revision(
+    record: &quicksave_state::StateSoftware,
+) -> Option<(SavedSourceRevision, usize)> {
+    let checked_id = |value: &str| {
+        (!value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control))
+            .then(|| value.to_owned())
+    };
+    if record.tracking_grant.is_none() || record.roots.is_empty() {
+        return None;
+    }
+    let index = record.bundle_index_source.as_ref()?;
+    if index["version"] != 1 {
+        return None;
+    }
+    let count = ["fileCount", "directoryCount", "symlinkCount"]
+        .into_iter()
+        .try_fold(0usize, |n, key| {
+            n.checked_add(usize::try_from(index[key].as_u64()?).ok()?)
+        })?;
+    if !(1..=250_000).contains(&count) {
+        return None;
+    }
+    Some((
+        (
+            checked_id(record.source_identity.as_ref()?["app_id"].as_str()?)?,
+            checked_id(record.app_id.as_deref()?)?,
+            checked_id(index["revisionId"].as_str()?)?,
+        ),
+        count,
+    ))
+}
+
+#[cfg(windows)]
+struct StartupIndexInventory {
+    revisions: std::collections::BTreeSet<(SavedSourceRevision, usize)>,
+    pending_rows: Vec<Value>,
+}
+
+#[cfg(windows)]
+impl StartupIndexInventory {
+    fn load(engine: &NativeEngine, records: &[quicksave_state::StateSoftware]) -> Self {
+        let (scopes, expected): (Vec<_>, Vec<_>) = records
+            .iter()
+            .filter_map(historical_source_revision)
+            .unzip();
+        let counts = engine
+            .native_metadata_history_counts(&scopes)
+            .unwrap_or_default();
+        let revisions = scopes
+            .into_iter()
+            .zip(expected)
+            .zip(counts)
+            .filter_map(|((scope, expected), count)| (count == expected).then_some((scope, count)))
+            .collect();
+        let mut inventory = Self {
+            revisions,
+            pending_rows: Vec::new(),
+        };
+        inventory.pending_rows = records
+            .iter()
+            .filter(|record| record.tracking_grant.is_some() && !record.roots.is_empty())
+            .map(|record| Self::pending_row(record, Some(&inventory)))
+            .collect();
+        inventory
+    }
+
+    fn pending_row(record: &quicksave_state::StateSoftware, inventory: Option<&Self>) -> Value {
+        // The boot snapshot must not expose paths, counts, grants or a live
+        // source capability, even when SQLite holds the exact revision.
+        let mut row = json!({"id":record.id,"name":record.name,"status":"checking",
+            "verificationPending":true,"tracked":false,"autosave":false,"dirty":false});
+        if inventory.is_some_and(|inventory| {
+            historical_source_revision(record)
+                .is_some_and(|scope| inventory.revisions.contains(&scope))
+        }) {
+            row["previouslyIndexed"] = json!(true);
+        }
+        row
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SavedIndexStartup {
+    provider_diagnostics_only: bool,
+    pending: AtomicBool,
+    history: std::sync::OnceLock<StartupIndexInventory>,
+    browse: Mutex<StartupBrowse>,
+    source_acks: Mutex<std::collections::BTreeMap<String, AcknowledgedSource>>,
+    manual_progress: AtomicU64,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct StartupBrowse {
+    tracker: Option<Arc<Tracker>>,
+    rows: std::collections::BTreeMap<String, Value>,
+    hydrated: bool,
+}
+
+#[cfg(windows)]
+impl SavedIndexStartup {
+    fn reserve(self: &Arc<Self>) -> Result<SavedIndexStartupReservation> {
+        self.ensure_available()?;
+        self.pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| anyhow!("Saved index verification is already active"))?;
+        Ok(SavedIndexStartupReservation(self.clone()))
+    }
+
+    fn publish(&self, tracker: &Arc<Tracker>, software: &str, mut row: Value) -> Result<()> {
+        let mut browse = self
+            .browse
+            .lock()
+            .map_err(|_| anyhow!("Startup browse lock failed"))?;
+        browse.tracker.get_or_insert_with(|| tracker.clone());
+        row["status"] = json!("needs_backup");
+        browse.rows.insert(software.to_owned(), row);
+        Ok(())
+    }
+
+    fn cold_inventory(&self) -> Result<Option<Value>> {
+        let Some(history) = self.history.get() else {
+            return Ok(None);
+        };
+        let browse = self
+            .browse
+            .lock()
+            .map_err(|_| anyhow!("Startup browse lock failed"))?;
+        Ok(
+            ((self.provider_diagnostics_only || self.pending.load(Ordering::Acquire))
+                && browse.rows.is_empty()
+                && !browse.hydrated)
+                .then(|| Value::Array(history.pending_rows.clone())),
+        )
+    }
+
+    fn browse_tracker(&self, software: &str) -> Result<Option<Arc<Tracker>>> {
+        let browse = self
+            .browse
+            .lock()
+            .map_err(|_| anyhow!("Startup browse lock failed"))?;
+        Ok(browse
+            .rows
+            .contains_key(software)
+            .then(|| browse.tracker.clone())
+            .flatten())
+    }
+
+    fn acknowledgements(self: &Arc<Self>) -> crate::observation::SourceAcknowledgement {
+        let state = self.clone();
+        Arc::new(move |ack, current| {
+            if let Ok(mut acks) = state.source_acks.lock() {
+                let software = &ack.scope.software_id;
+                let changed = if current {
+                    acks.insert(software.clone(), ack.clone()).as_ref() != Some(ack)
+                } else if acks.get(software) == Some(ack) {
+                    acks.remove(software);
+                    true
+                } else {
+                    false
+                };
+                if changed {
+                    state.manual_progress.fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        })
+    }
+
+    fn source_ack(&self, software: &str) -> Result<Option<AcknowledgedSource>> {
+        Ok(self
+            .source_acks
+            .lock()
+            .map_err(|_| anyhow!("Source acknowledgement lock failed"))?
+            .get(software)
+            .cloned())
+    }
+
+    fn ensure_available(&self) -> Result<()> {
+        ensure!(
+            !self.provider_diagnostics_only,
+            "Local index verification is paused for this provider diagnostics launch"
+        );
+        ensure!(
+            !self.pending.load(Ordering::Acquire),
+            "Saved index verification is still active"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn provider_diagnostics_opens_only_historical_index_rows() {
+    let state = Arc::new(SavedIndexStartup {
+        provider_diagnostics_only: true,
+        ..SavedIndexStartup::default()
+    });
+    state.history.get_or_init(|| StartupIndexInventory {
+        revisions: Default::default(),
+        pending_rows: vec![json!({"id":"fixture","verificationPending":true,
+            "previouslyIndexed":true,"tracked":false})],
+    });
+    let rows = state.cold_inventory().unwrap().unwrap();
+    assert_eq!(rows[0]["previouslyIndexed"], true);
+    assert_eq!(rows[0]["tracked"], false);
+    assert!(state.ensure_available().is_err());
+    assert!(state.reserve().is_err());
+    assert!(state.browse_tracker("fixture").unwrap().is_none());
+}
+
+#[cfg(windows)]
+struct SavedIndexStartupReservation(Arc<SavedIndexStartup>);
+
+#[cfg(windows)]
+impl Drop for SavedIndexStartupReservation {
+    fn drop(&mut self) {
+        let mut browse = self.0.browse.lock().ok();
+        if let Some(browse) = browse.as_deref_mut() {
+            *browse = StartupBrowse::default();
+        }
+        // Hold the browse lock through the transition so a reader cannot see
+        // a cleared startup cache without also seeing that startup has ended.
+        self.0.pending.store(false, Ordering::Release);
+    }
+}
+
 struct TrackingAdapter {
     tracker: Mutex<Option<Arc<Tracker>>>,
+    #[cfg(windows)]
+    saved_index_startup: Arc<SavedIndexStartup>,
+    #[cfg(all(test, windows))]
+    source_prepare_hook: Option<crate::observation::WindowsSourcePrepareHook>,
     store: WorkspaceStore,
     bootstrap: Option<TrackingBootstrap>,
     engine: Option<Arc<NativeEngine>>,
@@ -423,13 +1085,14 @@ impl TrackingAdapter {
         if !self.observation_enabled {
             return Ok(json!({"state":"disabled","sourceIndexMaterialized":false}));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let engine = self
                 .engine
                 .as_ref()
                 .ok_or_else(|| anyhow!("The native source graph owner is unavailable"))?;
             let tracker = self.tracker()?;
+            #[cfg(unix)]
             let bootstrap = self
                 .bootstrap
                 .as_ref()
@@ -442,6 +1105,7 @@ impl TrackingAdapter {
                 engine.clone(),
                 vec![],
             )?;
+            #[cfg(unix)]
             let session = crate::observation::ObservationSession::start_with_source_engine(
                 self.store.clone(),
                 tracker,
@@ -450,31 +1114,22 @@ impl TrackingAdapter {
                 vec![],
                 engine.clone(),
             )?;
+            #[cfg(unix)]
             let mut status = session.status()?;
-            status["sourceGraph"] = dto::copy_fields(
-                &graph,
-                &[
-                    "indexedBundles",
-                    "sourceIndexedInstances",
-                    "sourceCanonicalApps",
-                    "sourceIndexedNodes",
-                    "diagnostics",
-                    "omittedDiagnostics",
-                    "incomplete",
-                    "fileStateTrust",
-                    "coverageTrusted",
-                    "complete",
-                    "saved",
-                    "cloudWrite",
-                ],
-            );
-            *self
-                .observation
-                .lock()
-                .map_err(|_| anyhow!("Native observation ownership lock failed"))? = Some(session);
+            #[cfg(windows)]
+            let mut status = windows_observation_status();
+            attach_source_index_status(&mut status, &graph);
+            #[cfg(unix)]
+            {
+                *self
+                    .observation
+                    .lock()
+                    .map_err(|_| anyhow!("Native observation ownership lock failed"))? =
+                    Some(session);
+            }
             Ok(status)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             anyhow::bail!("Native source graph observation is unavailable on this platform")
         }
@@ -488,6 +1143,9 @@ impl TrackingAdapter {
         if let Some(tracker) = &*slot {
             return Ok(tracker.clone());
         }
+        // Only browse-specific routes can use the partial Tracker during hydration.
+        #[cfg(windows)]
+        self.saved_index_startup.ensure_available()?;
         let bootstrap = self
             .bootstrap
             .as_ref()
@@ -501,7 +1159,161 @@ impl TrackingAdapter {
         Ok(tracker)
     }
 
+    #[cfg(windows)]
+    fn open_startup_tracker(
+        &self,
+        progress: &dyn Fn(usize, usize),
+        on_index: &mut dyn FnMut(&Arc<Tracker>, &str, quicksave_tracking::RestoredIndex),
+    ) -> Result<(Arc<Tracker>, quicksave_tracking::StartupAdmission)> {
+        let slot = self
+            .tracker
+            .lock()
+            .map_err(|_| anyhow!("Native tracker ownership lock failed"))?;
+        ensure!(
+            slot.is_none(),
+            "Native tracker was started before saved index verification"
+        );
+        // The startup reservation excludes lazy opens; no adapter lock is
+        // needed while Tracker hydrates or the source callback takes its locks.
+        drop(slot);
+        let bootstrap = self
+            .bootstrap
+            .as_ref()
+            .ok_or_else(|| anyhow!("Native tracker initialization is unavailable"))?;
+        let (tracker, background) = Tracker::open_suspended_with_verification_progress(
+            bootstrap.store.clone(),
+            bootstrap.enqueue.clone(),
+            bootstrap.policy.clone(),
+            progress,
+            on_index,
+        )?;
+        // The complete Tracker is usable while source registration proceeds.
+        // The background worker stays suspended until the guarded import returns.
+        *self
+            .tracker
+            .lock()
+            .map_err(|_| anyhow!("Native tracker ownership lock failed"))? = Some(tracker.clone());
+        self.saved_index_startup
+            .browse
+            .lock()
+            .map_err(|_| anyhow!("Startup browse lock failed"))?
+            .hydrated = true;
+        Ok((tracker, background))
+    }
+
+    #[cfg(windows)]
+    fn windows_dashboard_software(&self) -> Result<Value> {
+        let mut result = self.windows_software_rows()?;
+        let acks = self
+            .saved_index_startup
+            .source_acks
+            .lock()
+            .map_err(|_| anyhow!("Source acknowledgement lock failed"))?;
+        if let Some(rows) = result.as_array_mut() {
+            for row in rows {
+                let current = row["tracked"] == true
+                    && row["startupReadOnly"] != true
+                    && row["providerId"].as_str().is_some()
+                    && row["id"]
+                        .as_str()
+                        .and_then(|id| acks.get(id))
+                        .is_some_and(|ack| {
+                            row["providerId"].as_str() == ack.provider_id.as_deref()
+                                && row["appId"] == ack.scope.instance_id
+                                && row["bundle"]["revisionId"] == ack.scope.revision_id
+                                && row["bundle"]["snapshotIdentity"] == ack.scope.snapshot_identity
+                        });
+                if current {
+                    row["manualUploadReady"] = json!(true);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    #[cfg(windows)]
+    fn windows_software_rows(&self) -> Result<Value> {
+        if self.saved_index_startup.pending.load(Ordering::Acquire) {
+            let rows = self.windows_startup_software();
+            // Startup may have released its browse rows while this read waited.
+            if self.saved_index_startup.pending.load(Ordering::Acquire) {
+                return rows;
+            }
+        }
+        let tracker = self
+            .tracker
+            .lock()
+            .map_err(|_| anyhow!("Native tracker ownership lock failed"))?
+            .clone();
+        match tracker {
+            // This runs off the async executor. Contention is not evidence that
+            // an app became unverified; wait for the authoritative projection.
+            Some(tracker) => Ok(json!(tracker.software()?)),
+            None => self.windows_startup_software(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn windows_startup_software(&self) -> Result<Value> {
+        let (mut rows, hydrated) = {
+            let browse = self
+                .saved_index_startup
+                .browse
+                .lock()
+                .map_err(|_| anyhow!("Startup browse lock failed"))?;
+            (browse.rows.clone(), browse.hydrated)
+        };
+        let snapshot = if rows.is_empty() {
+            None
+        } else {
+            Some(self.store.read_snapshot()?)
+        };
+        let document;
+        let software = if let Some(snapshot) = &snapshot {
+            snapshot.software_records()
+        } else {
+            document = self.store.document()?;
+            &document.software
+        };
+        Ok(Value::Array(
+            software
+                .iter()
+                .filter(|software| software.tracking_grant.is_some() && !software.roots.is_empty())
+                .map(|software| {
+                    if !software.authorization_pending && software.tracked {
+                        if let Some(mut ready) = rows.remove(&software.id).filter(|row| {
+                            software.bundle_index_source.as_ref().is_some_and(|index| {
+                                index["revisionId"] == row["bundle"]["revisionId"]
+                                    && index["snapshotIdentity"]
+                                        == row["bundle"]["snapshotIdentity"]
+                            }) && snapshot.as_ref().is_some_and(|view| {
+                                view.verify_tracking_grant(&software.id).unwrap_or(false)
+                            })
+                        }) {
+                            ready["startupReadOnly"] = json!(!hydrated);
+                            ready["providerId"] = json!(software.provider_id);
+                            return ready;
+                        }
+                    }
+                    StartupIndexInventory::pending_row(
+                        software,
+                        self.saved_index_startup.history.get(),
+                    )
+                })
+                .collect(),
+        ))
+    }
+
     fn verified(&self, software: &str) -> Result<Value> {
+        self.verify_with_tracker(software, || self.tracker())
+            .map(|(record, _)| record)
+    }
+
+    fn verify_with_tracker(
+        &self,
+        software: &str,
+        get_tracker: impl FnOnce() -> Result<Arc<Tracker>>,
+    ) -> Result<(Value, Arc<Tracker>)> {
         let record = self.store.software_record(software)?;
         ensure!(
             record["authorizationPending"] != true,
@@ -512,12 +1324,13 @@ impl TrackingAdapter {
             "Persisted manual tracking authority is invalid or revoked"
         );
         let record = self.store.software_record(software)?;
-        let authority = self.tracker()?.root_authority(software)?;
+        let tracker = get_tracker()?;
+        let authority = tracker.root_authority(software)?;
         ensure!(
-            authority["roots"] == authority_roots(&record)?,
+            authority_roots(&authority)? == authority_roots(&record)?,
             "Tracker/persisted root or individual-file scope mismatch"
         );
-        Ok(record)
+        Ok((record, tracker))
     }
 
     fn verify_work(&self, work: &Value) -> Result<()> {
@@ -526,7 +1339,7 @@ impl TrackingAdapter {
         let provider = dto::id(work, "providerId")?;
         let record = self.verified(software)?;
         ensure!(
-            work["roots"] == authority_roots(&record)? && record["providerId"] == provider,
+            authority_roots(work)? == authority_roots(&record)? && record["providerId"] == provider,
             "Autosave work scope changed"
         );
         self.verify_autosave_authorization(software, provider, &record, work)
@@ -599,20 +1412,101 @@ impl TrackingAdapter {
 
 impl TrackingAdapter {
     fn call_inner(&self, method: &str, input: &Value) -> Result<Value> {
+        self.call_inner_with_progress(method, input, None)
+    }
+
+    fn call_inner_with_progress(
+        &self,
+        method: &str,
+        input: &Value,
+        progress: Option<
+            &(dyn Fn(quicksave_tracking::BundleMaterializationProgress) + Send + Sync),
+        >,
+    ) -> Result<Value> {
         match method {
             "app_discovery_authority" => crate::enrollment::discovery_authority(&self.store, input),
             "materialize_bundles" => {
-                let mut result =
-                    crate::enrollment::materialize(&self.store, self.tracker()?.as_ref(), input)?;
-                match self.refresh_observation() {
+                let tracker = self.tracker()?;
+                #[cfg(windows)]
+                let (mut result, source) = if let Some(engine) =
+                    self.engine.as_ref().filter(|_| self.observation_enabled)
+                {
+                    let mut source = crate::observation::WindowsSourceHandoff::new(
+                        self.store.clone(),
+                        engine.clone(),
+                        Vec::new(),
+                        None,
+                        #[cfg(test)]
+                        self.source_prepare_hook.clone(),
+                    )
+                    .with_acknowledgements(self.saved_index_startup.acknowledgements());
+                    let candidates = input["report"]["bundlePlans"]
+                        .as_array()
+                        .map_or(0, Vec::len);
+                    let name = Mutex::new(None);
+                    let result = crate::enrollment::materialize_with_handoff(
+                        &self.store,
+                        &tracker,
+                        input,
+                        &|update| {
+                            if let Some(current) = &update.current_app {
+                                *name.lock().expect("source candidate name") =
+                                    Some(current.clone());
+                            }
+                            if let Some(progress) = progress {
+                                progress(update);
+                            }
+                        },
+                        &mut |software, census| {
+                            // The preceding start update carries the validated display
+                            // name. Use it even if later source admission can't load the record.
+                            let display_name = name.lock().expect("source candidate name").take();
+                            source.submit_observation(
+                                &tracker,
+                                software,
+                                &json!(display_name),
+                                candidates,
+                                census,
+                            );
+                        },
+                    )?;
+                    let status = source.finish_submitted().map(|graph| {
+                        let mut status = windows_observation_status();
+                        attach_source_index_status(&mut status, &graph);
+                        status
+                    });
+                    (result, status)
+                } else {
+                    let result = crate::enrollment::materialize_with_progress(
+                        &self.store,
+                        &tracker,
+                        input,
+                        progress.unwrap_or(&|_| {}),
+                    )?;
+                    (result, self.refresh_observation())
+                };
+                #[cfg(not(windows))]
+                let mut result = match progress {
+                    Some(progress) => crate::enrollment::materialize_with_progress(
+                        &self.store,
+                        tracker.as_ref(),
+                        input,
+                        progress,
+                    )?,
+                    None => crate::enrollment::materialize(&self.store, tracker.as_ref(), input)?,
+                };
+                #[cfg(not(windows))]
+                let source = self.refresh_observation();
+                match source {
                     Ok(status) => {
                         if status["sourceGraph"]["incomplete"] == true {
                             result["incomplete"] = json!(true);
                             if let Some(diagnostics) = result["diagnostics"].as_array_mut() {
-                                if diagnostics.len() < 256 {
-                                    diagnostics.push(json!({"code":"native_source_graph_incomplete",
-                                        "message":"Some native source indices could not be imported. Existing data is retained and coverage remains unconfirmed."}));
-                                }
+                                prepend_source_diagnostic(
+                                    diagnostics,
+                                    json!({"code":"native_source_graph_incomplete",
+                                    "message":"Some native source indices could not be imported. Existing data is retained and coverage remains unconfirmed."}),
+                                );
                                 for detail in status["sourceGraph"]["diagnostics"]
                                     .as_array()
                                     .into_iter()
@@ -631,12 +1525,14 @@ impl TrackingAdapter {
                     }
                     Err(_) => {
                         result["incomplete"] = json!(true);
-                        result["observation"] = json!({"state":"reconciliation_required","sourceIndexMaterialized":false});
+                        result["observation"] = json!({"state":"reconciliation_required",
+                            "sourceIndexStatus":"reconciliation_required","sourceIndexMaterialized":false});
                         if let Some(diagnostics) = result["diagnostics"].as_array_mut() {
-                            if diagnostics.len() < 256 {
-                                diagnostics.push(json!({"code":"native_source_graph_reconciliation_required",
-                                    "message":"Native source index or process evidence could not be admitted. Indexed local roots remain available; coverage is not confirmed."}));
-                            }
+                            prepend_source_diagnostic(
+                                diagnostics,
+                                json!({"code":"native_source_graph_reconciliation_required",
+                                "message":"Native source index or process evidence could not be admitted. Indexed local roots remain available; coverage is not confirmed."}),
+                            );
                         }
                     }
                 }
@@ -714,6 +1610,9 @@ impl TrackingAdapter {
                     .cloned()
                     .unwrap_or(Value::Null))
             }
+            #[cfg(windows)]
+            "software" => self.windows_dashboard_software(),
+            #[cfg(not(windows))]
             "software" => {
                 // Idle/dashboard startup must not unlock a vault or start
                 // watchers for unverified manual records. Explicit source
@@ -772,11 +1671,15 @@ impl TrackingAdapter {
             ),
             "file_listing" => {
                 let software = dto::id(input, "softwareId")?;
-                let record = self.verified(software)?;
+                let (record, tracker) = self.verify_with_tracker(software, || {
+                    #[cfg(windows)]
+                    if let Some(tracker) = self.saved_index_startup.browse_tracker(software)? {
+                        return Ok(tracker);
+                    }
+                    self.tracker()
+                })?;
                 let cursor = input.get("cursor").and_then(Value::as_str);
-                let mut listing =
-                    self.tracker()?
-                        .file_listing(software, cursor, dto::limit(input)?)?;
+                let mut listing = tracker.file_listing(software, cursor, dto::limit(input)?)?;
                 if let Some(files) = listing["files"].as_array_mut() {
                     for file in files {
                         if let Some(root) = record["roots"]
@@ -899,7 +1802,23 @@ impl TrackingAdapter {
     }
 }
 impl ServiceTracking for TrackingAdapter {
+    fn materialize_with_progress(
+        &self,
+        input: &Value,
+        progress: &(dyn Fn(quicksave_tracking::BundleMaterializationProgress) + Send + Sync),
+    ) -> Result<Value> {
+        self.call_inner_with_progress("materialize_bundles", input, Some(progress))
+    }
+
     fn call(&self, method: &str, input: &Value) -> Result<Value> {
+        #[cfg(windows)]
+        if method == "software" {
+            // The DB-first inventory contains only display rows. Do not make
+            // opening it wait for the live verifier's workspace grant reads.
+            if let Some(inventory) = self.saved_index_startup.cold_inventory()? {
+                return Ok(inventory);
+            }
+        }
         if matches!(method, "software" | "file_listing") {
             // One synchronous, request-scoped document view. Grant MACs and
             // vault revocation checks remain real, and a fresh end-of-read
@@ -918,6 +1837,76 @@ impl ServiceTracking for TrackingAdapter {
             self.call_inner(method, input)
         }
     }
+    #[cfg(windows)]
+    fn manual_upload_revision(
+        &self,
+        software: &str,
+        provider: &str,
+    ) -> Result<crate::interfaces::ManualUploadRevision> {
+        ensure!(
+            self.observation_enabled,
+            "Native source DB registration is unavailable"
+        );
+        let ack = self
+            .saved_index_startup
+            .source_ack(software)?
+            .ok_or_else(|| {
+                anyhow!(
+                    "The current application revision is not acknowledged by the native source DB"
+                )
+            })?;
+        ensure!(
+            ack.provider_id.as_deref() == Some(provider),
+            "The acknowledged application is bound to another provider"
+        );
+        // Do not hand out mutable access to the startup Tracker until its
+        // inventory and aggregate accounting have completed hydration.
+        let (record, tracker) = self.verify_with_tracker(software, || self.tracker())?;
+        let current = tracker.bundle_record(software)?;
+        let scope = crate::observation::source_index_scope(&current)?;
+        ensure!(
+            record["providerId"] == provider
+                && current["providerId"] == provider
+                && crate::observation::source_index_scope(&record)? == scope
+                && scope == ack.scope
+                && current["trackingGrant"] == record["trackingGrant"]
+                && dto::fingerprint(&record["trackingGrant"])? == ack.tracking_grant_digest
+                && self.saved_index_startup.source_ack(software)?.as_ref() == Some(&ack),
+            "The current application revision is not acknowledged by the native source DB"
+        );
+        Ok(crate::interfaces::ManualUploadRevision {
+            fingerprint: dto::fingerprint(
+                &json!({"scope":scope,"providerId":provider,"trackingGrant":ack.tracking_grant_digest}),
+            )?,
+            snapshot_identity: scope.snapshot_identity,
+        })
+    }
+
+    #[cfg(windows)]
+    fn manual_upload_progress(&self) -> Option<u64> {
+        self.observation_enabled.then(|| {
+            self.saved_index_startup
+                .manual_progress
+                .load(Ordering::Acquire)
+        })
+    }
+
+    #[cfg(windows)]
+    fn reset_manual_upload_readiness(&self) -> Result<()> {
+        let mut acks = self
+            .saved_index_startup
+            .source_acks
+            .lock()
+            .map_err(|_| anyhow!("Source acknowledgement lock failed"))?;
+        if !acks.is_empty() {
+            acks.clear();
+            self.saved_index_startup
+                .manual_progress
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
     fn pin_scope(&self, record: &Value) -> Result<Arc<dyn SourceGuard>> {
         let verified = self.verified(dto::id(record, "id")?)?;
         ensure!(
@@ -1069,6 +2058,13 @@ impl ServiceEngine for EngineAdapter {
                 .await
         })
     }
+    fn create_drive_folder<'a>(
+        &'a self,
+        access: ProviderAccess,
+        guard: PublishGuard,
+    ) -> NativeFuture<'a, Value> {
+        Box::pin(async move { self.0.create_drive_folder(&access, guard).await })
+    }
     fn upload_guarded<'a>(
         &'a self,
         access: ProviderAccess,
@@ -1206,6 +2202,14 @@ impl ServiceEngine for EngineAdapter {
         })
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "native/windows_enrollment_tests.rs"]
+mod windows_enrollment_tests;
+
+#[cfg(all(test, windows))]
+#[path = "native/windows_source_index_tests.rs"]
+mod windows_source_index_tests;
 
 #[cfg(all(test, unix))]
 mod tests {

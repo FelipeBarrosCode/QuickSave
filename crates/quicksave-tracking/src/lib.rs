@@ -14,9 +14,17 @@ mod native;
 mod receipt;
 mod scan;
 pub mod scheduler;
+mod sidecar;
 mod trackingresume;
 
-pub use metadata_index::{MetadataIndexRevisionChanged, NativeMetadataIndex};
+pub use bundle::BundleMaterializationProgress;
+#[cfg(windows)]
+pub use metadata_index::FreshWindowsMetadataIndex;
+pub use metadata_index::{
+    MetadataAdmissionView, MetadataIndexPreflight, MetadataIndexRevisionChanged,
+    NativeMetadataIndex, NativeMetadataNode, NativeMetadataNodeKind, NativeMetadataNodePage,
+    NativeNodeMetadata,
+};
 pub use model::{
     file_id, ApprovedRoot, RootIdentity, TrackedSoftware, TrackingClock, TrackingPolicy,
 };
@@ -28,7 +36,7 @@ pub use receipt::NativeCaptureReceipt;
 use scheduler::Scheduler;
 pub use trackingresume::NativeFrozenWork;
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
 /// Denial-only marker supplied by a native store, not renderer input. A spent
 /// explicit refresh can renew a pristine metadata-only enrollment after fully
@@ -66,7 +74,7 @@ fn increment_epoch(epoch: &AtomicU64) -> std::result::Result<u64, u64> {
 }
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -76,6 +84,143 @@ use std::{
     thread::JoinHandle,
     time::Instant,
 };
+
+struct HydrationRecord {
+    ordinal: usize,
+    value: Value,
+    parsed: Result<TrackedSoftware>,
+    tracking: Option<Result<bool>>,
+    roots: Vec<Result<scan::PinnedRoot>>,
+}
+
+impl HydrationRecord {
+    fn parse(ordinal: usize, value: Value) -> Self {
+        let parsed = (|| -> Result<TrackedSoftware> {
+            model::bounded_json(&value, 3 * 1024 * 1024)?;
+            let record = <TrackedSoftware as serde::Deserialize>::deserialize(&value)?;
+            record.validate()?;
+            Ok(record)
+        })();
+        Self {
+            ordinal,
+            value,
+            parsed,
+            tracking: None,
+            roots: Vec::new(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn policy_roots(&self) -> &[Root] {
+        match (&self.parsed, &self.tracking) {
+            (Ok(record), Some(Ok(true))) if !record.authorization_pending => &record.roots,
+            _ => &[],
+        }
+    }
+}
+
+#[cfg(windows)]
+const STARTUP_HYDRATION_WINDOW: usize = 8;
+
+#[cfg(windows)]
+fn batch_saved_tracking_grants(records: &mut [HydrationRecord], store: &dyn TrackingStore) {
+    if !(2..=STARTUP_HYDRATION_WINDOW).contains(&records.len()) {
+        return;
+    }
+    let scopes: Vec<_> = records
+        .iter()
+        .map(|item| {
+            item.parsed
+                .as_ref()
+                .ok()
+                .map(TrackedSoftware::tracking_scope)
+        })
+        .collect();
+    let mut checks = Vec::with_capacity(3 * records.len());
+    let mut spans = Vec::with_capacity(records.len());
+    for (i, (item, scope)) in records.iter().zip(&scopes).enumerate() {
+        let (Ok(record), Some(scope)) = (&item.parsed, scope) else {
+            continue;
+        };
+        let enrollment = record
+            .auto_enrollment
+            .as_ref()
+            .map(bundle::AutoEnrollment::grant_checks)
+            .transpose();
+        let Ok(enrollment) = enrollment else {
+            // A local input error still needs the original ordered denial path.
+            continue;
+        };
+        let start = checks.len();
+        checks.push(tracking_grant_check(record, scope));
+        checks.extend(enrollment.into_iter().flatten());
+        spans.push((i, start..checks.len()));
+    }
+    if spans.len() < 2 {
+        return;
+    }
+    let Ok(verified) = store.verify_grant_batch(&checks) else {
+        return;
+    };
+    if verified.len() != checks.len() {
+        return;
+    }
+    for (i, span) in spans {
+        let item = &mut records[i];
+        let record = item.parsed.as_ref().expect("batched record was parsed");
+        item.tracking = Some(match (&record.auto_enrollment, &verified[span]) {
+            (None, &[valid]) => Ok(valid),
+            (Some(enrollment), &[valid, policy, discovery]) => {
+                finish_enrolled_tracking_grants(record, enrollment, [valid, policy, discovery])
+            }
+            _ => unreachable!("each app supplies one or three grant checks"),
+        });
+    }
+}
+
+#[cfg(windows)]
+fn preflight_saved_windows_records(
+    records: &mut [HydrationRecord],
+    shared: &Shared,
+    timings: &diagnostics::StartupHydrationTimings,
+    progress: &mut diagnostics::StartupHydrationProgress,
+    total: usize,
+) {
+    use diagnostics::HydrationPhase;
+    let first = records[0].ordinal + 1;
+    let _hydration = timings.record_hydration.start();
+    {
+        let _timing = timings.grant.start();
+        if let Some(item) = records.iter().find(|item| item.parsed.is_ok()) {
+            progress.phase(HydrationPhase::TrackingGrants, item.ordinal + 1, total);
+        }
+        // Keep the point-in-time result confined to this tracking preflight.
+        // Sidecar authority remains checked next to each app's file reads.
+        batch_saved_tracking_grants(records, shared.store.as_ref());
+        for item in &mut *records {
+            if let (None, Ok(record)) = (&item.tracking, &item.parsed) {
+                progress.phase(HydrationPhase::TrackingGrants, item.ordinal + 1, total);
+                // A group error has no per-app attribution. Start with fresh
+                // app-local verification, including its original typed errors.
+                item.tracking = Some(shared.verify_tracking_record(record));
+            }
+        }
+    }
+    let roots: Vec<_> = records
+        .iter()
+        .flat_map(HydrationRecord::policy_roots)
+        .collect();
+    if roots.is_empty() {
+        return;
+    }
+    progress.phase(HydrationPhase::RootPolicy, first, total);
+    let _timing = timings.root_policy.start();
+    let mut checked = scan::check_startup_root_policies(&roots, &shared.policy).into_iter();
+    for item in records {
+        let count = item.policy_roots().len();
+        item.roots.extend(checked.by_ref().take(count));
+    }
+}
 
 /// Authenticated persistence adapter. Implement with WorkspaceStore's native
 /// vault HMAC device key and persistent revocation, NEVER a JSON boolean.
@@ -98,8 +243,59 @@ pub trait TrackingStore: Send + Sync + 'static {
             .into_iter()
             .find(|record| record["id"].as_str() == Some(software_id)))
     }
+    /// Opt in only when the store can compare the durable record and check
+    /// workspace authority under the lock that publishes the update.
+    fn supports_guarded_reconcile(&self) -> bool {
+        false
+    }
+    /// The builder may write already-staged immutable sidecars and request
+    /// exact sidecar signatures through the supplied non-rotating signer. It
+    /// must not reenter the store. `is_current` is a lock-free source fence to
+    /// sample under the state lock before building and at durable admission.
+    /// False means no record was published. No compensating write is allowed.
+    fn commit_reconcile(
+        &self,
+        _expected: &Value,
+        _is_current: &dyn Fn() -> bool,
+        _build: &mut ReconcileRecordBuilder<'_>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    /// Optional atomic issuance for a previously unenrolled software ID. `None`
+    /// means unsupported without invoking the builder; an error is never a
+    /// signal to rotate or reissue any live grant.
+    #[cfg(windows)]
+    fn issue_new_tracking_bundle_grants(
+        &self,
+        _tracking: &Value,
+        _build: &mut ReconcileRecordBuilder<'_>,
+    ) -> Result<Option<NewTrackingBundleGrants>> {
+        Ok(None)
+    }
+    /// Guarded publication of an explicitly renewed, unchanged Windows root
+    /// scope. A declined admission must not revoke or rotate prior authority.
+    #[cfg(windows)]
+    fn commit_metadata_reenrollment(
+        &self,
+        _expected: &Value,
+        _replacement: &Value,
+        _is_current: &dyn Fn() -> bool,
+        _build: &mut ReconcileRecordBuilder<'_>,
+    ) -> Result<Option<NewTrackingBundleGrants>> {
+        Ok(None)
+    }
     fn issue_grant(&self, kind: &str, scope: &Value) -> Result<Value>;
     fn verify_grant(&self, kind: &str, scope: &Value, grant: &Value) -> Result<bool>;
+    /// Verify up to 256 exact grants in order, returning one result per check.
+    /// Errors discard the batch. Stores may override to share a fresh workspace
+    /// read; these results are not a guard for subsequent publication.
+    fn verify_grant_batch(&self, checks: &[(&str, &Value, &Value)]) -> Result<Vec<bool>> {
+        ensure!(checks.len() <= 256, "tracking grant batch exceeds limit");
+        checks
+            .iter()
+            .map(|&(kind, scope, grant)| self.verify_grant(kind, scope, grant))
+            .collect()
+    }
     fn revoke_grant(&self, kind: &str, scope: &Value) -> Result<()>;
     fn provider_writable(&self, provider_id: &str) -> Result<bool>;
     /// Override with a metadata-only existence check to allow selecting an
@@ -109,6 +305,61 @@ pub trait TrackingStore: Send + Sync + 'static {
     }
 }
 
+fn verify_exact_grant_batch<const N: usize>(
+    store: &dyn TrackingStore,
+    checks: [(&str, &Value, &Value); N],
+) -> Result<[bool; N]> {
+    store
+        .verify_grant_batch(&checks)?
+        .try_into()
+        .map_err(|_| anyhow!("tracking store returned the wrong number of grant results"))
+}
+
+fn tracking_grant_check<'a>(
+    record: &'a TrackedSoftware,
+    scope: &'a Value,
+) -> (&'static str, &'a Value, &'a Value) {
+    ("tracking", scope, &record.tracking_grant)
+}
+
+fn finish_enrolled_tracking_grants(
+    record: &TrackedSoftware,
+    enrollment: &bundle::AutoEnrollment,
+    [valid, policy_valid, discovery_valid]: [bool; 3],
+) -> Result<bool> {
+    if valid {
+        enrollment.verify_record_bindings(record, [policy_valid, discovery_valid])?;
+    }
+    Ok(valid)
+}
+
+fn preserve_grant_batch_denial(
+    error: anyhow::Error,
+    verify_in_order: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if error.is::<TrackingProjectionChanged>() {
+        return Err(error);
+    }
+    // A batch error can hide an earlier refusal. Preserve ordered denials
+    // (especially revocation before a deferred grant), never authorize on retry.
+    if !verify_in_order()? {
+        return Ok(false);
+    }
+    ensure!(
+        !error.is::<DeferredLegacyAuthority>(),
+        "deferred tracking authority could not be confirmed"
+    );
+    Err(error)
+}
+
+#[cfg(windows)]
+pub struct NewTrackingBundleGrants {
+    pub tracking_grant: Value,
+    pub bundle_index_source: Value,
+}
+
+pub type ReconcileSidecarSigner<'a> = dyn Fn(&str, &Value) -> Result<Value> + 'a;
+pub type ReconcileRecordBuilder<'a> = dyn FnMut(&ReconcileSidecarSigner<'_>) -> Result<Value> + 'a;
 pub type Enqueue = Arc<dyn Fn(Value) -> Result<()> + Send + Sync>;
 /// The native worker is owned by Tracker, not detached or tied to UI visibility.
 pub type NativeTracker = Tracker;
@@ -127,6 +378,10 @@ pub(crate) struct Shared {
     wake: SyncSender<native::Hint>,
     stop: AtomicBool,
     reconfigure: AtomicBool,
+    background: native::BackgroundAdmission,
+    preparation: bundle::PreparationAdmission,
+    #[cfg(test)]
+    materialization_prepare_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     uncertainty_epoch: AtomicU64,
     index_entries: AtomicUsize,
     baseline_entries: AtomicUsize,
@@ -188,6 +443,22 @@ struct Pending {
     recovered: bool,
 }
 
+/// Keeps the Watcher worker from reconciling or admitting autosave before a
+/// startup metadata import has settled. Hints are still received and retained.
+pub struct StartupAdmission(Arc<Shared>);
+
+/// Display-only outcome of loading one previously approved local index.
+pub enum RestoredIndex {
+    Verified(Value),
+    Unavailable { name: String, reason: &'static str },
+}
+
+impl Drop for StartupAdmission {
+    fn drop(&mut self) {
+        self.0.background.release(&self.0.wake);
+    }
+}
+
 impl Tracker {
     pub fn open(
         store: Arc<dyn TrackingStore>,
@@ -197,297 +468,574 @@ impl Tracker {
         Self::open_impl(store, enqueue, policy, true)
     }
 
+    pub fn open_suspended_with_verification_progress(
+        store: Arc<dyn TrackingStore>,
+        enqueue: Enqueue,
+        policy: TrackingPolicy,
+        progress: &dyn Fn(usize, usize),
+        on_index: &mut dyn FnMut(&Arc<Self>, &str, RestoredIndex),
+    ) -> Result<(Arc<Self>, StartupAdmission)> {
+        let tracker = Self::open_hydrated(store, enqueue, policy, true, true, progress, on_index)?;
+        let guard = StartupAdmission(tracker.shared.clone());
+        Ok((tracker, guard))
+    }
+
     fn open_impl(
         store: Arc<dyn TrackingStore>,
         enqueue: Enqueue,
         policy: TrackingPolicy,
         start_worker: bool,
     ) -> Result<Self> {
+        let tracker = Self::open_hydrated(
+            store,
+            enqueue,
+            policy,
+            start_worker,
+            false,
+            &|_, _| {},
+            &mut |_, _, _| {},
+        )?;
+        Arc::into_inner(tracker).context("unexpected escaped Tracker during initialization")
+    }
+
+    fn open_hydrated(
+        store: Arc<dyn TrackingStore>,
+        enqueue: Enqueue,
+        policy: TrackingPolicy,
+        start_worker: bool,
+        suspend_worker: bool,
+        progress: &dyn Fn(usize, usize),
+        on_index: &mut dyn FnMut(&Arc<Self>, &str, RestoredIndex),
+    ) -> Result<Arc<Self>> {
         ensure!(
             cfg!(any(target_os = "macos", target_os = "linux", windows)),
             "automatic tracking needs an implemented native root-anchor/required-metadata adapter for this platform"
         );
+        #[cfg(windows)]
+        let mut startup_progress = suspend_worker.then(diagnostics::StartupHydrationProgress::new);
+        #[cfg(windows)]
+        if let Some(progress) = &mut startup_progress {
+            progress.phase(diagnostics::HydrationPhase::RecordLoad, 0, 0);
+        }
         policy.validate()?;
         quicksave_platform::ensure_private_directory(&policy.data_dir)?;
         quicksave_platform::ensure_private_directory(&policy.baseline_dir())?;
         quicksave_platform::ensure_private_directory(&policy.bundle_dir())?;
+        #[cfg(windows)]
+        let startup_timings = suspend_worker.then(diagnostics::StartupHydrationTimings::default);
+        #[cfg(windows)]
+        let load_timing = startup_timings.as_ref().map(|t| t.record_load.start());
         let records = store.load_records()?;
         model::bounded_serialized(&records, 128 * 1024 * 1024)?;
         ensure!(
             records.len() <= MAX_SOFTWARE,
             "too many tracked software records"
         );
-        let mut apps = BTreeMap::new();
-        let mut baseline_entries = 0_usize;
-        let mut index_entries = 0_usize;
-        let mut baseline_path_bytes = 0_usize;
-        let mut index_path_bytes = 0_usize;
-        let mut frame_quota = trackingresume::FrameQuota::default();
-        for value in records {
-            model::bounded_json(&value, 3 * 1024 * 1024)?;
-            let mut record: TrackedSoftware = serde_json::from_value(value)?;
-            record.validate()?;
-            if let Some(reference) = &record.pending_work {
-                if trackingresume::verify_reference(store.as_ref(), reference).is_ok() {
-                    frame_quota.install(&record.id, reference)?;
-                }
-            }
-            let mut scheduler = Scheduler::new(
-                record.dirty_generation,
-                record.last_confirmed_uploaded_generation,
-                0,
-            )?;
-            let tracking_check = store
-                .verify_grant("tracking", &record.tracking_scope(), &record.tracking_grant)
-                .and_then(|valid| {
-                    if valid {
-                        if let Some(enrollment) = &record.auto_enrollment {
-                            enrollment.verify_record(&record, store.as_ref(), &policy)?;
-                        }
-                    }
-                    Ok(valid)
-                });
-            let mut authorization_paused = record.authorization_pending || tracking_check.is_err();
-            let tracking_valid = matches!(tracking_check, Ok(true));
-            let mut policy_pending = false;
-            if record.pending_work.is_some() {
-                record.unknown_generation = record
-                    .unknown_generation
-                    .checked_add(1)
-                    .context("native restart unknown generation exhausted")?;
-                scheduler.hint(0)?;
-            }
-            let baseline = if tracking_valid && !authorization_paused {
-                for root in &record.roots {
-                    let check = scan::PinnedRoot::open(root).and_then(|pinned| {
-                        scan::check_policy(&root.path, &policy, root.allowed_files.is_some())?;
-                        pinned.check()
-                    });
-                    if let Err(error) = check {
-                        policy_pending = true;
-                        scheduler.failed(0);
-                        if error.downcast_ref::<scan::AuthorityChanged>().is_some() {
-                            scheduler.revoke();
-                            record.autosave = false;
-                            record.error = Some(
-                                "Approved root identity changed; approve the roots again.".into(),
-                            );
-                        } else {
-                            record.error = Some("An approved root is unavailable or excluded; reconciliation will retry.".into());
-                        }
-                    }
-                }
-                match scan::load_baseline(&record, store.as_ref(), &policy) {
-                    Ok(baseline) => baseline.map(Arc::new),
-                    Err(_) => {
-                        // Fail closed: missing/corrupt baseline is not a clean source.
-                        authorization_paused = true;
-                        scheduler.revoke();
-                        record.error = Some(
-                            "Confirmed baseline is unavailable; reconciliation is required.".into(),
-                        );
-                        None
-                    }
-                }
-            } else {
-                scheduler.revoke();
-                if authorization_paused {
-                    record.error = Some("Native approval is temporarily unavailable; explicit verification and reconciliation are required.".into());
-                } else {
-                    record.autosave = false;
-                    record.error = Some(
-                        "Tracking approval is invalid or revoked; approve these roots again."
-                            .into(),
-                    );
-                }
-                None
-            };
-            if record.autosave {
-                match record.autosave_grant.as_ref().map_or(Ok(false), |grant| {
-                    store.verify_grant("autosave", &record.autosave_scope(), grant)
-                }) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        record.autosave = false;
-                        record.autosave_grant = None;
-                        record.error = Some("Autosave approval is invalid or revoked.".into());
-                    }
-                    Err(_) => {
-                        authorization_paused = true;
-                        scheduler.revoke();
-                        record.error = Some("Native approval is temporarily unavailable; explicit verification and reconciliation are required.".into());
-                    }
-                }
-            }
-            record.dirty = true;
-            record.status = if scheduler.paused {
-                "error"
-            } else {
-                "checking"
-            }
-            .into();
-            baseline_entries = baseline_entries
-                .checked_add(baseline.as_ref().map_or(0, |s| s.nodes.len()))
-                .context("baseline entry count overflow")?;
-            ensure!(
-                baseline_entries <= MAX_FILES,
-                "workspace baselines exceed the global entry bound"
-            );
-            baseline_path_bytes = baseline_path_bytes
-                .checked_add(
-                    baseline
-                        .as_ref()
-                        .map(|s| s.path_bytes())
-                        .transpose()?
-                        .unwrap_or(0),
-                )
-                .context("workspace baseline path count overflow")?;
-            ensure!(
-                baseline_path_bytes <= model::MAX_PATH_BYTES,
-                "workspace baseline path memory exceeds bounded limit"
-            );
-            // An unavailable historical proof quarantines the entire current
-            // index, even if the tracking grant itself is presently valid.
-            // Only explicit recovery may reload retained private references.
-            let current = if tracking_valid && !authorization_paused {
-                match bundle::load_index(&record, store.as_ref(), &policy) {
-                    Ok(snapshot) => snapshot.map(Arc::new),
-                    Err(_) => {
-                        authorization_paused = true;
-                        scheduler.revoke();
-                        record.error = Some("Authenticated bundle index is unavailable; native reconciliation is required.".into());
-                        None
-                    }
-                }
-            } else {
-                None
-            };
-            if current.is_none() && !authorization_paused {
-                record.tracked = false;
-            }
-            if let Some(source) = current.as_ref().and(record.bundle_index_source.as_ref()) {
-                record.file_count = Some(source.file_count);
-                record.logical_bytes = Some(source.logical_bytes);
-            }
-            index_entries = index_entries
-                .checked_add(current.as_ref().map_or(0, |s| s.nodes.len()))
-                .context("workspace bundle index count overflow")?;
-            ensure!(
-                index_entries <= MAX_FILES,
-                "workspace indexes exceed the global entry bound"
-            );
-            index_path_bytes = index_path_bytes
-                .checked_add(
-                    current
-                        .as_ref()
-                        .map(|s| s.path_bytes())
-                        .transpose()?
-                        .unwrap_or(0),
-                )
-                .context("workspace index path count overflow")?;
-            ensure!(
-                index_path_bytes <= model::MAX_PATH_BYTES,
-                "workspace index path memory exceeds bounded limit"
-            );
-            let index_identity =
-                current
-                    .as_ref()
-                    .map(|s| s.identity())
-                    .transpose()?
-                    .map(|identity| {
-                        blake3::hash(format!("{}:{identity}", record.id).as_bytes())
-                            .to_hex()
-                            .to_string()
-                    });
-            let id = record.id.clone();
-            if authorization_paused && !record.authorization_pending {
-                record.unknown_generation = record
-                    .unknown_generation
-                    .checked_add(1)
-                    .context("native authorization gap generation exhausted")?;
-            }
-            record.authorization_pending = authorization_paused;
-            if authorization_paused {
-                scheduler.revoke();
-                // Failure to persist cannot unpause this running instance.
-                // Source operations remain denied; a later explicit retry
-                // must durably clear the denial latch before work can proceed.
-                let _ = store.save_record(&serde_json::to_value(&record)?);
-            }
-            if record.pending_work.is_some() && tracking_valid {
-                // A restart cannot reuse the original zero-valued event/unknown
-                // partition. Persist the checked unknown transition before any
-                // native source recovery admission/readback.
-                record.dirty_generation = scheduler.dirty_generation;
-                store.save_record(&serde_json::to_value(&record)?)?;
-            }
-            let runtime = Runtime {
-                authorization_paused,
-                record,
-                scheduler,
-                baseline,
-                current,
-                pending: None,
-                event_epoch: Arc::new(AtomicU64::new(0)),
-                force_hash: true,
-                watch_ok: false,
-                index_identity,
-                observation_event_epoch: 0,
-                observation_uncertainty_epoch: 0,
-                policy_pending,
-            };
-            ensure!(
-                apps.insert(id, runtime).is_none(),
-                "duplicate tracked software ID"
-            );
-        }
+        #[cfg(windows)]
+        drop(load_timing);
         let (wake, receiver) = sync_channel(native::QUEUE_CAPACITY);
         let shared = Arc::new(Shared {
-            store,
+            store: store.clone(),
             enqueue,
-            policy,
-            apps: Mutex::new(apps),
+            policy: policy.clone(),
+            apps: Mutex::new(BTreeMap::new()),
             routes: RwLock::new(Vec::new()),
             wake,
             stop: AtomicBool::new(false),
             reconfigure: AtomicBool::new(true),
+            background: if suspend_worker {
+                native::BackgroundAdmission::suspended()
+            } else {
+                native::BackgroundAdmission::default()
+            },
+            preparation: bundle::PreparationAdmission::default(),
+            #[cfg(test)]
+            materialization_prepare_hook: Mutex::new(None),
             uncertainty_epoch: AtomicU64::new(0),
-            index_entries: AtomicUsize::new(index_entries),
-            baseline_entries: AtomicUsize::new(baseline_entries),
-            index_path_bytes: AtomicUsize::new(index_path_bytes),
-            baseline_path_bytes: AtomicUsize::new(baseline_path_bytes),
+            index_entries: AtomicUsize::new(0),
+            baseline_entries: AtomicUsize::new(0),
+            index_path_bytes: AtomicUsize::new(0),
+            baseline_path_bytes: AtomicUsize::new(0),
             frozen_indices: Mutex::new(metadata_index::FrozenIndices::default()),
-            frozen_frames: Mutex::new(frame_quota),
+            frozen_frames: Mutex::new(trackingresume::FrameQuota::default()),
             io: scan::IoCounters::default(),
             instance_nonce: uuid::Uuid::new_v4().to_string(),
             watch_reset_requested: AtomicU64::new(0),
             watch_reset_confirmed: AtomicU64::new(0),
             origin: Instant::now(),
         });
-        let worker = if start_worker {
-            Some(native::start(shared.clone(), receiver)?)
-        } else {
-            None // Private deterministic test constructor; public open always starts notify.
-        };
-        Ok(Self {
-            shared,
-            worker: Mutex::new(worker),
-        })
+        let tracker = Arc::new(Self {
+            shared: shared.clone(),
+            worker: Mutex::new(None),
+        });
+        let hydrated: Result<()> = (|| {
+            let mut baseline_entries = 0_usize;
+            let mut index_entries = 0_usize;
+            let mut baseline_path_bytes = 0_usize;
+            let mut index_path_bytes = 0_usize;
+            let mut frame_quota = trackingresume::FrameQuota::default();
+            let total = records.len();
+            progress(0, total);
+            let mut records = records.into_iter().enumerate();
+            let mut prepared = VecDeque::new();
+            loop {
+                if prepared.is_empty() {
+                    let Some((ordinal, value)) = records.next() else {
+                        break;
+                    };
+                    prepared.push_back(HydrationRecord::parse(ordinal, value));
+                    #[cfg(windows)]
+                    if let (Some(timings), Some(progress)) =
+                        (&startup_timings, &mut startup_progress)
+                    {
+                        // Deliver the first app without waiting for another. Later
+                        // groups share tracking reads and protected-directory proofs.
+                        if ordinal != 0 {
+                            prepared.extend(
+                                records
+                                    .by_ref()
+                                    .take(STARTUP_HYDRATION_WINDOW - 1)
+                                    .map(|(i, value)| HydrationRecord::parse(i, value)),
+                            );
+                        }
+                        preflight_saved_windows_records(
+                            prepared.make_contiguous(),
+                            &shared,
+                            timings,
+                            progress,
+                            total,
+                        );
+                    }
+                }
+                let HydrationRecord {
+                    ordinal: i,
+                    value,
+                    parsed,
+                    tracking,
+                    roots,
+                } = prepared.pop_front().expect("hydration record is prepared");
+                let mut root_checks = roots.into_iter();
+                #[cfg(windows)]
+                let record_timing = startup_timings.as_ref().map(|t| t.record_hydration.start());
+                // Timings include grants, root checks, and signed sidecar loading,
+                // but not the optional source registration handoff.
+                let restore_timing =
+                    diagnostics::StageTimer::new("tracking_saved_index_restore", 0, 0);
+                let mut record = match parsed {
+                    Ok(record) => record,
+                    Err(_) if suspend_worker => {
+                        let id = value["id"].as_str().unwrap_or_default();
+                        let name = value["name"]
+                            .as_str()
+                            .filter(|name| model::validate_name(name).is_ok())
+                            .unwrap_or("Stored application")
+                            .to_owned();
+                        drop(restore_timing);
+                        #[cfg(windows)]
+                        drop(record_timing);
+                        progress(i + 1, total);
+                        on_index(
+                            &tracker,
+                            id,
+                            RestoredIndex::Unavailable {
+                                name,
+                                reason:
+                                    "The saved application record is invalid and was not opened.",
+                            },
+                        );
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(reference) = &record.pending_work {
+                    if trackingresume::verify_reference(store.as_ref(), reference).is_ok() {
+                        frame_quota.install(&record.id, reference)?;
+                    }
+                }
+                let mut scheduler = Scheduler::new(
+                    record.dirty_generation,
+                    record.last_confirmed_uploaded_generation,
+                    0,
+                )?;
+                let root_count = record.roots.len();
+                let tracking_grant_timing =
+                    diagnostics::StageTimer::new("tracking_saved_tracking_grant", root_count, 0);
+                #[cfg(windows)]
+                let grant_timing = startup_timings.as_ref().map(|t| t.grant.start());
+                let tracking_check =
+                    tracking.unwrap_or_else(|| shared.verify_tracking_record(&record));
+                #[cfg(windows)]
+                drop(grant_timing);
+                let (grant_outcome, grant_issue) = match &tracking_check {
+                    Ok(true) => ("verified", None),
+                    Ok(false) => ("tracking_denied", Some("Tracking approval is invalid or revoked; approve these roots again.")),
+                    Err(error) if error.is::<bundle::EnrollmentGrantDenied>() => (
+                        "enrollment_denied",
+                        Some("The saved discovery or tracking policy approval is no longer valid. Refresh app tracking with native approval."),
+                    ),
+                    Err(error) if error.is::<DeferredLegacyAuthority>() => (
+                        "legacy_authority_deferred",
+                        Some("Saved tracking authority needs explicit verification before it can be reused."),
+                    ),
+                    Err(_) => ("verifier_error", Some("Tracking approval could not be verified. Existing records are retained.")),
+                };
+                tracking_grant_timing.outcome(grant_outcome);
+                drop(tracking_grant_timing);
+                let mut saved_issue = grant_issue;
+                let was_authorization_pending = record.authorization_pending;
+                if was_authorization_pending {
+                    restore_timing.outcome("authorization_already_paused");
+                    saved_issue = Some("Saved tracking authorization was already paused. Refresh app tracking with native approval to reconcile it.");
+                }
+                let mut authorization_paused =
+                    record.authorization_pending || tracking_check.is_err();
+                let tracking_valid = matches!(tracking_check, Ok(true));
+                let mut policy_pending = false;
+                if record.pending_work.is_some() {
+                    record.unknown_generation = record
+                        .unknown_generation
+                        .checked_add(1)
+                        .context("native restart unknown generation exhausted")?;
+                    scheduler.hint(0)?;
+                }
+                let baseline = if tracking_valid && !authorization_paused {
+                    let root_timing = diagnostics::StageTimer::new(
+                        "tracking_saved_index_root_proof",
+                        root_count,
+                        0,
+                    );
+                    #[cfg(windows)]
+                    let policy_timing = startup_timings.as_ref().map(|t| t.root_policy.start());
+                    for root in &record.roots {
+                        let check = match root_checks.next() {
+                            Some(checked) => checked.and_then(|pinned| pinned.check()),
+                            None => scan::PinnedRoot::open(root).and_then(|pinned| {
+                                scan::check_policy(
+                                    &root.path,
+                                    &policy,
+                                    root.allowed_files.is_some(),
+                                )?;
+                                pinned.check()
+                            }),
+                        };
+                        if let Err(error) = check {
+                            policy_pending = true;
+                            scheduler.failed(0);
+                            if error.downcast_ref::<scan::AuthorityChanged>().is_some() {
+                                scheduler.revoke();
+                                record.autosave = false;
+                                record.error = Some(
+                                    "Approved root identity changed; approve the roots again."
+                                        .into(),
+                                );
+                            } else {
+                                record.error = Some("An approved root is unavailable or excluded; reconciliation will retry.".into());
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    drop(policy_timing);
+                    drop(root_timing);
+                    #[cfg(windows)]
+                    let _baseline_timing = startup_timings.as_ref().map(|t| t.baseline.start());
+                    #[cfg(windows)]
+                    if let (Some(progress), true) =
+                        (&mut startup_progress, record.baseline.is_some())
+                    {
+                        progress.phase(diagnostics::HydrationPhase::Baseline, i + 1, total);
+                    }
+                    match scan::load_baseline(&record, store.as_ref(), &policy) {
+                        Ok(baseline) => baseline.map(Arc::new),
+                        Err(_) => {
+                            // Fail closed: missing/corrupt baseline is not a clean source.
+                            restore_timing.outcome("baseline_verification_failed");
+                            saved_issue = Some("The confirmed baseline could not be verified. Explicit reconciliation is required.");
+                            authorization_paused = true;
+                            scheduler.revoke();
+                            record.error = Some(
+                                "Confirmed baseline is unavailable; reconciliation is required."
+                                    .into(),
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    scheduler.revoke();
+                    if authorization_paused {
+                        record.error = Some("Native approval is temporarily unavailable; explicit verification and reconciliation are required.".into());
+                    } else {
+                        record.autosave = false;
+                        record.error = Some(
+                            "Tracking approval is invalid or revoked; approve these roots again."
+                                .into(),
+                        );
+                    }
+                    None
+                };
+                if record.autosave {
+                    let timing = diagnostics::StageTimer::new(
+                        "tracking_saved_autosave_grant",
+                        root_count,
+                        0,
+                    );
+                    #[cfg(windows)]
+                    let grant_timing = startup_timings.as_ref().map(|t| t.grant.start());
+                    let check = record.autosave_grant.as_ref().map_or(Ok(false), |grant| {
+                        store.verify_grant("autosave", &record.autosave_scope(), grant)
+                    });
+                    #[cfg(windows)]
+                    drop(grant_timing);
+                    drop(timing);
+                    match check {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            record.autosave = false;
+                            record.autosave_grant = None;
+                            record.error = Some("Autosave approval is invalid or revoked.".into());
+                        }
+                        Err(_) => {
+                            restore_timing.outcome("autosave_verifier_error");
+                            saved_issue.get_or_insert("An existing Autosave approval could not be verified. Explicit reconciliation is required.");
+                            authorization_paused = true;
+                            scheduler.revoke();
+                            record.error = Some("Native approval is temporarily unavailable; explicit verification and reconciliation are required.".into());
+                        }
+                    }
+                }
+                record.dirty = true;
+                record.status = if scheduler.paused {
+                    "error"
+                } else {
+                    "checking"
+                }
+                .into();
+                baseline_entries = baseline_entries
+                    .checked_add(baseline.as_ref().map_or(0, |s| s.nodes.len()))
+                    .context("baseline entry count overflow")?;
+                ensure!(
+                    baseline_entries <= MAX_FILES,
+                    "workspace baselines exceed the global entry bound"
+                );
+                baseline_path_bytes = baseline_path_bytes
+                    .checked_add(
+                        baseline
+                            .as_ref()
+                            .map(|s| s.path_bytes())
+                            .transpose()?
+                            .unwrap_or(0),
+                    )
+                    .context("workspace baseline path count overflow")?;
+                ensure!(
+                    baseline_path_bytes <= model::MAX_PATH_BYTES,
+                    "workspace baseline path memory exceeds bounded limit"
+                );
+                // An unavailable historical proof quarantines the entire current
+                // index, even if the tracking grant itself is presently valid.
+                // Only explicit recovery may reload retained private references.
+                let current = if tracking_valid && !authorization_paused {
+                    #[cfg(windows)]
+                    let _sidecar_timing = startup_timings.as_ref().map(|t| t.sidecar.start());
+                    #[cfg(windows)]
+                    if let (Some(progress), true) =
+                        (&mut startup_progress, record.bundle_index_source.is_some())
+                    {
+                        progress.phase(diagnostics::HydrationPhase::SavedIndex, i + 1, total);
+                    }
+                    match bundle::load_index(&record, store.as_ref(), &policy) {
+                        Ok(snapshot) => snapshot.map(Arc::new),
+                        Err(_) => {
+                            restore_timing.outcome("sidecar_verification_failed");
+                            saved_issue = Some("The saved bundle index could not be verified. Explicit reconciliation is required.");
+                            authorization_paused = true;
+                            scheduler.revoke();
+                            record.error = Some("Authenticated bundle index is unavailable; native reconciliation is required.".into());
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                if current.is_none() && !authorization_paused {
+                    record.tracked = false;
+                }
+                if let Some(source) = current.as_ref().and(record.bundle_index_source.as_ref()) {
+                    record.file_count = Some(source.file_count);
+                    record.logical_bytes = Some(source.logical_bytes);
+                }
+                index_entries = index_entries
+                    .checked_add(current.as_ref().map_or(0, |s| s.nodes.len()))
+                    .context("workspace bundle index count overflow")?;
+                ensure!(
+                    index_entries <= MAX_FILES,
+                    "workspace indexes exceed the global entry bound"
+                );
+                index_path_bytes = index_path_bytes
+                    .checked_add(
+                        current
+                            .as_ref()
+                            .map(|s| s.path_bytes())
+                            .transpose()?
+                            .unwrap_or(0),
+                    )
+                    .context("workspace index path count overflow")?;
+                ensure!(
+                    index_path_bytes <= model::MAX_PATH_BYTES,
+                    "workspace index path memory exceeds bounded limit"
+                );
+                // load_index has already compared the actual snapshot identity to this reference.
+                let index_identity = current
+                    .as_ref()
+                    .and(record.bundle_index_source.as_ref())
+                    .map(|source| {
+                        blake3::hash(
+                            format!("{}:{}", record.id, source.snapshot_identity).as_bytes(),
+                        )
+                        .to_hex()
+                        .to_string()
+                    });
+                let id = record.id.clone();
+                if authorization_paused && !record.authorization_pending {
+                    record.unknown_generation = record
+                        .unknown_generation
+                        .checked_add(1)
+                        .context("native authorization gap generation exhausted")?;
+                }
+                record.authorization_pending = authorization_paused;
+                if authorization_paused {
+                    scheduler.revoke();
+                    // Failure to persist cannot unpause this running instance.
+                    // Source operations remain denied; a later explicit retry
+                    // must durably clear the denial latch before work can proceed.
+                    if (!was_authorization_pending || record.pending_work.is_some())
+                        && store.save_record(&serde_json::to_value(&record)?).is_err()
+                    {
+                        restore_timing.outcome("authorization_pause_not_persisted");
+                    }
+                }
+                if record.pending_work.is_some() && tracking_valid {
+                    // A restart cannot reuse the original zero-valued event/unknown
+                    // partition. Persist the checked unknown transition before any
+                    // native source recovery admission/readback.
+                    record.dirty_generation = scheduler.dirty_generation;
+                    store.save_record(&serde_json::to_value(&record)?)?;
+                }
+                let runtime = Runtime {
+                    authorization_paused,
+                    record,
+                    scheduler,
+                    baseline,
+                    current,
+                    pending: None,
+                    event_epoch: Arc::new(AtomicU64::new(0)),
+                    force_hash: true,
+                    watch_ok: false,
+                    index_identity,
+                    observation_event_epoch: 0,
+                    observation_uncertainty_epoch: 0,
+                    policy_pending,
+                };
+                let eligible = !runtime.authorization_paused
+                    && !runtime.policy_pending
+                    && !runtime.scheduler.paused
+                    && runtime.record.tracked
+                    && runtime.current.is_some();
+                let outcome = suspend_worker.then(|| {
+                    if eligible {
+                        RestoredIndex::Verified(runtime.record.sanitized())
+                    } else {
+                        let reason = if runtime.policy_pending {
+                            "An approved application root is unavailable, changed, or excluded."
+                        } else {
+                            saved_issue.unwrap_or("No authenticated local index was available.")
+                        };
+                        RestoredIndex::Unavailable {
+                            name: runtime.record.name.clone(),
+                            reason,
+                        }
+                    }
+                });
+                {
+                    let mut apps = shared.apps()?;
+                    ensure!(!apps.contains_key(&id), "duplicate tracked software ID");
+                    apps.insert(id.clone(), runtime);
+                }
+                shared.index_entries.store(index_entries, Ordering::Release);
+                shared
+                    .baseline_entries
+                    .store(baseline_entries, Ordering::Release);
+                shared
+                    .index_path_bytes
+                    .store(index_path_bytes, Ordering::Release);
+                shared
+                    .baseline_path_bytes
+                    .store(baseline_path_bytes, Ordering::Release);
+                drop(restore_timing);
+                #[cfg(windows)]
+                drop(record_timing);
+                progress(i + 1, total);
+                if let Some(outcome) = outcome {
+                    on_index(&tracker, &id, outcome);
+                }
+            }
+            *shared
+                .frozen_frames
+                .lock()
+                .map_err(|_| anyhow!("Tracker frame quota lock failed"))? = frame_quota;
+            if start_worker {
+                *tracker
+                    .worker
+                    .lock()
+                    .map_err(|_| anyhow!("Tracker worker lock failed"))? =
+                    Some(native::start(shared.clone(), receiver)?);
+            }
+            Ok(())
+        })();
+        if hydrated.is_err() {
+            // A source owner may retain this Tracker after an early metadata
+            // commit. Never expose a partially initialized tracker as live.
+            shared.stop.store(true, Ordering::Release);
+        }
+        hydrated?;
+        Ok(tracker)
     }
 
     pub fn software(&self) -> Result<Vec<Value>> {
         self.shared.check_running()?;
         let mut apps = self.shared.apps()?;
+        self.project_software(&mut apps)
+    }
+
+    /// A dashboard read can fall back to explicitly unverified display rows
+    /// instead of waiting for the background worker to release the app map.
+    pub fn try_software(&self) -> Result<Option<Vec<Value>>> {
+        self.shared.check_running()?;
+        let mut apps = match self.shared.apps.try_lock() {
+            Ok(apps) => apps,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::sync::TryLockError::Poisoned(_)) => bail!("Native app ownership lock failed"),
+        };
+        self.project_software(&mut apps).map(Some)
+    }
+
+    fn project_software(&self, apps: &mut BTreeMap<String, Runtime>) -> Result<Vec<Value>> {
         let mut values = Vec::with_capacity(apps.len());
         for app in apps.values_mut() {
-            if self.shared.validate_tracking(app).is_ok() {
+            if self.shared.validate_tracking_for_projection(app).is_ok() {
                 let _ = self.shared.validate_autosave(app);
             }
             sync_record(app);
             let mut value = app.record.sanitized();
+            #[cfg(windows)]
+            if !app.authorization_paused
+                && !app.scheduler.paused
+                && !app.policy_pending
+                && app.current.is_some()
+            {
+                value["localIndexReady"] = json!(true);
+            }
             value["metadataStale"] = json!(app.authorization_paused || app.scheduler.paused);
             value["authorizationPending"] = json!(app.authorization_paused);
-            if app.authorization_paused {
+            if app.authorization_paused || (cfg!(windows) && app.policy_pending) {
                 value["tracked"] = json!(false);
                 value["fileCount"] = Value::Null;
                 value["logicalBytes"] = Value::Null;
@@ -983,6 +1531,10 @@ impl Tracker {
             app.record.provider_id.as_deref() == Some(provider_id),
             "provider selection changed; select and approve the provider first"
         );
+        ensure!(
+            !enabled || app.record.auto_enrollment.as_ref().is_none_or(|enrollment| !enrollment.has_installation_projection()),
+            "A partial Windows installation requires explicit file selection; Autosave is unavailable."
+        );
         self.shared.revoke_autosave(app)?;
         if enabled {
             ensure!(
@@ -1062,21 +1614,12 @@ impl Tracker {
             .context("unknown tracked software")?;
         app.record.validate()?;
         let scope = app.record.tracking_scope();
+        // A missing/replaced native root must not prevent a safe dirty transition.
         ensure!(
             self.shared
-                .store
-                .verify_grant("tracking", &scope, &app.record.tracking_grant)?,
+                .verify_tracking_record_with_scope(&app.record, &scope)?,
             "unknown-state recovery requires genuine signed tracking authority"
         );
-        if let Some(enrollment) = &app.record.auto_enrollment {
-            // Authentication/evidence only. Deliberately NOT revalidate_native:
-            // a missing/replaced root must not prevent a safe dirty transition.
-            enrollment.verify_record(
-                &app.record,
-                self.shared.store.as_ref(),
-                &self.shared.policy,
-            )?;
-        }
         let dirty = app
             .scheduler
             .dirty_generation
@@ -1159,8 +1702,13 @@ impl Tracker {
         let app = apps
             .get_mut(software_id)
             .context("unknown tracked software")?;
-        self.shared.validate_tracking(app)?;
+        self.shared.validate_tracking_for_projection(app)?;
         ensure!(!app.scheduler.paused, "tracking root approval is revoked");
+        #[cfg(windows)]
+        ensure!(
+            !app.policy_pending,
+            "Approved roots are awaiting policy verification"
+        );
         let current = app
             .current
             .as_ref()
@@ -1389,6 +1937,16 @@ impl Tracker {
                 "queued full-scope capture authority is invalid or revoked"
             );
         }
+        self.shared.check_running()?;
+        ensure!(
+            pending.immutable_prepared_capture
+                || (app.event_epoch.load(Ordering::Acquire) == pending.event_epoch
+                    && self.shared.uncertainty_epoch.load(Ordering::Acquire)
+                        == pending.uncertainty_epoch
+                    && self.shared.watch_reset_requested.load(Ordering::Acquire)
+                        <= self.shared.watch_reset_confirmed.load(Ordering::Acquire)),
+            "source events require a new stable capture before this autosave"
+        );
         Ok(json!({"verified": true, "workId": pending.work_id, "generation": pending.generation}))
     }
 
@@ -1465,6 +2023,22 @@ impl Shared {
     }
 
     fn validate_tracking(&self, app: &mut Runtime) -> Result<()> {
+        self.validate_tracking_with(app, |record| self.verify_tracking_record(record))
+    }
+
+    fn validate_tracking_for_projection(&self, app: &mut Runtime) -> Result<()> {
+        // The service can share one request-wide document across browse reads
+        // via single checks; a fresh batch deliberately bypasses that frame.
+        self.validate_tracking_with(app, |record| {
+            self.verify_tracking_record_in_order(record, &record.tracking_scope())
+        })
+    }
+
+    fn validate_tracking_with(
+        &self,
+        app: &mut Runtime,
+        verify: impl FnOnce(&TrackedSoftware) -> Result<bool>,
+    ) -> Result<()> {
         // Polling cached DTOs does not scan sources, but known hint/gap epochs
         // must immediately prevent a stale "clean" UI before the worker drains
         // its bounded queue.
@@ -1476,29 +2050,16 @@ impl Shared {
         if self.uncertainty_epoch.load(Ordering::Acquire) != app.observation_uncertainty_epoch {
             app.force_hash = true;
         }
-        let verification = self
-            .store
-            .verify_grant(
-                "tracking",
-                &app.record.tracking_scope(),
-                &app.record.tracking_grant,
-            )
-            .and_then(|valid| {
-                if valid {
-                    if let Some(enrollment) = &app.record.auto_enrollment {
-                        enrollment.verify_record(&app.record, self.store.as_ref(), &self.policy)?;
-                    }
-                }
-                Ok(valid)
-            });
-        let valid = match verification {
+        let valid = match verify(&app.record) {
             Ok(valid) => valid,
             Err(error) => {
                 if error.is::<TrackingProjectionChanged>() {
                     return Err(error);
                 }
                 self.pause_authorization(app)?;
-                if error.is::<DeferredLegacyAuthority>() {
+                if error.is::<DeferredLegacyAuthority>()
+                    || error.is::<bundle::EnrollmentGrantDenied>()
+                {
                     return Err(error);
                 }
                 bail!(
@@ -1525,6 +2086,46 @@ impl Shared {
             "native tracking authority requires explicit verification"
         );
         Ok(())
+    }
+
+    fn verify_tracking_record(&self, record: &TrackedSoftware) -> Result<bool> {
+        self.verify_tracking_record_with_scope(record, &record.tracking_scope())
+    }
+
+    fn verify_tracking_record_with_scope(
+        &self,
+        record: &TrackedSoftware,
+        scope: &Value,
+    ) -> Result<bool> {
+        let tracking = tracking_grant_check(record, scope);
+        let Some(enrollment) = &record.auto_enrollment else {
+            return self.store.verify_grant(tracking.0, tracking.1, tracking.2);
+        };
+        let batch = enrollment.grant_checks().and_then(|[policy, discovery]| {
+            verify_exact_grant_batch(self.store.as_ref(), [tracking, policy, discovery])
+        });
+        match batch {
+            Ok(results) => finish_enrolled_tracking_grants(record, enrollment, results),
+            Err(error) => preserve_grant_batch_denial(error, || {
+                self.verify_tracking_record_in_order(record, scope)
+            }),
+        }
+    }
+
+    fn verify_tracking_record_in_order(
+        &self,
+        record: &TrackedSoftware,
+        scope: &Value,
+    ) -> Result<bool> {
+        let valid = self
+            .store
+            .verify_grant("tracking", scope, &record.tracking_grant)?;
+        if valid {
+            if let Some(enrollment) = &record.auto_enrollment {
+                enrollment.verify_record_in_order(record, self.store.as_ref())?;
+            }
+        }
+        Ok(valid)
     }
 
     fn pause_authorization(&self, app: &mut Runtime) -> Result<()> {
@@ -1555,16 +2156,9 @@ impl Shared {
         }
         // Keep the latch set on every error, including errors in autosave proof.
         ensure!(
-            self.store.verify_grant(
-                "tracking",
-                &app.record.tracking_scope(),
-                &app.record.tracking_grant
-            )?,
+            self.verify_tracking_record(&app.record)?,
             "tracking approval is revoked"
         );
-        if let Some(enrollment) = &app.record.auto_enrollment {
-            enrollment.verify_record(&app.record, self.store.as_ref(), &self.policy)?;
-        }
         if app.record.autosave {
             let grant = app
                 .record
@@ -1663,7 +2257,11 @@ impl Shared {
 
     fn persist(&self, app: &mut Runtime) -> Result<()> {
         sync_record(app);
-        if let Err(error) = self.store.save_record(&serde_json::to_value(&app.record)?) {
+        self.save_runtime_record(app, &serde_json::to_value(&app.record)?)
+    }
+
+    fn save_runtime_record(&self, app: &mut Runtime, record: &Value) -> Result<()> {
+        if let Err(error) = self.store.save_record(record) {
             app.scheduler.revoke();
             app.record.autosave = false;
             app.record.error =
@@ -1685,6 +2283,16 @@ impl Shared {
         force_hash: bool,
         hash_content: bool,
     ) -> Result<()> {
+        self.reconcile_capture_mode(app, force_hash, scan::CaptureMode::tracking(hash_content))
+    }
+
+    fn reconcile_capture_mode(
+        &self,
+        app: &mut Runtime,
+        force_hash: bool,
+        mode: scan::CaptureMode,
+    ) -> Result<()> {
+        let hash_content = matches!(mode, scan::CaptureMode::Content);
         self.validate_tracking(app)?;
         ensure!(
             !app.scheduler.paused,
@@ -1694,40 +2302,20 @@ impl Shared {
         let uncertainty_before = self.uncertainty_epoch.load(Ordering::Acquire);
         let capture: Result<Snapshot> = (|| {
             if app.policy_pending {
-                for root in &app.record.roots {
-                    let pinned = scan::PinnedRoot::open(root)?;
-                    scan::check_policy(&root.path, &self.policy, root.allowed_files.is_some())?;
-                    pinned.check()?;
-                }
+                self.check_reconcile_policy(&app.record)?;
                 app.policy_pending = false;
             }
-            if let Some(enrollment) = &app.record.auto_enrollment {
-                enrollment.revalidate_native(self.store.as_ref(), &self.policy)?;
-            }
-            let change_proof_valid = app.watch_ok
-                && self.watch_reset_requested.load(Ordering::Acquire)
-                    <= self.watch_reset_confirmed.load(Ordering::Acquire)
-                && !app.force_hash
-                && uncertainty_before == app.observation_uncertainty_epoch
-                && app.current.as_ref().is_some_and(|previous| {
-                    scan::can_reuse_content_cache(&app.record.roots, previous).unwrap_or(false)
-                });
-            let snapshot = scan::capture_index(
-                &app.record.roots,
+            self.capture_reconcile(
+                &app.record,
                 app.current.as_deref(),
-                force_hash || app.force_hash || !change_proof_valid,
-                hash_content,
-                &self.policy,
-                &self.stop,
-                &self.io,
-            )?;
-            ensure!(
-                !snapshot.nodes.is_empty()
-                    || !snapshot.root_metadata.is_empty()
-                    || app.record.bundle_index_source.is_some(),
-                "selected files disappeared before a real initial index was materialized"
-            );
-            Ok(snapshot)
+                !force_hash
+                    && !app.force_hash
+                    && app.watch_ok
+                    && self.watch_reset_requested.load(Ordering::Acquire)
+                        <= self.watch_reset_confirmed.load(Ordering::Acquire)
+                    && uncertainty_before == app.observation_uncertainty_epoch,
+                mode,
+            )
         })();
         match capture {
             Ok(snapshot) => {
@@ -1804,26 +2392,68 @@ impl Shared {
                 }
                 Ok(())
             }
-            Err(error) => {
-                app.scheduler.failed(self.now());
-                app.force_hash = true;
-                if error.downcast_ref::<scan::AuthorityChanged>().is_some() {
-                    let _ = self.revoke_autosave(app);
-                    app.scheduler.revoke();
-                    app.watch_ok = false;
-                    self.reconfigure.store(true, Ordering::Release);
-                    app.record.error =
-                        Some("Approved root identity changed; native approval is required.".into());
-                } else {
-                    app.record.error = Some(diagnostics::bounded_message(format_args!(
-                        "Source is unavailable, unsafe, or changing; reconciliation will retry. {}",
-                        diagnostics::message(&error)
-                    )));
-                }
-                self.persist(app)?;
-                Err(error)
-            }
+            Err(error) => self.reconcile_failed(app, error),
         }
+    }
+
+    fn check_reconcile_policy(&self, record: &TrackedSoftware) -> Result<()> {
+        for root in &record.roots {
+            let pinned = scan::PinnedRoot::open(root)?;
+            bundle::audit_materialization_root(root, &pinned, &self.policy)?;
+        }
+        Ok(())
+    }
+
+    fn capture_reconcile(
+        &self,
+        record: &TrackedSoftware,
+        previous: Option<&Snapshot>,
+        may_reuse_content: bool,
+        mode: scan::CaptureMode,
+    ) -> Result<Snapshot> {
+        if let Some(enrollment) = &record.auto_enrollment {
+            enrollment.revalidate_native(self.store.as_ref(), &self.policy)?;
+        }
+        let reuse_content = may_reuse_content
+            && previous.is_some_and(|previous| {
+                scan::can_reuse_content_cache(&record.roots, previous).unwrap_or(false)
+            });
+        let snapshot = scan::capture_index_mode(
+            &record.roots,
+            previous,
+            !reuse_content,
+            mode,
+            &self.policy,
+            &self.stop,
+            &self.io,
+        )?;
+        ensure!(
+            !snapshot.nodes.is_empty()
+                || !snapshot.root_metadata.is_empty()
+                || record.bundle_index_source.is_some(),
+            "selected files disappeared before a real initial index was materialized"
+        );
+        Ok(snapshot)
+    }
+
+    fn reconcile_failed(&self, app: &mut Runtime, error: anyhow::Error) -> Result<()> {
+        app.scheduler.failed(self.now());
+        app.force_hash = true;
+        if error.downcast_ref::<scan::AuthorityChanged>().is_some() {
+            let _ = self.revoke_autosave(app);
+            app.scheduler.revoke();
+            app.watch_ok = false;
+            self.reconfigure.store(true, Ordering::Release);
+            app.record.error =
+                Some("Approved root identity changed; native approval is required.".into());
+        } else {
+            app.record.error = Some(diagnostics::bounded_message(format_args!(
+                "Source is unavailable, unsafe, or changing; reconciliation will retry. {}",
+                diagnostics::message(&error)
+            )));
+        }
+        self.persist(app)?;
+        Err(error)
     }
 
     fn capture_source(&self, app: &Runtime) -> Result<Value> {
@@ -1941,10 +2571,24 @@ impl Shared {
             app.record.pending_work.is_none(),
             "original durable native work requires recovery before creating new work"
         );
+        // These are the epochs of the snapshot, not epochs to resample after
+        // selection, pinning and durable proof work.
+        let event_epoch = app.observation_event_epoch;
+        let uncertainty_epoch = app.observation_uncertainty_epoch;
+        let watch_requested = self.watch_reset_requested.load(Ordering::Acquire);
+        let watch_confirmed = self.watch_reset_confirmed.load(Ordering::Acquire);
+        let events = app.event_epoch.clone();
+        let is_current = || {
+            events.load(Ordering::Acquire) == event_epoch
+                && self.uncertainty_epoch.load(Ordering::Acquire) == uncertainty_epoch
+                && (!automatic
+                    || (watch_requested <= watch_confirmed
+                        && self.watch_reset_requested.load(Ordering::Acquire) == watch_requested
+                        && self.watch_reset_confirmed.load(Ordering::Acquire) == watch_confirmed))
+                && !self.stop.load(Ordering::Acquire)
+        };
         ensure!(
-            app.event_epoch.load(Ordering::Acquire) == app.observation_event_epoch
-                && self.uncertainty_epoch.load(Ordering::Acquire)
-                    == app.observation_uncertainty_epoch,
+            is_current(),
             "source events require reconciliation before upload admission"
         );
         let captured = app
@@ -2053,6 +2697,10 @@ impl Shared {
                 "baselineIdentity": app.baseline.as_ref().map(|s| s.identity()).transpose()?,
                 "snapshotMode": "additive_full_scope", "keepsHistory": true,
             });
+            ensure!(
+                is_current(),
+                "source changed while the upload scope was prepared"
+            );
             let grant = self
                 .store
                 .issue_grant("tracking_full_capture", &proof_scope)?;
@@ -2101,6 +2749,10 @@ impl Shared {
             }
         });
         model::bounded_serialized(&request, 512 * 1024 * 1024)?;
+        ensure!(
+            is_current(),
+            "source changed while the upload scope was prepared"
+        );
         let flight = app.scheduler.begin(work_id.clone(), self.now())?;
         app.pending = Some(Pending {
             work_id,
@@ -2108,8 +2760,8 @@ impl Shared {
             captured,
             selected,
             full_scope,
-            event_epoch: app.event_epoch.load(Ordering::Acquire),
-            uncertainty_epoch: self.uncertainty_epoch.load(Ordering::Acquire),
+            event_epoch,
+            uncertainty_epoch,
             scope,
             receipt: None,
             receipt_evidence: None,
@@ -2343,21 +2995,34 @@ impl Shared {
 }
 
 fn sync_record(app: &mut Runtime) {
-    app.record.dirty_generation = app.scheduler.dirty_generation;
-    app.record.last_confirmed_uploaded_generation =
-        app.scheduler.last_confirmed_uploaded_generation;
-    app.record.dirty = app.scheduler.content_dirty || app.scheduler.needs_reconcile;
-    app.record.status = if app.authorization_paused {
+    sync_record_fields(
+        &mut app.record,
+        &app.scheduler,
+        app.authorization_paused,
+        app.pending.is_some(),
+    );
+}
+
+fn sync_record_fields(
+    record: &mut TrackedSoftware,
+    scheduler: &Scheduler,
+    authorization_paused: bool,
+    uploading: bool,
+) {
+    record.dirty_generation = scheduler.dirty_generation;
+    record.last_confirmed_uploaded_generation = scheduler.last_confirmed_uploaded_generation;
+    record.dirty = scheduler.content_dirty || scheduler.needs_reconcile;
+    record.status = if authorization_paused {
         "needs_authorization"
-    } else if app.scheduler.paused {
+    } else if scheduler.paused {
         "error"
-    } else if app.pending.is_some() {
+    } else if uploading {
         "uploading"
-    } else if app.record.error.is_some() {
+    } else if record.error.is_some() {
         "error"
-    } else if app.scheduler.needs_reconcile {
+    } else if scheduler.needs_reconcile {
         "checking"
-    } else if app.scheduler.content_dirty {
+    } else if scheduler.content_dirty {
         "needs_backup"
     } else {
         "saved"
@@ -2431,6 +3096,9 @@ fn validate_work_files(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod materialization_progress_tests;
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests;

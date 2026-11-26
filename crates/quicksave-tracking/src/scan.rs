@@ -2,20 +2,28 @@
 //! Bounded, read-only stable-file capture. This is not an app-atomic snapshot.
 
 use crate::{
-    diagnostics::{InspectionSide, PolicyRootFailure, RootContext, ScopeGrantViolation},
+    diagnostics::{
+        InspectionSide, PolicyRootFailure, RootContext, ScopeGrantViolation, StageTimer,
+    },
     model::{
         is_secret_component, validate_absolute, validate_relative, ApprovedRoot, BaselineReference,
         NativeMetadata, Node, RootIdentity, Snapshot, TrackedSoftware, TrackingPolicy,
         MAX_BASELINE_BYTES, MAX_FILES, MAX_PATH_BYTES,
     },
-    TrackingStore,
+    sidecar, TrackingStore,
 };
 use anyhow::{bail, ensure, Context, Result};
-use quicksave_platform::{EntryKind, FileStamp, SafeRoot};
+#[cfg(windows)]
+use quicksave_platform::{
+    ApprovalGroupBudgetExceeded, ApprovalGroupFailure, DirectoryIdentityInspectionFailure,
+    DirectoryIdentityInspectionSide, NativeLinkStamp, WindowsMetadataEntry, WindowsNativeMetadata,
+};
+use quicksave_platform::{EntryKind, FileStamp, MetadataEntry, SafeRoot};
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     fs::File,
-    io::{Read, Write},
+    io::Read,
     path::Path,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
@@ -47,6 +55,59 @@ impl std::fmt::Display for AuthorityChanged {
     }
 }
 impl std::error::Error for AuthorityChanged {}
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) enum WindowsTreeOmission {
+    ExcludedName,
+    HardLink,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for WindowsTreeOmission {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ExcludedName => "tracked tree contains excluded repository/cache/key material; select narrower roots",
+            Self::HardLink => "An indexed entry has multiple hard links.",
+        })
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for WindowsTreeOmission {}
+
+#[cfg(windows)]
+pub(crate) fn windows_projection_root(error: &anyhow::Error) -> Option<&str> {
+    if error.is::<WindowsTreeOmission>()
+        || error.is::<quicksave_platform::UnsupportedWindowsReparse>()
+        || error.is::<quicksave_platform::LinkOutsideLogicalRoot>()
+    {
+        RootContext::enumerated_windows_root(error)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn project_windows_installation_leaves(
+    root: &ApprovedRoot,
+    pin: &PinnedRoot,
+    stop: &AtomicBool,
+) -> Result<std::collections::BTreeSet<String>> {
+    stopped(stop)?;
+    pin.check_approved(root)?;
+    let leaves = pin.safe.project_windows_installation_leaves(
+        &anchor::census_identity(&root.identity),
+        4096,
+        |name| !is_secret_component(name),
+    )?;
+    stopped(stop)?;
+    ensure!(
+        !leaves.is_empty(),
+        "no eligible direct installation files remain"
+    );
+    Ok(leaves.into_iter().collect())
+}
 
 #[cfg(unix)]
 mod anchor {
@@ -293,6 +354,7 @@ mod anchor {
 pub(crate) struct PinnedRoot {
     pub safe: SafeRoot,
     anchor: anchor::Anchor,
+    path: std::path::PathBuf,
 }
 
 impl PinnedRoot {
@@ -301,13 +363,42 @@ impl PinnedRoot {
         let anchor = anchor::Anchor::open(&root.path)?;
         ensure!(anchor.identity() == root.identity, AuthorityChanged);
         let safe = SafeRoot::open(&root.path)?;
-        anchor.check()?;
-        Ok(Self { safe, anchor })
+        let pinned = Self {
+            safe,
+            anchor,
+            path: root.path.clone(),
+        };
+        pinned.check()?;
+        Ok(pinned)
+    }
+
+    pub(crate) fn identity(&self) -> RootIdentity {
+        self.anchor.identity()
     }
 
     pub(crate) fn check(&self) -> Result<()> {
         self.anchor.check()?;
-        ensure!(self.safe.same_root(&self.safe)?, AuthorityChanged);
+        self.check_safe_identity()
+    }
+
+    fn check_safe_identity(&self) -> Result<()> {
+        let safe = self.safe.identity()?;
+        let anchor = self.identity();
+        ensure!(
+            safe.device == anchor.device && safe.file_id == anchor.file_id,
+            AuthorityChanged
+        );
+        Ok(())
+    }
+
+    fn check_approved(&self, root: &ApprovedRoot) -> Result<()> {
+        self.check_path(&root.path)?;
+        ensure!(self.identity() == root.identity, AuthorityChanged);
+        self.check()
+    }
+
+    fn check_path(&self, path: &Path) -> Result<()> {
+        ensure!(self.path.as_os_str() == path.as_os_str(), AuthorityChanged);
         Ok(())
     }
 
@@ -366,8 +457,7 @@ pub(crate) fn approve_root_identity(
     policy: &TrackingPolicy,
     manual_leaves: bool,
 ) -> Result<RootIdentity> {
-    check_policy(path, policy, manual_leaves)?;
-    pin_identity(path)
+    Ok(check_policy_mode(path, policy, manual_leaves, true)?.identity())
 }
 
 #[derive(Clone, Copy)]
@@ -376,29 +466,31 @@ pub(crate) enum CandidateScope {
     SelectedLeaves,
 }
 
-/// Candidate identity/provenance only, NOT content/index/grant authority.
-/// Every retained normalized root still requires check_policy()'s complete
-/// native anti-alias proof before indexing or granting it.
-pub(crate) fn pin_candidate_identity(
+/// Retain the same checked pins for candidate normalization and later audit.
+/// This establishes provenance and ancestry only. Every retained root still
+/// needs the complete native anti-alias proof before indexing or granting it.
+pub(crate) fn pin_candidate_root(
     path: &Path,
     policy: &TrackingPolicy,
     scope: CandidateScope,
-) -> Result<RootIdentity> {
+) -> Result<PinnedRoot> {
     check_policy_mode(
         path,
         policy,
         matches!(scope, CandidateScope::SelectedLeaves),
         false,
-    )?;
-    pin_identity(path)
+    )
 }
 
+#[cfg(test)]
 fn pin_identity(path: &Path) -> Result<RootIdentity> {
-    let anchor = anchor::Anchor::open(path)?;
-    let safe = SafeRoot::open(path)?;
-    anchor.check()?;
-    ensure!(safe.same_root(&safe)?, AuthorityChanged);
-    Ok(anchor.identity())
+    let pinned = PinnedRoot {
+        safe: SafeRoot::open(path)?,
+        anchor: anchor::Anchor::open(path)?,
+        path: path.to_owned(),
+    };
+    pinned.check()?;
+    Ok(pinned.identity())
 }
 
 pub(crate) fn check_policy(
@@ -406,15 +498,42 @@ pub(crate) fn check_policy(
     policy: &TrackingPolicy,
     manual_leaves: bool,
 ) -> Result<()> {
-    check_policy_mode(path, policy, manual_leaves, true)
+    check_policy_with_pin(path, policy, manual_leaves, None)
 }
 
-fn check_policy_mode(
+/// Reuse only the exact retained selected pin, never path-only authority. The
+/// caller must still honor its approved scope and any later capture checks.
+pub(crate) fn check_policy_with_pin(
     path: &Path,
     policy: &TrackingPolicy,
     manual_leaves: bool,
-    full_audit: bool,
+    existing: Option<&PinnedRoot>,
 ) -> Result<()> {
+    let Some(pinned) = existing else {
+        return check_policy_mode(path, policy, manual_leaves, true).map(drop);
+    };
+    let _timing = StageTimer::new("tracking_policy_audit", 1, 0);
+    validate_policy_selection(path, policy)?;
+    pinned.check_path(path)?;
+    selected_policy_step(path, policy, "pin_policy_selected_root", || {
+        pinned.check_safe_identity()
+    })?;
+    selected_policy_step(path, policy, "pin_policy_selected_anchor", || {
+        pinned.anchor.check()
+    })?;
+    audit_policy(pinned, policy, manual_leaves, true)
+}
+
+// Stored and enrollment policies each allow 128 exclusions. Their effective
+// union can contain 256 raw entries, plus data_dir. Bound before dedup/I/O.
+const MAX_POLICY_EXCLUSIONS: usize = 256;
+const POLICY_EXCLUSIONS_BOUND_ERROR: &str = "too many effective protected paths";
+
+fn validate_policy_selection(path: &Path, policy: &TrackingPolicy) -> Result<()> {
+    ensure!(
+        policy.excluded_paths.len() <= MAX_POLICY_EXCLUSIONS,
+        POLICY_EXCLUSIONS_BOUND_ERROR
+    );
     validate_absolute(path)?;
     for component in path.components() {
         if let std::path::Component::Normal(text) = component {
@@ -424,27 +543,104 @@ fn check_policy_mode(
             );
         }
     }
-    let safe = PolicyRootFailure::new(
-        path,
-        None,
-        InspectionSide::Selected,
-        "pin_policy_selected_root",
-    )
-    .run(policy, || SafeRoot::open(path))?;
-    let anchor = PolicyRootFailure::new(
-        path,
-        None,
-        InspectionSide::Selected,
-        "pin_policy_selected_anchor",
-    )
-    .run(policy, || anchor::Anchor::open(path))?;
-    for denied in std::iter::once(&policy.data_dir).chain(policy.excluded_paths.iter()) {
-        ensure!(
-            !path.starts_with(denied) && (manual_leaves || !denied.starts_with(path)),
-            ScopeGrantViolation(
-                "selected root overlaps excluded QuickSave/repository/config/key material"
-            )
-        );
+    Ok(())
+}
+
+fn check_policy_mode(
+    path: &Path,
+    policy: &TrackingPolicy,
+    manual_leaves: bool,
+    full_audit: bool,
+) -> Result<PinnedRoot> {
+    let _timing = StageTimer::new("tracking_policy_audit", 1, 0);
+    validate_policy_selection(path, policy)?;
+    let safe = selected_policy_step(path, policy, "pin_policy_selected_root", || {
+        #[cfg(all(test, windows))]
+        policy_batch_tests::SELECTED_ROOT_OPENS
+            .set(policy_batch_tests::SELECTED_ROOT_OPENS.get() + 1);
+        SafeRoot::open(path)
+    })?;
+    let anchor = selected_policy_step(path, policy, "pin_policy_selected_anchor", || {
+        #[cfg(all(test, windows))]
+        policy_batch_tests::SELECTED_ANCHOR_OPENS
+            .set(policy_batch_tests::SELECTED_ANCHOR_OPENS.get() + 1);
+        anchor::Anchor::open(path)
+    })?;
+    let pinned = PinnedRoot {
+        safe,
+        anchor,
+        path: path.to_owned(),
+    };
+    audit_policy(&pinned, policy, manual_leaves, full_audit)?;
+    Ok(pinned)
+}
+
+fn selected_policy_step<T>(
+    path: &Path,
+    policy: &TrackingPolicy,
+    stage: &'static str,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    PolicyRootFailure::new(path, None, InspectionSide::Selected, stage).run(policy, operation)
+}
+
+fn policy_protected_paths(policy: &TrackingPolicy) -> Vec<&Path> {
+    // `Path` equality normalizes some spellings. Only equal raw OsStr inputs
+    // share a proof. Keep first-seen order and the path for failure attribution.
+    let mut seen = HashSet::new();
+    std::iter::once(&policy.data_dir)
+        .chain(&policy.excluded_paths)
+        .filter(|denied| seen.insert(denied.as_os_str()))
+        .map(|denied| denied.as_path())
+        .collect()
+}
+
+fn reject_lexical_policy_overlap(path: &Path, denied: &Path, manual_leaves: bool) -> Result<()> {
+    ensure!(
+        !path.starts_with(denied) && (manual_leaves || !denied.starts_with(path)),
+        ScopeGrantViolation(
+            "selected root overlaps excluded QuickSave/repository/config/key material"
+        )
+    );
+    Ok(())
+}
+
+fn reject_native_policy_overlap(overlap: bool) -> Result<()> {
+    ensure!(
+        !overlap,
+        ScopeGrantViolation("selected native root aliases an excluded root")
+    );
+    Ok(())
+}
+
+fn audit_policy(
+    pinned: &PinnedRoot,
+    policy: &TrackingPolicy,
+    manual_leaves: bool,
+    full_audit: bool,
+) -> Result<()> {
+    let path = pinned.path.as_path();
+    let safe = &pinned.safe;
+    let anchor = &pinned.anchor;
+    let protected_timing = StageTimer::new(
+        "tracking_policy_protected_proof",
+        1 + policy.excluded_paths.len(),
+        0,
+    );
+    let denied_paths = policy_protected_paths(policy);
+    #[cfg(windows)]
+    let mut protected = Vec::new();
+    let lexical_preflight = cfg!(windows) && full_audit && !manual_leaves;
+    if lexical_preflight {
+        // Keep lexical rejection ahead of any protected pin/census in a full batch audit.
+        for &denied in &denied_paths {
+            reject_lexical_policy_overlap(path, denied, false)?;
+        }
+    }
+    for denied in denied_paths {
+        if !lexical_preflight {
+            reject_lexical_policy_overlap(path, denied, manual_leaves)?;
+        }
         if manual_leaves || !full_audit {
             // No recursive scan of unapproved siblings. The actual selected
             // leaves are opened as regular files only, never directories.
@@ -461,7 +657,7 @@ fn check_policy_mode(
                 Err(error) => return Err(error),
             };
             ensure!(
-                !anchor.inside(&excluded) && (manual_leaves || !excluded.inside(&anchor)),
+                !anchor.inside(&excluded) && (manual_leaves || !excluded.inside(anchor)),
                 ScopeGrantViolation(
                     "selected native root/parent has a forbidden protected ancestor relationship"
                 )
@@ -486,27 +682,370 @@ fn check_policy_mode(
                 Err(error) if is_missing(&error) => continue,
                 Err(error) => return Err(error),
             };
-            let overlap = PolicyRootFailure::new(
-                path,
-                Some(denied),
+            #[cfg(windows)]
+            {
+                // Compact indices belong to successfully pinned inputs, not the
+                // original exclusions list (which can contain missing paths).
+                protected.push((denied, excluded));
+                if protected.len() == POLICY_BATCH_ROOTS {
+                    inspect_policy_batch(path, policy, safe, &protected)?;
+                    // Release this chunk before opening any more protected roots.
+                    // Successful chunks are not approval: every exclusion and
+                    // the final selected anchor check must still succeed.
+                    protected.clear();
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let overlap = PolicyRootFailure::new(
+                    path,
+                    Some(denied),
+                    InspectionSide::Both,
+                    "inspect_policy_overlap",
+                )
+                .run(policy, || safe.overlaps_for_approval(&excluded))?;
+                reject_native_policy_overlap(overlap)?;
+            }
+        }
+    }
+    #[cfg(windows)]
+    if full_audit && !manual_leaves && !protected.is_empty() {
+        inspect_policy_batch(path, policy, safe, &protected)?;
+    }
+    drop(protected_timing);
+    verify_policy_selected(pinned, policy)
+}
+
+fn verify_policy_selected(pinned: &PinnedRoot, policy: &TrackingPolicy) -> Result<()> {
+    let path = pinned.path.as_path();
+    selected_policy_step(path, policy, "verify_policy_selected_anchor", || {
+        pinned.anchor.check()
+    })?;
+    selected_policy_step(path, policy, "verify_policy_selected_root", || {
+        pinned.check_safe_identity()
+    })
+}
+
+#[cfg(all(test, windows))]
+#[path = "policy_batch_tests.rs"]
+mod policy_batch_tests;
+
+#[cfg(windows)]
+const POLICY_BATCH_ROOTS: usize = 64;
+
+#[cfg(windows)]
+fn inspect_policy_batch(
+    selected: &Path,
+    policy: &TrackingPolicy,
+    safe: &SafeRoot,
+    protected: &[(&Path, SafeRoot)],
+) -> Result<()> {
+    ensure!(
+        protected.len() <= POLICY_BATCH_ROOTS,
+        "oversized native policy approval chunk"
+    );
+    #[cfg(test)]
+    policy_batch_tests::BATCH_COUNTS.with(|counts| {
+        let (calls, max_roots, total_roots) = counts.get();
+        counts.set((
+            calls + 1,
+            max_roots.max(protected.len()),
+            total_roots + protected.len(),
+        ));
+    });
+    let handles: Vec<_> = protected.iter().map(|(_, root)| root).collect();
+    let overlaps = match safe.overlaps_for_approval_batch(&handles) {
+        Ok(overlaps) => overlaps,
+        Err(error) => {
+            let denied = error
+                .downcast_ref::<quicksave_platform::ApprovalBatchFailure>()
+                .and_then(|failure| failure.protected_index)
+                .and_then(|index| protected.get(index))
+                .map(|(path, _)| *path);
+            // Both permits the native inspection marker to refine side/stage/path.
+            // None (selected/batch-wide) must never be attributed to an arbitrary
+            // protected path. Preserve every original typed/native cause.
+            return PolicyRootFailure::new(
+                selected,
+                denied,
                 InspectionSide::Both,
                 "inspect_policy_overlap",
             )
-            .run(policy, || safe.overlaps_for_approval(&excluded))?;
-            ensure!(
-                !overlap,
-                ScopeGrantViolation("selected native root aliases an excluded root")
-            );
+            .run(policy, || Err(error));
+        }
+    };
+    ensure!(
+        overlaps.len() == protected.len(),
+        "incomplete native policy approval batch"
+    );
+    reject_native_policy_overlap(overlaps.into_iter().any(|overlap| overlap))
+}
+
+// At most 64 distinct pins and 32 * 32 pairs are inspected per native group.
+// Release each protected chunk before opening the next.
+#[cfg(windows)]
+const STARTUP_POLICY_GROUP_SIDE: usize = POLICY_BATCH_ROOTS / 2;
+
+/// Check authenticated saved roots independently, in input order. Return the
+/// exact selected pins for revalidation just before hydration uses each app's
+/// sidecars. Protected pins do not outlive the proof, which does not authorize
+/// later capture.
+#[cfg(windows)]
+pub(crate) fn check_startup_root_policies(
+    roots: &[&ApprovedRoot],
+    policy: &TrackingPolicy,
+) -> Vec<Result<PinnedRoot>> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    if policy.excluded_paths.len() > MAX_POLICY_EXCLUSIONS {
+        return roots
+            .iter()
+            .map(|_| Err(anyhow::anyhow!(POLICY_EXCLUSIONS_BOUND_ERROR)))
+            .collect();
+    }
+    let _timing = StageTimer::new("tracking_policy_audit", roots.len(), 0);
+    let denied_paths = policy_protected_paths(policy);
+    roots
+        .chunks(STARTUP_POLICY_GROUP_SIDE)
+        .flat_map(|roots| check_startup_policy_chunk(roots, policy, &denied_paths))
+        .collect()
+}
+
+#[cfg(windows)]
+fn check_startup_policy_chunk(
+    roots: &[&ApprovedRoot],
+    policy: &TrackingPolicy,
+    denied_paths: &[&Path],
+) -> Vec<Result<PinnedRoot>> {
+    let pins: Vec<Result<PinnedRoot>> = roots
+        .iter()
+        .map(|&root| {
+            let path = &root.path;
+            validate_policy_selection(path, policy)?;
+            let pin = selected_policy_step(path, policy, "pin_policy_selected_root", || {
+                PinnedRoot::open(root)
+            })?;
+            if root.allowed_files.is_some() {
+                // The protected-descendant exception and ancestry-only proof
+                // apply to approved leaves, not to their parent's entire tree.
+                audit_policy(&pin, policy, true, true)?;
+            } else {
+                for &denied in denied_paths {
+                    reject_lexical_policy_overlap(path, denied, false)?;
+                }
+            }
+            Ok(pin)
+        })
+        .collect();
+
+    // Collect inspection outcomes separately while the groups borrow pins.
+    let mut results: Vec<_> = roots.iter().map(|_| Ok(())).collect();
+    'chunks: for denied_chunk in denied_paths.chunks(STARTUP_POLICY_GROUP_SIDE) {
+        let active: Vec<_> = pins
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| roots[*index].allowed_files.is_none() && results[*index].is_ok())
+            .filter_map(|(index, pin)| pin.as_ref().ok().map(|pin| (index, pin)))
+            .collect();
+        let Some(&(_, first)) = active.first() else {
+            break;
+        };
+        let mut protected = Vec::new();
+        for &denied in denied_chunk {
+            const STAGE: &str = "pin_policy_protected_root";
+            let opened =
+                PolicyRootFailure::new(&first.path, Some(denied), InspectionSide::Protected, STAGE)
+                    .run(policy, || SafeRoot::open(denied));
+            match opened {
+                Ok(pin) => protected.push((denied, pin)),
+                Err(error) if is_missing(&error) => continue,
+                Err(error) => {
+                    fail_startup_policy_group(
+                        &active,
+                        &mut results,
+                        policy,
+                        Some(denied),
+                        STAGE,
+                        error,
+                    );
+                    break 'chunks;
+                }
+            }
+        }
+        if !protected.is_empty() {
+            inspect_startup_policy_group(&active, &mut results, policy, &protected);
         }
     }
-    PolicyRootFailure::new(
-        path,
-        None,
-        InspectionSide::Selected,
-        "verify_policy_selected_anchor",
-    )
-    .run(policy, || anchor.check())?;
-    Ok(())
+    pins.into_iter()
+        .zip(results)
+        .zip(roots)
+        .map(|((pin, result), root)| {
+            let pin = pin?;
+            result?;
+            if root.allowed_files.is_none() {
+                // Leaf audits already verified their selected pins. Tree pins
+                // still need verification even if every protection was missing.
+                verify_policy_selected(&pin, policy)?;
+            }
+            Ok(pin)
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn inspect_startup_policy_group(
+    selected: &[(usize, &PinnedRoot)],
+    results: &mut [Result<()>],
+    policy: &TrackingPolicy,
+    protected: &[(&Path, SafeRoot)],
+) {
+    const STAGE: &str = "inspect_policy_overlap";
+    let pairs: Vec<_> = selected
+        .iter()
+        .flat_map(|(_, pin)| protected.iter().map(move |(_, denied)| (&pin.safe, denied)))
+        .collect();
+    #[cfg(test)]
+    policy_batch_tests::STARTUP_GROUP_COUNTS.with(|counts| {
+        let (calls, max_pairs, total_pairs) = counts.get();
+        counts.set((
+            calls + 1,
+            max_pairs.max(pairs.len()),
+            total_pairs + pairs.len(),
+        ));
+    });
+    match SafeRoot::overlaps_for_approval_group(&pairs) {
+        Ok(overlaps) if overlaps.len() == pairs.len() => {
+            for (&(index, _), row) in selected.iter().zip(overlaps.chunks_exact(protected.len())) {
+                results[index] = reject_native_policy_overlap(row.iter().any(|&overlap| overlap));
+            }
+            return;
+        }
+        Ok(_) => {
+            fail_startup_policy_group(
+                selected,
+                results,
+                policy,
+                None,
+                STAGE,
+                anyhow::anyhow!("incomplete native policy approval group"),
+            );
+            return;
+        }
+        Err(error) if error.is::<ApprovalGroupBudgetExceeded>() => {
+            // Aggregate capacity is not a native failure. Each pair must
+            // still pass the complete, independently bounded native proof.
+        }
+        Err(error) => {
+            let at = error
+                .downcast_ref::<ApprovalGroupFailure>()
+                .and_then(|failure| failure.pair_index)
+                .filter(|&at| at < pairs.len());
+            if let Some(at) = at.filter(|_| startup_failure_is_selected(&error)) {
+                let (index, pin) = selected[at / protected.len()];
+                results[index] =
+                    PolicyRootFailure::new(&pin.path, None, InspectionSide::Both, STAGE)
+                        .run(policy, || Err(error));
+                // No partial answers were returned. Keep this root's exact
+                // failure, and prove the other selected roots independently.
+            } else {
+                let denied = at.map(|at| protected[at % protected.len()].0);
+                fail_startup_policy_group(selected, results, policy, denied, STAGE, error);
+                return;
+            }
+        }
+    }
+
+    for &(index, pin) in selected {
+        if results[index].is_err() {
+            continue;
+        }
+        for (denied, guard) in protected {
+            match pin.safe.overlaps_for_approval(guard) {
+                Ok(false) => continue,
+                Ok(true) => results[index] = reject_native_policy_overlap(true),
+                Err(error) if startup_failure_is_selected(&error) => {
+                    results[index] =
+                        PolicyRootFailure::new(&pin.path, None, InspectionSide::Both, STAGE)
+                            .run(policy, || Err(error));
+                }
+                Err(error) => {
+                    fail_startup_policy_group(
+                        selected,
+                        results,
+                        policy,
+                        Some(denied),
+                        STAGE,
+                        error,
+                    );
+                    return;
+                }
+            }
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn startup_failure_is_selected(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<DirectoryIdentityInspectionFailure>()
+        .is_some_and(|failure| failure.side == DirectoryIdentityInspectionSide::Selected)
+}
+
+#[cfg(windows)]
+fn fail_startup_policy_group(
+    selected: &[(usize, &PinnedRoot)],
+    results: &mut [Result<()>],
+    policy: &TrackingPolicy,
+    denied: Option<&Path>,
+    stage: &'static str,
+    error: anyhow::Error,
+) {
+    #[derive(Debug, Clone)]
+    struct SharedFailure(std::sync::Arc<anyhow::Error>);
+    impl std::fmt::Display for SharedFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("shared startup policy proof failed")
+        }
+    }
+    impl std::error::Error for SharedFailure {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref().as_ref())
+        }
+    }
+
+    // Fan out the failure without losing its original cause or the markers
+    // used by anyhow downcasts to locate a native group failure.
+    let group = error.downcast_ref::<ApprovalGroupFailure>().cloned();
+    let native = error
+        .downcast_ref::<DirectoryIdentityInspectionFailure>()
+        .cloned();
+    let shared = SharedFailure(std::sync::Arc::new(error));
+    for &(index, pin) in selected {
+        if results[index].is_err() {
+            continue;
+        }
+        let mut error = anyhow::Error::new(shared.clone());
+        if let Some(failure) = &group {
+            error = error.context(failure.clone());
+        }
+        let mut side = if denied.is_some() {
+            InspectionSide::Protected
+        } else {
+            InspectionSide::Both
+        };
+        if let Some(failure) = &native {
+            // Do not classify an invalid/unattributed selected error as the
+            // selected-side failure of every other root in the group.
+            if failure.side == DirectoryIdentityInspectionSide::Protected {
+                side = InspectionSide::Both;
+                error = error.context(failure.clone());
+            }
+        }
+        results[index] =
+            PolicyRootFailure::new(&pin.path, denied, side, stage).run(policy, || Err(error));
+    }
 }
 
 fn stopped(stop: &AtomicBool) -> Result<()> {
@@ -534,6 +1073,64 @@ pub(crate) fn capture(
     )
 }
 
+enum CaptureListing {
+    SelectedLeaves,
+    Tree(Vec<MetadataEntry>),
+    #[cfg(windows)]
+    WindowsMetadata(usize, MetadataCensus),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MetadataCensus {
+    Tracking,
+    #[cfg(windows)]
+    WindowsSource,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CaptureMode {
+    Metadata(MetadataCensus),
+    Content,
+}
+
+impl CaptureMode {
+    pub(crate) fn tracking(hash_content: bool) -> Self {
+        if hash_content {
+            Self::Content
+        } else {
+            Self::Metadata(MetadataCensus::Tracking)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl MetadataCensus {
+    fn visit_tree(
+        self,
+        safe: &SafeRoot,
+        expected: &quicksave_platform::RootIdentity,
+        visit: impl FnMut(WindowsMetadataEntry) -> Result<()>,
+    ) -> Result<WindowsNativeMetadata> {
+        match self {
+            Self::Tracking => safe.visit_windows_metadata(expected, visit),
+            Self::WindowsSource => safe.visit_windows_source_metadata(expected, visit),
+        }
+    }
+
+    fn visit_leaves<'a>(
+        self,
+        safe: &SafeRoot,
+        expected: &quicksave_platform::RootIdentity,
+        leaves: impl IntoIterator<Item = &'a str>,
+        visit: impl FnMut(&str, Result<Option<WindowsNativeMetadata>>) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Tracking => safe.visit_windows_file_metadata(expected, leaves, visit),
+            Self::WindowsSource => safe.visit_windows_source_file_metadata(expected, leaves, visit),
+        }
+    }
+}
+
 /// Metadata-only inventory never reads payload bytes. Content hashing is an
 /// explicit capture operation, not a side effect of status or UI pagination.
 #[allow(clippy::too_many_arguments)]
@@ -546,6 +1143,49 @@ pub(crate) fn capture_index(
     stop: &AtomicBool,
     counters: &IoCounters,
 ) -> Result<Snapshot> {
+    capture_index_mode(
+        roots,
+        previous,
+        force_hash,
+        CaptureMode::tracking(hash_content),
+        policy,
+        stop,
+        counters,
+    )
+}
+
+pub(crate) fn capture_index_mode(
+    roots: &[ApprovedRoot],
+    previous: Option<&Snapshot>,
+    force_hash: bool,
+    mode: CaptureMode,
+    policy: &TrackingPolicy,
+    stop: &AtomicBool,
+    counters: &IoCounters,
+) -> Result<Snapshot> {
+    capture_index_mode_with_pin(
+        roots, previous, force_hash, mode, policy, stop, counters, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_index_mode_with_pin(
+    roots: &[ApprovedRoot],
+    previous: Option<&Snapshot>,
+    force_hash: bool,
+    mode: CaptureMode,
+    policy: &TrackingPolicy,
+    stop: &AtomicBool,
+    counters: &IoCounters,
+    retained: Option<&PinnedRoot>,
+) -> Result<Snapshot> {
+    ensure!(
+        retained.is_none() || roots.len() == 1,
+        "retained pin requires one approved root"
+    );
+    let hash_content = matches!(mode, CaptureMode::Content);
+    let capture_timing =
+        crate::diagnostics::StageTimer::new("tracking_capture_observe", roots.len(), 0);
     let mut snapshot = Snapshot {
         content_captured: hash_content
             || (!force_hash && previous.is_some_and(|previous| previous.content_captured)),
@@ -553,11 +1193,39 @@ pub(crate) fn capture_index(
     };
     let mut path_bytes = 0_usize;
     let mut pinned = Vec::new();
-    let mut tree_entries = Vec::new();
+    let mut listings = Vec::new();
     for root in roots {
         stopped(stop)?;
-        let handle =
-            RootContext::approved(root, None, "pin_root").run(policy, || PinnedRoot::open(root))?;
+        let owned = RootContext::approved(root, None, "pin_root").run(policy, || {
+            if let Some(pin) = retained {
+                pin.check_approved(root)?;
+                Ok(None)
+            } else {
+                PinnedRoot::open(root).map(Some)
+            }
+        })?;
+        pinned.push(owned);
+        let handle = retained
+            .or_else(|| pinned.last()?.as_ref())
+            .context("missing approved root pin")?;
+        #[cfg(windows)]
+        if let CaptureMode::Metadata(census) = mode {
+            let count = observe_windows_metadata(
+                &mut snapshot,
+                &mut path_bytes,
+                root,
+                handle,
+                previous,
+                force_hash,
+                policy,
+                stop,
+                counters,
+                census,
+            )?;
+            handle.check()?;
+            listings.push(CaptureListing::WindowsMetadata(count, census));
+            continue;
+        }
         if let Some(leaves) = &root.allowed_files {
             for leaf in leaves {
                 stopped(stop)?;
@@ -580,7 +1248,7 @@ pub(crate) fn capture_index(
                             &mut snapshot,
                             &mut path_bytes,
                             root,
-                            &handle,
+                            handle,
                             leaf,
                             opened,
                             previous,
@@ -595,7 +1263,7 @@ pub(crate) fn capture_index(
                     Err(error) => return Err(error),
                 }
             }
-            tree_entries.push(None);
+            listings.push(CaptureListing::SelectedLeaves);
         } else {
             let mut metadata = RootContext::approved(root, None, "read_root_metadata")
                 .run(policy, || handle.metadata(None, None))?;
@@ -645,7 +1313,7 @@ pub(crate) fn capture_index(
                             &mut snapshot,
                             &mut path_bytes,
                             root,
-                            &handle,
+                            handle,
                             &entry.relative_path,
                             (opened, entry.stamp.clone()),
                             previous,
@@ -710,16 +1378,33 @@ pub(crate) fn capture_index(
                     }
                 }
             }
-            tree_entries.push(Some(entries));
+            listings.push(CaptureListing::Tree(entries));
         }
         handle.check()?;
-        pinned.push(handle);
     }
+    drop(capture_timing);
+    let verify_timing = crate::diagnostics::StageTimer::new(
+        "tracking_capture_verify",
+        roots.len(),
+        snapshot.nodes.len(),
+    );
     // A second exact listing detects deletions/additions/renames during the pass.
     // Manual files never enumerate or read neighboring, unapproved files.
-    for ((root, handle), entries) in roots.iter().zip(&pinned).zip(tree_entries) {
+    for ((root, owned), listing) in roots.iter().zip(&pinned).zip(listings) {
         stopped(stop)?;
-        if let Some(before) = entries {
+        let handle = retained
+            .or(owned.as_ref())
+            .context("missing approved root pin")?;
+        #[cfg(windows)]
+        if let CaptureListing::WindowsMetadata(count, census) = listing {
+            verify_windows_metadata(
+                &snapshot, root, handle, count, policy, stop, counters, census,
+            )?;
+            RootContext::approved(root, None, "verify_root_identity")
+                .run(policy, || handle.check())?;
+            continue;
+        }
+        if let CaptureListing::Tree(before) = listing {
             counters.fs_walks.fetch_add(1, Ordering::Relaxed);
             let after = RootContext::approved(root, None, "verify_namespace")
                 .run(policy, || handle.safe.metadata_entries())?;
@@ -775,11 +1460,366 @@ pub(crate) fn capture_index(
         }
         RootContext::approved(root, None, "verify_root_identity").run(policy, || handle.check())?;
     }
+    drop(verify_timing);
+    let _timing = crate::diagnostics::StageTimer::new(
+        "tracking_capture_validate",
+        roots.len(),
+        snapshot.nodes.len(),
+    );
     snapshot.validate(roots)?;
     // Establish the serialized-metadata bound before any service can enqueue a
     // capture which could never have a durable tracking baseline.
     snapshot.identity()?;
     Ok(snapshot)
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn observe_windows_metadata(
+    snapshot: &mut Snapshot,
+    path_bytes: &mut usize,
+    root: &ApprovedRoot,
+    handle: &PinnedRoot,
+    previous: Option<&Snapshot>,
+    force_hash: bool,
+    policy: &TrackingPolicy,
+    stop: &AtomicBool,
+    counters: &IoCounters,
+    census: MetadataCensus,
+) -> Result<usize> {
+    let initial_count = snapshot.nodes.len();
+    let expected = anchor::census_identity(&root.identity);
+    let mut record = |entry: WindowsMetadataEntry| -> Result<()> {
+        stopped(stop)?;
+        let WindowsMetadataEntry {
+            relative_path,
+            native,
+            link,
+        } = entry;
+        ensure!(
+            !relative_path.split('/').any(is_secret_component),
+            WindowsTreeOmission::ExcludedName
+        );
+        ensure!(
+            native.kind != EntryKind::File || native.link_count == 1,
+            WindowsTreeOmission::HardLink
+        );
+        reserve_path(snapshot, path_bytes, &relative_path)?;
+        let id = crate::file_id(&root.id, &relative_path);
+        let size = if native.kind == EntryKind::File {
+            ensure!(
+                native.stamp.size <= policy.max_file_bytes,
+                "file exceeds configured streaming bound"
+            );
+            native.stamp.size
+        } else {
+            0
+        };
+        let hash = if native.kind == EntryKind::File {
+            cached_content_hash(previous, &id, &native.stamp, force_hash)
+        } else {
+            None
+        };
+        if let Some(link) = &link {
+            RootContext::approved(root, Some(&relative_path), "verify_link_metadata").run(
+                policy,
+                || {
+                    ensure!(
+                        link.stamp == native.stamp,
+                        "native link stamp differs from census metadata"
+                    );
+                    Ok(())
+                },
+            )?;
+        }
+        let mut metadata =
+            RootContext::approved(root, Some(&relative_path), "read_required_metadata")
+                .run(policy, || anchor::census_metadata(&native))?;
+        metadata.retain_read_time(
+            previous
+                .and_then(|old| old.nodes.get(&id))
+                .and_then(|node| node.metadata.as_ref()),
+        );
+        let node = Node {
+            root_id: root.id.clone(),
+            path: relative_path,
+            directory: native.kind == EntryKind::Directory,
+            size,
+            stamp: Some(native.stamp),
+            hash,
+            link,
+            metadata: Some(metadata),
+        };
+        ensure!(
+            snapshot.nodes.insert(id, node).is_none(),
+            "duplicate native node"
+        );
+        Ok(())
+    };
+    if let Some(leaves) = &root.allowed_files {
+        census.visit_leaves(
+            &handle.safe,
+            &expected,
+            leaves.iter().map(String::as_str),
+            |name, observed| {
+                stopped(stop)?;
+                if let Some(native) =
+                    RootContext::approved(root, Some(name), "observe_file_metadata")
+                        .run(policy, || observed)?
+                {
+                    record(WindowsMetadataEntry {
+                        relative_path: name.to_owned(),
+                        native,
+                        link: None,
+                    })?;
+                }
+                Ok(())
+            },
+        )?;
+    } else {
+        counters.fs_walks.fetch_add(1, Ordering::Relaxed);
+        let native = RootContext::approved(root, None, "enumerate_metadata").run(policy, || {
+            census.visit_tree(&handle.safe, &expected, record)
+        })?;
+        let mut metadata = RootContext::approved(root, None, "read_root_metadata")
+            .run(policy, || anchor::census_metadata(&native))?;
+        metadata.retain_read_time(previous.and_then(|old| old.root_metadata.get(&root.id)));
+        snapshot.root_metadata.insert(root.id.clone(), metadata);
+        snapshot.root_stamps.insert(
+            root.id.clone(),
+            RootContext::approved(root, None, "read_root_stamp")
+                .run(policy, || Ok(native.stamp))?,
+        );
+        counters.metadata_nodes.fetch_add(
+            (snapshot.nodes.len() - initial_count) as u64,
+            Ordering::Relaxed,
+        );
+    }
+    Ok(snapshot.nodes.len() - initial_count)
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_windows_projected_leaves(
+    snapshot: &Snapshot,
+    root: &ApprovedRoot,
+    pin: &PinnedRoot,
+    policy: &TrackingPolicy,
+    stop: &AtomicBool,
+    counters: &IoCounters,
+    census: MetadataCensus,
+) -> Result<()> {
+    let count = root
+        .allowed_files
+        .as_ref()
+        .context("projection has no exact leaves")?
+        .len();
+    pin.check_approved(root)?;
+    verify_windows_metadata(snapshot, root, pin, count, policy, stop, counters, census)?;
+    pin.check_approved(root)
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn verify_windows_metadata(
+    snapshot: &Snapshot,
+    root: &ApprovedRoot,
+    handle: &PinnedRoot,
+    expected_count: usize,
+    policy: &TrackingPolicy,
+    stop: &AtomicBool,
+    counters: &IoCounters,
+    census: MetadataCensus,
+) -> Result<()> {
+    let expected = anchor::census_identity(&root.identity);
+    let lookup = |path: &str| snapshot.nodes.get(&crate::file_id(&root.id, path));
+    let compare = |path: &str,
+                   native: &WindowsNativeMetadata,
+                   link: Option<&NativeLinkStamp>|
+     -> Result<()> {
+        stopped(stop)?;
+        let node =
+            lookup(path).context("source tree changed during reconciliation: unexpected entry")?;
+        ensure!(
+            node.root_id == root.id
+                && node.path == path
+                && node.stamp.as_ref() == Some(&native.stamp),
+            "source tree changed during reconciliation"
+        );
+        if node.link.is_some() || link.is_some() {
+            RootContext::approved(root, Some(path), "verify_link_metadata").run(policy, || {
+                ensure!(
+                    node.link.as_ref() == link,
+                    "source link changed during reconciliation"
+                );
+                Ok(())
+            })?;
+        }
+        RootContext::approved(root, Some(path), "verify_required_metadata").run(policy, || {
+            ensure!(
+                node.metadata.as_ref() == Some(&anchor::census_metadata(native)?),
+                "source native metadata changed during reconciliation"
+            );
+            Ok(())
+        })
+    };
+    if let Some(leaves) = &root.allowed_files {
+        census.visit_leaves(
+            &handle.safe,
+            &expected,
+            leaves.iter().map(String::as_str),
+            |name, observed| {
+                stopped(stop)?;
+                if lookup(name).is_some() {
+                    RootContext::approved(root, Some(name), "verify_file_metadata").run(
+                        policy,
+                        || {
+                            let native = observed?
+                                .context("manual file disappeared during reconciliation")?;
+                            compare(name, &native, None)
+                        },
+                    )
+                } else {
+                    RootContext::approved(root, Some(name), "verify_absent_manual_metadata").run(
+                        policy,
+                        || {
+                            ensure!(
+                                observed?.is_none(),
+                                "manual file appeared during reconciliation"
+                            );
+                            Ok(())
+                        },
+                    )
+                }
+            },
+        )?;
+    } else {
+        counters.fs_walks.fetch_add(1, Ordering::Relaxed);
+        let mut seen = 0;
+        let native = RootContext::approved(root, None, "verify_namespace").run(policy, || {
+            let native = census.visit_tree(&handle.safe, &expected, |entry| {
+                compare(&entry.relative_path, &entry.native, entry.link.as_ref())?;
+                seen += 1;
+                Ok(())
+            })?;
+            // The platform walk guarantees unique paths. Exact lookup plus the
+            // count also rejects missing entries, without storing a new listing.
+            ensure!(
+                seen == expected_count,
+                "source tree changed during reconciliation: missing entries"
+            );
+            Ok(native)
+        })?;
+        RootContext::approved(root, None, "verify_root_metadata").run(policy, || {
+            ensure!(
+                snapshot.root_metadata.get(&root.id) == Some(&anchor::census_metadata(&native)?),
+                "source root metadata changed during reconciliation"
+            );
+            Ok(())
+        })?;
+        RootContext::approved(root, None, "verify_root_stamp").run(policy, || {
+            ensure!(
+                snapshot.root_stamps.get(&root.id) == Some(&native.stamp),
+                "source root namespace/timestamps changed during reconciliation"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+#[path = "windows_census_tests.rs"]
+mod windows_census_tests;
+
+#[cfg(test)]
+mod isolated_capture_tests {
+    use super::*;
+
+    #[test]
+    fn stable_capture_keeps_native_walks_and_rejects_authority_and_verification_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let path = base.join("source");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("data"), b"fixture").unwrap();
+        let policy = TrackingPolicy::new(base.join("state"));
+        let root = ApprovedRoot {
+            id: "fixture-root".into(),
+            identity: pin_identity(&path).unwrap(),
+            path,
+            role: "save".into(),
+            allowed_files: None,
+            source: None,
+        };
+        let stop = AtomicBool::new(false);
+        let counters = IoCounters::default();
+        let first = capture_index(
+            std::slice::from_ref(&root),
+            None,
+            true,
+            false,
+            &policy,
+            &stop,
+            &counters,
+        )
+        .unwrap();
+        assert_eq!(
+            counters.value(),
+            serde_json::json!({"bytesRead":0,"filesHashed":0,"fsWalks":2,"metadataNodes":1})
+        );
+        // Preserve incidental read/access time exactly as normal reconciliation does.
+        let second = capture_index(
+            std::slice::from_ref(&root),
+            Some(&first),
+            true,
+            false,
+            &policy,
+            &stop,
+            &counters,
+        )
+        .unwrap();
+        assert_eq!(first.identity().unwrap(), second.identity().unwrap());
+        assert_eq!(counters.fs_walks.load(Ordering::Relaxed), 4);
+        for stage in ["verify_namespace", "verify_required_metadata"] {
+            policy.faults.deny(
+                &root.path,
+                stage,
+                if stage == "verify_required_metadata" {
+                    Some("data")
+                } else {
+                    None
+                },
+                5,
+            );
+            assert!(capture_index(
+                std::slice::from_ref(&root),
+                None,
+                true,
+                false,
+                &policy,
+                &stop,
+                &counters
+            )
+            .is_err());
+            policy.faults.clear();
+        }
+        let mut wrong = root.clone();
+        wrong.identity.file_id[0] ^= 1;
+        assert!(capture_index(&[wrong], None, true, false, &policy, &stop, &counters).is_err());
+        std::fs::write(root.path.join("data"), b"changed fixture").unwrap();
+        let changed = capture_index(
+            &[root],
+            Some(&first),
+            true,
+            false,
+            &policy,
+            &stop,
+            &counters,
+        )
+        .unwrap();
+        assert_ne!(first.identity().unwrap(), changed.identity().unwrap());
+        assert_eq!(counters.bytes_read.load(Ordering::Relaxed), 0);
+    }
 }
 
 fn reserve_path(snapshot: &Snapshot, path_bytes: &mut usize, path: &str) -> Result<()> {
@@ -819,10 +1859,24 @@ fn add_file(
         "file exceeds configured streaming bound"
     );
     let id = crate::file_id(&root.id, relative);
-    let cached = previous
-        .and_then(|s| s.nodes.get(&id))
-        .filter(|old| !force_hash && old.stamp.as_ref() == Some(&stamp))
-        .and_then(|old| old.hash.clone());
+    #[cfg(windows)]
+    let verify_payload = |file: Option<&File>| -> Result<()> {
+        if hash_content {
+            RootContext::approved(root, Some(relative), "verify_held_payload").run(
+                policy,
+                || {
+                    anchor::verify_payload_handle(
+                        file.context("missing held Windows payload")?,
+                        &stamp,
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    };
+    #[cfg(windows)]
+    verify_payload(file.as_ref())?;
+    let cached = cached_content_hash(previous, &id, &stamp, force_hash);
     let hash = if let Some(hash) = cached {
         Some(hash)
     } else if !hash_content {
@@ -859,6 +1913,8 @@ fn add_file(
         Some(hash.finalize().to_hex().to_string())
     };
     verify_regular(root, handle, relative, &stamp, hash_content, policy)?;
+    #[cfg(windows)]
+    verify_payload(file.as_ref())?;
     handle.check()?;
     let mut metadata = RootContext::approved(root, Some(relative), "read_required_metadata")
         .run(policy, || handle.metadata(Some(relative), Some(&stamp)))?;
@@ -881,6 +1937,18 @@ fn add_file(
     Ok(())
 }
 
+fn cached_content_hash(
+    previous: Option<&Snapshot>,
+    id: &str,
+    stamp: &FileStamp,
+    force_hash: bool,
+) -> Option<String> {
+    previous
+        .and_then(|s| s.nodes.get(id))
+        .filter(|old| !force_hash && old.stamp.as_ref() == Some(stamp))
+        .and_then(|old| old.hash.clone())
+}
+
 fn verify_regular(
     root: &ApprovedRoot,
     handle: &PinnedRoot,
@@ -900,6 +1968,12 @@ fn verify_regular(
     )
     .run(policy, || {
         if hash_content {
+            #[cfg(windows)]
+            {
+                let (file, _) = handle.safe.read_file(relative)?;
+                anchor::verify_payload_handle(&file, before)
+            }
+            #[cfg(not(windows))]
             handle.safe.verify_file(relative, before)
         } else {
             ensure!(
@@ -929,23 +2003,18 @@ pub(crate) fn save_baseline(
     snapshot.validate_content(&record.roots)?;
     let name = format!("baseline-{}.json", uuid::Uuid::new_v4());
     let root = SafeRoot::open(&policy.baseline_dir())?;
-    let mut hash = blake3::Hasher::new();
-    root.write_new(&name, |file| {
-        let writer = BoundedHashWriter {
-            file,
-            hash: &mut hash,
-            written: 0,
-        };
-        serde_json::to_writer(writer, snapshot).context("write bounded tracking baseline")
-    })?;
-    let hash = hash.finalize().to_hex().to_string();
-    let grant = store.issue_grant("tracking_baseline", &record.baseline_scope(&name, &hash))?;
+    let hash = sidecar::write_json(
+        &root,
+        &name,
+        snapshot,
+        MAX_BASELINE_BYTES,
+        "tracking baseline exceeds metadata guard",
+    )
+    .context("write bounded tracking baseline")?;
+    let scope = record.baseline_scope(&name, &hash);
+    let grant = store.issue_grant("tracking_baseline", &scope)?;
     ensure!(
-        store.verify_grant(
-            "tracking_baseline",
-            &record.baseline_scope(&name, &hash),
-            &grant
-        )?,
+        store.verify_grant("tracking_baseline", &scope, &grant)?,
         "store did not issue an authenticated tracking baseline sidecar"
     );
     Ok(BaselineReference { name, hash, grant })
@@ -959,11 +2028,13 @@ pub(crate) fn load_baseline(
     let Some(reference) = &record.baseline else {
         return Ok(None);
     };
+    let _timing = StageTimer::new("tracking_saved_baseline_load", record.roots.len(), 0);
     validate_relative(&reference.name)?;
     ensure!(
         !reference.name.contains('/'),
         "invalid baseline sidecar reference"
     );
+    let grant_timing = StageTimer::new("tracking_saved_baseline_grant", record.roots.len(), 0);
     ensure!(
         store.verify_grant(
             "tracking_baseline",
@@ -972,6 +2043,7 @@ pub(crate) fn load_baseline(
         )?,
         "tracking baseline authority is invalid or revoked"
     );
+    drop(grant_timing);
     let root = SafeRoot::open(&policy.baseline_dir())?;
     let (file, stamp) = root.read_file(&reference.name)?;
     ensure!(
@@ -989,35 +2061,11 @@ pub(crate) fn load_baseline(
         "tracking baseline integrity check failed"
     );
     root.verify_file(&reference.name, &stamp)?;
+    let _decode_timing = StageTimer::new("tracking_saved_baseline_decode", record.roots.len(), 0);
     let snapshot: Snapshot = serde_json::from_slice(&bytes)?;
+    drop(bytes);
     snapshot.validate_content(&record.roots)?;
     Ok(Some(snapshot))
-}
-
-struct BoundedHashWriter<'a> {
-    file: &'a mut File,
-    hash: &'a mut blake3::Hasher,
-    written: u64,
-}
-impl Write for BoundedHashWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let next = self
-            .written
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| std::io::Error::other("tracking baseline metadata size overflow"))?;
-        if next > MAX_BASELINE_BYTES {
-            return Err(std::io::Error::other(
-                "tracking baseline exceeds metadata guard",
-            ));
-        }
-        self.file.write_all(bytes)?;
-        self.hash.update(bytes);
-        self.written = next;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
 }
 
 pub(crate) fn root_request(root: &ApprovedRoot) -> Value {

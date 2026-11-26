@@ -46,6 +46,7 @@ use windows_sys::{
 };
 
 pub(super) mod browser;
+mod census;
 mod config;
 mod durability;
 mod links;
@@ -53,7 +54,10 @@ mod overlap;
 mod privacy;
 mod write;
 
+pub(crate) use census::CensusAccess;
+pub use census::{WindowsMetadataEntry, WindowsNativeMetadata};
 pub use config::{flush_native_directory, PrivateDirectory, PrivateFileVersion, PrivateLock};
+pub use durability::WindowsVolumeFlushError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Identity {
@@ -71,6 +75,7 @@ pub(crate) struct Root {
     // All ancestors remain open without FILE_SHARE_DELETE. A later path lookup
     // therefore cannot silently redirect the pinned approved root.
     ancestors: Vec<Directory>,
+    absolute_prefix_bytes: usize,
 }
 
 impl Root {
@@ -95,14 +100,13 @@ impl Root {
         } else {
             std::env::current_dir()?.join(path)
         };
+        let absolute_text = absolute.to_str().context("absolute root must be Unicode")?;
         ensure!(
-            absolute
-                .to_str()
-                .context("absolute root must be Unicode")?
-                .len()
-                <= MAX_PATH_BYTES,
+            absolute_text.len() <= MAX_PATH_BYTES,
             "absolute root exceeds path limit"
         );
+        let absolute_prefix_bytes =
+            absolute_text.len() + usize::from(!absolute_text.ends_with(['/', '\\']));
         let mut components = absolute.components();
         let drive = match components.next() {
             Some(Component::Prefix(prefix)) => match prefix.kind() {
@@ -121,6 +125,8 @@ impl Root {
             .collect();
         // Only the disk root uses an absolute Win32 path. Every user-selected
         // component after it is opened relative to a pinned native NT handle.
+        #[cfg(test)]
+        census::DISK_OPENS.set(census::DISK_OPENS.get() + 1);
         let raw = unsafe {
             CreateFileW(
                 drive_path.as_ptr(),
@@ -149,6 +155,7 @@ impl Root {
                 identity: identity(&root_metadata),
                 name: None,
             }],
+            absolute_prefix_bytes,
         };
         for component in components {
             let name = match component {
@@ -193,13 +200,19 @@ impl Root {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
+        self.check_with(|parent, name| open_child(parent, name, true))
+    }
+
+    fn check_with(&self, reopen: impl Fn(&File, &str) -> Result<File>) -> Result<()> {
+        #[cfg(test)]
+        census::ROOT_CHECKS.set(census::ROOT_CHECKS.get() + 1);
         for (index, directory) in self.ancestors.iter().enumerate() {
             ensure!(
                 identity(&metadata(&directory.file, true)?) == directory.identity,
                 "root identity changed"
             );
             if let Some(name) = &directory.name {
-                let child = open_child(&self.ancestors[index - 1].file, name, true)?;
+                let child = reopen(&self.ancestors[index - 1].file, name)?;
                 ensure!(
                     identity(&metadata(&child, true)?) == directory.identity,
                     "root ancestor was replaced"
@@ -251,13 +264,28 @@ impl Root {
     fn parents(&self, relative: &str) -> Result<(Vec<Directory>, String)> {
         let components = validate_relative(relative)?;
         self.check()?;
+        self.relative_parents(&components)
+    }
+
+    fn relative_parents(&self, components: &[&str]) -> Result<(Vec<Directory>, String)> {
+        let (name, parents) = components.split_last().unwrap();
+        let directories =
+            self.pin_relative_parents(parents, |parent, name| open_child(parent, name, true))?;
+        Ok((directories, (*name).to_owned()))
+    }
+
+    fn pin_relative_parents(
+        &self,
+        parents: &[&str],
+        open: impl Fn(&File, &str) -> Result<File>,
+    ) -> Result<Vec<Directory>> {
         let mut directories: Vec<Directory> = Vec::new();
-        for name in &components[..components.len() - 1] {
+        for name in parents {
             let parent = directories
                 .last()
                 .map(|directory| &directory.file)
                 .unwrap_or_else(|| self.file());
-            let file = open_child(parent, name, true)?;
+            let file = open(parent, name)?;
             let stat = metadata(&file, true)?;
             directories.push(Directory {
                 file,
@@ -265,14 +293,26 @@ impl Root {
                 name: Some((*name).to_owned()),
             });
         }
-        Ok((directories, components.last().unwrap().to_string()))
+        Ok(directories)
     }
 
     fn check_parents(&self, parents: &[Directory]) -> Result<()> {
         self.check()?;
+        self.check_relative_parents(parents)
+    }
+
+    fn check_relative_parents(&self, parents: &[Directory]) -> Result<()> {
+        self.check_relative_parents_with(parents, |parent, name| open_child(parent, name, true))
+    }
+
+    fn check_relative_parents_with(
+        &self,
+        parents: &[Directory],
+        reopen: impl Fn(&File, &str) -> Result<File>,
+    ) -> Result<()> {
         let mut parent = self.file();
         for directory in parents {
-            let file = open_child(parent, directory.name.as_ref().unwrap(), true)?;
+            let file = reopen(parent, directory.name.as_ref().unwrap())?;
             ensure!(
                 identity(&metadata(&file, true)?) == directory.identity,
                 "relative parent was replaced"
@@ -385,7 +425,7 @@ impl Root {
         // Reopen through the same pinned namespace for an independent scan
         // offset, rather than duplicating a handle sharing an enumeration state.
         let scanner = open_dot(directory)?;
-        for record in directory_records(&scanner, prefix, budget, false)? {
+        for record in directory_records(&scanner, prefix, budget, DirectoryRecordMode::Strict)? {
             ensure!(depth < MAX_DEPTH, "tree exceeds depth limit");
             let is_directory = record.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
             let child = open_child(directory, &record.name, is_directory)?;
@@ -512,7 +552,12 @@ impl Root {
         budget: &mut Budget,
     ) -> Result<()> {
         let before = metadata(directory, true)?;
-        for record in directory_records(&open_dot(directory)?, prefix, budget, true)? {
+        for record in directory_records(
+            &open_dot(directory)?,
+            prefix,
+            budget,
+            DirectoryRecordMode::Symlinks,
+        )? {
             let relative = if prefix.is_empty() {
                 record.name.clone()
             } else {
@@ -716,6 +761,16 @@ fn open_options_sharing(
     let mut handle: HANDLE = ptr::null_mut();
     // Exactly one component is passed. FILE_OPEN_REPARSE_POINT never follows
     // the leaf; each caller must verify its precise allowed native kind.
+    #[cfg(test)]
+    {
+        census::RELATIVE_OPENS.set(census::RELATIVE_OPENS.get() + 1);
+        if directory != Some(false) && access & FILE_LIST_DIRECTORY != 0 {
+            census::LISTING_OPENS.set(census::LISTING_OPENS.get() + 1);
+        }
+        if directory != Some(true) && access & FILE_READ_DATA != 0 {
+            census::PAYLOAD_OPENS.set(census::PAYLOAD_OPENS.get() + 1);
+        }
+    }
     let result = unsafe {
         NtCreateFile(
             &mut handle,
@@ -747,6 +802,10 @@ fn open_options_sharing(
 }
 
 fn metadata(file: &File, directory: bool) -> Result<FileStamp> {
+    Ok(rich_metadata(file, directory)?.stamp)
+}
+
+fn rich_metadata(file: &File, directory: bool) -> Result<WindowsNativeMetadata> {
     ensure!(
         unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK,
         "unsupported non-disk file"
@@ -765,22 +824,17 @@ fn metadata(file: &File, directory: bool) -> Result<FileStamp> {
         (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) == directory,
         "inconsistent native directory attributes"
     );
-    let id: FILE_ID_INFO = query_info(file, FileIdInfo)?;
-    ensure!(
-        id.FileId.Identifier != [0; 16],
-        "filesystem did not provide a stable native file ID"
-    );
-    let modified = native_time(basic.LastWriteTime);
-    let changed = native_time(basic.ChangeTime);
-    Ok(FileStamp {
-        device: id.VolumeSerialNumber,
-        file_id: id_parts(id.FileId.Identifier),
-        size: u64::try_from(standard.EndOfFile).context("negative native file size")?,
-        modified_seconds: modified.0,
-        modified_nanoseconds: modified.1,
-        changed_seconds: changed.0,
-        changed_nanoseconds: changed.1,
-    })
+    WindowsNativeMetadata::from_info(
+        file,
+        if directory {
+            EntryKind::Directory
+        } else {
+            EntryKind::File
+        },
+        basic,
+        standard,
+        0,
+    )
 }
 
 fn deny_write_handle(file: &File) -> Result<File> {
@@ -865,18 +919,29 @@ struct Budget {
     path_bytes: usize,
 }
 
+#[derive(PartialEq, Eq)]
 struct Record {
     name: String,
     id: [u64; 2],
     attributes: u32,
+    reparse_tag: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirectoryRecordMode {
+    Strict,
+    Symlinks,
+    InstallationProjection,
 }
 
 fn directory_records(
     directory: &File,
     prefix: &str,
     budget: &mut Budget,
-    allow_links: bool,
+    mode: DirectoryRecordMode,
 ) -> Result<Vec<Record>> {
+    #[cfg(test)]
+    census::DIRECTORY_SCANS.set(census::DIRECTORY_SCANS.get() + 1);
     let mut records = Vec::new();
     let mut first = true;
     loop {
@@ -947,14 +1012,27 @@ fn directory_records(
                 .collect();
             let name =
                 String::from_utf16(&encoded).context("tree contains a non-Unicode filename")?;
-            if name != "." && name != ".." {
+            let dot = name == "." || name == "..";
+            if !dot {
                 validate_windows_component(&name)?;
-                ensure!(
-                    record.FileAttributes & FILE_ATTRIBUTE_DEVICE == 0
-                        && (record.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                            || (allow_links && record.ReparsePointTag == links::SYMLINK_TAG)),
-                    "tree contains an unsupported reparse point or device"
-                );
+                if mode != DirectoryRecordMode::InstallationProjection {
+                    ensure!(
+                        record.FileAttributes & FILE_ATTRIBUTE_DEVICE == 0,
+                        "tree contains an unsupported reparse point or device"
+                    );
+                    ensure!(
+                        record.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                            || (mode == DirectoryRecordMode::Symlinks
+                                && record.ReparsePointTag == links::SYMLINK_TAG),
+                        crate::UnsupportedWindowsReparse::EntryTag {
+                            tag: record.ReparsePointTag
+                        }
+                    );
+                }
+            }
+            // The flat projection charges every slot before selection, even
+            // pseudoentries and names it will not attempt to open.
+            if !dot || mode == DirectoryRecordMode::InstallationProjection {
                 budget.count = budget
                     .count
                     .checked_add(1)
@@ -974,10 +1052,13 @@ fn directory_records(
                     budget.count <= MAX_TREE_ENTRIES && budget.path_bytes <= MAX_TREE_PATH_BYTES,
                     "tree exceeds entry or memory limits"
                 );
+            }
+            if !dot {
                 records.push(Record {
                     name,
                     id: id_parts(record.FileId.Identifier),
                     attributes: record.FileAttributes,
+                    reparse_tag: record.ReparsePointTag,
                 });
             }
             if record.NextEntryOffset == 0 {

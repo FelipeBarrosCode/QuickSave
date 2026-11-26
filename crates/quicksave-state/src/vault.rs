@@ -121,7 +121,11 @@ impl SessionVaultGate {
         }
     }
 
-    fn access<T>(&self, operation: impl FnOnce(&dyn CredentialVault) -> Result<T>) -> Result<T> {
+    fn access<T>(
+        &self,
+        action: &'static str,
+        operation: impl FnOnce(&dyn CredentialVault) -> Result<T>,
+    ) -> Result<T> {
         let mut blocked = self
             .blocked
             .lock()
@@ -132,6 +136,19 @@ impl SessionVaultGate {
             Ok(value) => Ok(value),
             Err(error) => {
                 *blocked = true;
+                if cfg!(debug_assertions)
+                    && std::env::var_os("QUICKSAVE_DEV_SCAN_DIAGNOSTICS").as_deref()
+                        == Some(std::ffi::OsStr::new("1"))
+                {
+                    let category = match error.downcast_ref::<NativeVaultFailure>() {
+                        Some(failure) if failure.authorization_required() => "authorization_required",
+                        Some(_) => "native_access_failure",
+                        None => "vault_operation_failed",
+                    };
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr().lock(),
+                        "[QuickSave scan diagnostics] phase=native_vault_gate action={action} outcome={category}");
+                }
                 Err(error)
             }
         }
@@ -147,10 +164,10 @@ impl CredentialVault for SessionVaultGate {
             service == QUICKSAVE_VAULT_SERVICE,
             "only QuickSave inventory is permitted"
         );
-        self.access(|vault| vault.accounts(service))
+        self.access("inventory", |vault| vault.accounts(service))
     }
     fn read(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>> {
-        self.access(|vault| vault.read(service, account))
+        self.access("read", |vault| vault.read(service, account))
     }
     fn write(&self, service: &str, account: &str, value: &str) -> Result<()> {
         ensure!(
@@ -161,14 +178,14 @@ impl CredentialVault for SessionVaultGate {
             value.len() <= MAX_VAULT_VALUE_BYTES,
             "protected credential exceeds size limit"
         );
-        self.access(|vault| vault.write(service, account, value))
+        self.access("write", |vault| vault.write(service, account, value))
     }
     fn delete(&self, service: &str, account: &str) -> Result<()> {
         ensure!(
             service == QUICKSAVE_VAULT_SERVICE,
             "deletes outside QuickSave vault forbidden"
         );
-        self.access(|vault| vault.delete(service, account))
+        self.access("delete", |vault| vault.delete(service, account))
     }
 }
 

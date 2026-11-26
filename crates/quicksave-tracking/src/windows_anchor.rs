@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Windows tracking uses the audited fork's safe, handle-relative native
-//! metadata API. No snapshot-copy/lifecycle/remote API is invoked here.
+//! Windows root authority uses the audited fork's native handles. Metadata-only
+//! capture uses the platform census; neither path invokes snapshot-copy APIs.
 
 use super::{
     validate_absolute, validate_relative, AuthorityChanged, FileStamp, NativeMetadata, RootIdentity,
@@ -10,6 +10,7 @@ use anyhow::{ensure, Context, Result};
 use noland_snapshot::{
     NativeEntryKind, NativeIdentity, SourcePath, WindowsMetadata as ObservedMetadata,
 };
+use quicksave_platform::{EntryKind, WindowsNativeMetadata};
 use std::{
     fs::File,
     path::{Path, PathBuf},
@@ -58,6 +59,27 @@ fn stamp(metadata: &ObservedMetadata) -> Result<FileStamp> {
     })
 }
 
+/// Check the exact no-follow handle returned by `SafeRoot::read_file`, before
+/// hashing or using a cached hash and again before accepting the result.
+pub(super) fn verify_payload_handle(file: &File, expected: &FileStamp) -> Result<()> {
+    let native =
+        ObservedMetadata::from_file(file).context("query Windows payload handle metadata")?;
+    ensure!(
+        native.kind == NativeEntryKind::File,
+        "Windows source payload is not a regular file"
+    );
+    // A confined name and a matching file stamp do not rule out an unapproved alias.
+    ensure!(
+        native.number_of_links == 1,
+        "Windows source payload must have exactly one hard link"
+    );
+    ensure!(
+        &stamp(&native)? == expected,
+        "Windows source payload handle stamp changed"
+    );
+    Ok(())
+}
+
 fn required_metadata(metadata: &ObservedMetadata) -> NativeMetadata {
     NativeMetadata::Windows(WindowsMetadata {
         platform: WindowsMetadataPlatform::Windows,
@@ -78,6 +100,46 @@ fn required_metadata(metadata: &ObservedMetadata) -> NativeMetadata {
     })
 }
 
+pub(super) fn census_identity(identity: &RootIdentity) -> quicksave_platform::RootIdentity {
+    quicksave_platform::RootIdentity {
+        device: identity.device,
+        file_id: identity.file_id,
+    }
+}
+
+pub(super) fn census_metadata(native: &WindowsNativeMetadata) -> Result<NativeMetadata> {
+    let value = NativeMetadata::Windows(WindowsMetadata {
+        platform: WindowsMetadataPlatform::Windows,
+        identity: RootIdentity {
+            device: native.stamp.device,
+            file_id: native.stamp.file_id,
+        },
+        kind: native.kind,
+        size: native.stamp.size,
+        creation_time: native.creation_time,
+        last_access_time: native.last_access_time,
+        last_write_time: native.last_write_time,
+        change_time: native.change_time,
+        attributes: native.attributes,
+        link_count: native.link_count,
+        reparse_tag: native.reparse_tag,
+    });
+    value.validate(
+        match native.kind {
+            EntryKind::File => "file",
+            EntryKind::Directory => "directory",
+            EntryKind::Symlink => "symlink",
+        },
+        Some(&native.stamp),
+    )?;
+    Ok(value)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static LEGACY_DESCENDANT_PATHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Anchor {
     pub(super) fn open(path: &Path) -> Result<Self> {
         validate_absolute(path)?;
@@ -90,25 +152,20 @@ impl Anchor {
         );
         let identity = root_identity(observed.identity);
         // SourcePath already retains/rechecks every ancestor without delete
-        // sharing. Collect their *real* full IDs to prove direction/alias
-        // containment, including case-equivalent or short-name spellings.
-        let mut ancestors = Vec::new();
-        for ancestor in path
-            .ancestors()
-            .filter(|ancestor| ancestor.parent().is_some())
-        {
-            ensure!(
-                ancestors.len() < 128,
-                "native root ancestor count exceeds bound"
-            );
-            let directory = SourcePath::new(ancestor)?.open_directory()?;
-            let native = ObservedMetadata::from_file(&directory)?;
-            ensure!(
-                native.kind == NativeEntryKind::Directory,
-                "native ancestor is not a directory"
-            );
-            ancestors.push(root_identity(native.identity));
-        }
+        // sharing. Reuse that checked handle chain instead of reconstructing each
+        // absolute prefix from the volume root (quadratic in path depth).
+        let mut ancestors = source
+            .retained_ancestor_identities()?
+            .into_iter()
+            .map(root_identity)
+            .collect::<Vec<_>>();
+        ensure!(
+            ancestors.len() < 128,
+            "native root ancestor count exceeds bound"
+        );
+        // Preserve the previous containment semantics: the selected directory
+        // itself is an ancestor of descendants opened by another Anchor.
+        ancestors.push(identity.clone());
         let anchor = Self {
             path: path.to_owned(),
             source,
@@ -151,6 +208,8 @@ impl Anchor {
         self.check()?;
         let native = if let Some(relative) = relative {
             validate_relative(relative)?;
+            #[cfg(test)]
+            LEGACY_DESCENDANT_PATHS.set(LEGACY_DESCENDANT_PATHS.get() + 1);
             SourcePath::new_beneath_native(
                 &self.path.join(relative),
                 &self.path,
@@ -204,6 +263,74 @@ impl Anchor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs, io::Read};
+
+    fn payload_fixture() -> (tempfile::TempDir, PathBuf, quicksave_platform::SafeRoot) {
+        let temporary = tempfile::tempdir().unwrap();
+        let sandbox = fs::canonicalize(temporary.path()).unwrap();
+        let approved = sandbox.join("approved");
+        fs::create_dir(&approved).unwrap();
+        fs::write(approved.join("data"), b"Windows payload fixture").unwrap();
+        let safe = quicksave_platform::SafeRoot::open(&approved).unwrap();
+        (temporary, sandbox, safe)
+    }
+
+    #[test]
+    fn payload_handle_guard_accepts_one_link_and_requires_the_expected_stamp() {
+        let (_temporary, sandbox, safe) = payload_fixture();
+        fs::write(sandbox.join("approved/other"), b"Windows payload fixture").unwrap();
+        let other_stamp = safe.file_metadata("other").unwrap();
+        let (mut file, observed) = safe.read_file("data").unwrap();
+        verify_payload_handle(&file, &observed).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"Windows payload fixture");
+        verify_payload_handle(&file, &observed).unwrap();
+        let error = verify_payload_handle(&file, &other_stamp).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Windows source payload handle stamp changed"
+        );
+    }
+
+    #[test]
+    fn payload_handle_guard_rejects_out_of_root_hard_link_with_matching_stamp() {
+        let (_temporary, sandbox, safe) = payload_fixture();
+        fs::hard_link(sandbox.join("approved/data"), sandbox.join("outside")).unwrap();
+        let (file, observed) = safe.read_file("data").unwrap();
+        assert_eq!(safe.file_metadata("data").unwrap(), observed);
+        let error = verify_payload_handle(&file, &observed).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Windows source payload must have exactly one hard link"
+        );
+    }
+
+    #[test]
+    fn payload_handle_guard_rechecks_link_count_after_read_on_the_same_handle() {
+        let (_temporary, sandbox, safe) = payload_fixture();
+        let (mut file, observed) = safe.read_file("data").unwrap();
+        verify_payload_handle(&file, &observed).unwrap();
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).unwrap();
+        fs::hard_link(sandbox.join("approved/data"), sandbox.join("outside")).unwrap();
+        let error = verify_payload_handle(&file, &observed).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Windows source payload must have exactly one hard link"
+        );
+    }
+
+    #[test]
+    fn payload_handle_guard_rejects_a_directory_with_its_own_stamp() {
+        let (_temporary, sandbox, _safe) = payload_fixture();
+        let root = Anchor::open(&sandbox.join("approved")).unwrap();
+        let error = verify_payload_handle(&root.handle, &root.root_stamp().unwrap()).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Windows source payload is not a regular file"
+        );
+    }
 
     #[test]
     fn real_windows_handles_agree_on_full_root_and_leaf_metadata() {

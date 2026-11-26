@@ -340,6 +340,35 @@ impl Node {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotRootCounts {
+    pub files: u64,
+    pub bytes: u64,
+    pub directories: u64,
+    pub links: u64,
+}
+
+/// Invocation-local analysis of an immutable snapshot. It is never serialized
+/// or reused across captures/authority changes.
+pub(crate) struct SnapshotAnalysis {
+    pub identity: String,
+    pub serialized_bytes: u64,
+    pub summary: SnapshotSummary,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SnapshotSummary {
+    pub path_bytes: usize,
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub directory_count: u64,
+    pub symlink_count: u64,
+    pub content_verified: bool,
+    pub root_counts: BTreeMap<String, SnapshotRootCounts>,
+    pub has_native_metadata: bool,
+    pub has_complete_stamps: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Snapshot {
@@ -358,9 +387,25 @@ pub(crate) struct Snapshot {
 
 impl Snapshot {
     pub(crate) fn validate(&self, roots: &[ApprovedRoot]) -> Result<()> {
+        self.validate_nodes(roots, |_| Ok(())).map(|_| ())
+    }
+
+    fn validate_nodes(
+        &self,
+        roots: &[ApprovedRoot],
+        mut visit: impl FnMut(&Node) -> Result<()>,
+    ) -> Result<usize> {
         ensure!(
             self.nodes.len() <= MAX_FILES,
             "baseline exceeds entry limit"
+        );
+        let roots_by_id = roots
+            .iter()
+            .map(|root| (root.id.as_str(), root))
+            .collect::<BTreeMap<_, _>>();
+        ensure!(
+            roots_by_id.len() == roots.len(),
+            "duplicate approved baseline root"
         );
         let mut path_bytes = 0_usize;
         for (id, node) in &self.nodes {
@@ -375,9 +420,8 @@ impl Snapshot {
                 path_bytes <= MAX_PATH_BYTES,
                 "baseline exceeds path-memory bound"
             );
-            let root = roots
-                .iter()
-                .find(|r| r.id == node.root_id)
+            let root = roots_by_id
+                .get(node.root_id.as_str())
                 .context("unknown baseline root")?;
             ensure!(
                 root.allowed_files
@@ -415,20 +459,21 @@ impl Snapshot {
                     );
                 }
             }
+            visit(node)?;
         }
         for id in self.root_metadata.keys() {
             ensure!(
-                roots
-                    .iter()
-                    .any(|root| &root.id == id && root.allowed_files.is_none()),
+                roots_by_id
+                    .get(id.as_str())
+                    .is_some_and(|root| root.allowed_files.is_none()),
                 "unknown or unselected root metadata"
             );
             self.root_metadata[id].validate("directory", self.root_stamps.get(id))?;
         }
         for (id, stamp) in &self.root_stamps {
-            let root = roots
-                .iter()
-                .find(|root| &root.id == id && root.allowed_files.is_none())
+            let root = roots_by_id
+                .get(id.as_str())
+                .filter(|root| root.allowed_files.is_none())
                 .context("unknown or unselected root stamp")?;
             ensure!(
                 self.root_metadata.contains_key(id)
@@ -437,7 +482,77 @@ impl Snapshot {
                 "native root stamp does not match approved identity/metadata"
             );
         }
-        Ok(())
+        Ok(path_bytes)
+    }
+
+    pub(crate) fn summarize(&self, roots: &[ApprovedRoot]) -> Result<SnapshotSummary> {
+        let mut summary = SnapshotSummary {
+            content_verified: self.content_captured,
+            has_native_metadata: true,
+            has_complete_stamps: true,
+            ..SnapshotSummary::default()
+        };
+        summary.path_bytes = self.validate_nodes(roots, |node| {
+            summary.has_native_metadata &= node.metadata.is_some() && node.stamp.is_some();
+            summary.has_complete_stamps &= node.stamp.as_ref().is_some_and(|stamp| {
+                stamp.modified_nanoseconds < 1_000_000_000
+                    && stamp.changed_nanoseconds < 1_000_000_000
+            });
+            let root = if let Some(counts) = summary.root_counts.get_mut(&node.root_id) {
+                counts
+            } else {
+                summary.root_counts.entry(node.root_id.clone()).or_default()
+            };
+            if node.directory {
+                summary.directory_count = summary
+                    .directory_count
+                    .checked_add(1)
+                    .context("directory count overflow")?;
+                root.directories = root
+                    .directories
+                    .checked_add(1)
+                    .context("root directory count overflow")?;
+            } else if node.link.is_some() {
+                summary.symlink_count = summary
+                    .symlink_count
+                    .checked_add(1)
+                    .context("symlink count overflow")?;
+                root.links = root
+                    .links
+                    .checked_add(1)
+                    .context("root symlink count overflow")?;
+            } else {
+                summary.file_count = summary
+                    .file_count
+                    .checked_add(1)
+                    .context("file count overflow")?;
+                summary.logical_bytes = summary
+                    .logical_bytes
+                    .checked_add(node.size)
+                    .context("logical size overflow")?;
+                root.files = root
+                    .files
+                    .checked_add(1)
+                    .context("root file count overflow")?;
+                root.bytes = root
+                    .bytes
+                    .checked_add(node.size)
+                    .context("root logical byte count overflow")?;
+                summary.content_verified &= node.hash.is_some();
+            }
+            Ok(())
+        })?;
+        Ok(summary)
+    }
+
+    pub(crate) fn analyze(&self, roots: &[ApprovedRoot]) -> Result<SnapshotAnalysis> {
+        let summary = self.summarize(roots)?;
+        let (identity, serialized_bytes) = self.identity_and_size()?;
+        Ok(SnapshotAnalysis {
+            identity,
+            serialized_bytes,
+            summary,
+        })
     }
 
     pub(crate) fn identity(&self) -> Result<String> {
@@ -447,6 +562,8 @@ impl Snapshot {
     /// The index's existing serialized metadata identity, not a file-content
     /// read/hash. Count bytes in the same bounded pass for native Arc retention.
     pub(crate) fn identity_and_size(&self) -> Result<(String, u64)> {
+        #[cfg(test)]
+        SNAPSHOT_IDENTITY_PASSES.set(SNAPSHOT_IDENTITY_PASSES.get() + 1);
         // A bounded streaming writer avoids another whole serialized index.
         let mut hash = blake3::Hasher::new();
         let written = {
@@ -526,6 +643,11 @@ impl Snapshot {
                 .context("native path/link memory count overflow")
         })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SNAPSHOT_IDENTITY_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct HashWriter<'a> {

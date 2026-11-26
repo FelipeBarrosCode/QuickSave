@@ -16,7 +16,7 @@ use quicksave_control::{
     runtime::{asynchronous, AppState, Lane},
     workspace::{validate_query, Action, Request, Ticket, TicketStore, WorkspaceProofs},
 };
-use quicksave_service::WorkspaceService;
+use quicksave_service::{UploadTrace, WorkspaceService};
 use quicksave_state::WorkspaceStore;
 use serde_json::{json, Value};
 use tauri::{Manager, State};
@@ -78,9 +78,9 @@ impl WorkspaceHost {
         #[cfg(debug_assertions)]
         if std::env::var_os("QUICKSAVE_DEV_WORKSPACE").is_some() {
             return WorkspaceStore::open_with_vault(&data, Arc::new(self.isolated_vault.clone()))
-                .map_err(public_error);
+                .map_err(local_store_open_error);
         }
-        WorkspaceStore::open(&data).map_err(public_error)
+        WorkspaceStore::open(&data).map_err(local_store_open_error)
     }
 
     /// Called only from native lifecycle callbacks: no filesystem or vault IO.
@@ -166,19 +166,23 @@ fn workspace_directories() -> Result<(PathBuf, PathBuf), String> {
                     .into(),
             );
         }
-        quicksave_platform::ensure_private_directory(&root).map_err(|_| {
-            "The isolated development workspace is not a private real directory".to_owned()
+        quicksave_platform::ensure_private_directory(&root).map_err(|error| {
+            initialization_error(
+                error,
+                "The isolated development workspace is not a private real directory",
+            )
         })?;
         let data = root.join("data");
         let home = root.join("home");
         quicksave_platform::ensure_private_directory(&data)
-            .map_err(|_| "Isolated native data creation failed".to_owned())?;
+            .map_err(|error| initialization_error(error, "Isolated native data creation failed"))?;
         quicksave_platform::ensure_private_directory(&home)
-            .map_err(|_| "Isolated native home creation failed".to_owned())?;
+            .map_err(|error| initialization_error(error, "Isolated native home creation failed"))?;
         return Ok((data, home));
     }
-    let directories = quicksave_platform::app_directories()
-        .map_err(|_| "Native QuickSave directories are unavailable".to_owned())?;
+    let directories = quicksave_platform::app_directories().map_err(|error| {
+        initialization_error(error, "Native QuickSave directories are unavailable")
+    })?;
     let data = directories
         .get("data")
         .and_then(Value::as_str)
@@ -189,11 +193,147 @@ fn workspace_directories() -> Result<(PathBuf, PathBuf), String> {
     Ok((data, home))
 }
 
+const WINDOWS_DURABILITY_ERROR: &str = "Windows durable writes require volume-flush permission for the NTFS/ReFS volume. For normal-mode writes, ask your administrator to set up and start the QuickSave volume-flush service for this volume and Windows account; do not treat this operation as saved.";
+const WINDOWS_FLUSH_FAILED: &str = "The actual Windows volume flush failed or could not be verified; durability was not established. Ask your administrator to check the QuickSave volume-flush service and the local volume before retrying. Do not treat this operation as saved.";
+
+fn durability_error(error: &anyhow::Error) -> Option<&'static str> {
+    #[cfg(windows)]
+    if let Some(reason) = error.downcast_ref::<quicksave_platform::WindowsVolumeFlushError>() {
+        return Some(match reason {
+            quicksave_platform::WindowsVolumeFlushError::OpenVolume => WINDOWS_DURABILITY_ERROR,
+            quicksave_platform::WindowsVolumeFlushError::FlushVolume => WINDOWS_FLUSH_FAILED,
+        });
+    }
+    error.chain().find_map(|cause| {
+        let text = cause.to_string().to_ascii_lowercase();
+        if text.contains("cannot obtain actual ntfs/refs namespace durability barrier")
+            && text.contains("volume flush permission required")
+        {
+            Some(WINDOWS_DURABILITY_ERROR)
+        } else if text.contains("actual native volume flush failed; durability not established") {
+            Some(WINDOWS_FLUSH_FAILED)
+        } else {
+            None
+        }
+    })
+}
+
+fn initialization_error(error: anyhow::Error, fallback: &'static str) -> String {
+    durability_error(&error).unwrap_or(fallback).to_owned()
+}
+
+fn local_store_open_error(error: anyhow::Error) -> String {
+    local_store_error(error, "Local workspace initialization failed")
+}
+
+fn local_vault_status_error(error: anyhow::Error) -> String {
+    local_store_error(error, "Local vault format inspection failed")
+}
+
+// Match native diagnostics throughout the chain, but emit only static text.
+// In particular, "open native no-reparse component" is an open context, not
+// evidence that the entry is a reparse point.
+fn local_store_error(error: anyhow::Error, stage: &'static str) -> String {
+    let has = |patterns: &[&str]| {
+        error.chain().any(|cause| {
+            let text = cause.to_string().to_ascii_lowercase();
+            patterns.iter().any(|pattern| text.contains(pattern))
+        })
+    };
+    let detail = if let Some(message) = durability_error(&error) {
+        message
+    } else if has(&[
+        "open private state lock",
+        "lock workspace state",
+        "workspace state lock poisoned",
+        "lock private native configuration",
+        "native configuration lock",
+        "state lock inode",
+        "open native no-reparse component: \"state.lock\"",
+    ]) {
+        "QuickSave could not open, lock, or revalidate state.lock. Close other QuickSave instances and ask your administrator to check this account's private lock-file ownership and read/write permissions. Do not delete or replace the lock file while QuickSave is running."
+    } else if has(&["workspace state.json has invalid or unknown fields"]) {
+        "The local state.json has invalid JSON or unknown fields. Preserve the file and restore a known-good compatible backup; do not edit credentials or reset state to bypass validation."
+    } else if has(&["unsupported workspace state version"]) {
+        "The local state.json version is unsupported. Use a compatible QuickSave version or restore a compatible backup; do not change the version field manually."
+    } else if has(&["workspace state disappeared", "state.json disappeared"]) {
+        "The local state.json disappeared after initialization. Close other QuickSave instances and check for external removal or restore a known-good backup before retrying."
+    } else if has(&[
+        "private configuration changed",
+        "private configuration name changed",
+        "state.json changed",
+        "state.json was replaced",
+        "workspace state changed",
+        "pinned state directory changed",
+        "state directory namespace was replaced",
+        "private entry changed during native acl verification",
+        "durability volume changed",
+        "staged private configuration changed",
+        "root identity changed",
+        "root ancestor was replaced",
+    ]) {
+        "The local state, directory, or volume changed during verification. Close other QuickSave instances and stop external changes to the local workspace before retrying; do not treat an interrupted write as saved."
+    } else if has(&[
+        "protected dacl and current-user owner",
+        "private dacl",
+        "nonprivate acl entry",
+        "native owner/dacl",
+        "native security descriptor",
+        "private security descriptor",
+        "current-user security descriptor",
+        "state directory is not private to the current user",
+    ]) {
+        "Local workspace ownership or private ACL verification failed. Ask your administrator to verify the current-user owner and protected current-user-only permissions on the workspace directory and files. Do not broaden permissions or bypass privacy checks."
+    } else if has(&[
+        "symlinks, reparse points, and device files are unsupported",
+        "requested reparse; completion was not established",
+        "invalid native hard-link count",
+    ]) {
+        "The local workspace contains an unsupported link, reparse point, or device entry. Use a real private local directory and regular files; ask your administrator to review the path without bypassing link checks."
+    } else if has(&[
+        "invalid root path",
+        "root path must be unicode",
+        "absolute root must be unicode",
+        "absolute root exceeds path limit",
+        "unc, device, and non-disk roots are unsupported",
+        "root must resolve to an absolute local disk path",
+        "invalid windows path component",
+        "private configuration directory must be absolute",
+        "workspace data directory must be absolute",
+        "workspace data directory exceeds path limit",
+        "private durability requires local ntfs or refs",
+        "filesystem does not report persistent acls",
+    ]) {
+        "The local workspace path or filesystem is unsupported. Check that application data uses a valid private local directory on a filesystem supporting native privacy and durability (NTFS/ReFS on Windows)."
+    } else if has(&[
+        "state.json exceeds 8 mib",
+        "private configuration exceeds read limit",
+    ]) {
+        "The local state.json exceeds the supported size limit. Preserve it and restore a known-good supported backup; do not truncate the file."
+    } else if error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied)
+    }) {
+        "Access to the local workspace was denied. Ask your administrator to check this account's directory and file permissions without broadening private access."
+    } else {
+        "The local store could not be safely verified. Preserve the workspace and report this stage to support; no raw filesystem or credential details are exposed."
+    };
+    format!("{stage}: {detail}")
+}
+
 // Never forward raw vault, OAuth, provider HTTP or subprocess errors into the
 // webview. Validation errors are separately constructed by our pure policies.
 fn public_error(error: anyhow::Error) -> String {
+    if let Some(message) =
+        durability_error(&error).or_else(|| quicksave_service::provider_health_diagnostic(&error))
+    {
+        return message.into();
+    }
     let text = error.to_string().to_ascii_lowercase();
-    if text.contains("unsupported") || text.contains("not supported") {
+    if text.contains("no eligible native enrollment bases are available") {
+        "App tracking could not start because no eligible application directories are accessible. Check that the application directories exist and QuickSave has filesystem permission, then enable or refresh app tracking and approve the native request again.".into()
+    } else if text.contains("unsupported") || text.contains("not supported") {
         "This operation is not supported by the current native engine on this platform.".into()
     } else if text.contains("read-only") || text.contains("read only") {
         "This imported connection is read-only. Explicitly allow uploads before changing cloud data.".into()
@@ -203,6 +343,155 @@ fn public_error(error: anyhow::Error) -> String {
         "The approved software, provider, or file identity changed. Review it and request a new native approval.".into()
     } else {
         "QuickSave could not complete this request. Check the connection and approved selection; no automatic retry was started.".into()
+    }
+}
+
+#[cfg(test)]
+mod public_error_tests {
+    use super::{durability_error, initialization_error, public_error, WINDOWS_DURABILITY_ERROR};
+
+    #[test]
+    fn local_store_errors_classify_native_chains_without_exposing_details() {
+        let cases = [
+            ("private entry must have a protected DACL and current-user owner", "ownership or private ACL"),
+            ("private DACL must contain exactly one explicit allow ACE", "ownership or private ACL"),
+            ("unsupported, inherited, or nonprivate ACL entry", "ownership or private ACL"),
+            ("read valid native owner/DACL", "ownership or private ACL"),
+            ("invalid root path", "path or filesystem is unsupported"),
+            ("UNC, device, and non-disk roots are unsupported", "path or filesystem is unsupported"),
+            ("private durability requires local NTFS or ReFS", "path or filesystem is unsupported"),
+            ("symlinks, reparse points, and device files are unsupported", "unsupported link, reparse point"),
+            ("open native no-reparse component: \"state.lock\"", "could not open, lock, or revalidate state.lock"),
+            ("lock private native configuration", "could not open, lock, or revalidate state.lock"),
+            ("open private state lock", "could not open, lock, or revalidate state.lock"),
+            ("workspace state lock poisoned", "could not open, lock, or revalidate state.lock"),
+            ("native configuration lock inode was replaced", "could not open, lock, or revalidate state.lock"),
+            ("workspace state.json has invalid or unknown fields", "invalid JSON or unknown fields"),
+            ("unsupported workspace state version", "state.json version is unsupported"),
+            ("state.json exceeds 8 MiB", "exceeds the supported size limit"),
+            ("workspace state disappeared", "state.json disappeared after initialization"),
+            ("private configuration changed during read", "changed during verification"),
+            ("private configuration name changed during read", "changed during verification"),
+            ("published private configuration changed during durability check", "changed during verification"),
+            ("root ancestor was replaced", "changed during verification"),
+            ("cannot obtain actual NTFS/ReFS namespace durability barrier (volume flush permission required)", "require volume-flush permission"),
+            ("actual native volume flush failed; durability not established", "actual Windows volume flush failed"),
+            ("unknown native failure", "local store could not be safely verified"),
+        ];
+        for (native, expected) in cases {
+            for (map, stage) in [
+                (
+                    super::local_store_open_error as fn(anyhow::Error) -> String,
+                    "Local workspace initialization failed",
+                ),
+                (
+                    super::local_vault_status_error,
+                    "Local vault format inspection failed",
+                ),
+            ] {
+                let message = map(anyhow::anyhow!(
+                    "{native}: private-path private-token os error 5"
+                )
+                .context("secret-context"));
+                assert!(message.starts_with(stage), "{message}");
+                assert!(message.contains(expected), "{native}: {message}");
+                for private in [
+                    "private-path",
+                    "private-token",
+                    "secret-context",
+                    "os error 5",
+                ] {
+                    assert!(!message.contains(private), "{message}");
+                }
+                assert!(!message.contains("Check the connection"));
+            }
+        }
+    }
+
+    #[test]
+    fn local_store_permission_errors_respect_lock_context_and_not_open_reparse_wording() {
+        let denied = || {
+            anyhow::Error::new(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "private-path private-token",
+            ))
+        };
+        let lock = super::local_store_open_error(
+            denied()
+                .context("open native no-reparse component: \"state.lock\"")
+                .context("secret-context"),
+        );
+        assert!(lock.contains("state.lock"));
+        assert!(!lock.contains("unsupported link"));
+        let file = super::local_vault_status_error(
+            denied().context("open native no-reparse component: \"state.json\""),
+        );
+        assert!(file.contains("Access to the local workspace was denied"));
+        assert!(!file.contains("unsupported link"));
+        assert!(!file.contains("private-token"));
+        let unknown = super::local_store_open_error(
+            anyhow::anyhow!("private-token")
+                .context("open native no-reparse component: \"private-path\""),
+        );
+        assert!(unknown.contains("local store could not be safely verified"));
+        assert!(!unknown.contains("private-path"));
+        assert!(!unknown.contains("private-token"));
+    }
+
+    #[cfg(all(windows, debug_assertions))]
+    #[test]
+    fn isolated_tracking_is_rejected_before_directory_approval() {
+        for action in ["enable_app_tracking", "refresh_app_tracking"] {
+            let message = super::validate_isolated_tracking(action, true).unwrap_err();
+            assert!(message.contains("isolated development window"));
+            assert!(message.contains("additional filesystem permissions will not enable"));
+            assert!(super::validate_isolated_tracking(action, false).is_ok());
+        }
+        assert!(super::validate_isolated_tracking("setup_local_tracking", true).is_ok());
+    }
+
+    #[test]
+    fn volume_flush_denial_survives_context_without_exposing_raw_details() {
+        fn denial() -> anyhow::Error {
+            anyhow::anyhow!("cannot obtain actual NTFS/ReFS namespace durability barrier (volume flush permission required): Access is denied. (os error 5) private-path private-token")
+                .context("Initializing private workspace secret-context")
+        }
+        assert_eq!(public_error(denial()), WINDOWS_DURABILITY_ERROR);
+        assert_eq!(
+            initialization_error(denial(), "Initialization failed"),
+            WINDOWS_DURABILITY_ERROR
+        );
+        assert_eq!(durability_error(&denial()), Some(WINDOWS_DURABILITY_ERROR));
+        assert!(WINDOWS_DURABILITY_ERROR.contains("do not treat this operation as saved"));
+        for private in [
+            "private-path",
+            "private-token",
+            "secret-context",
+            "os error 5",
+        ] {
+            assert!(!public_error(denial()).contains(private));
+        }
+        let unrelated = anyhow::anyhow!("Access is denied. (os error 5)");
+        assert_eq!(durability_error(&unrelated), None);
+        assert_eq!(
+            initialization_error(unrelated, "Initialization failed"),
+            "Initialization failed"
+        );
+    }
+
+    #[test]
+    fn missing_enrollment_bases_offer_static_guidance_without_raw_details() {
+        let message = public_error(anyhow::anyhow!(
+            "No eligible native enrollment bases are available: private-path private-token"
+        ));
+        assert!(message.contains("application directories"));
+        assert!(message.contains("filesystem permission"));
+        assert!(message.contains("approve the native request again"));
+        assert!(!message.contains("private-path"));
+        assert!(!message.contains("private-token"));
+        let unknown = public_error(anyhow::anyhow!("private worker error private-token"));
+        assert!(unknown.starts_with("QuickSave could not complete this request."));
+        assert!(!unknown.contains("private-token"));
     }
 }
 
@@ -262,7 +551,9 @@ fn execute_vault_migration_with_backend(
         _ => unreachable!("local vault action checked before vault access"),
     };
     result.map_err(|error| {
-        let message = quicksave_state::migration_error_message(&error);
+        let message = durability_error(&error)
+            .map(str::to_owned)
+            .unwrap_or_else(|| quicksave_state::migration_error_message(&error));
         // Only fixed phase/reason labels and an optional numeric OS status.
         // Never print the raw backend error, account, or credential value.
         eprintln!("[QuickSave migration] {message}");
@@ -275,6 +566,14 @@ fn is_local_vault_action(action: Action) -> bool {
         action,
         Action::MigrateVault | Action::SetupLocalTracking | Action::AuthorizeTrackingStorage
     )
+}
+
+#[cfg(all(windows, debug_assertions))]
+fn validate_isolated_tracking(action: &str, isolated: bool) -> Result<(), String> {
+    if isolated && matches!(action, "enable_app_tracking" | "refresh_app_tracking") {
+        return Err("Installed-app scanning is disabled in this isolated development window. It uses an empty temporary workspace, not your real application directories. Close this window and launch QuickSave normally to review and approve scanning your installed apps; additional filesystem permissions will not enable scanning in isolated mode.".into());
+    }
+    Ok(())
 }
 
 #[cfg(debug_assertions)]
@@ -344,12 +643,37 @@ pub async fn workspace_query(
     asynchronous(Arc::clone(state.inner()), Lane::Read, async move {
         if query == "vault_status" || query == "vault_readiness" {
             return tokio::task::spawn_blocking(move || {
+                #[cfg(windows)]
+                {
+                    use quicksave_state::WindowsStorageInspection;
+                    let (data, _) = workspace_directories()?;
+                    let inspection = if query == "vault_readiness" {
+                        WindowsStorageInspection::VaultReadiness
+                    } else {
+                        WindowsStorageInspection::Format
+                    };
+                    #[cfg(debug_assertions)]
+                    let vault = std::env::var_os("QUICKSAVE_DEV_WORKSPACE").map(|_| {
+                        Arc::new(host.isolated_vault.clone())
+                            as Arc<dyn quicksave_state::CredentialVault>
+                    });
+                    #[cfg(not(debug_assertions))]
+                    let vault = None;
+                    if let Some(value) = inspection
+                        .read_existing(&data, vault)
+                        .map_err(local_vault_status_error)?
+                    {
+                        return Ok(value);
+                    }
+                }
                 let store = host.local_store()?;
                 if query == "vault_readiness" {
                     // Existing root only, strictly noninteractive; never service boot.
                     store.encrypted_storage_readiness().map_err(public_error)
                 } else {
-                    store.encrypted_vault_status().map_err(public_error)
+                    store
+                        .encrypted_vault_status()
+                        .map_err(local_vault_status_error)
                 }
             })
             .await
@@ -376,12 +700,20 @@ pub async fn workspace_prepare(
     params: Option<Value>,
 ) -> Result<Value, String> {
     // No selected root, file, keychain item or account is opened by this policy.
+    let mut trace = UploadTrace::start(&action, "request_validation");
     let params = params.unwrap_or_else(|| json!({}));
     #[cfg(debug_assertions)]
     validate_isolated_selection(&params)?;
+    #[cfg(all(windows, debug_assertions))]
+    validate_isolated_tracking(
+        &action,
+        std::env::var_os("QUICKSAVE_DEV_WORKSPACE").is_some(),
+    )?;
     let mut request = Request::new(&action, params).map_err(|error| error.to_string())?;
     let host = Arc::clone(host.inner());
+    trace.stage("dialog_admission");
     asynchronous(Arc::clone(state.inner()), Lane::Dialog, async move {
+        trace.stage("approval_scope");
         host.tickets
             .lock()
             .map_err(|_| "Native workspace approvals are unavailable".to_owned())?
@@ -411,7 +743,8 @@ pub async fn workspace_prepare(
         let confirmation = request
             .confirmation_message()
             .map_err(|error| error.to_string())?;
-        let (request, proof, issued_at) = tokio::task::spawn_blocking(move || {
+        trace.stage("native_prompt");
+        let (request, proof, issued_at, mut trace) = tokio::task::spawn_blocking(move || {
             let window = app
                 .get_webview_window("main")
                 .ok_or_else(|| "The main QuickSave window is unavailable".to_owned())?;
@@ -427,17 +760,20 @@ pub async fn workspace_prepare(
                 return Err("Native authorization canceled; no new access was granted".to_owned());
             }
             let issued_at = Instant::now();
+            trace.stage("pin_approved_paths");
             let proof = WorkspaceProofs::pin(&request).map_err(public_error)?;
-            Ok((request, proof, issued_at))
+            Ok((request, proof, issued_at, trace))
         })
         .await
         .map_err(|_| "Native authorization did not finish".to_owned())??;
+        trace.stage("issue_ticket");
         let ticket_id = host
             .tickets
             .lock()
             .map_err(|_| "Native workspace approvals are unavailable".to_owned())?
             .issue(request, proof, issued_at)
             .map_err(|error| error.to_string())?;
+        trace.complete();
         Ok(json!({"ticketId":ticket_id}))
     })
     .await
@@ -458,6 +794,7 @@ pub async fn workspace_execute(
         .map_err(|_| "Native workspace approvals are unavailable".to_owned())?
         .consume(id, Instant::now())
         .map_err(|error| error.to_string())?;
+    let mut trace = UploadTrace::start(ticket.request.action().name(), "mutation_admission");
     let host = Arc::clone(host.inner());
     asynchronous(Arc::clone(state.inner()), Lane::Mutation, async move {
         if is_local_vault_action(ticket.request.action()) {
@@ -477,11 +814,13 @@ pub async fn workspace_execute(
             .await
             .map_err(|_| "Secret migration did not finish; completion has not been verified. No automatic retry was started.".to_owned())?;
         }
+        trace.stage("approval_recheck");
         let service = host.service().await?;
         let scope = service
             .approval_scope(ticket.request.action().name(), ticket.request.params())
             .await
             .map_err(public_error)?;
+        trace.stage("verify_ticket");
         let (mut ticket, identities) = tokio::task::spawn_blocking(move || {
             ticket.verify(&scope).map_err(public_error)?;
             let identities = ticket.proof.worker_identities().map_err(public_error)?;
@@ -504,6 +843,7 @@ pub async fn workspace_execute(
         if identities.as_array().is_some_and(|paths| !paths.is_empty()) {
             params["_approvedPaths"] = identities;
         }
+        trace.stage("submit_request");
         let result = service
             .execute_authorized(action, params)
             .await
@@ -512,6 +852,7 @@ pub async fn workspace_execute(
         // Asynchronous transfer workers independently retain their source scope.
         drop(ticket);
         if let Ok(value) = &result {
+            trace.complete();
             host.observe_dashboard(value);
         }
         result

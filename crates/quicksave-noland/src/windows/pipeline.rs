@@ -217,6 +217,23 @@ pub(super) async fn upload(
     inner: &Arc<Inner>,
     job: &Job,
     provider: &CheckedProvider,
+    log: UploadLog,
+) -> Result<()> {
+    let mut phase = Some(UploadPhase::LocalStaging);
+    log.event(UploadPhase::LocalStaging, UploadReason::Started);
+    let result = upload_exact(inner, job, provider, log, &mut phase).await;
+    match phase {
+        Some(phase) => result.inspect_err(log.on_failure(phase)),
+        None => result, // The first streaming error was already logged before draining.
+    }
+}
+
+async fn upload_exact(
+    inner: &Arc<Inner>,
+    job: &Job,
+    provider: &CheckedProvider,
+    log: UploadLog,
+    phase: &mut Option<UploadPhase>,
 ) -> Result<()> {
     let Work::Upload {
         app,
@@ -267,6 +284,8 @@ pub(super) async fn upload(
                     header
                 }
                 None => {
+                    *phase = Some(UploadPhase::InheritedIndex);
+                    log.event(UploadPhase::InheritedIndex, UploadReason::Started);
                     let catalog = load_catalog(provider, master).await.map_err(source_error)?;
                     let parent = catalog
                         .apps
@@ -290,6 +309,7 @@ pub(super) async fn upload(
                         parent,
                         inherited,
                     };
+                    *phase = Some(UploadPhase::LocalStaging);
                     write_document(
                         &directory,
                         "header.enc",
@@ -377,6 +397,8 @@ pub(super) async fn upload(
                 failed: Arc::clone(&failed),
                 check: Arc::clone(&provider.check),
             });
+            *phase = Some(UploadPhase::SourceCapture);
+            log.event(UploadPhase::SourceCapture, UploadReason::Started);
             let producer = {
                 let capture = Arc::clone(&capture);
                 OwnedWorker::start("quicksave-win-capture", move || {
@@ -436,6 +458,7 @@ pub(super) async fn upload(
             drop(capture);
             let session =
                 PackUploadSession::new(provider, Some(&inner.db), Some(job.plan.operation));
+            let upload_started = AtomicBool::new(false);
             let mut window = RollingUploadWindow::new(
                 pack_workers,
                 provider
@@ -455,6 +478,7 @@ pub(super) async fn upload(
             let mut wave_count = 0usize;
             let mut first_error = None;
             let mut eof = false;
+            *phase = Some(UploadPhase::CapturePipeline);
             inner.progress(
                 job.plan.operation,
                 "capturing_and_uploading",
@@ -469,12 +493,16 @@ pub(super) async fn upload(
                         match event {
                             None => eof = true,
                             Some(Event::Failure(error)) => {
-                                if first_error.is_none() { first_error = Some(error); }
+                                if first_error.is_none() {
+                                    log.event(UploadPhase::SourceCapture, UploadReason::Failed);
+                                    first_error = Some(error);
+                                }
                                 failed.store(true, Ordering::Release);
                                 receive.close();
                             }
                             Some(Event::File(receipt)) if first_error.is_none() => {
                                 if receipt.index >= results.len() || results[receipt.index].is_some() {
+                                    log.event(UploadPhase::CapturePipeline, UploadReason::Failed);
                                     first_error = Some(anyhow::anyhow!("duplicate or foreign native captured file receipt"));
                                     failed.store(true, Ordering::Release);
                                     receive.close();
@@ -492,6 +520,7 @@ pub(super) async fn upload(
                             Some(Event::Wave(wave)) if first_error.is_none() => {
                                 wave_count += 1;
                                 if wave_count > MAX_WAVES {
+                                    log.event(UploadPhase::CapturePipeline, UploadReason::Failed);
                                     first_error = Some(anyhow::anyhow!("native streaming capture wave bound exceeded"));
                                     failed.store(true, Ordering::Release);
                                     receive.close();
@@ -512,15 +541,26 @@ pub(super) async fn upload(
                                 let operation = job.plan.operation;
                                 let db = inner.db.clone();
                                 let check = Arc::clone(&provider.check);
+                                if wave_count == 1 {
+                                    log.event(UploadPhase::PreparePack, UploadReason::Started);
+                                }
+                                *phase = Some(UploadPhase::PreparePack);
                                 let worker = OwnedWorker::start("quicksave-win-pack", move || {
                                     prepare_wave(wave, admitted, &directory, &path, &master, operation, &db, &check)
                                 })?;
+                                *phase = Some(UploadPhase::CapturePipeline);
                                 let session = &session;
+                                let upload_started = &upload_started;
                                 window.push(WAVE_BYTES + FASTCDC_MAX, async move {
-                                    let receipt = worker.finish().await.map_err(|_| StateError::Storage("native prepared wave failed".into()))?;
+                                    let receipt = worker.finish().await.inspect_err(log.on_failure(UploadPhase::PreparePack))
+                                        .map_err(|_| StateError::Storage("native prepared wave failed".into()))?;
                                     let packs = receipt.packs.iter().map(|pack|
                                         (pack.pack_id.clone(), pack.path.clone())).collect::<Vec<_>>();
-                                    session.upload(&packs).await?;
+                                    // Session work includes local journaling and may reuse packs without a copy.
+                                    if !packs.is_empty() && !upload_started.swap(true, Ordering::Relaxed) {
+                                        log.event(UploadPhase::UploadPacks, UploadReason::Started);
+                                    }
+                                    session.upload(&packs).await.inspect_err(log.on_failure(UploadPhase::UploadPacks))?;
                                     Ok(receipt)
                                 }).map_err(source_error)?;
                             }
@@ -558,8 +598,10 @@ pub(super) async fn upload(
             receive.close();
             let producer_result = producer.finish().await;
             if let Some(error) = first_error {
+                *phase = None;
                 return Err(error);
             }
+            *phase = Some(UploadPhase::SourceCapture);
             producer_result?;
             let mut files = results
                 .into_iter()
@@ -569,6 +611,7 @@ pub(super) async fn upload(
                 })
                 .collect::<Result<Vec<_>>>()?;
             files.extend(materialize_metadata(roots, metadata)?);
+            *phase = Some(UploadPhase::CapturePipeline);
             let required = files
                 .iter()
                 .flat_map(|f| &f.chunks)
@@ -678,8 +721,10 @@ pub(super) async fn upload(
             prepared
         }
     };
+    *phase = Some(UploadPhase::VerifyPacks);
     (provider.check)().map_err(source_error)?;
     check_roots(roots)?;
+    log.event(UploadPhase::VerifyPacks, UploadReason::Started);
     // No recapture or changed selection on retries. All packs were uploaded
     // before prepared.enc; the source's immutable completion receipts remain the
     // authority for retransmission, not local plaintext or a UI enabled bit.
@@ -694,8 +739,10 @@ pub(super) async fn upload(
         "original frozen revision references explicitly deleted packs"
     );
     verify_referenced_packs(provider, &prepared.index).await?;
+    *phase = Some(UploadPhase::AcceptCapture);
     capture::accept(inner, job, &prepared.manifest)?;
     (provider.check)().map_err(source_error)?;
+    *phase = Some(UploadPhase::CommitManifest);
     inner.progress(job.plan.operation, "publishing_manifest", 0, None, "files")?;
     noland_storage::commit_bundle_with_pack_index_for_operation(
         provider,
@@ -708,6 +755,7 @@ pub(super) async fn upload(
     )
     .await
     .map_err(source_error)?;
+    *phase = Some(UploadPhase::PublishCatalog);
     (provider.check)().map_err(source_error)?;
     check_roots(roots)?;
     inner.progress(job.plan.operation, "publishing_catalog", 0, None, "files")?;
@@ -728,9 +776,14 @@ pub(super) async fn upload(
             .any(|candidate| candidate.bundle_id == *bundle && candidate.commit_id == *commit),
         "native committed revision was not verified in the live catalog"
     );
+    *phase = Some(UploadPhase::CommittedReceipt);
     (provider.check)().map_err(source_error)?;
     check_roots(roots)?;
+    if job.controller.is_some() {
+        log.event(UploadPhase::CommittedReceipt, UploadReason::Started);
+    }
     completion::record_committed(inner, job, provider, &prepared.manifest).await?;
+    *phase = Some(UploadPhase::TerminalJournal);
     inner.progress(
         job.plan.operation,
         "completed",
@@ -802,16 +855,8 @@ impl Capture {
             .roots
             .get(&expected.root)
             .context("native source root missing")?;
-        let (mut file, stamp) = root.read_file(&expected.relative)?;
-        let native_before =
-            noland_snapshot::SourceMetadata::from_file(&file).map_err(source_error)?;
-        let native_id = native_before
-            .native_identity()
-            .context("native source did not supply its full handle identity")?;
-        ensure!(
-            native_id.volume == stamp.device && native_id.file_id == stamp.file_id,
-            "native snapshot/platform 128-bit file identities disagree"
-        );
+        let (mut file, stamp, native_before) =
+            capture::read_source_payload(root, &expected.relative)?;
         ensure!(
             stamp == expected.stamp,
             "uncaptured native file changed; start a new frozen revision"
@@ -826,14 +871,13 @@ impl Capture {
                         .is_some_and(|entry| u64::from(entry.plaintext_len) == chunk.size)
                 })
             {
-                root.verify_file(&expected.relative, &stamp)?;
-                ensure!(
-                    noland_snapshot::same_file_identity(
-                        &native_before,
-                        &noland_snapshot::SourceMetadata::from_file(&file).map_err(source_error)?
-                    ),
-                    "native reused file metadata changed"
-                );
+                capture::verify_source_payload(
+                    root,
+                    &expected.relative,
+                    &file,
+                    &stamp,
+                    &native_before,
+                )?;
                 let receipt = FileReceipt {
                     operation: self.plan.operation,
                     index,
@@ -876,14 +920,13 @@ impl Capture {
                         .map_err(native_capture_error)
                 })
                 .map_err(source_error)?;
-            root.verify_file(&expected.relative, &stamp)?;
-            ensure!(
-                noland_snapshot::same_file_identity(
-                    &native_before,
-                    &noland_snapshot::SourceMetadata::from_file(&file).map_err(source_error)?
-                ),
-                "native small-file handle metadata changed"
-            );
+            capture::verify_source_payload(
+                root,
+                &expected.relative,
+                &file,
+                &stamp,
+                &native_before,
+            )?;
             ensure!(
                 result.size == expected.size
                     && (capture_scope.is_some() || result.file_hash == expected.hash),
@@ -942,14 +985,7 @@ impl Capture {
             builder.finish(self, index, wave)?;
             wave += 1;
         }
-        root.verify_file(&expected.relative, &stamp)?;
-        ensure!(
-            noland_snapshot::same_file_identity(
-                &native_before,
-                &noland_snapshot::SourceMetadata::from_file(&file).map_err(source_error)?
-            ),
-            "native large-file handle metadata changed"
-        );
+        capture::verify_source_payload(root, &expected.relative, &file, &stamp, &native_before)?;
         ensure!(
             result.size == expected.size
                 && (capture_scope.is_some() || result.file_hash == expected.hash),

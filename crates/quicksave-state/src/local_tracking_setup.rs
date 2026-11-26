@@ -37,12 +37,17 @@ impl WorkspaceStore {
     /// One active native item, no legacy inventory or cloud/session construction.
     /// Ordinary NativeVault makes this check noninteractive on macOS.
     pub fn encrypted_storage_readiness(&self) -> Result<Value> {
-        let result = self.verify_encrypted_storage_access();
-        Ok(match result {
+        Ok(Self::project_encrypted_storage_readiness(
+            self.verify_encrypted_storage_access(),
+        ))
+    }
+
+    pub(crate) fn project_encrypted_storage_readiness(result: Result<()>) -> Value {
+        match result {
             Ok(()) => json!({"ready":true}),
             Err(_) => json!({"ready":false,"issue":
                 "Local encrypted storage is locked, missing or failed an integrity check. Authorize access or review recovery; no key was replaced."}),
-        })
+        }
     }
 
     pub fn authorize_tracking_storage_scoped(

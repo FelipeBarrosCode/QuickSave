@@ -78,7 +78,10 @@ pub struct MetadataEntry {
 #[cfg(windows)]
 pub use windows::browser::open_oauth_browser;
 #[cfg(windows)]
-pub use windows::{flush_native_directory, PrivateDirectory, PrivateFileVersion, PrivateLock};
+pub use windows::{
+    flush_native_directory, PrivateDirectory, PrivateFileVersion, PrivateLock,
+    WindowsMetadataEntry, WindowsNativeMetadata, WindowsVolumeFlushError,
+};
 #[cfg(all(test, not(windows)))]
 #[path = "windows/browser.rs"]
 mod windows_browser_validation_tests;
@@ -108,6 +111,66 @@ impl std::fmt::Display for DirectoryIdentityInspectionSide {
         })
     }
 }
+
+/// Additional typed context from `SafeRoot::overlaps_for_approval_batch`.
+/// `Some(index)` identifies the protected input; `None` means the selected root
+/// or a batch-wide bound. The original inspection/native error remains available
+/// through anyhow downcasting. No partial approval vector is returned on error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ApprovalBatchFailure {
+    pub protected_index: Option<usize>,
+}
+
+impl std::fmt::Display for ApprovalBatchFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.protected_index {
+            Some(index) => write!(formatter, "approval batch protected root at index {index}"),
+            None => formatter.write_str("approval batch selected root or batch bound"),
+        }
+    }
+}
+
+impl std::error::Error for ApprovalBatchFailure {}
+
+/// A shared Windows approval group exceeded its retained inventory budget.
+/// A caller may retry with independent, freshly verified pair proofs.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct ApprovalGroupBudgetExceeded;
+
+#[cfg(windows)]
+impl std::fmt::Display for ApprovalGroupBudgetExceeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Windows approval group exceeds shared inventory budget")
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for ApprovalGroupBudgetExceeded {}
+
+/// Typed context from Windows grouped overlap approval. For a native failure,
+/// `pair_index` and `DirectoryIdentityInspectionFailure::side` together name
+/// the exact input pin that failed. `None` means a group admission bound.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ApprovalGroupFailure {
+    pub pair_index: Option<usize>,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for ApprovalGroupFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.pair_index {
+            Some(index) => write!(formatter, "approval group pair at index {index}"),
+            None => formatter.write_str("approval group admission bound"),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for ApprovalGroupFailure {}
 
 /// The phase that failed, not a classification derived from an error message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,6 +306,22 @@ impl SafeRoot {
         bail!("safe native directory traversal is unsupported on this platform")
     }
 
+    /// Projects sorted exact names of direct, single-link regular files under
+    /// the expected pinned Windows root. The predicate sees only names listed
+    /// as ordinary files. Skipped entries and file payloads are never opened.
+    /// More than `limit` results is an error, not a truncated projection.
+    /// This observation does not authorize any name for source capture.
+    #[cfg(windows)]
+    pub fn project_windows_installation_leaves(
+        &self,
+        expected: &RootIdentity,
+        limit: usize,
+        allowed_name: impl FnMut(&str) -> bool,
+    ) -> Result<Vec<String>> {
+        self.inner
+            .project_windows_installation_leaves(expected, limit, allowed_name)
+    }
+
     /// Bounded deterministic metadata walk, including confined symbolic links.
     /// It never reads through a link; unknown reparse/special kinds fail.
     pub fn metadata_entries(&self) -> Result<Vec<MetadataEntry>> {
@@ -250,6 +329,84 @@ impl SafeRoot {
         return self.inner.metadata_entries();
         #[cfg(not(any(unix, windows)))]
         bail!("native no-follow metadata enumeration is unsupported on this platform")
+    }
+
+    /// Visits a bounded, no-follow Windows metadata census under the expected
+    /// pinned identity; returns the root's own observation. Each call starts
+    /// a fresh walk. Results are provisional until the call succeeds.
+    #[cfg(windows)]
+    pub fn visit_windows_metadata(
+        &self,
+        expected: &RootIdentity,
+        visit: impl FnMut(WindowsMetadataEntry) -> Result<()>,
+    ) -> Result<WindowsNativeMetadata> {
+        self.inner
+            .visit_windows_metadata(expected, windows::CensusAccess::Tracking, visit)
+    }
+
+    /// Same census, with `READ_CONTROL` required on every observation and
+    /// named reconfirmation. Does not open file payloads or grant source authority.
+    #[cfg(windows)]
+    pub fn visit_windows_source_metadata(
+        &self,
+        expected: &RootIdentity,
+        visit: impl FnMut(WindowsMetadataEntry) -> Result<()>,
+    ) -> Result<WindowsNativeMetadata> {
+        self.inner
+            .visit_windows_metadata(expected, windows::CensusAccess::Source, visit)
+    }
+
+    /// Observe only the named single-component regular files, without listing
+    /// siblings or opening payloads. A missing leaf is reported as `Ok(None)`;
+    /// all other failures must be rejected by the visitor. Results are
+    /// provisional until the enclosing root recheck succeeds.
+    #[cfg(windows)]
+    pub fn visit_windows_file_metadata<'a>(
+        &self,
+        expected: &RootIdentity,
+        leaves: impl IntoIterator<Item = &'a str>,
+        visit: impl FnMut(&str, Result<Option<WindowsNativeMetadata>>) -> Result<()>,
+    ) -> Result<()> {
+        self.inner.visit_windows_file_metadata(
+            expected,
+            leaves,
+            windows::CensusAccess::Tracking,
+            visit,
+        )
+    }
+
+    /// Selected-leaf variant of `visit_windows_source_metadata`. As with the
+    /// ordinary census, the visitor must reject all errors, not treat them as absence.
+    #[cfg(windows)]
+    pub fn visit_windows_source_file_metadata<'a>(
+        &self,
+        expected: &RootIdentity,
+        leaves: impl IntoIterator<Item = &'a str>,
+        visit: impl FnMut(&str, Result<Option<WindowsNativeMetadata>>) -> Result<()>,
+    ) -> Result<()> {
+        self.inner.visit_windows_file_metadata(
+            expected,
+            leaves,
+            windows::CensusAccess::Source,
+            visit,
+        )
+    }
+
+    /// Inspect only requested regular files or directories under the expected
+    /// pinned Windows root. No listing, payload access or reparse resolution.
+    /// Consecutive targets with the same exact parent path share one pinned
+    /// chain. Every target and its named parents are still reconfirmed. The
+    /// chain is dropped on parent change, lookup error, or callback exit;
+    /// results are provisional until the enclosing root recheck succeeds.
+    #[cfg(windows)]
+    pub fn with_windows_target_metadata<T>(
+        &self,
+        expected: &RootIdentity,
+        inspect: impl FnOnce(
+            &mut dyn FnMut(&str, EntryKind) -> Result<WindowsNativeMetadata>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        self.inner.with_windows_target_metadata(expected, inspect)
     }
 
     pub fn read_link(&self, relative: &str) -> Result<NativeLinkStamp> {
@@ -355,9 +512,9 @@ impl SafeRoot {
     pub fn identity(&self) -> Result<RootIdentity> {
         #[cfg(any(unix, windows))]
         {
-            self.inner.check()?;
+            // The native root query already revalidates the full retained
+            // chain before and after reading the live directory identity.
             let identity = self.inner.directory_identity(None)?;
-            self.inner.check()?;
             Ok(RootIdentity {
                 device: identity.device,
                 file_id: identity.file_id,
@@ -529,6 +686,77 @@ impl SafeRoot {
         self.overlaps_directory_identities(protected)
     }
 
+    /// Approval results in protected-input order, with no partial result on error.
+    ///
+    /// Windows reuses the selected census and any repeated references to the
+    /// exact same protected pin only within this call, then completely reverifies
+    /// recorded topology and pinned roots before returning. No lexical or
+    /// cross-volume disjointness shortcut is used. At most 64 protected roots and 131,072 retained directory
+    /// observations / 32 MiB summed relative paths across the batch are allowed.
+    /// Existing per-walk work/depth limits also apply. This is not an atomic
+    /// namespace lock or authority for a later capture; nothing is cached.
+    ///
+    /// Other platforms preserve the existing per-pair approval implementation.
+    /// Errors add `ApprovalBatchFailure` without erasing inspection/native causes.
+    /// Empty input returns an empty vector without inspecting the selected root.
+    pub fn overlaps_for_approval_batch(&self, protected: &[&SafeRoot]) -> Result<Vec<bool>> {
+        if protected.len() > 64 {
+            return Err(
+                anyhow::anyhow!("approval batch exceeds 64 protected roots").context(
+                    ApprovalBatchFailure {
+                        protected_index: None,
+                    },
+                ),
+            );
+        }
+        if protected.is_empty() {
+            return Ok(Vec::new());
+        }
+        #[cfg(windows)]
+        {
+            overlap::approval_batch(self, protected)
+        }
+        #[cfg(not(windows))]
+        {
+            protected
+                .iter()
+                .enumerate()
+                .map(|(index, root)| {
+                    self.overlaps_for_approval(root).map_err(|error| {
+                        let protected_index = match error
+                            .downcast_ref::<DirectoryIdentityInspectionFailure>()
+                        {
+                            Some(failure)
+                                if failure.side == DirectoryIdentityInspectionSide::Selected =>
+                            {
+                                None
+                            }
+                            _ => Some(index),
+                        };
+                        error.context(ApprovalBatchFailure { protected_index })
+                    })
+                })
+                .collect()
+        }
+    }
+
+    /// Windows approval for a group of `(selected, protected)` pairs. Returns
+    /// answers in input order or one typed error, never partial approval.
+    /// One native census is recorded and then reverified for each exact pin
+    /// that needs a census. Distinct pins are not merged by path or file ID.
+    /// Positive native ancestry/root-ID proofs still need live pin checks.
+    /// The batch inventory limits apply across the group; at most 64 distinct
+    /// pins and 2,016 input pairs (including repeats) are admitted. A fresh
+    /// group does fresh native work. This is not an atomic namespace lock.
+    #[cfg(windows)]
+    pub fn overlaps_for_approval_group(pairs: &[(&SafeRoot, &SafeRoot)]) -> Result<Vec<bool>> {
+        if pairs.len() > 2_016 {
+            return Err(anyhow::anyhow!("approval group exceeds 2016 input pairs")
+                .context(ApprovalGroupFailure { pair_index: None }));
+        }
+        overlap::approval_group(pairs)
+    }
+
     /// Finds a regular file with the same native device/file ID anywhere in this
     /// bounded tree, including hard-link and bind-mounted namespace aliases.
     ///
@@ -667,6 +895,22 @@ pub fn app_directories() -> Result<serde_json::Value> {
     directories::app_directories()
 }
 
+/// The smaller of available physical memory and available commit, in bytes.
+/// This is a scheduling hint, not a reservation; failure is reported as `None`.
+#[cfg(windows)]
+pub fn windows_available_memory_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Win32 receives a valid writable structure with the required length.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some(status.ullAvailPhys.min(status.ullAvailPageFile))
+}
+
 /// Native account home discovery without reading application state or trusting
 /// a process-provided HOME override.
 pub fn home_directory() -> Result<std::path::PathBuf> {
@@ -768,6 +1012,37 @@ impl std::fmt::Display for LinkOutsideLogicalRoot {
     }
 }
 impl std::error::Error for LinkOutsideLogicalRoot {}
+
+/// The selected entry has a known unsupported reparse form. This does not
+/// cover I/O, malformed link records, or changes to a pinned object.
+#[cfg(windows)]
+#[derive(Debug)]
+pub enum UnsupportedWindowsReparse {
+    DirectoryTag { tag: u32, prefix: String },
+    EntryTag { tag: u32 },
+    AbsoluteSymlink,
+}
+
+#[cfg(windows)]
+impl std::fmt::Display for UnsupportedWindowsReparse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DirectoryTag { tag, prefix } => {
+                write!(
+                    f,
+                    "unsupported directory alias/reparse tag {tag:#x} under {prefix:?}"
+                )
+            }
+            Self::EntryTag { tag } => write!(f, "unsupported Windows reparse tag {tag:#x}"),
+            Self::AbsoluteSymlink => {
+                f.write_str("only native relative symbolic-link reparse data is supported")
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl std::error::Error for UnsupportedWindowsReparse {}
 
 pub(crate) fn validate_link_target(relative: &str, target: &str) -> Result<()> {
     let components = validate_relative(relative)?;

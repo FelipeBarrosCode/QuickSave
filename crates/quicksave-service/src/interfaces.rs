@@ -30,6 +30,14 @@ pub trait ServiceStore: Send + Sync + 'static {
     }
     fn provider_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess>;
     fn record_provider_health(&self, id: &str, report: &Value) -> Result<()>;
+    fn record_drive_folder_health(
+        &self,
+        _id: &str,
+        _profile: &Value,
+        _report: &Value,
+    ) -> Result<()> {
+        anyhow::bail!("Bound native folder health persistence is unavailable")
+    }
     fn grant_provider_write(&self, id: &str) -> Result<()>;
     fn provider_writable(&self, id: &str) -> Result<bool>;
     fn oauth_reauthorization_profile(
@@ -93,6 +101,16 @@ pub trait ServiceEngine: Send + Sync + 'static {
         access: Option<ProviderAccess>,
         input: Value,
     ) -> NativeFuture<'a, Value>;
+    /// Create only the missing folder of an exact, native-approved Drive profile.
+    fn create_drive_folder<'a>(
+        &'a self,
+        _access: ProviderAccess,
+        _guard: PublishGuard,
+    ) -> NativeFuture<'a, Value> {
+        Box::pin(async {
+            anyhow::bail!(quicksave_noland::ProviderRootCreationFailure::UnsupportedPlatform)
+        })
+    }
     fn upload_guarded<'a>(
         &'a self,
         access: ProviderAccess,
@@ -133,11 +151,40 @@ pub trait ServiceEngine: Send + Sync + 'static {
     }
 }
 
+/// Private source DB acknowledgement for a manually requested transfer during a scan.
+pub struct ManualUploadRevision {
+    pub fingerprint: String,
+    pub snapshot_identity: String,
+}
+
 /// Implementations verify authenticated tracking grants even for manual reads,
 /// revalidate native identities, and finalize exact captured generations.
 pub trait ServiceTracking: Send + Sync + 'static {
     fn call(&self, method: &str, input: &Value) -> Result<Value>;
+    fn materialize_with_progress(
+        &self,
+        input: &Value,
+        _progress: &(dyn Fn(quicksave_tracking::BundleMaterializationProgress) + Send + Sync),
+    ) -> Result<Value> {
+        self.call("materialize_bundles", input)
+    }
     fn pin_scope(&self, record: &Value) -> Result<Arc<dyn SourceGuard>>;
+    /// A native-only binding to a current source DB acknowledgement, not upload authority.
+    fn manual_upload_revision(
+        &self,
+        _software: &str,
+        _provider: &str,
+    ) -> Result<ManualUploadRevision> {
+        anyhow::bail!(
+            "Native upload readiness is not verified while application indexing is active"
+        )
+    }
+    fn manual_upload_progress(&self) -> Option<u64> {
+        None
+    }
+    fn reset_manual_upload_readiness(&self) -> Result<()> {
+        Ok(())
+    }
     fn shutdown(&self) -> Result<()>;
     fn accept_capture_receipt(
         &self,
@@ -224,6 +271,7 @@ impl ServiceOAuth for UnavailableOAuth {
 pub struct NativeDiscovery {
     scope: quicksave_integrations::bundles::BundleInventoryScope,
     bases: Vec<std::path::PathBuf>,
+    isolated: bool,
 }
 impl NativeDiscovery {
     pub fn new(home: &std::path::Path, data: &std::path::Path, isolated: bool) -> Result<Self> {
@@ -318,6 +366,9 @@ impl NativeDiscovery {
                 .steam_roots
                 .extend([home.join(".local/share/Steam"), home.join(".steam/steam")]);
         }
+        if cfg!(windows) {
+            super::windows_discovery::configure(&mut scope, &mut bases, home, isolated)?;
+        }
         // Source state is always excluded, even when absent. It is accessed only
         // by the independent read-only, consent-backed No Land import operation.
         scope.protected_roots.push(if cfg!(target_os = "macos") {
@@ -332,14 +383,26 @@ impl NativeDiscovery {
                 .join("com.noland.connect")
         });
         bases.extend(scope.steam_roots.iter().cloned());
-        Ok(Self { scope, bases })
+        Ok(Self {
+            scope,
+            bases,
+            isolated,
+        })
     }
 }
 impl ServiceDiscovery for NativeDiscovery {
     fn applications(&self) -> Result<Value> {
+        anyhow::ensure!(
+            !self.isolated,
+            "Live application inventory is disabled in isolated mode"
+        );
         quicksave_integrations::discover_applications()
     }
     fn software_bundles(&self) -> Result<Value> {
+        anyhow::ensure!(
+            !(cfg!(windows) && self.isolated),
+            "Live Windows inventory is disabled in isolated mode; inject synthetic discovery"
+        );
         let report = quicksave_integrations::discover_software_bundles_in_scope(&self.scope)?;
         let mut scope = self.scope.clone();
         // This method runs only after native inventory consent, whose exact-ID
@@ -362,6 +425,10 @@ impl ServiceDiscovery for NativeDiscovery {
         quicksave_integrations::discover_software_bundles_in_scope(&scope)
     }
     fn software_bundles_approved(&self, authority: &Value) -> Result<Value> {
+        anyhow::ensure!(
+            !(cfg!(windows) && self.isolated),
+            "Live Windows inventory is disabled in isolated mode; inject synthetic discovery"
+        );
         use quicksave_integrations::bundles::ApprovedDiscoveryBase;
         let proofs = authority["baseDirectories"]
             .as_array()
@@ -428,6 +495,7 @@ impl ServiceDiscovery for NativeDiscovery {
     fn tracking_scope(&self) -> Result<Value> {
         Ok(serde_json::json!({
             "baseDirectories":self.bases, "excludedPaths":self.scope.protected_roots,
+            "installationDirectories": if cfg!(windows) { &self.scope.application_directories } else { &self.bases },
             "summary":"Allow future verified applications only inside these pinned native bases and exact product/container/Steam ownership rules. Installation, save, configuration and runtime roots are indexed without following links. Unknown app names never authorize data roots. This does not enable uploads or autosave.",
         }))
     }

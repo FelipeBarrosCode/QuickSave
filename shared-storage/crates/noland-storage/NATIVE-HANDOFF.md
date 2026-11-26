@@ -37,7 +37,10 @@ bearer token/expiry. Every non-token config entry must remain unchanged, includi
 backend/root/client identifiers. No arbitrary endpoint, config path, routing field
 or executable option can be introduced by a refresh. Tokens/fingerprints/configs
 are native-private, never logged or exposed through public operation/state DTOs.
-Only the private recovery artifact serializes the original session.
+Only the private recovery artifact serializes the original session. Failed native
+handoff checks emit fixed stage/reason categories to stderr (including config
+readback, token format, vault rotation, helper exit and session cleanup), never
+error bodies, paths, or credential data.
 
 `EphemeralSessionGuard::finish()` is checked and **must be propagated on success
 and error** after all children are reaped. A failed persistence retains the

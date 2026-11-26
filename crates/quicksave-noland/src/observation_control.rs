@@ -6,6 +6,7 @@
 //! processes, walks source trees, hashes content, or calls rclone/preflight.
 
 use super::{public_source_error, NativeEngine};
+pub use crate::index_admission_control::NativeIndexCommitAuthority;
 use anyhow::{anyhow, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use noland_state_agent::native_host::{native_file_id, native_root_token, NativeRootRole};
@@ -61,6 +62,15 @@ impl std::error::Error for NativeIndexImportFailure {
 /// Neither method may reenter NativeEngine. No renderer-provided nodes, scans,
 /// predicted content hashes, provider sessions or successful default verifier.
 pub trait NativeIndexOwner: Send + Sync + 'static {
+    /// Composed Tracker/workspace guard. The callback must not reenter either
+    /// owner; use only the borrowed authority view. Missing admission fails shut.
+    fn with_commit_admission(
+        &self,
+        _scope: &NativeIndexScope,
+        _commit: &mut dyn FnMut(&Value, &dyn NativeIndexCommitAuthority) -> Result<Value>,
+    ) -> Result<Value> {
+        anyhow::bail!("native metadata owner has no commit admission")
+    }
     fn root_authority(&self, scope: &NativeIndexScope) -> Result<Value>;
     fn verify_current(&self, scope: &NativeIndexScope) -> Result<()>;
     /// Already-pinned external key/marker IDs, never a request to open secrets.

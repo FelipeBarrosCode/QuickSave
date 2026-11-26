@@ -18,6 +18,7 @@ const MAX_PRIVATE_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct PrivateDirectory {
     root: Arc<Root>,
+    writable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,16 +35,29 @@ pub struct PrivateLock {
 
 impl PrivateDirectory {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_impl(path, true)
+    }
+
+    /// Validate and pin an existing private directory without creating it or
+    /// requiring authority to flush the volume. Not write admission.
+    pub fn open_existing(path: &Path) -> Result<Self> {
+        Self::open_impl(path, false)
+    }
+
+    fn open_impl(path: &Path, writable: bool) -> Result<Self> {
         ensure!(
             path.is_absolute(),
             "private configuration directory must be absolute"
         );
-        let root = Root::open_impl(path, true)?;
+        let root = Root::open_impl(path, writable)?;
         privacy::verify(root.file(), true)?;
-        durability::Barrier::new(root.file())?.flush()?;
+        if writable {
+            durability::Barrier::new(root.file())?.flush()?;
+        }
         root.check()?;
         Ok(Self {
             root: Arc::new(root),
+            writable,
         })
     }
 
@@ -60,16 +74,35 @@ impl PrivateDirectory {
     }
 
     pub fn lock(&self, name: &str) -> Result<PrivateLock> {
+        ensure!(
+            self.writable,
+            "private configuration was opened for inspection only"
+        );
+        self.lock_impl(name, true)
+    }
+
+    /// Coordinate with the existing writer lock without creating or writing it.
+    pub fn lock_existing(&self, name: &str) -> Result<PrivateLock> {
+        self.lock_impl(name, false)
+    }
+
+    fn lock_impl(&self, name: &str, create: bool) -> Result<PrivateLock> {
         validate_windows_component(name)?;
         self.check()?;
-        let descriptor = privacy::Descriptor::new()?;
+        let descriptor = create.then(privacy::Descriptor::new).transpose()?;
         let file = open_options(
             self.root.file(),
             name,
             Some(false),
-            FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_WRITE_DATA | READ_CONTROL | SYNCHRONIZE,
-            FILE_OPEN_IF,
-            descriptor.pointer(),
+            FILE_READ_ATTRIBUTES
+                | FILE_READ_DATA
+                | READ_CONTROL
+                | SYNCHRONIZE
+                | if create { FILE_WRITE_DATA } else { 0 },
+            if create { FILE_OPEN_IF } else { FILE_OPEN },
+            descriptor
+                .as_ref()
+                .map_or(ptr::null(), privacy::Descriptor::pointer),
             false,
             false,
         )?;
@@ -183,6 +216,10 @@ impl PrivateDirectory {
         bytes: &[u8],
         observed: Option<&PrivateFileVersion>,
     ) -> Result<()> {
+        ensure!(
+            self.writable,
+            "private configuration was opened for inspection only"
+        );
         validate_windows_component(name)?;
         ensure!(
             bytes.len() <= MAX_PRIVATE_BYTES,
@@ -276,4 +313,36 @@ impl Drop for PrivateLock {
 pub fn flush_native_directory(directory: &File) -> Result<()> {
     metadata(directory, true)?;
     durability::Barrier::new(directory)?.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_private_config_can_be_inspected_without_write_admission() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let parent = Root::open(temporary.path())?;
+        // Fixture-only creation with protected native ACLs, so the test runs
+        // even when the real publication barrier is denied to this token.
+        let seeded = write::create_private(parent.file(), "fixture", true, false)?;
+        write::create_private(&seeded, "state.lock", false, false)?;
+        write::create_private(&seeded, "state.json", false, false)?.write_all(b"fixture")?;
+        let path = temporary.path().join("fixture");
+        let directory = PrivateDirectory::open_existing(&path)?;
+        let lock = directory.lock_existing("state.lock")?;
+        let (bytes, version) = directory.read("state.json", 64)?.unwrap();
+        assert_eq!(bytes, b"fixture");
+        assert!(directory
+            .replace("state.json", b"changed", Some(&version))
+            .is_err());
+        assert!(directory.lock("new.lock").is_err());
+        assert!(directory.lock_existing("new.lock").is_err());
+        assert!(directory.read("new.lock", 64)?.is_none());
+        lock.check()?;
+        assert_eq!(directory.read("state.json", 64)?.unwrap().0, bytes);
+        assert!(PrivateDirectory::open_existing(&path.join("missing")).is_err());
+        assert!(!path.join("missing").try_exists()?);
+        Ok(())
+    }
 }

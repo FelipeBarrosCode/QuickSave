@@ -112,6 +112,22 @@ pub(crate) fn verify(
 }
 
 impl WorkspaceStore {
+    /// Whether this thread already owns a display-only projection for this store.
+    /// This is advisory and cannot supply publication or execution authority.
+    pub fn has_metadata_verification_snapshot(&self) -> bool {
+        CURRENT.with(|current| {
+            let current = current.borrow();
+            let mut frame = current.as_ref();
+            while let Some(found) = frame {
+                if matches(found, &self.inner) {
+                    return !found.invalidated.get();
+                }
+                frame = found.previous.as_ref();
+            }
+            false
+        })
+    }
+
     /// Wrap ONLY a synchronous software/file-listing metadata projection. Never
     /// wrap prepares, capture receipts, publication/write guards or any worker.
     ///

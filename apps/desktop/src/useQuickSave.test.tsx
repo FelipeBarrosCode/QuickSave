@@ -258,6 +258,205 @@ describe('native state remains authoritative', () => {
 })
 
 describe('finite native app-tracking checks', () => {
+  it('publishes accepted scan status and releases busy without awaiting the terminal dashboard refresh', async () => {
+    let scanStarted = false
+    let scanning = true
+    let dashboardRequests = 0
+    let finishDashboard!: (value: unknown) => void
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (command === 'workspace_execute') {
+        scanStarted = true
+        return { appTracking: { ...appTracking, scanning: true, state: 'scanning', completedApps: 0, totalApps: 0,
+          phase: 'discovering_verified_roots' } }
+      }
+      if (record(args)?.query === 'dashboard') {
+        dashboardRequests += 1
+        if (dashboardRequests > 1) return new Promise((resolve) => { finishDashboard = resolve })
+        return dashboard
+      }
+      if (record(args)?.query === 'app_tracking') return scanStarted
+        ? { ...appTracking, scanning, state: scanning ? 'scanning' : 'ready', completedApps: scanning ? 0 : 1,
+          phase: scanning ? 'discovering_verified_roots' : 'indexed' }
+        : appTracking
+      return respond(command, args as Record<string, unknown>)
+    })
+    const { result } = await ready()
+    await act(async () => { await result.current.run('refresh_app_tracking', {}) })
+    expect(result.current.busy).toBeNull()
+    expect(result.current.tracking).toMatchObject({ scanning: true, phase: 'discovering_verified_roots' })
+    expect(dashboardRequests).toBe(1)
+
+    await tick()
+    expect(vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'app_tracking')).toHaveLength(2)
+    expect(dashboardRequests).toBe(1)
+
+    scanning = false
+    await tick()
+    expect(result.current.tracking).toMatchObject({ scanning: false, state: 'ready', phase: 'indexed' })
+    expect(result.current.busy).toBeNull()
+    expect(dashboardRequests).toBe(2)
+    await act(async () => { finishDashboard(dashboard) })
+  })
+
+  it('uses changed indexed counts as a fallback without inventing inventory rows', async () => {
+    let checked = 0
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (record(args)?.query === 'app_tracking') return {
+        ...appTracking, scanning: true, completedApps: checked, totalApps: 78,
+        indexedApplications: Math.min(checked, 3), currentApp: 'Synthetic app',
+      }
+      if (record(args)?.query === 'dashboard') return { ...dashboard, software: [] }
+      return respond(command, args as Record<string, unknown>)
+    })
+    const { result } = await ready()
+    expect(result.current.dashboard?.software).toEqual([])
+    checked = 5
+    await tick()
+    expect(result.current.tracking?.completedApps).toBe(5)
+    expect(result.current.tracking?.indexedApplications).toBe(3)
+    expect(result.current.tracking?.currentApp).toBe('Synthetic app')
+    expect(result.current.dashboard?.software).toEqual([])
+    checked = 6
+    await tick()
+    expect(result.current.tracking?.completedApps).toBe(6)
+    expect(vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'dashboard')).toHaveLength(2)
+    expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'workspace_execute')).toBe(false)
+    expect(vi.mocked(invoke).mock.calls.some(([, args]) => ['software', 'software_files'].includes(String(record(args)?.query)))).toBe(false)
+  })
+  it('loads a newly verified row on revision change while the next app is still checking', async () => {
+    let softwareRevision = 0
+    const [app] = dashboard.software
+    const pending = { ...app, id: 'app-two', name: 'Second app', verificationPending: true }
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (record(args)?.query === 'app_tracking') return {
+        ...appTracking, scanning: true, completedApps: 1, totalApps: 2,
+        indexedApplications: 1, softwareRevision, phase: 'verifying_saved_indices',
+      }
+      if (record(args)?.query === 'dashboard') return { ...dashboard, software: [
+        softwareRevision ? { ...app, startupReadOnly: true } : { ...app, verificationPending: true }, pending,
+      ] }
+      return respond(command, args as Record<string, unknown>)
+    })
+    const countReads = () => vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'dashboard').length
+    const { result } = await ready()
+    expect(result.current.trackedSoftware[0]).toMatchObject({ verificationPending: true })
+    await tick()
+    expect(countReads()).toBe(1)
+
+    softwareRevision = 1
+    await tick()
+    expect(result.current.tracking).toMatchObject({ scanning: true, completedApps: 1, totalApps: 2 })
+    expect(result.current.trackedSoftware[0]).toMatchObject({ startupReadOnly: true, status: 'needs_backup' })
+    expect(result.current.trackedSoftware[1]).toMatchObject({ verificationPending: true, status: 'checking' })
+    await tick(); await tick()
+    expect(countReads()).toBe(2)
+  })
+  it('refreshes once when the source DB acknowledgement changes without an inventory count change', async () => {
+    let manualUploadRevision = 0
+    const [app] = dashboard.software
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (record(args)?.query === 'app_tracking') return {
+        ...appTracking, scanning: true, completedApps: 1, totalApps: 2, indexedApplications: 1,
+        softwareRevision: 0, manualUploadRevision,
+      }
+      if (record(args)?.query === 'dashboard') return { ...dashboard, software: [
+        { ...app, manualUploadReady: manualUploadRevision === 1 },
+      ] }
+      return respond(command, args as Record<string, unknown>)
+    })
+    const { result } = await ready()
+    const reads = () => vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'dashboard').length
+    expect(reads()).toBe(1)
+    expect(result.current.trackedSoftware[0].manualUploadReady).toBeUndefined()
+    manualUploadRevision = 1
+    await tick()
+    expect(result.current.trackedSoftware[0].manualUploadReady).toBe(true)
+    await tick()
+    expect(reads()).toBe(2)
+    manualUploadRevision = 2
+    await tick()
+    expect(result.current.trackedSoftware[0].manualUploadReady).toBeUndefined()
+    expect(reads()).toBe(3)
+    expect(vi.mocked(invoke).mock.calls.every(([command]) => command === 'workspace_query')).toBe(true)
+  })
+  it('keeps an acknowledged app ready while another app registers, then applies an actual revocation', async () => {
+    let revision = 1
+    let finishDashboard!: (value: unknown) => void
+    const [first] = dashboard.software
+    const second = { ...first, id: 'app-two', name: 'Second app' }
+    const rows = (firstReady: boolean, secondReady: boolean) => ({ ...dashboard, software: [
+      { ...first, manualUploadReady: firstReady }, { ...second, manualUploadReady: secondReady },
+    ] })
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (record(args)?.query === 'app_tracking') return {
+        ...appTracking, scanning: true, completedApps: 1, totalApps: 3, manualUploadRevision: revision,
+      }
+      if (record(args)?.query === 'dashboard') {
+        if (revision === 1) return rows(true, false)
+        return new Promise((resolve) => { finishDashboard = resolve })
+      }
+      return respond(command, args as Record<string, unknown>)
+    })
+    const { result } = await ready()
+    const readiness = () => result.current.trackedSoftware.map((app) => app.manualUploadReady === true)
+    expect(readiness()).toEqual([true, false])
+
+    revision = 2
+    await tick()
+    expect(result.current.tracking?.manualUploadRevision).toBe(2)
+    expect(readiness()).toEqual([true, false])
+    await act(async () => finishDashboard(rows(true, true)))
+    expect(readiness()).toEqual([true, true])
+
+    revision = 3
+    await tick()
+    expect(readiness()).toEqual([true, true])
+    await act(async () => finishDashboard(rows(false, true)))
+    expect(readiness()).toEqual([false, true])
+  })
+  it('keeps tracking responsive during a slow dashboard read and coalesces progress into a fresh terminal read', async () => {
+    let softwareRevision = 0
+    let scanning = true
+    let reads = 0
+    let finishProgress!: (value: unknown) => void
+    let finishTerminal!: (value: unknown) => void
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (record(args)?.query === 'app_tracking') return {
+        ...appTracking, scanning, completedApps: scanning ? 1 : 2, totalApps: 2, softwareRevision,
+      }
+      if (record(args)?.query === 'dashboard') {
+        reads += 1
+        if (reads === 1) return { ...dashboard, software: [] }
+        if (reads === 2) return new Promise((resolve) => { finishProgress = resolve })
+        return new Promise((resolve) => { finishTerminal = resolve })
+      }
+      return respond(command, args as Record<string, unknown>)
+    })
+    const { result } = await ready()
+    softwareRevision = 1
+    await tick()
+    const shared = result.current.refresh()
+    softwareRevision = 2
+    await tick()
+    softwareRevision = 3
+    await tick()
+    expect(result.current.tracking?.softwareRevision).toBe(3)
+    expect(reads).toBe(2)
+
+    scanning = false
+    await tick()
+    expect(result.current.tracking?.scanning).toBe(false)
+    expect(reads).toBe(2)
+    await act(async () => finishProgress({ ...dashboard, software: [
+      { ...dashboard.software[0], startupReadOnly: true },
+    ] }))
+    expect(result.current.dashboard?.software).toEqual([])
+    expect(reads).toBe(3)
+    await act(async () => { finishTerminal(dashboard); await shared })
+    expect(result.current.dashboard?.software).toEqual(dashboard.software)
+    await tick()
+    expect(reads).toBe(3)
+  })
   it('does not poll an idle scan or manufacture clock-based app progress', async () => {
     const { result } = await ready()
     await tick(); await tick()
@@ -328,16 +527,23 @@ describe('finite native app-tracking checks', () => {
     await act(async () => { await Promise.resolve() })
     expect(requests).toBe(5)
   })
-  it('bounds a native scan to 600 serial polling requests and requires explicit resumption', async () => {
+  it('keeps long native scans observable beyond the old twenty-minute request budget', async () => {
     vi.mocked(invoke).mockImplementation(async (command, args) => record(args)?.query === 'app_tracking'
       ? { ...appTracking, scanning: true, completedApps: 0 }
       : respond(command, args as Record<string, unknown>))
     const { result } = await ready()
-    for (let index = 0; index <= MAX_POLL_REQUESTS; index += 1) await tick()
-    expect(vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'app_tracking')).toHaveLength(MAX_POLL_REQUESTS + 1)
-    expect(result.current.trackingPollIssue).toContain('600')
+    await act(async () => { await vi.advanceTimersByTimeAsync(20 * 60_000) })
+    const requestsAtTwentyMinutes = vi.mocked(invoke).mock.calls.filter(([, args]) =>
+      record(args)?.query === 'app_tracking').length
+    expect(requestsAtTwentyMinutes).toBeGreaterThan(1)
+    expect(result.current.trackingPollIssue).toBeNull()
     expect(result.current.tracking?.scanning).toBe(true)
-    expect(vi.getTimerCount()).toBe(0)
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2 * 60_000) })
+    expect(vi.mocked(invoke).mock.calls.filter(([, args]) =>
+      record(args)?.query === 'app_tracking').length).toBeGreaterThan(requestsAtTwentyMinutes)
+    expect(result.current.trackingPollIssue).toBeNull()
   })
   it('does not pretend tracking is disabled when the native tracking query is unsupported', async () => {
     vi.mocked(invoke).mockImplementation(async (command, args) => {

@@ -6,6 +6,11 @@ Original GPL-3.0-only implementation. No upstream code is copied.
 
 ```rust,ignore
 Tracker::materialize_bundles(candidates: &[Value], authority: &Value) -> Result<Value>;
+Tracker::refresh_bundles(candidates: &[Value], authority: &Value) -> Result<Value>;
+Tracker::materialize_bundles_with_progress(candidates: &[Value], authority: &Value,
+    progress: &dyn Fn(BundleMaterializationProgress)) -> Result<Value>;
+Tracker::refresh_bundles_with_progress(candidates: &[Value], authority: &Value,
+    progress: &dyn Fn(BundleMaterializationProgress)) -> Result<Value>;
 Tracker::bundles() -> Result<Vec<Value>>;             // sanitized real indexes only
 Tracker::bundle_listing(cursor: Option<&str>, limit: usize) -> Result<Value>;
 Tracker::bundle_record(software_id: &str) -> Result<Value>; // native-only authenticated record
@@ -31,6 +36,53 @@ Tracker::resume_pending(original: Arc<NativeFrozenWork>,
     receipt: Arc<dyn NativeCaptureReceipt>) -> Result<Value>;
 Tracker::performance_counters() -> Value;
 ```
+
+`BundleMaterializationProgress` is exported at the crate root with public fields:
+`completed_applications: usize`, `indexed_applications: usize`,
+`total_applications: usize`, `current_app: Option<String>`, and `phase: &'static str`.
+The phase is always `materializing_real_file_indices`. Callbacks run synchronously
+outside the apps lock before each candidate's audit/index/capture and immediately
+after it returns (including rejection/duplicates). The before event names the
+candidate only if its display name is nonblank, at most 512 UTF-8 bytes, and has no
+control characters; settled events use `None`. Completed counts include rejects;
+indexed counts include only successful bundles (including partial bundles).
+The last settled event has completed equal to the original batch size. An empty
+validated batch emits one 0/0 event; invalid batch authority emits none. No per-file
+progress or completion of subsequent error bookkeeping is promised: callers must
+still handle the returned `Result`. Callbacks should be brief and must not mutate
+the batch's tracking state. No `Send`/`Sync` bound is required on the callback.
+The existing methods are no-op callback wrappers; refresh authority is unchanged.
+Never split the batch to obtain progress: its attestation covers the exact batch.
+
+On Windows, `Tracker::materialize_bundles_with_windows_source_handoff` opts into
+source-qualified metadata observation and verification. Its native callback
+receives a software ID and optionally `(Arc<NativeMetadataIndex>,
+FreshWindowsMetadataIndex)` after the new revision is durable. The proof matches
+only that exact frozen owner while its revision, snapshot, scope and observation
+epochs still match. It is not serialized, recovered, or issued for an ordinary
+freeze or a reused revision. `None` or a mismatch requires ordinary source
+verification. A match can be used with the exact owner's borrowed typed rows;
+it does not replace native root/authority checks, row validation, or final
+admission. Inside `with_metadata_admission_batch`, use
+`MetadataAdmissionView::matches_fresh_windows_index` rather than reacquiring the
+Tracker lock via `FreshWindowsMetadataIndex::matches`.
+
+`Tracker::preflight_metadata_index` returns a coherent native-only record, root
+authority, frozen owner, and header after checking each grant once and verifying
+native roots/bases. It is a point-in-time preflight, not final admission. To
+combine a Windows proof check and authenticated header read for an existing
+owner, use `NativeMetadataIndex::fresh_windows_header`.
+
+Cold materialization stages the unsigned immutable index outside the apps lock.
+The actual bounded emission supplies the digest and byte charge reused by the
+initial Windows handoff. Manifest writing, sidecar grants, and record publication
+still require checked admission. A rejected staged candidate can leave an
+unreferenced unsigned index; it cannot publish a bundle.
+
+Progress tests use only pure callbacks and isolated temporary roots/injected
+stores. The native fixture is ignored on Windows because non-elevated tracker
+initialization fails at the required NTFS/ReFS volume-flush durability barrier;
+this is not Windows native materialization acceptance.
 
 `candidates` are the trusted integrations provider's `bundlePlans`, not UI
 payloads. `sourceRoots` must be `verified_candidate` with exact native identities
@@ -103,8 +155,17 @@ full anti-alias audit, before metadata indexing or grant issuance. Absence of
 positive ancestor containment is never treated as disjointness. A protected
 root inspection failure fails policy approval, not an omittable app root.
 Directory-only approval does not impose capture link semantics on protected
-repository/state trees or grant readability of their files. Actual metadata
-capture, payload reads and the strict `SafeRoot::overlaps` API remain unchanged.
+repository/state trees or grant readability of their files.
+
+On Windows, a verified installation tree blocked by an excluded name, an
+unsupported reparse entry, or a multiply linked file can be projected to at
+most 4,096 exact, single-link regular files directly under the same pinned
+root. Protected-side failures, identity changes, unexpected I/O, and limits
+are not projection triggers. The exact selection is signed as partial and
+refresh never adds sibling names to it. An existing enrollment can narrow only
+on explicit refresh while it has no backup history, pending work, or Autosave.
+A source DB acknowledgement makes those files eligible for explicit selection;
+it does not authorize Autosave, a complete-app head, or deletion evidence.
 Root diagnostics distinguish `inspectionSide`, `selectedRootPath` and
 `protectedRootPath`. Native overlap errors are downcast through caller context
 to `DirectoryIdentityInspectionFailure`; typed side refines pair attribution,
@@ -197,7 +258,11 @@ not reread sidecars, traverse/open source roots, hash content, issue a capture
 grant, prepare/upload data, log another application, or alter confirmed history.
 `header` and both sides of page serialization revalidate the current cached
 revision/snapshot binding, exact original roots/leaf allowlists/source identity,
-and tracking/policy/index/manifest grants. They do not rescan an index per page.
+and tracking/policy/discovery/index/manifest grants. They do not rescan an
+index per page. Within one Tracker apps guard, freeze and admission reuse the
+successful tracking/enrollment check only for the same exact binding; the
+index/manifest pair is independently authenticated. Final admission still
+checks native pins and requires the service's guarded workspace verification.
 Revocation, replacement revisions, lost materialization and Tracker shutdown
 fail explicitly.
 
@@ -210,7 +275,132 @@ DB imports pages, map Tracker IDs to source logical IDs exactly as for prepared
 capture nodes, and never reenter its owning source engine from the callbacks.
 This index is not capture/restore/overwrite authorization.
 
+### Windows batched protected-root approval
+
+Windows full-tree policy audits now call
+`SafeRoot::overlaps_for_approval_batch(&[&SafeRoot])` in chunks of at most 64
+protected roots per selected root. This is an API chunk limit, not a policy limit:
+all exclusions (including 128-entry policies and merged 256-entry policies plus
+data_dir) are inspected without truncation. Each chunk releases its protected
+handles before the next chunk is opened; only complete approval returns success.
+All lexical exclusions are checked first; missing protected roots are skipped,
+and at most 64 pinned protected roots are retained together with their original
+paths. Manual-leaf and identity-only approval remain nonrecursive; Unix keeps
+its original pairwise calls. The platform owns the per-call aggregate
+131,072-directory / 32 MiB retained-path limits and complete census reverification. No observation
+is reused beyond that call, and an error or overlap rejects the whole approval.
+
+`ApprovalBatchFailure.protected_index` indexes the current chunk's compact pinned-root list,
+not the exclusions list. Tracker maps it back to the original protected path
+and preserves `DirectoryIdentityInspectionFailure` and native error causes for
+side/stage/relative-path projection. Selected/batch-wide failures never borrow
+a protected path. Windows tracker fixtures cover skipped exclusions, actual
+junction failures on both sides, pin denials, lexical-first rejection and the
+64-root API limit. Tests assert actual API admission counts for 65, 129 and 257
+existing protected roots: respectively 2, 3 and 5 calls, never over 64 inputs per
+call. A fifth-chunk junction after missing exclusions rejects the entire policy
+and projects the exact original protected path. Existing native junction
+rejection remains intact.
+
+The platform's isolated census fixture was rerun: pairwise **16 walks / 656
+directory visits**, batch **10 walks / 266 visits**, zero payload reads. These
+are platform fixture counters, not tracker `fsWalks` or live scan speed claims.
+Tracker suite: 30 passed, 1 existing volume-flush-dependent test ignored. Service
+`enrollment` filter: 15 passed, 1 failed at the real NTFS/ReFS durability barrier
+(OS error 5); no barrier was bypassed. Native junction and batch-counter platform
+tests and tracker release check passed. No platform/service files were changed.
+
+### Background admission during whole-batch enrollment
+
+All four materialize/refresh entry points share a nonblocking RAII admission
+counter covering batch validation, every candidate, progress callbacks and
+error/unwind exits. While any batch is active, the native worker drains and
+coalesces hints but does not start watch rebuilds, metadata reconciliation or
+autosave preparation. The final guard sends a nonblocking wake. Nested or
+concurrent batches cannot resume background work prematurely; failure and
+shutdown cannot leave a permanent pause. No public API or platform API changed.
+
+Admission is checked before and after acquiring apps, and between applications.
+An already-admitted operation may finish; this is not cancellation of native
+capture or persistence. Admission/drop never acquires apps/routes locks or waits
+for the worker. Explicit user operations and existing upload completion guards
+remain unchanged. The batch still has its original whole-batch authority,
+mutation/revision guards, index quotas and durability ordering.
+
+Watcher callbacks keep advancing event/gap/reset epochs throughout enrollment.
+Worker-local pending hints are deduplicated and bounded by `MAX_SOFTWARE`; excess
+hints conservatively request a full pass. Pending audit/overflow work remains
+latched across deferral. New roots remain untrusted until watch registration and
+real reconciliation; deferral never clears dirty state, acknowledges epochs,
+confirms a generation or implies Saved. Normal quiet periods/backoff and native
+authority checks apply on resume.
+
+Two cadence fixes prevent repeated scans: unchanged watch rebuilds no longer
+mark every previously observed app for reconciliation (new/restarted/unhealthy
+coverage still does), and periodic audit intervals run from completion of the
+previous audit pass, not its start. A slow audit therefore cannot immediately
+schedule itself again. Event/gap work remains independent of this timer.
+
+Deterministic Windows fixtures (`cargo test -p quicksave-tracking
+background_tests -- --nocapture --test-threads=1`) exercise 78 deferred passes
+while another thread holds apps: zero background source walks and zero added
+authority verifications, all 78 event increments retained. Final release resumes
+the pending work and performs two real namespace walks before an injected
+verification failure; dirty/epoch guards remain and 100 same-clock retry ticks
+perform no additional walks. Another fixture executes 78 unchanged native watch
+rebuilds without re-dirtying an observed app, then confirms a reset does require
+reconciliation. Error/unwind release, nested guards, full/disconnected wake
+channels, bounded hints and completion-based audit cadence are covered. These
+are isolated scheduling/counter results, not a rerun of live enrollment timings.
+
 ### Content I/O and native receipt optimization
+
+Tracking-only conservative optimization: `write_index` now aggregates root
+summaries in one pass over the validated immutable snapshot, retaining at most
+one counter tuple per approved root (48 maximum). No filesystem observations
+are cached across operations. Materialization retains its already-computed
+snapshot identity through publication instead of serializing/hash-checking that
+unchanged snapshot a third time. The independent `write_index` validation and
+identity computation remain. Public APIs and persisted formats are unchanged.
+
+The apps mutex still protects materialization capture/persistence/publication.
+Moving I/O outside it requires a separate mutation reservation/commit protocol;
+this change does not weaken existing revision, whole-batch authority, quota,
+root-pin, sidecar durability or final record ordering checks. Both namespace
+walks and final per-node native metadata checks remain mandatory.
+
+In debug builds, `QUICKSAVE_DEV_SCAN_DIAGNOSTICS=1` enables stderr stage timings:
+`tracking_policy_audit`, `tracking_capture_observe`, `tracking_capture_verify`,
+`tracking_capture_validate`, `tracking_root_summary`,
+`tracking_index_persistence`, `tracking_materialization_lock_wait`, and
+`tracking_materialization_lock_hold`. Each reports measured monotonic
+`duration_us`, static phase, input `roots` and known `nodes` counts only (zero
+when not yet known). Nested stages overlap; do not sum them. Early returns also
+emit elapsed timings, not success verdicts. No paths, app IDs, errors or secrets
+are logged; logging failures are ignored. Release builds do not enable this.
+`tracking_policy_protected_proof` isolates the exclusion checks within the
+policy audit. `tracking_saved_index_restore` includes separate root-proof and
+tracking/autosave-grant timings. Saved baseline and bundle-index loads also
+emit grant and decode/validation timings within their respective load stages;
+the load stages additionally include local reads, digest and stamp checks.
+
+Private JSON sidecars use a 64 KiB streaming buffer behind the existing byte
+budget. The buffer drains before native durable publication; only a successful
+publication returns the BLAKE3 digest for signing. No serialized format changed.
+
+Isolated Windows debug evidence (`cargo test -p quicksave-tracking --
+--nocapture --test-threads=1`, with the diagnostics flag): 23 passed, 1 existing
+volume-flush-permission-dependent materialization test ignored. A 48-root,
+48,000-node reference-vs-new summary fixture measured 2,304,000 vs 48,000 node
+visits and 184,294 vs 28,039 microseconds in one run; timings are not thresholds
+or end-to-end claims. Concurrent independent summaries and checked overflow
+are tested. The native temp-directory capture fixture retained exactly two
+walks, one indexed node, zero payload bytes and zero hashes per unchanged
+metadata capture, rejected injected namespace/metadata failures and wrong root
+identity, and detected subsequent changes. First successful capture stages
+measured 20,647/10,184/540 microseconds (observe/verify/validate); these are
+post-change diagnostics, not a before/after native-I/O speedup claim. Unix-only
+integration tests and permission-dependent persistence were not validated here.
 
 Counter assertions around asynchronous integration fixtures must control native
 scheduling rather than suppress required audits. `TrackingPolicy::new` uses a
@@ -640,6 +830,9 @@ pub trait TrackingStore: Send + Sync + 'static {
     fn issue_grant(&self, kind: &str, scope: &Value) -> anyhow::Result<Value>;
     fn verify_grant(&self, kind: &str, scope: &Value, grant: &Value)
         -> anyhow::Result<bool>;
+    // Optional override: verify the ordered tuples under one fresh state read.
+    fn verify_grant_batch(&self, checks: &[(&str, &Value, &Value)])
+        -> anyhow::Result<Vec<bool>>;
     fn revoke_grant(&self, kind: &str, scope: &Value) -> anyhow::Result<()>;
     fn provider_writable(&self, provider_id: &str) -> anyhow::Result<bool>;
     // Optional metadata-only override, permitting read-only provider selection:

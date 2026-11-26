@@ -710,7 +710,10 @@ fn windows_explicit_identity_adapter_uses_known_folder_package_and_exact_reviewe
 fn windows_registry_identity_is_exact_not_title_and_missing_adapter_errors() {
     let temp = temporary();
     let root = temp.path();
-    let scope = BundleInventoryScope::default();
+    let scope = BundleInventoryScope {
+        application_directories: vec![root.to_owned()],
+        ..Default::default()
+    };
     let mut backend = FixtureBundleBackend::new(root, Platform::Windows).unwrap();
     assert!(discover_software_bundles_with_backend(
         &mut backend,

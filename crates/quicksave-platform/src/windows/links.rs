@@ -30,7 +30,7 @@ const GET_REPARSE: u32 = 0x0009_00a8;
 const SET_REPARSE: u32 = 0x0009_00a4;
 const MAX_REPARSE: usize = 16 * 1024;
 
-fn stamp_link(file: &File) -> Result<(FileStamp, bool)> {
+fn stamp_link(file: &File) -> Result<(WindowsNativeMetadata, bool)> {
     ensure!(
         unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_DISK,
         "non-disk symlink handle"
@@ -48,23 +48,8 @@ fn stamp_link(file: &File) -> Result<(FileStamp, bool)> {
             && (basic.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) == standard.Directory,
         "entry is not a supported native symbolic link"
     );
-    let id: FILE_ID_INFO = query_info(file, FileIdInfo)?;
-    ensure!(
-        id.FileId.Identifier != [0; 16],
-        "symlink has no stable 128-bit native ID"
-    );
-    let modified = native_time(basic.LastWriteTime);
-    let changed = native_time(basic.ChangeTime);
     Ok((
-        FileStamp {
-            device: id.VolumeSerialNumber,
-            file_id: id_parts(id.FileId.Identifier),
-            size: u64::try_from(standard.EndOfFile).context("negative symbolic link size")?,
-            modified_seconds: modified.0,
-            modified_nanoseconds: modified.1,
-            changed_seconds: changed.0,
-            changed_nanoseconds: changed.1,
-        },
+        WindowsNativeMetadata::from_info(file, EntryKind::Symlink, basic, standard, SYMLINK_TAG)?,
         standard.Directory,
     ))
 }
@@ -97,6 +82,13 @@ fn text_at(buffer: &[u8], offset: usize, length: usize) -> Result<String> {
 }
 
 fn read_handle(file: &File, relative: &str) -> Result<NativeLinkStamp> {
+    read_handle_rich(file, relative).map(|(_, link)| link)
+}
+
+fn read_handle_rich(
+    file: &File,
+    relative: &str,
+) -> Result<(WindowsNativeMetadata, NativeLinkStamp)> {
     let (before, directory) = stamp_link(file)?;
     let mut buffer = [0u8; MAX_REPARSE];
     let mut returned = 0;
@@ -124,10 +116,15 @@ fn read_handle(file: &File, relative: &str) -> Result<NativeLinkStamp> {
     ensure!(
         u32_at(buffer, 0)? == SYMLINK_TAG
             && u16_at(buffer, 4)? as usize + 8 == buffer.len()
-            && u16_at(buffer, 6)? == 0
-            && u32_at(buffer, 16)? == 1,
-        "only native relative symbolic-link reparse data is supported"
+            && u16_at(buffer, 6)? == 0,
+        "invalid symbolic-link reparse header"
     );
+    let flags = u32_at(buffer, 16)?;
+    ensure!(
+        flags != 0,
+        crate::UnsupportedWindowsReparse::AbsoluteSymlink
+    );
+    ensure!(flags == 1, "invalid symbolic-link reparse flags");
     let substitute = text_at(
         buffer,
         u16_at(buffer, 8)? as usize,
@@ -151,35 +148,60 @@ fn read_handle(file: &File, relative: &str) -> Result<NativeLinkStamp> {
             validate_windows_component(component)?;
         }
     }
+    let (after, after_directory) = stamp_link(file)?;
     ensure!(
-        stamp_link(file)? == (before.clone(), directory),
+        before.same_state(&after) && directory == after_directory,
         "native symbolic link changed during inspection"
     );
-    Ok(NativeLinkStamp {
-        stamp: before,
+    let link = NativeLinkStamp {
+        stamp: before.stamp.clone(),
         target,
         target_is_directory: Some(directory),
-    })
+    };
+    Ok((before, link))
 }
 
 pub(super) fn read(parent: &File, name: &str, relative: &str) -> Result<NativeLinkStamp> {
-    validate_windows_component(name)?;
-    let file = open_options_sharing(
-        parent,
-        name,
-        None,
-        FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
-        FILE_OPEN,
-        ptr::null(),
-        true,
-        FILE_SHARE_READ,
-    )?;
-    let first = read_handle(&file, relative)?;
+    read_checked(parent, name, relative, false).map(|(_, link)| link)
+}
+
+pub(super) fn read_rich(
+    parent: &File,
+    name: &str,
+    relative: &str,
+) -> Result<(WindowsNativeMetadata, NativeLinkStamp)> {
+    read_checked(parent, name, relative, true)
+}
+
+fn read_checked(
+    parent: &File,
+    name: &str,
+    relative: &str,
+    reconfirm_name: bool,
+) -> Result<(WindowsNativeMetadata, NativeLinkStamp)> {
+    let open = || {
+        open_options_sharing(
+            parent,
+            name,
+            None,
+            FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE,
+            FILE_OPEN,
+            ptr::null(),
+            true,
+            FILE_SHARE_READ,
+        )
+    };
+    let file = open()?;
+    let (native, link) = read_handle_rich(&file, relative)?;
+    // The rich census, like its regular-entry path, independently reconfirms
+    // the name while the first no-delete handle is still held.
+    let named = reconfirm_name.then(open).transpose()?;
+    let (after_native, after_link) = read_handle_rich(named.as_ref().unwrap_or(&file), relative)?;
     ensure!(
-        read_handle(&file, relative)? == first,
+        native.same_state(&after_native) && link == after_link,
         "native symlink changed while reading"
     );
-    Ok(first)
+    Ok((native, link))
 }
 
 fn require_creation_privilege() -> Result<()> {
@@ -385,9 +407,10 @@ mod tests {
         std::fs::create_dir(temp.path().join("actual"))?;
         std::fs::write(temp.path().join("actual/file"), b"not followed")?;
         let root = Root::open(temp.path())?;
+        let parent = root.open_directory("actual")?;
         let descriptor = privacy::Descriptor::new()?;
         let directory = open_options(
-            root.file(),
+            &parent,
             "junction",
             Some(true),
             FILE_ALL_ACCESS,
@@ -396,6 +419,7 @@ mod tests {
             false,
             false,
         )?;
+        drop(parent);
         let actual = std::fs::canonicalize(temp.path().join("actual"))?;
         let print = actual.to_str().context("synthetic path must be Unicode")?;
         let print = print.strip_prefix(r"\\?\").unwrap_or(print);
@@ -435,15 +459,75 @@ mod tests {
             io::Error::last_os_error()
         );
         drop(directory);
+        // An unrelated pinned ancestry must not hide a descendant junction in a
+        // batched protected census, even after an earlier positive result.
+        let selected_temp = tempfile::tempdir()?;
+        let selected = crate::SafeRoot::open(selected_temp.path())?;
+        let protected = crate::SafeRoot::open(temp.path())?;
+        let expected = protected.identity()?;
+        protected.with_windows_target_metadata(&expected, |inspect| {
+            assert_eq!(inspect("actual/file", EntryKind::File)?.stamp.size, 12);
+            // First as a leaf in the currently pinned sibling group, then as
+            // a parent. In neither case may the fixture's target be followed.
+            assert!(inspect("actual/junction", EntryKind::Directory).is_err());
+            assert!(inspect("actual/junction/file", EntryKind::File).is_err());
+            Ok(())
+        })?;
+        let error = selected
+            .overlaps_for_approval_batch(&[&selected, &protected])
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::ApprovalBatchFailure>()
+                .unwrap()
+                .protected_index,
+            Some(1)
+        );
+        let inspection = error
+            .downcast_ref::<crate::DirectoryIdentityInspectionFailure>()
+            .unwrap();
+        assert_eq!(
+            inspection.side,
+            crate::DirectoryIdentityInspectionSide::Protected
+        );
+        assert_eq!(
+            inspection.stage,
+            crate::DirectoryIdentityInspectionStage::RecordDirectories
+        );
+        let error = protected
+            .overlaps_for_approval_batch(&[&selected])
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::ApprovalBatchFailure>()
+                .unwrap()
+                .protected_index,
+            None
+        );
         assert!(root.entries().is_err());
         assert!(root.metadata_entries().is_err());
-        assert!(root.read_link("junction").is_err());
-        assert!(root.read_file("junction/file").is_err());
+        let expected = protected.identity()?;
+        let mut seen = Vec::new();
+        assert!(protected
+            .visit_windows_metadata(&expected, |entry| {
+                seen.push(entry.relative_path);
+                Ok(())
+            })
+            .is_err());
+        assert!(!seen
+            .iter()
+            .any(|path| path == "actual/junction" || path.starts_with("actual/junction/")));
+        assert!(root.read_link("actual/junction").is_err());
+        assert!(root.read_file("actual/junction/file").is_err());
         assert_eq!(
             std::fs::read(temp.path().join("actual/file"))?,
             b"not followed"
         );
-        std::fs::remove_dir(temp.path().join("junction"))?;
+        std::fs::remove_dir(temp.path().join("actual/junction"))?;
+        assert_eq!(
+            selected.overlaps_for_approval_batch(&[&selected, &protected])?,
+            vec![true, false]
+        );
         Ok(())
     }
 }

@@ -81,6 +81,98 @@ Generic capture errors are unchanged; no string-based whitelist or new
   relative directory paths. Existing depth/path limits still apply. No retries,
   permission repair, elevation, or "unknown means safe" fallback is installed.
 
+**Windows child-open optimization:** approval retains the first no-reparse child
+handle instead of opening the same edge three times. That handle excludes
+`FILE_SHARE_DELETE` and remains held through recursion; native enumeration IDs,
+parent rechecks, before/after child lists, and both full censuses remain mandatory.
+This is not an ancestry-only negative proof and does not cache any census.
+
+The isolated `approval_edge_open_counter_fixture_before_after` unit test runs
+both the former three-open edge and the retained-first-handle edge against 64
+selected child directories and four protected roots with 16 children each:
+
+| Counter | Before | After |
+| --- | ---: | ---: |
+| Child-edge native opens | 1,920 | 640 |
+| Directory visits | 656 | 656 |
+
+Counters are thread-local/test-only. Opens above exclude parent rechecks and
+independent enumeration handles; this is a 66.7% reduction in **child-edge**
+opens, not total I/O or elapsed time. No payloads are read. Deterministic native
+fixtures also test concurrent rename/delete while the first child handle is held
+and replacement between enumeration and first open. All fixtures use temporary
+directories, not live application scans. No API, durability, or capture change.
+
+### Per-call Windows approval batching
+
+`SafeRoot::overlaps_for_approval_batch(&self, protected: &[&SafeRoot]) -> Result<Vec<bool>>`
+returns results in input order, or one error with no partial approval vector.
+Parent/tracker wiring can replace the loop of pairwise checks for one selected
+root with this call. Existing pairwise APIs are unchanged. On non-Windows this
+new API delegates to the existing per-pair implementation, including APFS proofs.
+
+Windows records the selected tree once and each necessary protected tree once,
+then **re-walks every recorded census after all recording**, checking exact
+relative paths and native volume/128-bit directory IDs. All pinned roots are
+checked before discovery and again before returning; every final root check is
+attempted even on a scan failure. Existing positive ancestry/root-ID shortcuts
+remain; negative answers never come from lexical ancestry or differing volumes.
+Known symlinks remain ignored, junctions/unknown directory reparse tags still
+fail. No payload reads, capture permissions, durability changes, or persistent
+cache are introduced. This remains a validated census, not an atomic namespace
+lock or a proof valid indefinitely after return.
+
+Bounds: 64 protected roots; at most 131,072 retained directory observations and
+32 MiB summed relative path bytes **across the whole batch**, enforced before
+retaining each observation. Existing per-walk entry/name/depth/path budgets also
+apply. These aggregate limits can reject a batch that would fit as separate
+pairwise calls; callers must treat that as failure, not disjointness. The empty
+batch returns an empty vector without scanning. Inventories die with the call.
+
+Errors retain `DirectoryIdentityInspectionFailure` (side/stage/relative path) and
+the original native cause. Additionally downcast to `ApprovalBatchFailure`:
+`protected_index: Some(i)` identifies the exact input index, even after skipped
+positive roots; `None` means selected-root or batch-wide bound failure. Do not
+parse display strings or turn a protected-side error into a missing selected app.
+
+Native isolated fixture `approval_batch_reduces_complete_census_walks` measures
+64 selected children and four protected roots with 16 children each:
+
+| Counter | Pairwise calls | One batch |
+| --- | ---: | ---: |
+| Complete census walks | 16 | 10 |
+| Directory visits | 656 | 266 |
+
+This is 37.5% fewer complete walks and 59.5% fewer directory visits, independent
+of the child-handle optimization above. All protected trees still get two walks.
+Counters are test-only/thread-local; these are not elapsed-time claims. A fresh
+call after adding a directory performs all ten walks again and observes the new
+topology. Mutation fixtures add/remove/replace directories in each selected or
+protected inventory between recording and reconfirmation and require failure.
+Native junction, exclusive-payload, typed-cause/index, and resource-bound tests
+cover the batch path as well.
+
+### Windows approval groups
+
+`SafeRoot::overlaps_for_approval_group(&[(&selected, &protected), ...])`
+shares discovery and live reconfirmation across pairs in one bounded group.
+Only references to the exact same retained pin share work. Independently opened
+pins remain separate even if their paths or native final IDs match. The API
+admits up to 64 distinct pins and 2,016 raw pairs and uses the same shared
+inventory limits as batching. `ApprovalGroupFailure::pair_index` and the typed
+inspection side together locate a failing input; group admission failures have
+no pair index. A failing group returns no partial answers.
+
+The distinct-pair counter fixture (four roots, six pairs plus one repeat) goes
+from 28 walks and 66 directory visits pairwise to 8 walks and 20 directory
+visits grouped. The mutation fixture replaces a directory in each participating
+namespace between recording and reconfirmation; each replacement fails approval.
+
+Neither API reuses a census across separate calls or selected-root audits.
+Pinned root ancestry alone cannot preserve descendant-junction rejection without
+inspecting those descendants; there is no NTFS/ReFS ancestry-only negative fast
+path.
+
 **Topology/performance limitation:** native ancestor IDs are positive overlap
 evidence, not a disjointness proof. No trusted cross-platform OS proof excluding
 interior bind/firmlink aliases is implemented here; a mount-table or lexical
@@ -120,6 +212,21 @@ rustfmt --check --edition 2021 \
   crates/quicksave-platform/tests/safe_root_windows.rs
 git diff --check -- crates/quicksave-platform
 ```
+
+### Targeted Windows metadata verification
+
+`SafeRoot::with_windows_target_metadata(&self, expected: &RootIdentity, inspect)`
+checks the pinned root before and after the callback. The callback receives a
+lookup `FnMut(&str, EntryKind) -> Result<WindowsNativeMetadata>` for named files
+and directories only. Consecutive targets with the exact same parent path reuse
+one depth-bounded chain of no-delete-share directory handles. Each lookup still
+opens the target twice and reopens every named parent to reconfirm its identity.
+The chain is released on a parent change, lookup failure, or callback exit. The
+lookup returns the full volume/128-bit ID, stamps, attributes and link count,
+rejects reparse points without following them, and requests neither directory
+listing nor file payload access. Unrelated entries cannot reject a sparse lookup.
+Callers must propagate errors for required targets and apply their own link-count
+and stamp policy. Observations are provisional until the enclosing call succeeds.
 
 ### Additive native metadata / state contract (2026-11)
 
@@ -175,7 +282,9 @@ pub struct PrivateFileVersion; // complete native identity + content/change stam
 pub fn flush_native_directory(directory: &File) -> anyhow::Result<()>;
 impl PrivateDirectory {
     pub fn open(path: &Path) -> anyhow::Result<Self>;
+    pub fn open_existing(path: &Path) -> anyhow::Result<Self>;
     pub fn lock(&self, name: &str) -> anyhow::Result<PrivateLock>;
+    pub fn lock_existing(&self, name: &str) -> anyhow::Result<PrivateLock>;
     pub fn read(&self, name: &str, limit: usize)
         -> anyhow::Result<Option<(Vec<u8>, PrivateFileVersion)>>;
     pub fn replace(&self, name: &str, bytes: &[u8], observed: Option<&PrivateFileVersion>)
@@ -185,8 +294,12 @@ impl PrivateDirectory {
 impl PrivateLock { pub fn check(&self) -> anyhow::Result<()>; }
 ```
 
-Replacement is exclusively for caller-approved private configuration, not
-arbitrary user-data overwrite. Callers hold the scoped lock across read/replace.
+`open_existing` and `lock_existing` verify and synchronize against existing
+private entries without creating them or opening the volume for a flush.
+Inspection handles may not create locks or replace files. `open` still requires
+real write admission. Replacement is exclusively for caller-approved private
+configuration, not arbitrary user-data overwrite. Callers hold the scoped lock
+across read/replace.
 The Windows durability boundary is local NTFS/ReFS, protected user-only DACL,
 native handle-based publication, and a successful actual filesystem/volume
 flush. Unsupported filesystem, flush privileges or OS semantics return errors;
@@ -357,6 +470,10 @@ timestamps that can be deferred until writer close. Metadata-only indexing is
 separate from a successful stable-content capture. This is not VSS or an
 application-wide atomic/mapped-memory snapshot; applications requiring that
 consistency need a separate supported quiescence/snapshot mechanism.
+The opt-in `visit_windows_source_metadata` and
+`visit_windows_source_file_metadata` use the same bounded census and named
+reconfirmation, but require `READ_CONTROL` for regular files as well as
+directories. They still do not open file payloads.
 
 Windows creation uses `NtCreateFile(FILE_CREATE)` with an explicit protected
 current-user descriptor. Staging handles and names are checked around the entire

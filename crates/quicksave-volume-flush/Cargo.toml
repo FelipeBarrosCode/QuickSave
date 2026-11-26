@@ -1,0 +1,29 @@
+[package]
+name = "quicksave-volume-flush"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "GPL-3.0-only"
+description = "Fixed-volume native Windows durability broker for QuickSave"
+
+[features]
+service = []
+
+[[bin]]
+name = "quicksave-volume-flush"
+path = "src/main.rs"
+required-features = ["service"]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
+  "Win32_System_Pipes",
+  "Win32_System_Services",
+  "Win32_System_Threading",
+  "Win32_System_WindowsProgramming",
+] }

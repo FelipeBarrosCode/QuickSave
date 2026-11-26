@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Original standalone Windows source/restore adapter. No QuickSave dependency.
+//! Original standalone Windows source/restore adapter.
 //! Only the drive/volume roots use absolute Win32 names. Every user-controlled
 //! child is a single no-follow name under an owned NT directory handle.
 
 use super::*;
 use native_metadata::{ffi::*, NativeEntryKind, NativeIdentity, WindowsMetadata};
+use quicksave_volume_flush::{VolumeFlush, VolumeGuid};
 use std::{
     ffi::{c_void, OsStr, OsString},
     io,
@@ -573,6 +574,20 @@ impl SourcePath {
             )?;
         }
         Ok(())
+    }
+
+    /// Full native identities of the already-retained named ancestors, ordered
+    /// from the first child below the volume root to this path's parent. This is
+    /// a checked view of existing handles; it performs no pathname reconstruction
+    /// and never truncates the 128-bit Windows file ID.
+    pub fn retained_ancestor_identities(&self) -> Result<Vec<NativeIdentity>> {
+        self.check()?;
+        Ok(self
+            .directories
+            .iter()
+            .skip(1)
+            .map(|directory| directory.identity)
+            .collect())
     }
 
     fn open_leaf(&self, access: u32, directory: Option<bool>, allow_link: bool) -> Result<File> {
@@ -1630,7 +1645,7 @@ pub(super) fn flush_directory(file: &File) -> Result<()> {
 }
 
 struct Barrier {
-    volume: File,
+    volume: VolumeFlush,
     root: File,
     filesystem: (String, u32),
     identity: NativeIdentity,
@@ -1683,23 +1698,15 @@ impl Barrier {
             WindowsMetadata::from_file(&root)?.identity.volume == identity.volume,
             "native durability volume mismatch",
         )?;
-        let volume_name: Vec<u16> = text[..end - 1].encode_utf16().chain(Some(0)).collect();
-        let raw = unsafe {
-            CreateFileW(
-                volume_name.as_ptr(),
-                0x8000_0000 | 0x4000_0000,
-                1 | 2,
-                ptr::null(),
-                3,
-                0x8000_0000,
-                ptr::null_mut(),
-            )
-        };
-        if raw.is_null() || raw as isize == -1 {
-            return Err(StateError::Storage(format!("actual native volume durability barrier unavailable (flush permission required): {}", io::Error::last_os_error())));
-        }
+        let volume = VolumeGuid::parse_device_name(&text[..end - 1])
+            .and_then(|guid| VolumeFlush::open(guid, &filesystem.0, filesystem.1, identity.volume))
+            .map_err(|err| {
+                StateError::Storage(format!(
+                    "actual native volume durability barrier unavailable (flush permission required): {err}"
+                ))
+            })?;
         let result = Self {
-            volume: owned(raw)?,
+            volume,
             root,
             filesystem,
             identity,
@@ -1716,7 +1723,7 @@ impl Barrier {
     }
     fn flush(&self) -> Result<()> {
         self.check()?;
-        win(unsafe { FlushFileBuffers(self.volume.as_raw_handle()) })?;
+        self.volume.flush()?;
         self.check()
     }
 }

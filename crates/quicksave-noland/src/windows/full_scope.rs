@@ -718,7 +718,7 @@ impl FullSnapshot {
             if let Some(leaves) = &root.allowed_files {
                 for leaf in leaves {
                     let id = file_id(&root.logical, leaf);
-                    let (_, stamp) = match handle.read_file(leaf) {
+                    let (file, stamp, native) = match capture::read_source_payload(&handle, leaf) {
                         Ok(file) => file,
                         Err(error)
                             if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -740,6 +740,7 @@ impl FullSnapshot {
                         expected.kind == "file" && expected.stamp == stamp && seen.insert(id),
                         "native full manual file identity/stamp changed"
                     );
+                    capture::verify_source_payload(&handle, leaf, &file, &stamp, &native)?;
                 }
             } else {
                 for entry in handle.metadata_entries()? {

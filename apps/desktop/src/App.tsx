@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   api, chooseFiles, chooseFolder, MAX_APP_SELECTION, normalizeDeletePreview, normalizeRestorePreview, safeError, terminal,
-  type Activity, type Bundle, type CatalogPage, type DeletePreview, type Provider, type RestoreMode,
+  type Activity, type AppTracking, type Bundle, type CatalogPage, type DeletePreview, type Provider, type RestoreMode,
   type RestorePlan, type RestorePreview, type Software,
 } from './api'
 import { bytes, date, number } from './format'
@@ -25,11 +25,37 @@ const softwareStatus: Record<Software['status'], string> = {
   needs_backup: 'Needs backup', saved: 'Saved', checking: 'Checking',
   uploading: 'Uploading', error: 'Error', not_tracked: 'Not tracked',
 }
+const appActionsLocked = (software: Software) => software.verificationPending || software.startupReadOnly
+const canSelectApp = (software: Software) => software.tracked && !appActionsLocked(software) && software.fullScopeCaptureBlocked !== true
+const partialCaptureNote = 'Whole-app upload is unavailable. Browse and select files to make a partial backup. It cannot reinstall the app.'
+const hasIndexedLabel = (software: Software) => software.startupReadOnly || (software.localIndexReady && software.status === 'checking')
+const softwareStatusLabel = (software: Software) => hasIndexedLabel(software) ? 'Indexed' : softwareStatus[software.status]
+const trackingPartiallyReady = (tracking: AppTracking | null) => tracking?.state === 'ready'
+  && !tracking.scanning && tracking.incomplete === true && tracking.phase === 'reconciliation_required'
+const trackingFailed = (tracking: AppTracking | null) => tracking?.state === 'error' || tracking?.state === 'failed'
+  || (!!tracking?.error && !trackingPartiallyReady(tracking))
+const inventoryNeedsReconciliation = (tracking: AppTracking | null) =>
+  tracking?.scanning === false && (tracking.phase === 'reconciliation_required' || trackingFailed(tracking))
+const startupInventoryNote = (tracking: AppTracking | null) =>
+  inventoryNeedsReconciliation(tracking) && !trackingPartiallyReady(tracking)
+    ? 'Available for browsing. Uploads and app settings are unavailable while native inventory reconciliation is required.'
+    : 'Available for browsing. Uploads and app settings are unavailable for this app.'
 const PAGE_SIZE = 20
 const connected = (model: QuickSave) => model.dashboard?.providers.filter((provider) => provider.status === 'connected') ?? []
 const canUse = (model: QuickSave) => model.ready && !model.busy
-const trackedSoftware = (model: QuickSave) => model.dashboard?.software.filter((item) => item.tracked && item.status !== 'not_tracked') ?? []
 const restoreModes: Record<RestoreMode, string> = { create_new: 'Create new', merge: 'Merge', replace: 'Replace' }
+const trackingPhaseLabels: Record<NonNullable<AppTracking['phase']>, string> = {
+  authorizing_policy: 'Authorizing tracking policy',
+  discovering_verified_roots: 'Discovering verified application roots',
+  validating_inventory: 'Validating native inventory',
+  materializing_real_file_indices: 'Indexing local file metadata',
+  verifying_saved_indices: 'Verifying saved local indexes',
+  registering_saved_indices: 'Registering saved indexes in the local database',
+  saved_index_check_complete: 'Saved index verification finished',
+  provider_diagnostics_only: 'App verification paused for provider diagnostics',
+  indexed: 'Indexing complete',
+  reconciliation_required: 'Reconciliation required',
+}
 
 function Brand() {
   return <div className="brand" aria-label="QuickSave">
@@ -46,7 +72,8 @@ function Overview({ model, onConnect, navigate }: {
   model: QuickSave; onConnect: () => void; navigate: (page: Page) => void
 }) {
   const summary = model.dashboard?.summary
-  const needing = trackedSoftware(model).filter((software) => software.status === 'needs_backup')
+  const needing = useMemo(() => model.trackedSoftware.filter((software) =>
+    software.status === 'needs_backup'), [model.trackedSoftware])
   return <div className="page-stack">
     <section className="card backup-summary">
       <div><span className="muted">Needs backup</span>
@@ -56,7 +83,8 @@ function Overview({ model, onConnect, navigate }: {
     </section>
     {needing.length > 0 && <ul className="overview-software card">{needing.slice(0, 5).map((software) => <li key={software.id}>
       <Icon name="monitor" size={20} /><strong className="truncate" title={software.name}>{software.name}</strong>
-      <span className="status-label">Needs backup</span>
+      <span className="status-label" title={software.startupReadOnly ? startupInventoryNote(model.tracking) : undefined}>
+        {softwareStatusLabel(software)}</span>
     </li>)}</ul>}
     <section className="card overview-providers">
       <div><h2>Cloud providers</h2>
@@ -64,7 +92,10 @@ function Overview({ model, onConnect, navigate }: {
       </div>
       <Button icon="plus" variant="secondary" disabled={!canUse(model)} onClick={onConnect}>Connect providers</Button>
     </section>
-    {(!model.tracking?.enabled || model.tracking.scanning || model.trackingError) && <TrackingPanel model={model} />}
+    {(!model.tracking?.enabled || model.tracking.scanning || model.trackingError || model.trackingPollIssue
+      || trackingFailed(model.tracking)
+      || model.tracking.incomplete || !!model.tracking.diagnostics.length
+      || (model.dashboard && model.trackedSoftware.length === 0)) && <TrackingPanel model={model} />}
   </div>
 }
 
@@ -126,28 +157,67 @@ function ActivityList({ model }: { model: QuickSave }) {
   </section>
 }
 
+function TrackingDiagnostics({ diagnostics }: { diagnostics: AppTracking['diagnostics'] }) {
+  const [open, setOpen] = useState(false)
+  if (!diagnostics.length) return null
+  return <details className="dependency-list" onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>Discovery diagnostics ({number(diagnostics.length)})</summary>
+    {open && <ul>{diagnostics.map((diagnostic, index) => <li key={index}>
+      {(diagnostic.name || diagnostic.appId) && <strong className="truncate" title={diagnostic.name ?? diagnostic.appId}>
+        {diagnostic.name ?? diagnostic.appId}</strong>}
+      <p className="muted">{diagnostic.message}</p>
+      {diagnostic.path && <span className="truncate muted" title={diagnostic.path}>{diagnostic.path}</span>}
+    </li>)}</ul>}
+  </details>
+}
+
+function PartialTrackingWarning({ message }: { message?: string }) {
+  return <div className="notice" role="status"><p>
+    {message && <><span>{message}</span>{' '}</>}
+    Affected apps need review. Verified apps can upload when otherwise eligible. Restores use their own native preview and confirmation.
+  </p></div>
+}
+
 function TrackingPanel({ model }: { model: QuickSave }) {
   const [includeInstallation, setIncludeInstallation] = useState(false)
   const tracking = model.tracking
+  if (tracking?.phase === 'provider_diagnostics_only') return <section className="card tracking-panel" aria-label="App tracking">
+    <h2>App tracking</h2>
+    <p className="muted">App checks are paused for this provider diagnostics launch. Existing indexes are read-only. You can check provider connections or restore existing backups. Restart normally to verify and upload local apps.</p>
+  </section>
+  const failed = trackingFailed(tracking)
+  const partial = trackingPartiallyReady(tracking)
+  const emptyScan = !!model.dashboard && model.trackedSoftware.length === 0 && tracking?.enabled && !tracking.scanning
   const defaultProviderId = connected(model).find((provider) => !provider.readOnly)?.id
+  const phase = tracking?.phase ? trackingPhaseLabels[tracking.phase] : null
   return <section className="card tracking-panel" aria-label="App tracking">
     <div className="section-heading">
       <div className="min-width-zero"><h2>App tracking</h2>
         <p className="muted">{!model.native ? 'Native approval is required to track apps.'
           : !tracking ? 'App-tracking status is unavailable.'
-            : !tracking.enabled ? 'Enable automatic local app inventory with native approval.'
-              : tracking.scanning ? `Checking apps: ${number(tracking.completedApps)} / ${number(tracking.totalApps)}`
-                : 'App tracking enabled. Local files stay on this device.'}</p>
+            : failed ? 'App scan failed. Local inventory coverage is not confirmed.'
+            : partial ? 'Saved index check finished with issues.'
+              : tracking.phase === 'verifying_saved_indices' ? `Verifying saved indexes${tracking.totalApps > 0 ? `: ${number(tracking.completedApps)} / ${number(tracking.totalApps)}` : '…'}`
+              : tracking.phase === 'registering_saved_indices' ? 'Registering saved indexes in the local database…'
+              : !tracking.enabled ? 'Enable automatic local app inventory with native approval.'
+              : tracking.scanning ? tracking.totalApps > 0
+                ? `Checking apps: ${number(tracking.completedApps)} / ${number(tracking.totalApps)}`
+                : `${phase ?? 'Preparing native app inventory'}…`
+                : tracking.incomplete ? 'App scan incomplete. Some local inventory could not be verified.'
+                  : tracking.diagnostics.length ? 'App tracking needs review. See discovery diagnostics.'
+                    : emptyScan ? 'No verified local bundles are available for backup.'
+                    : 'App tracking enabled. Local files stay on this device.'}</p>
       </div>
       {tracking?.enabled
         ? <Button variant="secondary" icon="refresh" disabled={!canUse(model) || tracking.scanning}
           onClick={() => { void model.run('refresh_app_tracking', {}) }}>Refresh app tracking</Button>
-        : <Button icon="monitor" disabled={!canUse(model) || !tracking}
+        : <Button icon="monitor" disabled={!canUse(model) || !tracking || tracking.scanning}
           onClick={() => { void model.run('enable_app_tracking', {
             enabled: true, ...(defaultProviderId ? { defaultProviderId } : {}),
             roles: includeInstallation ? ['installation', 'save', 'config', 'runtime'] : ['save', 'config'],
           }) }}>Enable app tracking</Button>}
     </div>
+    {(!tracking?.enabled || emptyScan) && <p className="muted">Verified saves and settings may be unavailable for some apps. Installation-only apps require explicit approval to include installation and runtime files; installation inventory does not include verified saves or mean a complete-app backup.</p>}
     {!tracking?.enabled && <div>
       <p className="muted">Start with verified app-owned saves and settings. Restricted or unavailable roots remain explicit gaps; this is not complete-application coverage.</p>
       <label className="acknowledgement">
@@ -156,19 +226,35 @@ function TrackingPanel({ model }: { model: QuickSave }) {
         <span>Also include installation and runtime files (may require additional access)</span>
       </label>
     </div>}
-    {tracking?.scanning && tracking.totalApps > 0 && <progress aria-label="Apps checked"
-      max={tracking.totalApps} value={tracking.completedApps} />}
+    {tracking?.enabled && <div>
+      <p className="muted">If your approved policy omits installation or runtime files, those roots remain excluded even after refresh. Explicitly approve including them and rescan to expand coverage. This may require additional access; installation inventory does not include verified saves or mean a complete-app backup.</p>
+      <Button variant="secondary" disabled={!model.native || !canUse(model) || tracking.scanning}
+        onClick={() => { void model.run('enable_app_tracking', {
+          enabled: true, roles: ['installation', 'save', 'config', 'runtime'],
+        }) }}>Include installation and runtime files and rescan</Button>
+    </div>}
+    {tracking?.scanning && (tracking.totalApps > 0 && tracking.phase !== 'registering_saved_indices'
+      ? <progress aria-label="Apps checked" max={tracking.totalApps} value={tracking.completedApps} />
+      : <progress aria-label="App scan progress" />)}
+    {tracking && tracking.phase !== 'verifying_saved_indices' && tracking.phase !== 'registering_saved_indices' && tracking.phase !== 'saved_index_check_complete'
+      && (tracking.scanning || tracking.state === 'ready' || failed) && <p className="muted">
+      Apps checked: {number(tracking.completedApps)}{tracking.totalApps > 0 ? ` / ${number(tracking.totalApps)}` : ''} · Locally indexed: {tracking.indexedApplications === undefined ? 'Unknown' : number(tracking.indexedApplications)}
+    </p>}
+    {tracking?.observation?.sourceGraph && <div aria-label="Source DB registration">
+      <p className="muted">Source DB registration: {tracking.observation.sourceGraph.incomplete ? 'Incomplete — reconciliation required' : tracking.observation.sourceGraph.sourceIndexedInstances === 0 ? 'No instances registered' : 'Metadata registered'}</p>
+      <p className="muted">Registered instances: {number(tracking.observation.sourceGraph.sourceIndexedInstances)} / {number(tracking.observation.sourceGraph.indexedBundles)} · Canonical apps: {number(tracking.observation.sourceGraph.sourceCanonicalApps)} · Metadata nodes: {number(tracking.observation.sourceGraph.sourceIndexedNodes)}</p>
+      <p className="muted">Metadata registration is not verified file content, complete coverage, or a saved backup.</p>
+      {tracking.observation.sourceGraph.omittedDiagnostics > 0 && <p className="muted">Additional source DB diagnostics omitted: {number(tracking.observation.sourceGraph.omittedDiagnostics)}</p>}
+    </div>}
+    {tracking?.observation?.state === 'unsupported' && <p className="muted">Process observation is unsupported on this platform; source DB registration is independent.</p>}
+    {tracking?.observation?.state === 'reconciliation_required' && <p className="muted">Native source DB registration or process observation requires reconciliation.</p>}
+    {tracking?.currentApp && <p className="muted">Current app: {tracking.currentApp}</p>}
+    {phase && <p className="muted">Scan phase: {phase}</p>}
+    {partial && <PartialTrackingWarning message={tracking?.error} />}
+    {failed && <InlineError message={tracking?.error ?? 'Review native filesystem permissions and the approved application-root policy before refreshing.'} />}
     {model.trackingError && <InlineError message={model.trackingError} onRetry={() => { void model.refreshTracking() }} />}
     {model.trackingPollIssue && <InlineError message={model.trackingPollIssue} onRetry={model.resumeTrackingPolling} />}
-    {!!tracking?.diagnostics.length && <details className="dependency-list">
-      <summary>Discovery diagnostics ({number(tracking.diagnostics.length)})</summary>
-      <ul>{tracking.diagnostics.map((diagnostic, index) => <li key={index}>
-        {(diagnostic.name || diagnostic.appId) && <strong className="truncate" title={diagnostic.name ?? diagnostic.appId}>
-          {diagnostic.name ?? diagnostic.appId}</strong>}
-        <p className="muted">{diagnostic.message}</p>
-        {diagnostic.path && <span className="truncate muted" title={diagnostic.path}>{diagnostic.path}</span>}
-      </li>)}</ul>
-    </details>}
+    {tracking && <TrackingDiagnostics diagnostics={tracking.diagnostics} />}
   </section>
 }
 
@@ -176,34 +262,66 @@ function SoftwareRow({ software, model, expanded, onExpand, selected, selectionF
   software: Software; model: QuickSave; expanded: boolean; onExpand: () => void
   selected: boolean; selectionFull: boolean; onSelect: (checked: boolean) => void
 }) {
+  const [preparingUpload, setPreparingUpload] = useState(false)
   const providers = connected(model)
   const provider = providers.find((item) => item.id === software.providerId)
   const inProgress = model.activity.some((item) => item.softwareId === software.id && !terminal(item.state))
-  const disabled = !canUse(model) || inProgress || software.status === 'uploading'
+  const canBrowse = model.ready && !software.verificationPending && (software.tracked || software.startupReadOnly === true)
+  const disabled = !canUse(model) || !software.tracked || appActionsLocked(software) || inProgress || software.status === 'uploading'
+  const scanning = model.tracking?.scanning === true
+  const reconciliationRequired = inventoryNeedsReconciliation(model.tracking)
+  const unverified = software.verificationPending && !scanning
+  const previouslyIndexed = software.verificationPending && software.previouslyIndexed === true
+  const startupNote = software.startupReadOnly ? startupInventoryNote(model.tracking) : undefined
+  const statusNote = previouslyIndexed ? 'Saved metadata is available; current source verification is pending.' : software.error || startupNote
+  const statusStyle = unverified ? reconciliationRequired ? 'error' : 'unverified'
+    : hasIndexedLabel(software) ? 'indexed' : software.status
+  const mutationDisabled = disabled || scanning
+  const fullScopeBlocked = software.fullScopeCaptureBlocked === true
+  const noteId = useId()
+  const captureNoteId = fullScopeBlocked ? noteId : undefined
+  const captureNote = fullScopeBlocked ? partialCaptureNote : undefined
   const writable = provider && !provider.readOnly
+  const checkingUpload = scanning && software.manualUploadReady !== true
+  const explicitUploadDisabled = disabled || !writable || checkingUpload || preparingUpload
+  const wholeAppUploadDisabled = explicitUploadDisabled || fullScopeBlocked
+  const uploadBlock = software.verificationPending || software.startupReadOnly
+    ? 'This app needs native index verification before it can be uploaded.'
+    : !provider ? 'Choose a connected provider for this app.'
+      : provider.readOnly ? 'Enable uploads for this read-only connection first.'
+        : checkingUpload ? 'Waiting for this app’s source index to be registered.' : undefined
+  const batchSelectionDisabled = scanning || !canUse(model) || !canSelectApp(software) || (selectionFull && !selected)
+  const autosaveDisabled = mutationDisabled || !writable || (fullScopeBlocked && !software.autosave)
   async function upload(fileIds?: string[]) {
-    if (!provider || !software.tracked || provider.readOnly) return
-    await model.run('upload', { softwareId: software.id, providerId: provider.id, ...(fileIds ? { fileIds } : {}) })
+    if (!provider || (fileIds === undefined ? wholeAppUploadDisabled : explicitUploadDisabled || !fileIds.length)) return
+    setPreparingUpload(true)
+    try {
+      await model.run('upload', { softwareId: software.id, providerId: provider.id, ...(fileIds ? { fileIds } : {}) })
+    } finally {
+      setPreparingUpload(false)
+    }
   }
   return <li className="software-item">
     <div className="software-row">
       <div className="software-title">
         <input type="checkbox" aria-label={`Include app ${software.name} in batch`} checked={selected}
-          disabled={!canUse(model) || !software.tracked || (selectionFull && !selected)}
-          onChange={(event) => onSelect(event.target.checked)} />
+          title={captureNote} aria-describedby={captureNoteId} disabled={batchSelectionDisabled}
+          onChange={(event) => { if (!batchSelectionDisabled) onSelect(event.target.checked) }} />
         <button className="software-name" type="button" aria-expanded={expanded} onClick={onExpand}
-        aria-label={`${expanded ? 'Hide' : 'Browse'} files for ${software.name}`} disabled={!software.tracked || !model.ready}>
+        aria-label={`${expanded && canBrowse ? 'Hide' : 'Browse'} files for ${software.name}`}
+        aria-describedby={captureNoteId} disabled={!canBrowse}>
         <Icon name="chevron" size={16} /><Icon name="monitor" size={20} />
         <strong className="truncate" title={software.name}>{software.name}</strong>
         </button>
       </div>
-      <span className={`status-label status-${software.status}`} title={software.error || undefined}>
-        {softwareStatus[software.status]}
+      <span className={`status-label status-${statusStyle}`} title={statusNote}>
+        {previouslyIndexed ? 'Previously indexed'
+          : unverified ? reconciliationRequired ? 'Reconciliation required' : 'Unverified' : softwareStatusLabel(software)}
       </span>
       <label className="provider-select"><span className="sr-only">Provider for {software.name}</span>
-        <select value={software.providerId ?? ''} disabled={disabled || !software.tracked || !providers.length}
+        <select value={software.providerId ?? ''} disabled={mutationDisabled || !providers.length}
           onChange={(event) => {
-            if (event.target.value) void model.run('set_provider', { softwareId: software.id, providerId: event.target.value })
+            if (!mutationDisabled && event.target.value) void model.run('set_provider', { softwareId: software.id, providerId: event.target.value })
           }}>
           <option value="" disabled>Choose provider</option>
           {software.providerId && !provider && <option value={software.providerId} disabled>Unavailable provider</option>}
@@ -212,19 +330,27 @@ function SoftwareRow({ software, model, expanded, onExpand, selected, selectionF
       </label>
       <label className="autosave-control">
         <input type="checkbox" role="switch" aria-label={`Autosave for ${software.name}`}
-          checked={software.autosave} disabled={disabled || !software.tracked || !writable}
+          checked={software.autosave} disabled={autosaveDisabled}
+          title={fullScopeBlocked && !software.autosave ? 'Autosave requires whole-app backup.' : undefined}
           onChange={(event) => {
-            if (provider) void model.run('set_autosave', {
-              softwareId: software.id, providerId: provider.id, enabled: event.target.checked,
+            const enabled = event.target.checked
+            if (!autosaveDisabled && provider && (!enabled || !fullScopeBlocked)) void model.run('set_autosave', {
+              softwareId: software.id, providerId: provider.id, enabled,
             })
           }} /><span className="mobile-label">Autosave</span>
       </label>
-      <Button variant="secondary" icon="backup" disabled={disabled || !writable}
-        onClick={() => { void upload() }}>Upload</Button>
+      <Button variant="secondary" icon="backup" title={captureNote ?? uploadBlock} aria-describedby={captureNoteId}
+        disabled={wholeAppUploadDisabled} onClick={() => { void upload() }}>Upload</Button>
     </div>
+    {preparingUpload && !inProgress && <p className="software-error muted" role="status">
+      Preparing upload… Review the native confirmation when it appears.
+    </p>}
+    {captureNote && <p id={captureNoteId} className="software-error muted">{captureNote}</p>}
+    {previouslyIndexed && unverified && reconciliationRequired && <p className="software-error error-text">Reconciliation required</p>}
     {software.error && <p className="software-error error-text">{software.error}</p>}
-    {expanded && software.tracked && <>
+    {expanded && canBrowse && <>
       <section className="local-inventory" aria-label={`Local inventory for ${software.name}`}>
+        {startupNote && <p className="muted">{startupNote} A local index is not a saved backup.</p>}
         <p className="muted">{number(software.fileCount ?? null)} files · {bytes(software.logicalBytes ?? null)}</p>
         {!!software.roots?.length && <ul className="root-list">{software.roots.map((root) => <li key={root.id}>
           <span className="truncate" title={root.path}>{root.path}</span>
@@ -233,7 +359,7 @@ function SoftwareRow({ software, model, expanded, onExpand, selected, selectionF
         </li>)}</ul>}
       </section>
       <FileBrowser key={software.id} label={`Files for ${software.name}`}
-        load={(cursor) => api.softwareFiles(software.id, cursor)} disabled={disabled || !writable}
+        load={(cursor) => api.softwareFiles(software.id, cursor)} disabled={explicitUploadDisabled}
         roots={software.roots} transferLabel="Upload" onTransfer={upload} />
     </>}
   </li>
@@ -244,14 +370,29 @@ function BackupPage({ model }: { model: QuickSave }) {
   const [page, setPage] = useState(0)
   const [filter, setFilter] = useState('')
   const [selected, setSelected] = useState<Map<string, string>>(new Map())
-  const software = trackedSoftware(model)
-  const matches = software.filter((item) => item.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase()))
+  const software = model.trackedSoftware
+  const diagnosticsOnly = model.tracking?.phase === 'provider_diagnostics_only'
+  const inventoryBlock = diagnosticsOnly ? 'unverified' : model.tracking?.scanning ? 'scanning'
+    : trackingPartiallyReady(model.tracking) ? 'partial'
+      : inventoryNeedsReconciliation(model.tracking) ? 'reconciliation'
+        : software.some(appActionsLocked) ? 'unverified' : null
+  const matches = useMemo(() => {
+    const query = filter.toLocaleLowerCase()
+    return software.filter((item) => item.name.toLocaleLowerCase().includes(query))
+  }, [software, filter])
   const visiblePage = Math.min(page, Math.max(0, Math.ceil(matches.length / PAGE_SIZE) - 1))
   const defaultProvider = connected(model).find((provider) => !provider.readOnly)?.id
-  const selectedApps = [...selected].map(([id, name]) => ({ id, name }))
+  const selectableIds = useMemo(() => new Set(software.filter(canSelectApp).map((item) => item.id)), [software])
+  const selectedApps = useMemo(() => [...selected].filter(([id]) => selectableIds.has(id))
+    .map(([id, name]) => ({ id, name })), [selected, selectableIds])
+  useEffect(() => {
+    setSelected((previous) => [...previous.keys()].every((id) => selectableIds.has(id)) ? previous
+      : new Map([...previous].filter(([id]) => selectableIds.has(id))))
+  }, [selectableIds])
   function select(item: Software, checked: boolean) {
+    if (!selectableIds.has(item.id)) return
     setSelected((previous) => {
-      const next = new Map(previous)
+      const next = new Map([...previous].filter(([id]) => selectableIds.has(id)))
       if (checked && next.size < MAX_APP_SELECTION) next.set(item.id, item.name)
       else if (!checked) next.delete(item.id)
       return next
@@ -264,13 +405,13 @@ function BackupPage({ model }: { model: QuickSave }) {
   return <div className="page-stack">
     <div className="section-heading backup-heading"><p className="muted">Keep local files; upload changes in background.</p>
       <div className="row-actions">
-        <Button variant="secondary" icon="file" disabled={!canUse(model)} onClick={() => { void addFiles() }}>Add files</Button>
+        <Button variant="secondary" icon="file" disabled={!canUse(model) || diagnosticsOnly} onClick={() => { void addFiles() }}>Add files</Button>
       </div>
     </div>
     <TrackingPanel model={model} />
-    <UploadBatchControls model={model} selected={selectedApps}
+    <UploadBatchControls model={model} selected={selectedApps} inventoryBlock={inventoryBlock}
       onClear={() => setSelected(new Map())} onUploaded={() => setSelected(new Map())} />
-    {selected.size >= MAX_APP_SELECTION && <p className="muted">512-app selection limit. “Preview upload all” freezes the entire native-approved inventory separately.</p>}
+    {selectedApps.length >= MAX_APP_SELECTION && <p className="muted">512-app selection limit. “Preview upload all” freezes the entire native-approved inventory separately.</p>}
     {software.length > PAGE_SIZE && <label className="field search-field">Find software
       <input type="search" value={filter} maxLength={200} onChange={(event) => { setFilter(event.target.value); setPage(0); setExpanded(null) }} />
     </label>}
@@ -279,7 +420,7 @@ function BackupPage({ model }: { model: QuickSave }) {
         <span>Provider</span><span>Autosave</span><span /></div>
       {matches.length ? <ul>{matches.slice(visiblePage * PAGE_SIZE, (visiblePage + 1) * PAGE_SIZE).map((item) => <SoftwareRow
         key={item.id} software={item} model={model} expanded={expanded === item.id}
-        selected={selected.has(item.id)} selectionFull={selected.size >= MAX_APP_SELECTION}
+        selected={selectableIds.has(item.id) && selected.has(item.id)} selectionFull={selectedApps.length >= MAX_APP_SELECTION}
         onSelect={(checked) => select(item, checked)}
         onExpand={() => setExpanded(expanded === item.id ? null : item.id)} />)}</ul>
         : <p className="empty-line">{model.loading ? 'Loading local inventory…' : filter ? 'No matching software.'
@@ -507,6 +648,7 @@ function RestorePage({ model, onConnect }: { model: QuickSave; onConnect: () => 
   const [providerId, setProviderId] = useState<string | null>(null)
   const selected = providers.find((provider) => provider.id === providerId)
   return <div className="page-stack">
+    {trackingPartiallyReady(model.tracking) && <PartialTrackingWarning message={model.tracking?.error} />}
     <div className="section-heading"><h2>Connected providers</h2>
       <Button variant="secondary" icon="plus" disabled={!canUse(model)} onClick={onConnect}>Connect providers</Button></div>
     {providers.length ? <div className="provider-cards">{providers.map((provider) => <button type="button" key={provider.id}

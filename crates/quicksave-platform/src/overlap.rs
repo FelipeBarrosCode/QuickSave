@@ -127,12 +127,20 @@ struct Inventory {
 
 impl Inventory {
     fn record(root: &NativeRoot) -> Result<Self> {
+        Self::record_budgeted(root, |_| Ok(()))
+    }
+
+    fn record_budgeted(
+        root: &NativeRoot,
+        mut reserve: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Self> {
         let mut directories = Vec::new();
         root.visit_directory_identities(&mut |relative, identity| {
             ensure!(
                 directories.len() < MAX_DIRECTORIES,
                 "directory-identity census exceeds bounded directory inventory limit"
             );
+            reserve(relative.len())?;
             directories.push(Observation {
                 relative: relative.to_vec(),
                 identity,
@@ -183,8 +191,8 @@ pub(crate) fn directory_identities(
         DirectoryIdentityInspectionStage::RecordDirectories,
     )?;
     // Verify against the existing inventory rather than allocating a second
-    // tree. Native visitors also check each directory's before/open/after edge
-    // and its directory children before/after descending.
+    // tree. Native visitors retain each freshly identity-checked, non-delete-
+    // shared directory handle and re-enumerate its children after descending.
     DirectoryIdentityInspectionFailure::attach(
         inventory.verify(root),
         side,
@@ -197,9 +205,426 @@ pub(crate) fn directory_identities(
         .collect())
 }
 
+#[cfg(windows)]
+#[derive(Default)]
+struct BatchBudget {
+    directories: usize,
+    path_bytes: usize,
+}
+
+#[cfg(windows)]
+impl BatchBudget {
+    fn reserve(&mut self, path_bytes: usize) -> Result<()> {
+        let directories = self
+            .directories
+            .checked_add(1)
+            .context("batch directory count overflow")?;
+        let bytes = self
+            .path_bytes
+            .checked_add(path_bytes)
+            .context("batch path byte count overflow")?;
+        ensure!(
+            directories <= MAX_DIRECTORIES && bytes <= MAX_DIRECTORY_PATH_BYTES,
+            "approval batch exceeds shared directory inventory bound"
+        );
+        self.directories = directories;
+        self.path_bytes = bytes;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct PairSide {
+    pair_index: usize,
+    side: DirectoryIdentityInspectionSide,
+}
+
+#[cfg(windows)]
+impl PairSide {
+    fn context<T>(self, result: Result<T>, stage: DirectoryIdentityInspectionStage) -> Result<T> {
+        DirectoryIdentityInspectionFailure::attach(result, self.side, stage).map_err(|error| {
+            error.context(crate::ApprovalGroupFailure {
+                pair_index: Some(self.pair_index),
+            })
+        })
+    }
+}
+
+#[cfg(windows)]
+struct GroupRoot<'a> {
+    root: &'a NativeRoot,
+    first_use: PairSide,
+    inventory: Option<(PairSide, Inventory)>,
+    ids: Option<BTreeSet<DirectoryIdentity>>,
+}
+
+#[cfg(windows)]
+impl GroupRoot<'_> {
+    fn record(&mut self, budget: &mut BatchBudget, use_at: PairSide) -> Result<&Inventory> {
+        if self.inventory.is_none() {
+            let inventory = use_at.context(
+                Inventory::record_budgeted(self.root, |bytes| {
+                    budget
+                        .reserve(bytes)
+                        .context(crate::ApprovalGroupBudgetExceeded)
+                }),
+                DirectoryIdentityInspectionStage::RecordDirectories,
+            )?;
+            self.inventory = Some((use_at, inventory));
+        }
+        Ok(&self.inventory.as_ref().unwrap().1)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn approval_batch(
+    selected: &crate::SafeRoot,
+    protected: &[&crate::SafeRoot],
+) -> Result<Vec<bool>> {
+    approval_batch_reconfirmed(selected, protected, || {})
+}
+
+#[cfg(windows)]
+fn approval_batch_reconfirmed(
+    selected: &crate::SafeRoot,
+    protected: &[&crate::SafeRoot],
+    before_reconfirmation: impl FnOnce(),
+) -> Result<Vec<bool>> {
+    let pairs: Vec<_> = protected.iter().map(|root| (selected, *root)).collect();
+    approval_group_reconfirmed(&pairs, 65, before_reconfirmation).map_err(batch_failure)
+}
+
+#[cfg(windows)]
+fn batch_failure(error: anyhow::Error) -> anyhow::Error {
+    let protected_index = match error.downcast_ref::<DirectoryIdentityInspectionFailure>() {
+        Some(failure) if failure.side == DirectoryIdentityInspectionSide::Protected => error
+            .downcast_ref::<crate::ApprovalGroupFailure>()
+            .and_then(|failure| failure.pair_index),
+        _ => None,
+    };
+    error.context(crate::ApprovalBatchFailure { protected_index })
+}
+
+#[cfg(windows)]
+pub(crate) fn approval_group(pairs: &[(&crate::SafeRoot, &crate::SafeRoot)]) -> Result<Vec<bool>> {
+    approval_group_reconfirmed(pairs, 64, || {})
+}
+
+#[cfg(windows)]
+fn approval_group_reconfirmed<'a>(
+    pairs: &[(&'a crate::SafeRoot, &'a crate::SafeRoot)],
+    max_roots: usize,
+    before_reconfirmation: impl FnOnce(),
+) -> Result<Vec<bool>> {
+    use std::collections::HashMap;
+    use DirectoryIdentityInspectionSide::{Protected, Selected};
+    use DirectoryIdentityInspectionStage::*;
+
+    // Only the exact same retained pin may share a census. Separate opens of
+    // the same name or file ID can have different native ancestor chains.
+    let mut unique = HashMap::new();
+    let mut roots = Vec::new();
+    let mut admit = |root: &'a NativeRoot, first_use| {
+        let id = root as *const NativeRoot;
+        if let Some(&index) = unique.get(&id) {
+            return Ok(index);
+        }
+        if roots.len() == max_roots {
+            return Err(anyhow::anyhow!("approval group exceeds native root bound")
+                .context(crate::ApprovalGroupFailure { pair_index: None }));
+        }
+        let index = roots.len();
+        unique.insert(id, index);
+        roots.push(GroupRoot {
+            root,
+            first_use,
+            inventory: None,
+            ids: None,
+        });
+        Ok(index)
+    };
+    let indexed: Vec<_> = pairs
+        .iter()
+        .enumerate()
+        .map(|(pair_index, (left, right))| {
+            Ok((
+                admit(
+                    &left.inner,
+                    PairSide {
+                        pair_index,
+                        side: Selected,
+                    },
+                )?,
+                admit(
+                    &right.inner,
+                    PairSide {
+                        pair_index,
+                        side: Protected,
+                    },
+                )?,
+            ))
+        })
+        .collect::<Result<_>>()?;
+
+    let result = (|| {
+        for root in &roots {
+            root.first_use
+                .context(root.root.check(), ValidatePinnedRoot)?;
+        }
+        let mut budget = BatchBudget::default();
+        let mut answers = Vec::with_capacity(pairs.len());
+        let mut compared = HashMap::new();
+        for (pair_index, (left, right)) in indexed.into_iter().enumerate() {
+            let answer = if let Some(&answer) = compared.get(&(left, right)) {
+                answer
+            } else if roots[left].root.ancestors_overlap(roots[right].root) {
+                true
+            } else {
+                let selected = PairSide {
+                    pair_index,
+                    side: Selected,
+                };
+                let protected = PairSide {
+                    pair_index,
+                    side: Protected,
+                };
+                if roots[left].ids.is_none() {
+                    let inventory = roots[left].record(&mut budget, selected)?;
+                    roots[left].ids = Some(
+                        inventory
+                            .directories
+                            .iter()
+                            .map(|entry| entry.identity)
+                            .collect(),
+                    );
+                }
+                // Preserve the positive shortcut for a protected root already
+                // observed inside the selected namespace. A recorded first
+                // observation is the root and must later match the live census.
+                let protected_id = match &roots[right].inventory {
+                    Some((_, inventory)) => inventory.directories[0].identity,
+                    None => protected.context(
+                        roots[right].root.directory_identity(None),
+                        RevalidateRootIdentity,
+                    )?,
+                };
+                if roots[left].ids.as_ref().unwrap().contains(&protected_id) {
+                    true
+                } else {
+                    roots[right].record(&mut budget, protected)?;
+                    let selected_ids = roots[left].ids.as_ref().unwrap();
+                    match &roots[right].ids {
+                        Some(protected_ids) => !selected_ids.is_disjoint(protected_ids),
+                        None => roots[right]
+                            .inventory
+                            .as_ref()
+                            .unwrap()
+                            .1
+                            .directories
+                            .iter()
+                            .any(|entry| selected_ids.contains(&entry.identity)),
+                    }
+                }
+            };
+            compared.insert((left, right), answer);
+            answers.push(answer);
+        }
+        // No result escapes until every recorded namespace is walked live again
+        // after all the comparisons. Nothing from this group survives the call.
+        before_reconfirmation();
+        for root in &roots {
+            if let Some((recorded_for, inventory)) = &root.inventory {
+                recorded_for.context(inventory.verify(root.root), VerifyDirectories)?;
+            }
+        }
+        Ok(answers)
+    })();
+    // Run every final pin check even when discovery/reconfirmation failed.
+    let mut final_check = Ok(());
+    for root in &roots {
+        let check = root
+            .first_use
+            .context(root.root.check(), RevalidatePinnedRoot);
+        if final_check.is_ok() {
+            final_check = check;
+        }
+    }
+    final_check?;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_reconfirms_selected_and_every_protected_inventory() -> Result<()> {
+        for (changed, mutation) in
+            (0..4).flat_map(|index| (0..3).map(move |mutation| (index, mutation)))
+        {
+            let temp = tempfile::tempdir()?;
+            let mut roots = Vec::new();
+            for index in 0..4 {
+                let path = temp.path().join(format!("root{index}"));
+                std::fs::create_dir(&path)?;
+                std::fs::create_dir(path.join("child"))?;
+                roots.push(crate::SafeRoot::open(&path)?);
+            }
+            let protected: Vec<_> = roots[1..].iter().collect();
+            // Deterministic change after all recording, before reconfirmation.
+            let error = approval_batch_reconfirmed(&roots[0], &protected, || {
+                let path = temp.path().join(format!("root{changed}"));
+                match mutation {
+                    0 => std::fs::create_dir(path.join("added")).unwrap(),
+                    1 => std::fs::remove_dir(path.join("child")).unwrap(),
+                    _ => {
+                        // Keep the old object alive outside the inspected roots,
+                        // excluding file-ID recycling as a source of test luck.
+                        std::fs::rename(path.join("child"), temp.path().join("old")).unwrap();
+                        std::fs::create_dir(path.join("child")).unwrap();
+                    }
+                }
+            })
+            .unwrap_err()
+            .context("caller context");
+            let expected_index = if changed == 0 {
+                None
+            } else {
+                Some(changed - 1)
+            };
+            assert_eq!(
+                error
+                    .downcast_ref::<crate::ApprovalBatchFailure>()
+                    .unwrap()
+                    .protected_index,
+                expected_index
+            );
+            let inspection = error
+                .downcast_ref::<DirectoryIdentityInspectionFailure>()
+                .unwrap();
+            assert_eq!(
+                inspection.stage,
+                DirectoryIdentityInspectionStage::VerifyDirectories
+            );
+            assert_eq!(
+                inspection.side,
+                if changed == 0 {
+                    DirectoryIdentityInspectionSide::Selected
+                } else {
+                    DirectoryIdentityInspectionSide::Protected
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn approval_group_reconfirms_mutations_in_each_distinct_namespace() -> Result<()> {
+        use DirectoryIdentityInspectionSide::{Protected, Selected};
+        for (changed, (expected_pair, expected_side)) in
+            [(0, Selected), (0, Protected), (1, Protected)]
+                .into_iter()
+                .enumerate()
+        {
+            let temp = tempfile::tempdir()?;
+            let mut roots = Vec::new();
+            for index in 0..3 {
+                let path = temp.path().join(format!("root{index}"));
+                std::fs::create_dir(&path)?;
+                std::fs::create_dir(path.join("child"))?;
+                roots.push(crate::SafeRoot::open(&path)?);
+            }
+            let pairs = [
+                (&roots[0], &roots[1]),
+                (&roots[1], &roots[2]),
+                (&roots[0], &roots[2]),
+                (&roots[0], &roots[1]),
+            ];
+            let error = approval_group_reconfirmed(&pairs, 64, || {
+                let path = temp.path().join(format!("root{changed}/child"));
+                std::fs::rename(&path, temp.path().join("old")).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            })
+            .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<crate::ApprovalGroupFailure>()
+                    .unwrap()
+                    .pair_index,
+                Some(expected_pair)
+            );
+            let failure = error
+                .downcast_ref::<DirectoryIdentityInspectionFailure>()
+                .unwrap();
+            assert_eq!(failure.side, expected_side);
+            assert_eq!(
+                failure.stage,
+                DirectoryIdentityInspectionStage::VerifyDirectories
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_context_retains_native_cause_and_original_protected_index() {
+        let error = PairSide {
+            pair_index: 7,
+            side: DirectoryIdentityInspectionSide::Protected,
+        }
+        .context::<()>(
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into()),
+            DirectoryIdentityInspectionStage::RecordDirectories,
+        )
+        .map_err(batch_failure)
+        .unwrap_err()
+        .context("caller label");
+        assert_eq!(
+            error
+                .downcast_ref::<crate::ApprovalBatchFailure>()
+                .unwrap()
+                .protected_index,
+            Some(7)
+        );
+        assert_eq!(
+            error
+                .downcast_ref::<DirectoryIdentityInspectionFailure>()
+                .unwrap()
+                .side,
+            DirectoryIdentityInspectionSide::Protected
+        );
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn batch_shared_inventory_limits_fail_before_allocation() -> Result<()> {
+        let mut budget = BatchBudget {
+            directories: MAX_DIRECTORIES - 1,
+            path_bytes: MAX_DIRECTORY_PATH_BYTES - 1,
+        };
+        budget.reserve(1)?;
+        assert!(budget.reserve(0).is_err());
+        assert_eq!(budget.directories, MAX_DIRECTORIES);
+        let mut budget = BatchBudget {
+            directories: 0,
+            path_bytes: MAX_DIRECTORY_PATH_BYTES,
+        };
+        assert!(budget.reserve(1).is_err());
+        assert_eq!(budget.directories, 0);
+        let mut budget = BatchBudget {
+            directories: 0,
+            path_bytes: usize::MAX,
+        };
+        assert!(budget.reserve(1).is_err());
+        Ok(())
+    }
 
     #[test]
     fn typed_inspection_context_survives_caller_context_and_preserves_native_cause() {

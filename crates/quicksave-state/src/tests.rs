@@ -97,6 +97,7 @@ fn connected_oauth(store: &WorkspaceStore, kind: ProviderKind) -> String {
     id
 }
 
+
 fn roots(path: &str) -> Value {
     json!([{
         "id":"root-1","path":path,"role":"manual",

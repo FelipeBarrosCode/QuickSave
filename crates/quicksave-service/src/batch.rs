@@ -435,6 +435,10 @@ impl NativeBatchRuntime {
         dto::validate_action("preview_upload_all", &params)?;
         self.backend.require_ready()?;
         let service = self.service()?;
+        ensure!(
+            !service.inventory_scanning()?,
+            "Wait for the native application inventory before planning a batch upload"
+        );
         let _active = Active::acquire(&service.lifetime, false)?;
         let provider = dto::id(&params, "providerId")?.to_owned();
         let snapshot = service.snapshot()?;
@@ -493,7 +497,24 @@ impl NativeBatchRuntime {
             }
             plans.push(FrozenNativePlan::from_record(id, provider_record, record)?);
         }
+        ensure!(
+            !service.inventory_scanning()?,
+            "The native application inventory changed; review a new batch preview when it finishes"
+        );
         let current = service.snapshot()?;
+        if params.get("softwareIds").is_none() {
+            let current_ids = current["software"]
+                .as_array()
+                .context("Native software snapshot missing")?
+                .iter()
+                .filter(|record| record["tracked"] == true && record["providerId"] == provider)
+                .map(|record| dto::id(record, "id"))
+                .collect::<Result<BTreeSet<_>>>()?;
+            ensure!(
+                current_ids == ids.iter().map(String::as_str).collect(),
+                "The native-approved inventory changed; review a new all-app preview"
+            );
+        }
         for plan in &plans {
             plan.verify_snapshot(&current)?;
         }
@@ -788,6 +809,10 @@ impl NativeBatchRuntime {
         let id = parse_id(id)?;
         let frozen = self.ledger.load(id)?;
         let service = self.service()?;
+        ensure!(
+            !service.inventory_scanning()?,
+            "Wait for the native application inventory before approving a batch upload"
+        );
         let snapshot = service.snapshot()?;
         for child in frozen.children() {
             self.plans.plan(id, child)?.verify_snapshot(&snapshot)?;
@@ -810,6 +835,10 @@ impl NativeBatchRuntime {
     fn start_group(self: &Arc<Self>, id: Uuid, retry: bool) -> Result<Value> {
         self.backend.require_ready()?;
         let service = self.service()?;
+        ensure!(
+            retry || !service.inventory_scanning()?,
+            "Wait for the native application inventory before starting a batch upload"
+        );
         let frozen = self.ledger.load(id)?;
         let snapshot = service.snapshot()?;
         for child in frozen.children() {

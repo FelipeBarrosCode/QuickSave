@@ -1506,6 +1506,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "noland-state-core",
+ "quicksave-volume-flush",
  "tracing",
  "uuid",
 ]
@@ -1998,6 +1999,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2073,6 +2075,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "quicksave-volume-flush",
  "rand 0.8.8",
  "serde",
  "serde_json",
@@ -2104,6 +2107,7 @@ dependencies = [
  "quicksave-platform",
  "quicksave-state",
  "quicksave-tracking",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
@@ -2154,6 +2158,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "quicksave-volume-flush"
+version = "0.1.0"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

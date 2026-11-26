@@ -24,6 +24,29 @@ fn rejected() -> StateError {
     StateError::Conflict("native credential handoff failed; private session retained; reattach fresh access or reauthorize".into())
 }
 
+/// Failure-only diagnostics. Callers supply a fixed stage, never an error body,
+/// config path, provider identifier, or token data.
+#[cfg(any(unix, windows))]
+pub(crate) fn trace_handoff_failure(stage: &'static str, error: StateError) -> StateError {
+    use std::io::{ErrorKind, Write};
+    let reason = match &error {
+        StateError::Io(error) => match error.kind() {
+            ErrorKind::NotFound => "not_found",
+            ErrorKind::PermissionDenied => "permission_denied",
+            ErrorKind::DirectoryNotEmpty => "directory_not_empty",
+            ErrorKind::TimedOut => "timed_out",
+            _ => "io_error",
+        },
+        StateError::UnsafePath(_) => "unsafe_path",
+        _ => "rejected",
+    };
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "[QuickSave native credential] stage={stage} outcome=failed reason={reason}"
+    );
+    error
+}
+
 /// Tokens and routing coordinates stay in Rust; deliberately no Debug/Serialize.
 pub struct NativeCredentialRotation {
     pub operation_id: String,
@@ -965,6 +988,8 @@ impl NativeConfigHandoff {
         if let Some(binding) = &self.binding {
             binding.failed.store(true, Ordering::Release);
         }
+        #[cfg(any(unix, windows))]
+        let _ = trace_handoff_failure("helper_reap", rejected());
     }
 
     pub(crate) fn finish(&self) -> Result<()> {
@@ -1010,33 +1035,42 @@ impl NativeConfigHandoff {
             {
                 return Err(rejected());
             }
-            self.verify_directory()?;
-            let source = noland_snapshot::SourcePath::child(&self.directory, "rclone.conf".into())?;
-            let mut file = source.open_regular()?;
-            crate::native_fs::verify_private_file(&file)?;
-            let before = crate::native_fs::FileState::read(&file)?;
-            if before.len() > MAX_CONFIG as u64 {
-                return Err(rejected());
-            }
-            let mut bytes = Zeroizing::new(Vec::new());
-            (&mut file)
-                .take(MAX_CONFIG as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() > MAX_CONFIG
-                || !before.same_file(&file)?
-                || !before.same_file(&source.open_regular()?)?
-            {
-                return Err(rejected());
-            }
-            // A stable, checked read is enough for the native CAS. Do not hold
-            // Windows' no-write/no-delete config reader across native vault IO.
-            drop(file);
-            let text = std::str::from_utf8(&bytes).map_err(|_| rejected())?;
-            let current = ConfigDocument::parse(text, &self.remote)?;
+            self.verify_directory()
+                .map_err(|error| trace_handoff_failure("session_directory", error))?;
+            let bytes = (|| -> Result<_> {
+                let source =
+                    noland_snapshot::SourcePath::child(&self.directory, "rclone.conf".into())?;
+                let mut file = source.open_regular()?;
+                crate::native_fs::verify_private_file(&file)
+                    .map_err(|error| trace_handoff_failure("config_acl", error))?;
+                let before = crate::native_fs::FileState::read(&file)?;
+                if before.len() > MAX_CONFIG as u64 {
+                    return Err(rejected());
+                }
+                let mut bytes = Zeroizing::new(Vec::new());
+                (&mut file)
+                    .take(MAX_CONFIG as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() > MAX_CONFIG
+                    || !before.same_file(&file)?
+                    || !before.same_file(&source.open_regular()?)?
+                {
+                    return Err(rejected());
+                }
+                // Close the checked reader before calling into the native vault.
+                Ok(bytes)
+            })()
+            .map_err(|error| trace_handoff_failure("config_readback", error))?;
+            let current = std::str::from_utf8(&bytes)
+                .map_err(|_| rejected())
+                .and_then(|text| ConfigDocument::parse(text, &self.remote))
+                .map_err(|error| trace_handoff_failure("config_format", error))?;
             if !current.invariants_match(&self.expected) {
-                return Err(rejected());
+                return Err(trace_handoff_failure("config_scope", rejected()));
             }
-            let mut token = current.tokens()?;
+            let mut token = current
+                .tokens()
+                .map_err(|error| trace_handoff_failure("token_format", error))?;
             let mut prior = self.last_token.lock().map_err(|_| rejected())?;
             if let Some(original) = &self.recovery_original_token {
                 let expected = prior.as_ref().ok_or_else(rejected)?;
@@ -1069,7 +1103,9 @@ impl NativeConfigHandoff {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             (binding.sink)(&rotation)
                         }))
-                        .map_err(|_| rejected())?
+                        .map_err(|_| rejected())
+                        .and_then(|result| result)
+                        .map_err(|error| trace_handoff_failure("vault_rotation", error))
                         .map_err(|_| rejected())?;
                         *binding.latest_token.lock().map_err(|_| rejected())? = token.clone();
                     }

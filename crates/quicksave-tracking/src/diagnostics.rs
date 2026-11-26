@@ -17,6 +17,170 @@ use std::{
     path::PathBuf,
 };
 
+/// Numeric-only, debug opt-in timing. Never includes identities, paths or errors.
+/// Drop also measures failed operations; a timing line is not a success verdict.
+pub(crate) struct StageTimer {
+    start: Option<std::time::Instant>,
+    phase: &'static str,
+    roots: usize,
+    nodes: usize,
+}
+
+impl StageTimer {
+    pub(crate) fn new(phase: &'static str, roots: usize, nodes: usize) -> Self {
+        let enabled = cfg!(debug_assertions)
+            && std::env::var_os("QUICKSAVE_DEV_SCAN_DIAGNOSTICS").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+        Self {
+            start: enabled.then(std::time::Instant::now),
+            phase,
+            roots,
+            nodes,
+        }
+    }
+
+    pub(crate) fn outcome(&self, outcome: &'static str) {
+        if self.start.is_some() {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "[QuickSave scan diagnostics] phase={} outcome={outcome}",
+                self.phase,
+            );
+        }
+    }
+}
+
+impl Drop for StageTimer {
+    fn drop(&mut self) {
+        if let Some(start) = self.start {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "[QuickSave scan diagnostics] phase={} duration_us={} roots={} nodes={}",
+                self.phase,
+                start.elapsed().as_micros(),
+                self.roots,
+                self.nodes
+            );
+        }
+    }
+}
+
+/// Numeric-only progress for one suspended Windows hydration. Each fixed phase
+/// logs before its first potentially blocking operation, then at most every 5s.
+#[cfg(windows)]
+pub(crate) struct StartupHydrationProgress {
+    started: std::time::Instant,
+    last: [Option<std::time::Instant>; 5],
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) enum HydrationPhase {
+    RecordLoad,
+    TrackingGrants,
+    RootPolicy,
+    Baseline,
+    SavedIndex,
+}
+
+#[cfg(windows)]
+impl StartupHydrationProgress {
+    pub(crate) fn new() -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            last: [None; 5],
+        }
+    }
+
+    pub(crate) fn phase(&mut self, phase: HydrationPhase, app: usize, total: usize) {
+        let now = std::time::Instant::now();
+        if !self.due(phase, now) {
+            return;
+        }
+        let name = match phase {
+            HydrationPhase::RecordLoad => "record_load",
+            HydrationPhase::TrackingGrants => "tracking_grants",
+            HydrationPhase::RootPolicy => "root_policy",
+            HydrationPhase::Baseline => "baseline",
+            HydrationPhase::SavedIndex => "saved_index",
+        };
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[QuickSave startup progress] phase={name} app_ordinal={app} total_apps={total} elapsed_ms={}",
+            now.duration_since(self.started).as_millis(),
+        );
+    }
+
+    fn due(&mut self, phase: HydrationPhase, now: std::time::Instant) -> bool {
+        let last = &mut self.last[phase as usize];
+        if last.is_some_and(|last| now.duration_since(last) < std::time::Duration::from_secs(5)) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+/// Timing for one suspended Windows startup hydration.
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct StartupHydrationTimings {
+    pub(crate) record_load: Elapsed,
+    pub(crate) record_hydration: Elapsed,
+    pub(crate) grant: Elapsed,
+    pub(crate) root_policy: Elapsed,
+    pub(crate) baseline: Elapsed,
+    pub(crate) sidecar: Elapsed,
+}
+
+#[cfg(windows)]
+impl Drop for StartupHydrationTimings {
+    fn drop(&mut self) {
+        use std::io::Write;
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[QuickSave startup indexing] phase=hydration record_load_us={} record_hydration_us={} grant_us={} root_policy_us={} baseline_us={} sidecar_us={}",
+            self.record_load.0.get().as_micros(),
+            self.record_hydration.0.get().as_micros(),
+            self.grant.0.get().as_micros(),
+            self.root_policy.0.get().as_micros(),
+            self.baseline.0.get().as_micros(),
+            self.sidecar.0.get().as_micros(),
+        );
+    }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct Elapsed(std::cell::Cell<std::time::Duration>);
+
+#[cfg(windows)]
+impl Elapsed {
+    pub(crate) fn start(&self) -> ElapsedGuard<'_> {
+        ElapsedGuard {
+            elapsed: &self.0,
+            started: std::time::Instant::now(),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct ElapsedGuard<'a> {
+    elapsed: &'a std::cell::Cell<std::time::Duration>,
+    started: std::time::Instant,
+}
+
+#[cfg(windows)]
+impl Drop for ElapsedGuard<'_> {
+    fn drop(&mut self) {
+        self.elapsed
+            .set(self.elapsed.get().saturating_add(self.started.elapsed()));
+    }
+}
+
 const MAX_MESSAGE_BYTES: usize = 1024;
 
 #[derive(Clone, Debug)]
@@ -148,6 +312,19 @@ impl fmt::Display for PolicyRootFailure {
 }
 impl std::error::Error for PolicyRootFailure {}
 
+#[cfg(windows)]
+pub(crate) fn selected_policy_reparse(error: &anyhow::Error) -> bool {
+    error.is::<quicksave_platform::UnsupportedWindowsReparse>()
+        && error
+            .downcast_ref::<PolicyRootFailure>()
+            .is_some_and(|failure| {
+                failure.side == InspectionSide::Selected
+                    && failure.stage == "inspect_policy_overlap"
+                    && failure.native_stage
+                        == Some(DirectoryIdentityInspectionStage::RecordDirectories)
+            })
+}
+
 fn native_stage_name(stage: DirectoryIdentityInspectionStage) -> &'static str {
     match stage {
         DirectoryIdentityInspectionStage::ValidatePinnedRoot => "validate_pinned_root",
@@ -234,6 +411,16 @@ impl RootContext {
         };
         execute().map_err(|error| self.attach(error))
     }
+    #[cfg(windows)]
+    pub(crate) fn enumerated_windows_root(error: &anyhow::Error) -> Option<&str> {
+        let context = error.downcast_ref::<Self>()?;
+        (!context.root_id.is_empty()
+            && (context.stage == "enumerate_metadata"
+                || (context.stage == "audit_normalized_root_policy"
+                    && selected_policy_reparse(error))))
+        .then_some(context.root_id.as_str())
+    }
+
     pub(crate) fn attach(self, error: anyhow::Error) -> anyhow::Error {
         // Keep the innermost native operation, not a generic enclosing
         // "prepare/index root" context that would hide the useful stage/path.
@@ -463,6 +650,19 @@ impl Faults {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_progress_reports_new_phases_without_repeating_each_app() {
+        use std::time::Duration;
+        let mut progress = StartupHydrationProgress::new();
+        let now = progress.started;
+        assert!(progress.due(HydrationPhase::TrackingGrants, now));
+        assert!(progress.due(HydrationPhase::RootPolicy, now));
+        assert!(!progress.due(HydrationPhase::RootPolicy, now + Duration::from_secs(4)));
+        assert!(progress.due(HydrationPhase::RootPolicy, now + Duration::from_secs(5)));
+        assert!(progress.due(HydrationPhase::SavedIndex, now + Duration::from_secs(5)));
+    }
 
     #[test]
     fn root_diagnostic_bounds_text_without_losing_exact_root_or_native_reason() {

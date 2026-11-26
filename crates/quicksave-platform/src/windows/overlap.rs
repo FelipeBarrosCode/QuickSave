@@ -17,15 +17,22 @@ impl Root {
         &self,
         visit: &mut impl FnMut(&[u8], DirectoryIdentity) -> Result<()>,
     ) -> Result<()> {
+        #[cfg(test)]
+        CENSUS_WALKS.set(CENSUS_WALKS.get() + 1);
         let mut relative = String::new();
-        let result = walk(
-            self,
-            &mut Vec::new(),
-            &mut relative,
-            &mut CensusBudget::default(),
-            &mut CensusBudget::default(),
-            visit,
-        );
+        let result = (|| {
+            let root_identity = census_identity(self.file())?;
+            walk(
+                self,
+                &mut Vec::new(),
+                root_identity,
+                &mut relative,
+                &mut CensusBudget::default(),
+                &mut CensusBudget::default(),
+                visit,
+            )
+        })();
+        // Recheck the pinned absolute root even when discovery failed.
         self.check()?;
         with_census_location(result, relative.as_bytes())
     }
@@ -41,14 +48,16 @@ fn current_directory<'a>(root: &'a Root, parents: &'a [Directory]) -> &'a File {
 fn walk(
     root: &Root,
     parents: &mut Vec<Directory>,
+    own: Identity,
     relative: &mut String,
     discovery: &mut CensusBudget,
     confirmation: &mut CensusBudget,
     visit: &mut impl FnMut(&[u8], DirectoryIdentity) -> Result<()>,
 ) -> Result<()> {
-    root.check_parents(parents)
-        .with_context(|| format!("directory {relative:?}"))?;
-    let own = identity(&metadata(current_directory(root, parents), true)?);
+    #[cfg(test)]
+    record_avoided_parent_check(root, parents);
+    #[cfg(test)]
+    DIRECTORY_VISITS.set(DIRECTORY_VISITS.get() + 1);
     visit(
         relative.as_bytes(),
         DirectoryIdentity {
@@ -56,7 +65,7 @@ fn walk(
             file_id: own.id,
         },
     )?;
-    let children = directory_children(current_directory(root, parents), relative, discovery)
+    let children = directory_children(current_directory(root, parents), own, relative, discovery)
         .with_context(|| format!("enumerate directory {relative:?}"))?;
     for child in &children {
         ensure!(
@@ -68,14 +77,11 @@ fn walk(
             relative.push('/');
         }
         relative.push_str(&child.name);
-        root.check_parents(parents)?;
-        let before = open_child(current_directory(root, parents), &child.name, true)
-            .with_context(|| format!("open read-only no-reparse directory {relative:?}"))?;
-        let before_identity = identity(&metadata(&before, true)?);
-        ensure!(
-            before_identity.volume == own.volume && before_identity.id == child.id,
-            "directory enumeration/open identity changed at {relative:?}"
-        );
+        #[cfg(test)]
+        record_avoided_parent_check(root, parents);
+        let (file, before_identity) =
+            pin_child(current_directory(root, parents), child, own.volume)
+                .with_context(|| format!("open read-only no-reparse directory {relative:?}"))?;
         ensure!(
             before_identity != root.ancestors.last().unwrap().identity
                 && parents
@@ -83,51 +89,111 @@ fn walk(
                     .all(|ancestor| ancestor.identity != before_identity),
             "directory alias cycle during identity approval at {relative:?}"
         );
-        // Open a second native handle to verify the namespace edge, rather than
-        // deriving a 128-bit ID from legacy Rust Metadata or trusting a name.
-        let file = open_child(current_directory(root, parents), &child.name, true)?;
-        ensure!(
-            identity(&metadata(&file, true)?) == before_identity,
-            "directory changed while opening at {relative:?}"
-        );
-        let after = open_child(current_directory(root, parents), &child.name, true)?;
-        ensure!(
-            identity(&metadata(&after, true)?) == before_identity,
-            "directory namespace changed while opening at {relative:?}"
-        );
+
         parents.push(Directory {
             file,
             identity: before_identity,
             name: Some(child.name.clone()),
         });
-        walk(root, parents, relative, discovery, confirmation, visit)?;
-        root.check_parents(parents)?;
+        walk(
+            root,
+            parents,
+            before_identity,
+            relative,
+            discovery,
+            confirmation,
+            visit,
+        )?;
+        #[cfg(test)]
+        record_avoided_parent_check(root, parents);
         parents.pop();
         relative.truncate(length);
     }
-    root.check_parents(parents)?;
-    let after = directory_children(current_directory(root, parents), relative, confirmation)
-        .with_context(|| format!("recheck directory children {relative:?}"))?;
+    #[cfg(test)]
+    record_avoided_parent_check(root, parents);
+    let after = directory_children(
+        current_directory(root, parents),
+        own,
+        relative,
+        confirmation,
+    )
+    .with_context(|| format!("recheck directory children {relative:?}"))?;
     ensure!(
         after == children,
         "directory children changed during identity approval at {relative:?}"
     );
-    root.check_parents(parents)?;
+    #[cfg(test)]
+    record_avoided_parent_check(root, parents);
     Ok(())
+}
+
+// Root and DFS-parent handles exclude FILE_SHARE_DELETE and remain retained.
+// Freshly reopen each child edge and each enumeration cursor once, validate its
+// no-reparse full identity once, and retain child handles through recursion.
+// Initial/final Root::check, both child enumerations, and record+verify censuses
+// remain independent; this purpose-specific path does not alter capture APIs.
+fn pin_child(parent: &File, child: &Child, volume: u64) -> Result<(File, Identity)> {
+    #[cfg(test)]
+    EDGE_OPENS.set(EDGE_OPENS.get() + 1);
+    let (file, observed) = open_census_directory(parent, &child.name)?;
+    ensure!(
+        observed.volume == volume && observed.id == child.id,
+        "directory enumeration/open identity changed"
+    );
+    Ok((file, observed))
+}
+
+fn open_census_directory(parent: &File, name: &str) -> Result<(File, Identity)> {
+    let file = open_options(
+        parent,
+        name,
+        Some(true),
+        FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE | FILE_LIST_DIRECTORY | FILE_TRAVERSE,
+        FILE_OPEN,
+        ptr::null(),
+        false,
+        false,
+    )?;
+    let observed = census_identity(&file)?;
+    Ok((file, observed))
+}
+
+fn census_identity(file: &File) -> Result<Identity> {
+    #[cfg(test)]
+    CENSUS_METADATA_SNAPSHOTS.set(CENSUS_METADATA_SNAPSHOTS.get() + 1);
+    Ok(identity(&metadata(file, true)?))
+}
+
+#[cfg(test)]
+fn record_avoided_parent_check(root: &Root, parents: &[Directory]) {
+    // Former check_parents reopened every named absolute-root edge and every
+    // retained DFS edge. Count exact eliminated fresh opens at the old sites.
+    let reopened = root.ancestors.len().saturating_sub(1) + parents.len();
+    AVOIDED_ANCESTRY_REOPENS.set(AVOIDED_ANCESTRY_REOPENS.get() + reopened);
+}
+
+#[cfg(test)]
+thread_local! {
+    static EDGE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DIRECTORY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CENSUS_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CENSUS_METADATA_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ENUMERATION_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static AVOIDED_ANCESTRY_REOPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn directory_children(
     directory: &File,
+    expected: Identity,
     prefix: &str,
     budget: &mut CensusBudget,
 ) -> Result<Vec<Child>> {
-    // Independent native enumeration cursor; do not change another consumer's
-    // directory offset or fall back to an unanchored std::fs::read_dir path.
-    let enumeration = open_dot(directory)?;
-    ensure!(
-        identity(&metadata(&enumeration, true)?) == identity(&metadata(directory, true)?),
-        "directory stream identity changed"
-    );
+    // Independent fresh cursor, opened relative to the retained directory with
+    // no delete sharing. Never use an unanchored std::fs::read_dir path.
+    #[cfg(test)]
+    ENUMERATION_OPENS.set(ENUMERATION_OPENS.get() + 1);
+    let (enumeration, observed) = open_census_directory(directory, "")?;
+    ensure!(observed == expected, "directory stream identity changed");
     let mut children = Vec::new();
     let mut first = true;
     loop {
@@ -218,8 +284,10 @@ fn parse_records(
                 if record.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                     ensure!(
                         record.ReparsePointTag == links::SYMLINK_TAG,
-                        "unsupported directory alias/reparse tag {:#x} under {prefix:?}",
-                        record.ReparsePointTag
+                        crate::UnsupportedWindowsReparse::DirectoryTag {
+                            tag: record.ReparsePointTag,
+                            prefix: prefix.to_owned(),
+                        }
                     );
                 } else {
                     ensure!(
@@ -263,6 +331,251 @@ fn parse_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_census_uses_one_validated_snapshot_per_fresh_handle() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let selected_path = temp.path().join("selected");
+        std::fs::create_dir(&selected_path)?;
+        for index in 0..64 {
+            std::fs::create_dir(selected_path.join(format!("d{index}")))?;
+        }
+        let selected = crate::SafeRoot::open(&selected_path)?;
+        let mut protected = Vec::new();
+        for index in 0..4 {
+            let path = temp.path().join(format!("protected{index}"));
+            std::fs::create_dir(&path)?;
+            for child in 0..16 {
+                std::fs::create_dir(path.join(format!("d{child}")))?;
+            }
+            protected.push(crate::SafeRoot::open(&path)?);
+        }
+        reset_work_counters();
+        for excluded in &protected {
+            assert!(!selected.overlaps_for_approval(excluded)?);
+        }
+        let walks = CENSUS_WALKS.get();
+        let visits = DIRECTORY_VISITS.get();
+        let edges = EDGE_OPENS.get();
+        let enumerations = ENUMERATION_OPENS.get();
+        let snapshots = CENSUS_METADATA_SNAPSHOTS.get();
+        let avoided_ancestry = AVOIDED_ANCESTRY_REOPENS.get();
+        assert_eq!((walks, visits, edges, enumerations), (16, 656, 640, 1312));
+        assert_eq!(snapshots, walks + edges + enumerations);
+        assert!(avoided_ancestry > visits);
+
+        // Former code took one current-directory snapshot, five snapshots per
+        // enumeration, and three per child edge. The retained-handle census uses
+        // one root snapshot plus one per fresh child/enumeration handle.
+        let former_snapshots = 11 * visits + 3 * edges;
+        assert_eq!(former_snapshots, 9136);
+        assert_eq!(snapshots, 1968);
+        eprintln!(
+            "isolated approval census: metadata snapshots former={former_snapshots} current={snapshots}; eliminated ancestry edge reopens={avoided_ancestry}; walks={walks} visits={visits}"
+        );
+        Ok(())
+    }
+
+    fn reset_work_counters() {
+        EDGE_OPENS.set(0);
+        ENUMERATION_OPENS.set(0);
+        DIRECTORY_VISITS.set(0);
+        CENSUS_WALKS.set(0);
+        CENSUS_METADATA_SNAPSHOTS.set(0);
+        AVOIDED_ANCESTRY_REOPENS.set(0);
+    }
+
+    #[test]
+    fn approval_batch_reduces_complete_census_walks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut roots = Vec::new();
+        for (index, count) in [64, 16, 16, 16, 16].into_iter().enumerate() {
+            let path = temp.path().join(format!("root{index}"));
+            std::fs::create_dir(&path)?;
+            for child in 0..count {
+                std::fs::create_dir(path.join(format!("d{child}")))?;
+            }
+            roots.push(crate::SafeRoot::open(&path)?);
+        }
+        let protected: Vec<_> = roots[1..].iter().collect();
+        reset_work_counters();
+        let before: Vec<_> = protected
+            .iter()
+            .map(|root| roots[0].overlaps_for_approval(root))
+            .collect::<Result<_>>()?;
+        let before_counts = (CENSUS_WALKS.get(), DIRECTORY_VISITS.get());
+        reset_work_counters();
+        let after = roots[0].overlaps_for_approval_batch(&protected)?;
+        let after_counts = (CENSUS_WALKS.get(), DIRECTORY_VISITS.get());
+        let after_work = (
+            EDGE_OPENS.get(),
+            ENUMERATION_OPENS.get(),
+            CENSUS_METADATA_SNAPSHOTS.get(),
+        );
+        assert_eq!(before, vec![false; 4]);
+        assert_eq!(after, before);
+        assert_eq!(before_counts, (16, 656));
+        assert_eq!(after_counts, (10, 266));
+        assert_eq!(after_work, (256, 532, 798));
+        eprintln!("isolated batch (complete census walks, directory visits): pairwise={before_counts:?} batch={after_counts:?}; batch child/enum/snapshot work={after_work:?}; all protected trees still recorded and verified; zero payload reads");
+        // A fresh call must observe new topology, not reuse the previous proof.
+        std::fs::create_dir(temp.path().join("root0/new"))?;
+        reset_work_counters();
+        assert_eq!(roots[0].overlaps_for_approval_batch(&protected)?, before);
+        assert_eq!((CENSUS_WALKS.get(), DIRECTORY_VISITS.get()), (10, 268));
+        assert_eq!(
+            roots[0].overlaps_for_approval_batch(&[&roots[0], &roots[1]])?,
+            vec![true, false]
+        );
+        assert!(roots[0].overlaps_for_approval_batch(&[])?.is_empty());
+        let error = roots[0]
+            .overlaps_for_approval_batch(&vec![&roots[1]; 65])
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::ApprovalBatchFailure>()
+                .unwrap()
+                .protected_index,
+            None
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approval_group_counts_exact_pins_across_distinct_pairs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut roots = Vec::new();
+        for index in 0..4 {
+            let path = temp.path().join(format!("root{index}"));
+            std::fs::create_dir(&path)?;
+            for child in 0..index {
+                std::fs::create_dir(path.join(format!("child{child}")))?;
+            }
+            roots.push(crate::SafeRoot::open(&path)?);
+        }
+        let pairs: Vec<_> = (0..roots.len())
+            .flat_map(|right| (0..right).map(move |left| (left, right)))
+            .map(|(left, right)| (&roots[left], &roots[right]))
+            .chain([(&roots[0], &roots[1])])
+            .collect();
+        reset_work_counters();
+        for &(left, right) in &pairs {
+            assert!(!left.overlaps_for_approval(right)?);
+        }
+        assert_eq!((CENSUS_WALKS.get(), DIRECTORY_VISITS.get()), (28, 66));
+        reset_work_counters();
+        assert_eq!(
+            crate::SafeRoot::overlaps_for_approval_group(&pairs)?,
+            vec![false; pairs.len()]
+        );
+        assert_eq!((CENSUS_WALKS.get(), DIRECTORY_VISITS.get()), (8, 20));
+
+        // Repeating a protected reference shares proof; separately opening
+        // the same spelling yields another pin and another live verification.
+        let reopened = crate::SafeRoot::open(&temp.path().join("root1"))?;
+        reset_work_counters();
+        assert_eq!(
+            roots[0].overlaps_for_approval_batch(&[&roots[1], &roots[2], &roots[1], &reopened])?,
+            vec![false; 4]
+        );
+        assert_eq!((CENSUS_WALKS.get(), DIRECTORY_VISITS.get()), (8, 16));
+        assert!(
+            crate::SafeRoot::overlaps_for_approval_group(&vec![(&roots[0], &roots[1]); 2017])
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn approval_group_bounds_distinct_pins_before_native_census() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let pins: Vec<_> = (0..65)
+            .map(|_| crate::SafeRoot::open(temp.path()))
+            .collect::<Result<_>>()?;
+        let pairs: Vec<_> = pins[1..].iter().map(|pin| (&pins[0], pin)).collect();
+        reset_work_counters();
+        let error = crate::SafeRoot::overlaps_for_approval_group(&pairs).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::ApprovalGroupFailure>()
+                .unwrap()
+                .pair_index,
+            None
+        );
+        assert_eq!(CENSUS_WALKS.get(), 0);
+        assert_eq!(
+            crate::SafeRoot::overlaps_for_approval_group(&pairs[..63])?,
+            vec![true; 63]
+        );
+        assert_eq!(
+            CENSUS_WALKS.get(),
+            0,
+            "native ancestor overlap needs no census"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn census_first_handle_blocks_concurrent_rename_and_delete() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let child_path = temp.path().join("child");
+        let moved_path = temp.path().join("moved");
+        std::fs::create_dir(&child_path)?;
+        let root = Root::open(temp.path())?;
+        let mut checked = false;
+        root.visit_directory_identities(&mut |relative, _| {
+            if relative == b"child" {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            assert_eq!(
+                                std::fs::rename(&child_path, &moved_path)
+                                    .unwrap_err()
+                                    .raw_os_error(),
+                                Some(32)
+                            );
+                            assert_eq!(
+                                std::fs::remove_dir(&child_path).unwrap_err().raw_os_error(),
+                                Some(32)
+                            );
+                            assert_eq!(
+                                std::fs::create_dir(&child_path).unwrap_err().kind(),
+                                std::io::ErrorKind::AlreadyExists
+                            );
+                        })
+                        .join()
+                        .unwrap();
+                });
+                checked = true;
+            }
+            Ok(())
+        })?;
+        assert!(checked);
+        // The failure above is a held-handle guarantee, not an ACL artifact.
+        std::fs::rename(&child_path, &moved_path)?;
+        std::fs::remove_dir(&moved_path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn census_rejects_replacement_between_enumeration_and_first_open() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("child");
+        std::fs::create_dir(&path)?;
+        let root = Root::open(temp.path())?;
+        let root_identity = census_identity(root.file())?;
+        let children =
+            directory_children(root.file(), root_identity, "", &mut CensusBudget::default())?;
+        let volume = root_identity.volume;
+        // Retain the old object under a different name so its ID cannot recycle.
+        std::fs::rename(&path, temp.path().join("old"))?;
+        std::fs::create_dir(&path)?;
+        let error = pin_child(root.file(), &children[0], volume).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("enumeration/open identity changed"));
+        Ok(())
+    }
 
     fn record(name: &[u16], attributes: u32, tag: u32, id: [u64; 2]) -> Vec<u8> {
         let header = offset_of!(FILE_ID_EXTD_DIR_INFORMATION, FileName);

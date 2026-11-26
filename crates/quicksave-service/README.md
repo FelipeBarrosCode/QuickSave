@@ -2,6 +2,20 @@
 
 Original GPL-3.0-only QuickSave orchestration. No upstream code is copied.
 
+On Windows startup, the historical inventory reads linked metadata for the exact
+recorded app, instance and revision in SQLite before live source verification.
+A `previouslyIndexed` row is display-only: it does not disclose paths or imply
+current coverage, upload readiness, or a saved backup. Fresh native admission
+is still required. This split follows the DB-first boot and separate
+reconciliation in the read-only No Land `e81238a` reference (`StateAgent::boot`
+and `reconcile_app`), not its Linux observer implementation.
+
+A Windows debug launch with `QUICKSAVE_DEV_PROVIDER_DIAGNOSTICS_ONLY=1` opens the
+existing local workspace for provider and restore diagnostics without scheduling
+app verification or starting a Tracker. Historical rows remain read-only and
+local app uploads are unavailable. Nothing changes the saved tracking policy;
+launch without that flag to resume tracking.
+
 ## Public gateway API
 
 ```rust,ignore
@@ -43,6 +57,22 @@ Session finish must durably hand off rotated credentials before cleanup; vault
 or ambiguous finish errors remain failures, not connected/Saved state. Protocol
 implementation is not live-account acceptance. Missing rclone is reported first
 when native preflight cannot run.
+
+Provider connect and actual health checks emit bounded `[QuickSave provider]`
+lines to native stderr: a generated operation ID, action, stage, outcome, and
+fixed reason. For example, `stage=root_listing outcome=failed reason=not_found`
+means the configured folder could not be listed; `stage=catalog_verification`
+means listing worked but the existing repository could not be authenticated.
+**Check connection** uses saved credentials without running OAuth again. The
+UI receives only allowlisted messages; provider output, credentials, paths and
+folder names are not logged.
+
+The usual Google Drive OAuth approval or explicit **Check connection** on an
+unverified QuickSave-owned writable Drive profile binds the configured folder.
+QuickSave automatically reuses No Land's `mkdir` only if Drive reports that
+root missing, then verifies repository health. If it exists, verification makes
+no remote writes. Imported and read-only profiles, and background checks, never
+create folders. No backup is sent or upload grant issued.
 `open_oauth_browser` is exported for parent integration: fixed OS-owned browser
 opener, allowlisted HTTPS authorization URL as an argument, no shell, no output,
 three-second bounded launch wait. Tests inject `ServiceOAuth` instead.

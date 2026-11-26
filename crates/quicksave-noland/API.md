@@ -64,12 +64,12 @@ sessions and native authority objects never cross renderer IPC.
   No PATH modification. Missing/old tools are explicit errors.
 - `probe(&ProviderAccess).await` (alias `health`) returns
   `{providerId,canList,canRead,repositoryAccessible,repositoryEmpty,keyVerified,
-  observedAt,evidence,error}`. It performs the actual source rclone root listing,
-  catalog-head stat and authenticated source catalog read. Without a head, all
-  source repository namespaces must have no objects; a missing head with
-  existing objects is recovery-required, not an empty/new repository.
-  No probe writes,
-  creates a repository or acquires a write lease. Empty repository:
+  observedAt,evidence,error}` when it obtains repository evidence and finalizes
+  the native session. It performs an actual rclone root listing, catalog-head
+  stat and authenticated catalog read. Without a head, all source repository
+  namespaces must have no objects; a missing head with existing objects is
+  recovery-required, not an empty/new repository. No probe writes remote
+  objects, creates a repository or acquires a write lease. Empty repository:
   `canList=true`, `repositoryAccessible=true`, `repositoryEmpty=true`, but
   **`canRead=false` and `keyVerified=false`**: no encrypted object exists to prove
   read/decryption. Never describe that as a verified key/backup read.
@@ -78,7 +78,29 @@ sessions and native authority objects never cross renderer IPC.
   (repositoryEmpty === true || (canRead && keyVerified))`.
   An optional `authenticated` field should mean the existing encrypted-catalog
   proof (`canRead && keyVerified`), **not** merely a configured/empty provider.
-  Preserve `evidence` and `observedAt` when recording the report.
+  Preserve `evidence` and `observedAt` when recording the report. The negative
+  evidence codes `missing_catalog_head_with_existing_repository_objects` and
+  `catalog_authentication_or_read_failed` map to `ProviderProbeFailure::MissingCatalogHead`
+  and `ProviderProbeFailure::CatalogVerification`, respectively.
+  On Windows and Unix, other probe failures downcast to `ProviderProbeFailure` (or
+  `WindowsRclonePackageUnavailable` for missing/unverified Windows packages).
+  Its `stage()`, `reason()` and `message()` are fixed strings; do not retain
+  native error text. After serialization, use `approved_message()` to accept
+  only exact messages from this type.
+- `create_drive_folder(&ProviderAccess, Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>).await`
+  is the guarded native Google Drive verification entry point on Windows and Unix
+  for normal OAuth connection and saved-provider Verify. Pass the same workspace's
+  non-read-only native Drive profile and a guard that rechecks the exact authorized
+  provider/account/client/folder, key reference, authority revision, and write
+  policy while permitting ordinary OAuth token rotation. The method never accepts
+  a replacement path and does not require existing repository health or grant
+  general writes. A healthy existing root returns its verified report without
+  calling `mkdir`. Only a fresh typed root-listing `NotFound` allows one root-only
+  `mkdir`, followed by a fresh repository probe. Unverified repository reports,
+  other probe failures, and finalization failures remain typed `ProviderProbeFailure`
+  errors. Success returns the same report shape as `probe`, with full repository
+  checks and finalized OAuth handoff. The caller owns health persistence; failure
+  after a mkdir attempt does not imply the provider rolled the change back.
 
 ## Tracker/service selection contract
 

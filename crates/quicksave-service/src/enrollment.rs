@@ -26,6 +26,7 @@ const OWNERSHIP: &[&str] = &[
     "exact_steam_appmanifest_id_and_installdir",
     "inventory_approved_exact_steam_app_id_userdata_path",
     "windows_registry_or_package_identity",
+    "exact_windows_package_family",
     "reviewed_exact_windows_product_mapping",
     "reviewed_exact_product_mapping",
 ];
@@ -94,6 +95,7 @@ fn project_diagnostics(input: &Value) -> Vec<Value> {
                     "unselected_role"
                         | "data_only_container_boundary_omitted"
                         | "container_boundary_indexed_via_verified_children"
+                        | "windows_installation_projected"
                 )
             );
             if omitted {
@@ -177,6 +179,45 @@ pub(super) fn materialize(
     tracker: &Tracker,
     input: &Value,
 ) -> Result<Value> {
+    materialize_with_progress(store, tracker, input, &|_| {})
+}
+
+pub(super) fn materialize_with_progress(
+    store: &WorkspaceStore,
+    tracker: &Tracker,
+    input: &Value,
+    progress: &(dyn Fn(quicksave_tracking::BundleMaterializationProgress) + Send + Sync),
+) -> Result<Value> {
+    materialize_inner(
+        store,
+        tracker,
+        input,
+        progress,
+        #[cfg(windows)]
+        None,
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn materialize_with_handoff(
+    store: &WorkspaceStore,
+    tracker: &Tracker,
+    input: &Value,
+    progress: &(dyn Fn(quicksave_tracking::BundleMaterializationProgress) + Send + Sync),
+    on_index: &mut dyn FnMut(&str, Option<crate::observation::FreshSourceCensus>),
+) -> Result<Value> {
+    materialize_inner(store, tracker, input, progress, Some(on_index))
+}
+
+fn materialize_inner(
+    store: &WorkspaceStore,
+    tracker: &Tracker,
+    input: &Value,
+    progress: &(dyn Fn(quicksave_tracking::BundleMaterializationProgress) + Send + Sync),
+    #[cfg(windows)] on_index: Option<
+        &mut dyn FnMut(&str, Option<crate::observation::FreshSourceCensus>),
+    >,
+) -> Result<Value> {
     let report = input
         .get("report")
         .context("Native discovery report is missing")?;
@@ -230,11 +271,30 @@ pub(super) fn materialize(
     };
     let authority = json!({"policyScope":scope,"policyGrant":policy["policyGrant"],
         "discoveryScope":discovery_scope,"discoveryGrant":grant});
-    let mut output = if input["explicitAuthorizationRecheck"] == true {
-        tracker.refresh_bundles(candidates, &authority)?
-    } else {
-        tracker.materialize_bundles(candidates, &authority)?
+    let explicit_recheck = input["explicitAuthorizationRecheck"] == true;
+    let materialize = || {
+        tracker.materialize_bundles_with_handoff(
+            candidates,
+            &authority,
+            explicit_recheck,
+            progress,
+            &mut |_| {},
+        )
     };
+    #[cfg(windows)]
+    let mut output = if let Some(on_index) = on_index {
+        tracker.materialize_bundles_with_windows_source_handoff(
+            candidates,
+            &authority,
+            explicit_recheck,
+            progress,
+            on_index,
+        )?
+    } else {
+        materialize()?
+    };
+    #[cfg(not(windows))]
+    let mut output = materialize()?;
     let diagnostics = output["diagnostics"]
         .as_array_mut()
         .context("Materialization diagnostics are unavailable")?;
@@ -274,10 +334,58 @@ pub(super) fn materialize(
     Ok(output)
 }
 
+fn roles_for_base(
+    native: &Value,
+    path: &Path,
+    requested: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let installations = native
+        .get("installationDirectories")
+        .and_then(Value::as_array);
+    ensure!(
+        !cfg!(windows) || installations.is_some(),
+        "Native Windows installation bases are missing"
+    );
+    if let Some(installations) = installations {
+        ensure!(
+            installations.len() <= 32,
+            "Native installation base count exceeds its bound"
+        );
+        if !installations
+            .iter()
+            .any(|base| base.as_str().is_some_and(|base| Path::new(base) == path))
+        {
+            return Ok(requested
+                .iter()
+                .filter(|role| !matches!(role.as_str(), "installation" | "runtime"))
+                .cloned()
+                .collect());
+        }
+    }
+    Ok(requested.clone())
+}
+
+// Callers must supply only a policy returned by WorkspaceStore::app_tracking_policy.
+fn resolve_policy_provider(input: &Value, verified_policy: Option<&Value>) -> Value {
+    input.get("defaultProviderId").cloned().unwrap_or_else(|| {
+        verified_policy
+            .map(|policy| policy["policyScope"]["providerId"].clone())
+            .unwrap_or(Value::Null)
+    })
+}
+
 /// Create/verify the real persistent policy before any inventory metadata read,
 /// not merely after discovery when materialization happens.
 pub(super) fn enrollment_policy(store: &WorkspaceStore, input: &Value) -> Result<Value> {
     let policy = if input["replacePolicy"] == true {
+        let previous = store.app_tracking_policy()?;
+        if let Some(expected) = input.get("_priorPolicy") {
+            ensure!(
+                expected == previous.as_ref().unwrap_or(&Value::Null),
+                "The approved tracking policy changed; obtain new native approval"
+            );
+        }
+        let provider = resolve_policy_provider(input, previous.as_ref());
         let native = input
             .get("nativeScope")
             .context("The native tracking scope is missing")?;
@@ -325,6 +433,10 @@ pub(super) fn enrollment_policy(store: &WorkspaceStore, input: &Value) -> Result
         for path in paths {
             let path = Path::new(path.as_str().context("Invalid native base path")?);
             ensure!(path.is_absolute(), "Native tracking base must be absolute");
+            let base_roles = roles_for_base(native, path, &roles)?;
+            if base_roles.is_empty() {
+                continue;
+            }
             let pinned = match SafeRoot::open(path) {
                 Ok(pinned) => pinned,
                 Err(_) => continue, // Absent/denied bases create no authority.
@@ -358,7 +470,7 @@ pub(super) fn enrollment_policy(store: &WorkspaceStore, input: &Value) -> Result
                 .to_hex()
             );
             bases.push(json!({"id":id,"path":path,"identity":identity,
-                "allowedRoles":roles,"ownershipRules":OWNERSHIP}));
+                "allowedRoles":base_roles,"ownershipRules":OWNERSHIP}));
         }
         ensure!(
             !bases.is_empty(),
@@ -370,7 +482,7 @@ pub(super) fn enrollment_policy(store: &WorkspaceStore, input: &Value) -> Result
             "appIdentityPolicy":{"allowedAppIds":[],"allowNewVerifiedApps":true,
                 "allowedEvidenceKinds":OWNERSHIP,"allowNativeInstallationOnly":true},
             "excludedPaths":native["excludedPaths"],
-            "providerId":input.get("defaultProviderId").unwrap_or(&Value::Null),
+            "providerId":provider,
         });
         let grant = store.issue_grant("app_tracking_policy", &scope)?;
         let policy = json!({"policyScope":scope,"policyGrant":grant});
@@ -409,6 +521,325 @@ pub(super) fn discovery_authority(store: &WorkspaceStore, input: &Value) -> Resu
     )
 }
 
+#[derive(Clone, Copy)]
+enum ScanStage {
+    Policy,
+    Inventory,
+    Report,
+    Index,
+}
+
+fn scan_failure(stage: ScanStage, enabled: bool) -> Value {
+    let (phase, code, message) = match stage {
+        ScanStage::Policy => ("authorizing_policy", "native_tracking_policy_failed",
+            "The native tracking policy could not be verified or persisted. Review approval and pinned base identities."),
+        ScanStage::Inventory => ("discovering_verified_roots", "native_inventory_failed",
+            "Native application inventory failed. Review Windows registry availability, native folder access, and approved installation bases."),
+        ScanStage::Report => ("validating_inventory", "native_inventory_report_invalid",
+            "Native inventory exceeded the bounded report contract. No unvalidated report was indexed."),
+        ScanStage::Index => ("materializing_real_file_indices", "native_index_materialization_failed",
+            "Native indexing or persistence failed. Existing revisions are retained; review approved roots and filesystem permissions."),
+    };
+    json!({"enabled":enabled,"state":"error","scanning":false,"canRefresh":enabled,
+        "phase":phase,"error":message,"diagnostics":[{"code":code,"message":message}]})
+}
+
+#[cfg(any(debug_assertions, test))]
+fn scan_log_stage(stage: Option<&str>) -> &'static str {
+    match stage {
+        Some("enumerate_metadata") => "enumerate_metadata",
+        Some("metadata") => "metadata",
+        Some("approve_directory_identity") => "approve_directory_identity",
+        Some("inspect_policy_overlap") => "inspect_policy_overlap",
+        Some("prepare_native_root") => "prepare_native_root",
+        Some("index_complete_root") => "index_complete_root",
+        Some("pin_approved_root") => "pin_approved_root",
+        Some("pin_root") => "pin_root",
+        Some("validate_root_declaration") => "validate_root_declaration",
+        Some("approve_file_parent") => "approve_file_parent",
+        Some("pin_file_parent") => "pin_file_parent",
+        Some("observe_candidate_file_metadata") => "observe_candidate_file_metadata",
+        Some("verify_candidate_file_metadata") => "verify_candidate_file_metadata",
+        Some("normalize_approved_roots") => "normalize_approved_roots",
+        Some("audit_normalized_root_aliases") => "audit_normalized_root_aliases",
+        Some("open_payload") => "open_payload",
+        Some("read_payload") => "read_payload",
+        Some("observe_file_metadata") => "observe_file_metadata",
+        Some("read_root_metadata") => "read_root_metadata",
+        Some("read_root_stamp") => "read_root_stamp",
+        Some("read_required_metadata") => "read_required_metadata",
+        Some("verify_link_metadata") => "verify_link_metadata",
+        Some("verify_namespace") => "verify_namespace",
+        Some("verify_root_metadata") => "verify_root_metadata",
+        Some("verify_root_stamp") => "verify_root_stamp",
+        Some("verify_absent_manual_metadata") => "verify_absent_manual_metadata",
+        Some("verify_required_metadata") => "verify_required_metadata",
+        Some("verify_root_identity") => "verify_root_identity",
+        Some("verify_payload_stamp") => "verify_payload_stamp",
+        Some("verify_file_metadata") => "verify_file_metadata",
+        Some("audit_normalized_root_policy") => "audit_normalized_root_policy",
+        Some("verify_materialized_root_identity") => "verify_materialized_root_identity",
+        Some("verify_persisted_root_identity") => "verify_persisted_root_identity",
+        _ => "native_inspection",
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+fn scan_log_reason(root: &Value) -> &'static str {
+    // These codes originate in typed tracker errors; do not infer authority from
+    // Display strings. The exact-text fallback only selects static log wording.
+    match root["code"].as_str() {
+        Some("native_root_link_layout_unsupported") => {
+            return "Symlink target escapes logical root."
+        }
+        Some("native_scope_grant_violation") => return "Native scope grant violation.",
+        _ => {}
+    }
+    #[cfg(windows)]
+    match root["osError"].as_i64() {
+        Some(5) => return "Permission denied (Windows error 5).",
+        Some(2 | 3) => return "Native path not found (Windows error 2 or 3).",
+        Some(32) => return "Native sharing violation (Windows error 32).",
+        Some(1314) => return "Required native privilege unavailable (Windows error 1314).",
+        _ => {}
+    }
+    match root["reason"].as_str() {
+        Some("Permission denied") => "Permission denied",
+        Some("only native relative symbolic-link reparse data is supported") => {
+            "Only native relative symbolic-link reparse data is supported."
+        }
+        Some("tree contains an unsupported reparse point or device") => {
+            "Tree contains an unsupported reparse point or device."
+        }
+        Some("symlink target escapes logical root") => "Symlink target escapes logical root.",
+        Some("native file metadata or identity changed during inspection") => {
+            "Native file metadata or identity changed during inspection."
+        }
+        _ => "Native inspection failed; unclassified reason withheld.",
+    }
+}
+
+// Keep the projection testable in release tests without enabling release logging.
+#[cfg(any(debug_assertions, test))]
+fn scan_diagnostics_json(status: &Value) -> String {
+    const MAX_BYTES: usize = 256 * 1024;
+    const MAX_DIAGNOSTICS: usize = 256;
+
+    fn text(value: &Value, limit: usize, item: &Value, truncated: &mut bool) -> Option<String> {
+        let original = value.as_str()?;
+        // The UI projection appends a relative entry name; logs must not carry it.
+        let source = original.split(" Entry: ").next().unwrap_or("");
+        if source.len() != original.len() {
+            *truncated = true;
+        }
+        // Fail closed for path-shaped text and explicit identities in projected fields.
+        if source.contains(['/', '\\'])
+            || ["appId", "path", "relativePath"].iter().any(|field| {
+                item[*field]
+                    .as_str()
+                    .is_some_and(|private| !private.is_empty() && source.contains(private))
+            })
+        {
+            *truncated = true;
+            return Some("[redacted]".to_owned());
+        }
+        let mut output = String::new();
+        for character in source.chars() {
+            if character.is_control()
+                || matches!(character, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            {
+                *truncated = true;
+                continue;
+            }
+            if output.len() + character.len_utf8() > limit {
+                *truncated = true;
+                break;
+            }
+            output.push(character);
+        }
+        Some(output)
+    }
+
+    // Native error Display text can contain paths, credentials, or mutable state.
+    // Classify structured diagnostics before the UI joins that text into messages.
+    let safe_diagnostics: Vec<Value> = status["diagnostics"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(MAX_DIAGNOSTICS)
+        .map(|diagnostic| {
+            let mut safe = super::boundary::copy_fields(
+                diagnostic,
+                &["appId", "displayName", "name", "code", "message"],
+            );
+            if diagnostic["code"] == "bundle_materialization_rejected" {
+                safe["message"] = json!("Native application index rejected; see root diagnostics.");
+            }
+            let roots: Vec<Value> = diagnostic["rootDiagnostics"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(48)
+                .map(|root| {
+                    let mut safe = super::boundary::copy_fields(
+                        root,
+                        &[
+                            "code",
+                            "inspectionSide",
+                            "path",
+                            "protectedRootPath",
+                            "relativePath",
+                        ],
+                    );
+                    safe["stage"] = json!(scan_log_stage(root["stage"].as_str()));
+                    safe["role"] = json!(match root["role"].as_str() {
+                        Some("installation") => "installation",
+                        Some("runtime") => "runtime",
+                        Some("save") => "save",
+                        Some("config") => "config",
+                        _ => "application",
+                    });
+                    safe["reason"] = json!(scan_log_reason(root));
+                    safe
+                })
+                .collect();
+            safe["rootDiagnostics"] = json!(roots);
+            safe
+        })
+        .collect();
+    let projected = project_diagnostics(&json!(safe_diagnostics));
+    // At the upstream projection cap we cannot prove that every diagnostic survived.
+    let mut truncated = projected.len() >= MAX_DIAGNOSTICS
+        || status["diagnostics"].as_array().is_some_and(|items| {
+            items.len() > MAX_DIAGNOSTICS
+                || items.iter().take(MAX_DIAGNOSTICS).any(|item| {
+                    item["rootDiagnostics"]
+                        .as_array()
+                        .is_some_and(|roots| roots.len() >= 48)
+                })
+        });
+    let mut output = json!({"diagnostics":[], "truncated":false});
+    for field in [
+        "completedApplications",
+        "totalApplications",
+        "indexedApplications",
+    ] {
+        if let Some(count) = status[field].as_u64() {
+            output[field] = json!(count);
+        }
+    }
+    for field in ["state", "phase"] {
+        if let Some(value) = text(&status[field], 128, &Value::Null, &mut truncated) {
+            output[field] = json!(value);
+        }
+    }
+    if let Some(incomplete) = status["incomplete"].as_bool() {
+        output["incomplete"] = json!(incomplete);
+    }
+    // Reserve envelope space; account for JSON escaping, not just source string bytes.
+    let mut bytes = serde_json::to_vec(&output)
+        .expect("JSON value serialization")
+        .len();
+    for diagnostic in projected.iter().take(MAX_DIAGNOSTICS) {
+        let mut item = json!({});
+        for (field, limit) in [
+            ("name", 512),
+            ("code", 128),
+            ("message", 4096),
+            ("stage", 128),
+        ] {
+            if let Some(value) = text(&diagnostic[field], limit, diagnostic, &mut truncated) {
+                item[field] = json!(value);
+            }
+        }
+        let size = serde_json::to_vec(&item)
+            .expect("JSON value serialization")
+            .len()
+            + 1;
+        if bytes + size > MAX_BYTES - 64 {
+            truncated = true;
+            break;
+        }
+        bytes += size;
+        output["diagnostics"].as_array_mut().unwrap().push(item);
+    }
+    output["truncated"] = json!(truncated);
+    serde_json::to_string(&output).expect("JSON value serialization")
+}
+
+#[cfg(debug_assertions)]
+fn log_scan_diagnostics(status: &Value) {
+    if std::env::var_os("QUICKSAVE_DEV_SCAN_DIAGNOSTICS").as_deref()
+        != Some(std::ffi::OsStr::new("1"))
+    {
+        return;
+    }
+    // Logging must never turn a completed scan into a failure (e.g. closed stderr).
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "[QuickSave scan diagnostics] {}",
+        scan_diagnostics_json(status)
+    );
+}
+
+fn apply_scan_progress(
+    status: &mut Value,
+    progress: quicksave_tracking::BundleMaterializationProgress,
+) {
+    status["completedApplications"] = json!(progress.completed_applications);
+    status["indexedApplications"] = json!(progress.indexed_applications);
+    status["totalApplications"] = json!(progress.total_applications);
+    status["currentApp"] = json!(progress.current_app);
+    status["phase"] = json!(progress.phase);
+}
+
+fn finish_scan(mut status: Value, result: Result<Value>, stage: ScanStage, enabled: bool) -> Value {
+    match result {
+        Ok(result) => {
+            // Legacy injected trackers have no callbacks; success still means all
+            // candidates were checked, not that every candidate produced an index.
+            status["completedApplications"] = status["totalApplications"].clone();
+            let indexed = result["bundles"].as_array().map_or(0, Vec::len);
+            status["indexedApplications"] = json!(indexed);
+            let all_rejected = indexed == 0
+                && result["diagnostics"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        matches!(
+                            item["code"].as_str(),
+                            Some(
+                                "bundle_materialization_rejected"
+                                    | "saved_enrollment_reapproval_required"
+                            )
+                        )
+                    })
+                });
+            status["state"] = json!(if all_rejected { "error" } else { "ready" });
+            status["phase"] = json!(if all_rejected {
+                "reconciliation_required"
+            } else {
+                "indexed"
+            });
+            if all_rejected {
+                status["error"] = json!("No application indexes could be verified. Review the discovery diagnostics before refreshing.");
+            }
+            status["currentApp"] = Value::Null;
+            for field in ["incomplete", "diagnostics", "observation"] {
+                status[field] = result[field].clone();
+            }
+        }
+        Err(_) => {
+            for (key, value) in scan_failure(stage, enabled).as_object().unwrap() {
+                status[key] = value.clone();
+            }
+        }
+    }
+    status["enabled"] = json!(enabled);
+    status["scanning"] = json!(false);
+    status["canRefresh"] = json!(enabled);
+    status
+}
+
 impl super::WorkspaceService {
     pub(super) fn app_tracking_status(&self) -> Result<Value> {
         let mut status = self
@@ -423,8 +854,37 @@ impl super::WorkspaceService {
             .max(completed);
         status["completedApps"] = json!(completed);
         status["totalApps"] = json!(total);
-        let diagnostics = project_diagnostics(&status["diagnostics"]);
-        let mut diagnostics = diagnostics;
+        if let Some(revision) = self.tracking.manual_upload_progress() {
+            status["manualUploadRevision"] = json!(revision);
+        }
+        let mut diagnostics = project_diagnostics(&status["diagnostics"]);
+        #[cfg(windows)]
+        if matches!(
+            status["phase"].as_str(),
+            Some(
+                "verifying_saved_indices"
+                    | "registering_saved_indices"
+                    | "saved_index_check_complete"
+                    | "reconciliation_required"
+            )
+        ) {
+            // These are native importer diagnostics, not paths or raw backend
+            // errors. Project the app and fixed stage/reason during startup.
+            let source: Vec<_> = status["observation"]["sourceGraph"]["diagnostics"].as_array()
+                .into_iter().flatten().take(256)
+                .map(|row| json!({"name":row["name"],"code":"native_source_index_reconciliation_required",
+                    "message":format!("Database registration ({}): {}", row["stage"].as_str().unwrap_or("unavailable"),
+                        row["reason"].as_str().unwrap_or("Native metadata could not be validated."))})).collect();
+            if !source.is_empty() {
+                let mut projected = project_diagnostics(&json!(source));
+                projected.extend(
+                    diagnostics
+                        .into_iter()
+                        .take(256usize.saturating_sub(projected.len())),
+                );
+                diagnostics = projected;
+            }
+        }
         let pending = self
             .tracking_authorization_issues
             .lock()
@@ -440,7 +900,19 @@ impl super::WorkspaceService {
     }
 
     pub(super) fn start_app_tracking(&self, params: Value, replace_policy: bool) -> Result<Value> {
+        let current = self.app_tracking_status()?;
+        ensure!(
+            current["phase"] != "provider_diagnostics_only",
+            "Local index verification is paused for this provider diagnostics launch"
+        );
+        if !replace_policy && current["scanning"] == true {
+            return Ok(json!({"appTracking":current}));
+        }
         let native_scope = self.discovery.tracking_scope()?;
+        let persisted_enabled =
+            self.store.snapshot()?["settings"]["appTracking"]["enabled"] == true;
+        let prior_policy = params.get("_priorPolicy").cloned().unwrap_or(Value::Null);
+
         let service = self.strong()?;
         let active = super::Active::acquire(&self.lifetime, false)?;
         {
@@ -452,13 +924,18 @@ impl super::WorkspaceService {
                 status["scanning"] != true,
                 "Application indexing is already active"
             );
-            *status = json!({"enabled":true,"state":"scanning","scanning":true,"canRefresh":false,
-                "phase":"discovering_verified_roots","completedApplications":0,"diagnostics":[]});
+            self.tracking.reset_manual_upload_readiness()?;
+            *status = json!({"enabled":persisted_enabled,"state":"scanning","scanning":true,"canRefresh":false,
+                "phase":"authorizing_policy","completedApplications":0,"indexedApplications":0,"totalApplications":0,"currentApp":null,"diagnostics":[]});
         }
         let task = tokio::spawn(async move {
             let _active = active;
+            let mut stage = ScanStage::Policy;
             let result = async {
                 let mut policy = json!({"nativeScope":native_scope,"replacePolicy":replace_policy});
+                if replace_policy {
+                    policy["_priorPolicy"] = prior_policy;
+                }
                 for field in ["roles", "defaultProviderId", "_approvedPaths"] {
                     if let Some(value) = params.get(field) {
                         policy[field] = value.clone();
@@ -467,13 +944,20 @@ impl super::WorkspaceService {
                 let authority = service
                     .tracking_call("app_discovery_authority", policy)
                     .await?;
+                if let Ok(mut status) = service.app_tracking.lock() {
+                    status["enabled"] = json!(true);
+                    status["phase"] = json!("discovering_verified_roots");
+                }
+                stage = ScanStage::Inventory;
                 let discovery = service.discovery.clone();
                 let report = tokio::task::spawn_blocking(move || {
                     discovery.software_bundles_approved(&authority)
                 })
                 .await
                 .context("Native inventory worker failed")??;
+                stage = ScanStage::Report;
                 super::boundary::bounded(&report, 64 * 1024 * 1024)?;
+                stage = ScanStage::Index;
                 if let Ok(mut status) = service.app_tracking.lock() {
                     status["phase"] = json!("materializing_real_file_indices");
                     status["totalApplications"] =
@@ -483,21 +967,32 @@ impl super::WorkspaceService {
                 // it is never accepted as renderer-supplied authority.
                 let input = json!({"report":report,"replacePolicy":false,
                     "explicitAuthorizationRecheck":true});
-                service.tracking_call("materialize_bundles", input).await
+                let worker = service.clone();
+                tokio::task::spawn_blocking(move || {
+                    worker
+                        .tracking
+                        .materialize_with_progress(&input, &|progress| {
+                            if let Ok(mut status) = worker.app_tracking.lock() {
+                                apply_scan_progress(&mut status, progress);
+                            }
+                        })
+                })
+                .await
+                .context("Native indexing worker failed")?
             }
             .await;
-            let status = match result {
-                Ok(result) => {
-                    let count = result["bundles"].as_array().map_or(0, Vec::len);
-                    json!({"enabled":true,"state":"ready","scanning":false,"canRefresh":true,
-                        "phase":"indexed","completedApplications":count,"indexedApplications":count,
-                        "incomplete":result["incomplete"],"diagnostics":result["diagnostics"],
-                        "observation":result["observation"]})
-                }
-                Err(_) => json!({"enabled":true,"state":"error","scanning":false,"canRefresh":true,
-                    "phase":"reconciliation_required","error":"Native application indexing could not complete safely. Existing revisions are retained; no placeholder bundles were created.",
-                    "diagnostics":[{"code":"native_index_reconciliation_required","message":"Review native filesystem permissions and the approved application-root policy before refreshing."}]}),
-            };
+            let enabled = service
+                .tracking_call("verify_app_tracking_policy", json!({}))
+                .await
+                .is_ok();
+            let previous = service
+                .app_tracking
+                .lock()
+                .map(|status| status.clone())
+                .unwrap_or_default();
+            let status = finish_scan(previous, result, stage, enabled);
+            #[cfg(debug_assertions)]
+            log_scan_diagnostics(&status);
             if let Ok(mut stored) = service.app_tracking.lock() {
                 *stored = status;
             }
@@ -508,8 +1003,321 @@ impl super::WorkspaceService {
 }
 
 #[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    #[test]
+    fn omitted_provider_inherits_only_the_verified_policy_binding() {
+        let prior = json!({"policyScope":{"providerId":"provider-original"}});
+        let roles = json!({"roles":["installation","save","config","runtime"]});
+        assert_eq!(
+            resolve_policy_provider(&roles, Some(&prior)),
+            "provider-original"
+        );
+        assert_eq!(resolve_policy_provider(&roles, None), Value::Null);
+        assert_eq!(
+            resolve_policy_provider(&roles, Some(&json!({"policyScope":{}}))),
+            Value::Null
+        );
+        assert_eq!(
+            resolve_policy_provider(&roles, Some(&json!({"policyScope":{"providerId":null}}))),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn explicit_provider_is_exact_and_never_inherits() {
+        let prior = json!({"policyScope":{"providerId":"provider-original"}});
+        for provider in [json!("provider-replacement"), Value::Null] {
+            let input = json!({"defaultProviderId":provider});
+            assert_eq!(resolve_policy_provider(&input, Some(&prior)), provider);
+            assert_eq!(resolve_policy_provider(&input, None), provider);
+        }
+        // The public boundary still rejects explicit null; resolution must not
+        // reinterpret a present value as an omitted field.
+        assert!(crate::boundary::validate_action(
+            "enable_app_tracking",
+            &json!({
+                "enabled":true,"defaultProviderId":null
+            })
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
 mod diagnostic_tests {
     use super::*;
+
+    #[test]
+    fn scan_progress_counts_rejects_separately_and_retains_terminal_total() {
+        let mut status = json!({"scanning":true});
+        apply_scan_progress(
+            &mut status,
+            quicksave_tracking::BundleMaterializationProgress {
+                completed_applications: 5,
+                indexed_applications: 3,
+                total_applications: 78,
+                current_app: Some("Synthetic app".into()),
+                phase: "materializing_real_file_indices",
+            },
+        );
+        assert_eq!(status["completedApplications"], 5);
+        assert_eq!(status["indexedApplications"], 3);
+        assert_eq!(status["currentApp"], "Synthetic app");
+        let failed = finish_scan(
+            status.clone(),
+            Err(anyhow::anyhow!("synthetic failure")),
+            ScanStage::Index,
+            true,
+        );
+        for field in [
+            "completedApplications",
+            "indexedApplications",
+            "totalApplications",
+            "currentApp",
+        ] {
+            assert_eq!(failed[field], status[field]);
+        }
+        assert_eq!(failed["state"], "error");
+        assert_eq!(failed["scanning"], false);
+        let finished = finish_scan(
+            status,
+            Ok(json!({"bundles":[{}, {}, {}], "diagnostics":[]})),
+            ScanStage::Index,
+            true,
+        );
+        assert_eq!(finished["completedApplications"], 78);
+        assert_eq!(finished["totalApplications"], 78);
+        assert_eq!(finished["indexedApplications"], 3);
+        assert_eq!(finished["currentApp"], Value::Null);
+    }
+
+    #[test]
+    fn scan_progress_status_is_readable_while_synthetic_worker_is_blocked() {
+        use std::sync::{mpsc, Arc, Mutex};
+        let status = Arc::new(Mutex::new(json!({"scanning":true})));
+        let worker_status = status.clone();
+        let (sent, received) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let progress =
+                |progress| apply_scan_progress(&mut worker_status.lock().unwrap(), progress);
+            progress(quicksave_tracking::BundleMaterializationProgress {
+                completed_applications: 4,
+                indexed_applications: 3,
+                total_applications: 78,
+                current_app: Some("Synthetic next app".into()),
+                phase: "materializing_real_file_indices",
+            });
+            sent.send(()).unwrap();
+            wait.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+        });
+        received
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let snapshot = status
+            .try_lock()
+            .expect("status must not wait for indexing")
+            .clone();
+        assert_eq!(snapshot["completedApplications"], 4);
+        assert_eq!(snapshot["indexedApplications"], 3);
+        release.send(()).unwrap();
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn scan_log_projects_only_approved_fields() {
+        let status = json!({
+            "state":"ready", "phase":"indexed", "incomplete":true,
+            "completedApplications":2, "indexedApplications":2,
+            "grants":{"secret":"grant-secret"}, "provider":"provider-secret",
+            "observation":{"raw":"raw-state"},
+            "diagnostics":[{"appId":"private-app-id", "displayName":"Synthetic",
+                "code":"partial", "message":"Independent-root coverage is partial.",
+                "rootDiagnostics":[{"stage":"metadata", "role":"save",
+                    "reason":"Permission denied", "path":"/private/root",
+                    "relativePath":"private-entry", "grant":"grant-secret"}]}]
+        });
+        let encoded = scan_diagnostics_json(&status);
+        let output: Value = serde_json::from_str(&encoded).unwrap();
+        for key in output.as_object().unwrap().keys() {
+            assert!([
+                "state",
+                "phase",
+                "incomplete",
+                "completedApplications",
+                "indexedApplications",
+                "totalApplications",
+                "diagnostics",
+                "truncated"
+            ]
+            .contains(&key.as_str()));
+        }
+        for item in output["diagnostics"].as_array().unwrap() {
+            assert!(item
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| ["name", "code", "message", "stage"].contains(&key.as_str())));
+        }
+        for private in [
+            "private-app-id",
+            "/private/root",
+            "private-entry",
+            "grant-secret",
+            "provider-secret",
+            "raw-state",
+        ] {
+            assert!(!encoded.contains(private));
+        }
+        assert!(encoded.contains("Permission denied"));
+        assert_eq!(output["incomplete"], true);
+        assert_eq!(output["truncated"], true);
+        let failure: Value = serde_json::from_str(&scan_diagnostics_json(&scan_failure(
+            ScanStage::Inventory,
+            true,
+        )))
+        .unwrap();
+        assert_eq!(failure["diagnostics"][0]["code"], "native_inventory_failed");
+        assert_eq!(failure["truncated"], false);
+    }
+
+    #[test]
+    fn scan_log_native_failures_keep_static_reason_and_stage_not_private_text() {
+        for path in [
+            r"C:\Users\Synthetic User\secret.json",
+            r"\\server\share\private",
+            r"\\?\C:\private\state.json",
+            "relative-private.txt",
+        ] {
+            for (code, reason, expected) in [
+                (
+                    "native_root_link_layout_unsupported",
+                    format!("escape at {path}; token=secret-value"),
+                    "Symlink target escapes logical root.",
+                ),
+                (
+                    "native_root_index_unavailable",
+                    "only native relative symbolic-link reparse data is supported".into(),
+                    "Only native relative symbolic-link reparse data is supported.",
+                ),
+                (
+                    "native_root_index_unavailable",
+                    format!("unknown at {path}; password=secret-value"),
+                    "Native inspection failed; unclassified reason withheld.",
+                ),
+            ] {
+                let status = json!({"diagnostics":[{"displayName":"Synthetic",
+                    "code":"bundle_materialization_rejected", "message":format!("raw {path} secret-value"),
+                    "rootDiagnostics":[{"code":code,"role":"installation","stage":"enumerate_metadata",
+                        "path":path,"relativePath":"private-entry","reason":reason}]}]});
+                let encoded = scan_diagnostics_json(&status);
+                let output: Value = serde_json::from_str(&encoded).unwrap();
+                assert_eq!(
+                    output["diagnostics"][1]["message"],
+                    format!("installation root, enumerate_metadata: {expected}")
+                );
+                for secret in [path, "secret-value", "private-entry", "password=", "token="] {
+                    assert!(!encoded.contains(secret), "private diagnostic text escaped");
+                }
+            }
+        }
+        assert_eq!(scan_log_stage(Some("secret-stage")), "native_inspection");
+        #[cfg(windows)]
+        assert_eq!(
+            scan_log_reason(&json!({"osError":5,"reason":"private credentials"})),
+            "Permission denied (Windows error 5)."
+        );
+    }
+
+    #[test]
+    fn scan_log_bounds_serialized_bytes_and_sanitizes_controls() {
+        let status = json!({"state":"ready", "phase":"indexed", "diagnostics":vec![
+            json!({"displayName":"Synthetic", "code":"bad\n\r\t\u{001b}\u{202e}code",
+                "message":"\"".repeat(4096)}); 300]});
+        let encoded = scan_diagnostics_json(&status);
+        assert!(encoded.len() <= 256 * 1024);
+        assert!(!encoded.chars().any(char::is_control));
+        let output: Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(output["truncated"], true);
+        let diagnostics = output["diagnostics"].as_array().unwrap();
+        assert!(!diagnostics.is_empty());
+        assert!(diagnostics.len() < 256);
+        assert_eq!(diagnostics[0]["code"], "badcode");
+        let oversized = json!({"diagnostics":[{"code":"é".repeat(10000),
+            "message":"Denied at C:\\private\\file"}]});
+        let output: Value = serde_json::from_str(&scan_diagnostics_json(&oversized)).unwrap();
+        assert_eq!(
+            output["diagnostics"][0]["code"].as_str().unwrap().len(),
+            128
+        );
+        assert_eq!(output["diagnostics"][0]["message"], "[redacted]");
+        assert_eq!(output["truncated"], true);
+    }
+
+    #[test]
+    fn installation_roles_do_not_leak_through_broader_data_bases() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join("LocalData");
+        let programs = local.join("Programs");
+        let native = json!({"installationDirectories":[programs]});
+        let all = ["installation", "runtime", "save", "config"]
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
+        assert_eq!(roles_for_base(&native, &programs, &all).unwrap(), all);
+        assert_eq!(
+            roles_for_base(&native, &local, &all).unwrap(),
+            BTreeSet::from(["save".into(), "config".into()])
+        );
+        let installation_only = BTreeSet::from(["installation".into(), "runtime".into()]);
+        assert!(roles_for_base(&native, &local, &installation_only)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn rejecting_every_candidate_is_terminal_not_indexed() {
+        let diagnostics =
+            json!([{"code":"saved_enrollment_reapproval_required","name":"Synthetic"}]);
+        let status = finish_scan(
+            json!({"totalApplications":1,"scanning":true}),
+            Ok(json!({"bundles":[],"incomplete":true,"diagnostics":diagnostics})),
+            ScanStage::Index,
+            true,
+        );
+        assert_eq!(status["phase"], "reconciliation_required");
+        assert_eq!(status["state"], "error");
+        assert_eq!(status["scanning"], false);
+        assert_eq!(status["indexedApplications"], 0);
+        assert_eq!(status["diagnostics"], diagnostics);
+    }
+
+    #[test]
+    fn scan_failures_are_static_bounded_and_preserve_stage_and_policy_state() {
+        let mut codes = BTreeSet::new();
+        for stage in [
+            ScanStage::Policy,
+            ScanStage::Inventory,
+            ScanStage::Report,
+            ScanStage::Index,
+        ] {
+            for enabled in [false, true] {
+                let status = scan_failure(stage, enabled);
+                assert_eq!(status["enabled"], enabled);
+                assert_eq!(status["canRefresh"], enabled);
+                assert_eq!(status["scanning"], false);
+                assert_eq!(status["state"], "error");
+                assert!(serde_json::to_vec(&status).unwrap().len() < 1024);
+                let projected = project_diagnostics(&status["diagnostics"]);
+                assert_eq!(projected.len(), 1);
+                codes.insert(projected[0]["code"].as_str().unwrap().to_owned());
+            }
+        }
+        assert_eq!(codes.len(), 4);
+    }
 
     #[test]
     fn unresolved_apps_preserve_the_actual_native_reason_instead_of_generic_fallback() {

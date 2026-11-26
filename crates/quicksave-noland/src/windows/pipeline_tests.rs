@@ -3,17 +3,41 @@
 //! account, credential vault or live application state is used.
 use super::*;
 
+#[test]
+fn windows_upload_diagnostic_uses_only_fixed_fields_and_numeric_operation() {
+    let mut output = Vec::new();
+    UploadLog(Some(Uuid::from_u128(42))).write(
+        &mut output,
+        UploadPhase::ProviderSetup,
+        UploadReason::SessionCreateFailed,
+    );
+    assert_eq!(
+        std::str::from_utf8(&output).unwrap().trim_end(),
+        "[QuickSave Windows upload] operation=42 phase=ProviderSetup reason=SessionCreateFailed"
+    );
+    output.clear();
+    UploadLog(None).write(&mut output, UploadPhase::UploadPacks, UploadReason::Failed);
+    assert!(output.is_empty());
+}
+
 #[tokio::test]
 async fn windows_small_files_share_a_lease_and_real_deduplicated_nlpk_pack() {
-    small_file_capture_fixture(false).await;
+    small_file_capture_fixture(false, false).await;
 }
 
 #[tokio::test]
 async fn windows_metadata_only_plan_gets_real_hashes_from_the_single_cas_capture_pass() {
-    small_file_capture_fixture(true).await;
+    small_file_capture_fixture(true, false).await;
 }
 
-async fn small_file_capture_fixture(metadata_only: bool) {
+#[tokio::test]
+async fn windows_capture_rejects_out_of_root_hard_links_before_emitting_receipts() {
+    for metadata_only in [false, true] {
+        small_file_capture_fixture(metadata_only, true).await;
+    }
+}
+
+async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
     let fixture = super::super::tests::Fixture::new();
     let source_path = fixture.root.join("software");
     let source = SafeRoot::open(&source_path).unwrap();
@@ -21,7 +45,8 @@ async fn small_file_capture_fixture(metadata_only: bool) {
     let app = AppId("quicksave:fixture".into());
     let logical = logical_token(app.as_str(), "installation");
     let mut files = Vec::new();
-    for index in 0..16 {
+    let file_count = if outside_alias { 1 } else { 16 };
+    for index in 0..file_count {
         let relative = format!("file-{index:02}.dat");
         source
             .write_new(&relative, |file| {
@@ -29,6 +54,15 @@ async fn small_file_capture_fixture(metadata_only: bool) {
                 Ok(())
             })
             .unwrap();
+        if outside_alias {
+            std::fs::hard_link(
+                source_path.join(&relative),
+                fixture.root.join("outside.dat"),
+            )
+            .unwrap();
+        }
+        // Freeze the actual stamp after creating the alias, so stamp equality
+        // alone would still admit the source.
         let (_, stamp) = source.read_file(&relative).unwrap();
         files.push(ExpectedFile {
             id: file_id(&logical, &relative),
@@ -76,7 +110,7 @@ async fn small_file_capture_fixture(metadata_only: bool) {
                 version: 1,
                 work_id: "work-fixture".into(),
                 metadata_identity: "fixture-snapshot".into(),
-                node_count: 16,
+                node_count: file_count,
                 full_scope: None,
             }),
             capture_origin: None,
@@ -116,9 +150,28 @@ async fn small_file_capture_fixture(metadata_only: bool) {
         failed: Arc::clone(&failed),
         check: Arc::new(|| Ok(())), // Synthetic native authority; no real vault.
     });
-    let producer = OwnedWorker::start("quicksave-win-small-fixture", move || capture.batch(0, 16))
-        .unwrap()
-        .stop_on_drop(failed);
+    if outside_alias {
+        let mut small = SmallBatch::new();
+        let error = capture.file(0, &mut small).unwrap_err();
+        assert!(
+            error.to_string().contains("exactly one hard link"),
+            "{error:#}"
+        );
+        assert!(
+            small.wave.is_none(),
+            "alias must be rejected before staging chunks"
+        );
+        assert!(matches!(
+            receive.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        return;
+    }
+    let producer = OwnedWorker::start("quicksave-win-small-fixture", move || {
+        capture.batch(0, file_count)
+    })
+    .unwrap()
+    .stop_on_drop(failed);
     let mut waves = Vec::new();
     let mut files = 0;
     while let Some(event) = receive.recv().await {
@@ -134,7 +187,7 @@ async fn small_file_capture_fixture(metadata_only: bool) {
         }
     }
     producer.finish().await.unwrap();
-    assert_eq!(files, 16);
+    assert_eq!(files, file_count);
     assert_eq!(
         waves.len(),
         1,

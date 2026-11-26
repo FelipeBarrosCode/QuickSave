@@ -244,6 +244,28 @@ CREATE INDEX IF NOT EXISTS idx_file_state_needs_verification
     ON file_state_index(app_id) WHERE trust_state<>'VERIFY_REQUIRED';
 "#;
 
+/// Frozen Windows observations, not content verification receipts.
+pub const MIGRATION_V8: &str = r#"
+CREATE TABLE IF NOT EXISTS native_metadata_v1 (
+    app_id TEXT NOT NULL REFERENCES apps(app_id),
+    instance_id TEXT NOT NULL,
+    revision TEXT NOT NULL,
+    logical_root TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    path_id INTEGER NOT NULL REFERENCES paths(path_id),
+    stamp BLOB NOT NULL CHECK(typeof(stamp)='blob' AND length(stamp)=56),
+    PRIMARY KEY(app_id, instance_id, revision, logical_root, relative_path)
+);
+"#;
+
+/// Full Windows volume + 128-bit file ID (first 24 stamp bytes), never Unix IDs.
+pub const MIGRATION_V9: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_native_metadata_identity
+    ON native_metadata_v1(substr(stamp, 1, 24), path_id);
+CREATE INDEX IF NOT EXISTS idx_native_metadata_path
+    ON native_metadata_v1(path_id);
+"#;
+
 pub const MIGRATION_V2: &str = r#"
 CREATE TABLE IF NOT EXISTS app_mutation_journal (
     mutation_id TEXT PRIMARY KEY,

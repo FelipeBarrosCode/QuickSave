@@ -19,7 +19,7 @@ use contention::DbLockTimings;
 
 use crate::schema::{
     MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6,
-    MIGRATION_V7,
+    MIGRATION_V7, MIGRATION_V8, MIGRATION_V9,
 };
 use crate::SCHEMA_VERSION;
 
@@ -160,6 +160,14 @@ impl StateDb {
         self.lock_timings.snapshot()
     }
 
+    pub(crate) fn record_native_import_metrics(
+        &self,
+        entries: usize,
+        timings: crate::native_metadata::NativeImportTimings,
+    ) {
+        self.lock_timings.record_native_import(entries, timings);
+    }
+
     pub fn integrity_check(&self) -> Result<String> {
         self.lock()?
             .query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -189,6 +197,8 @@ impl StateDb {
         tx.execute_batch(MIGRATION_V5).map_err(db_err)?;
         tx.execute_batch(MIGRATION_V6).map_err(db_err)?;
         tx.execute_batch(MIGRATION_V7).map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V8).map_err(db_err)?;
+        tx.execute_batch(MIGRATION_V9).map_err(db_err)?;
         for version in 1..=SCHEMA_VERSION {
             tx.execute(
                 "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
@@ -200,10 +210,13 @@ impl StateDb {
     }
 
     pub fn upsert_app(&self, identity: &AppIdentity) -> Result<()> {
+        Self::upsert_app_on(&*self.lock()?, identity)
+    }
+
+    pub(crate) fn upsert_app_on(conn: &Connection, identity: &AppIdentity) -> Result<()> {
         let now = now_secs();
         let aliases = serde_json::to_string(&identity.aliases)?;
-        self.lock()?
-            .execute(
+        conn.execute(
                 r#"
                 INSERT INTO apps (
                     app_id, display_name, canonical_executable, desktop_entry_id,

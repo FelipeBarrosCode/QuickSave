@@ -171,9 +171,28 @@ fn confined_symlinks_are_metadata_and_never_read_through() -> Result<()> {
         1
     );
     root.verify_link("link", &link)?;
+    let expected = root.identity()?;
+    let mut rich_link = None;
+    root.visit_windows_metadata(&expected, |entry| {
+        if entry.relative_path == "link" {
+            assert_eq!(entry.native.kind, EntryKind::Symlink);
+            assert_eq!(entry.native.stamp, link.stamp);
+            assert_eq!(entry.native.link_count, 1);
+            assert_eq!(entry.native.reparse_tag, 0xa000000c);
+            rich_link = entry.link;
+        }
+        Ok(())
+    })?;
+    assert_eq!(rich_link.as_ref(), Some(&link));
     fs::remove_file(&path)?;
     std::os::windows::fs::symlink_file("missing", &path)?;
     assert!(root.verify_link("link", &link).is_err());
+    root.visit_windows_metadata(&expected, |entry| {
+        if entry.relative_path == "link" {
+            assert_eq!(entry.link.unwrap().target, "missing");
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -288,6 +307,14 @@ fn directory_identity_approval_never_opens_an_exclusively_held_payload() -> Resu
     let protected = SafeRoot::open(&protected_path)?;
     assert!(!selected.overlaps_directory_identities(&protected)?);
     assert!(!protected.overlaps_directory_identities(&selected)?);
+    assert_eq!(
+        selected.overlaps_for_approval_batch(&[&protected])?,
+        vec![false]
+    );
+    assert_eq!(
+        protected.overlaps_for_approval_batch(&[&selected])?,
+        vec![false]
+    );
     assert!(selected.read_file("payload").is_err());
     Ok(())
 }
@@ -311,8 +338,21 @@ fn escaping_native_symlink_does_not_become_directory_overlap_or_capture_permissi
     assert!(!selected.overlaps_directory_identities(&protected)?);
     assert!(!protected.overlaps_directory_identities(&selected)?);
     assert!(selected.metadata_entries().is_err());
+    assert!(selected
+        .visit_windows_metadata(&selected.identity()?, |_| {
+            panic!("escaping link cannot be delivered by the census");
+        })
+        .is_err());
     assert!(selected.entries().is_err());
     assert!(selected.overlaps(&protected).is_err());
+    assert_eq!(
+        selected.overlaps_for_approval_batch(&[&protected])?,
+        vec![false]
+    );
+    assert_eq!(
+        protected.overlaps_for_approval_batch(&[&selected])?,
+        vec![false]
+    );
     Ok(())
 }
 

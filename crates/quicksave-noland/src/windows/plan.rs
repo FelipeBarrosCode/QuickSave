@@ -275,7 +275,7 @@ impl FrozenPlan {
             } => {
                 validate_id(software)?;
                 bounded_text(software_instance_id, 512)?;
-                validate_id(app.as_str())?;
+                validate_app_id(app.as_str())?;
                 bounded_text(name, 256)?;
                 ensure!(
                     &source_identity.app_id == app,
@@ -533,7 +533,7 @@ impl FrozenPlan {
                 destination,
                 identity,
             } => {
-                validate_id(app.as_str())?;
+                validate_app_id(app.as_str())?;
                 ensure!(
                     !bundle.is_nil()
                         && !commit.is_nil()
@@ -802,6 +802,45 @@ pub(super) fn validate_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Canonical registry product IDs are database/catalog keys, not filesystem
+/// paths. Keep their exact admitted spelling and the stricter path-safe grammar
+/// for generic software, root and operation IDs.
+pub(super) fn validate_app_id(id: &str) -> Result<()> {
+    let Some(registry) = id.strip_prefix("windows-registry:") else {
+        return validate_id(id);
+    };
+    let (hive, key) = registry
+        .split_once(':')
+        .context("registry product hive missing")?;
+    let leaf = [
+        "software\\microsoft\\windows\\currentversion\\uninstall\\",
+        "software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall\\",
+    ]
+    .into_iter()
+    .find_map(|prefix| key.strip_prefix(prefix));
+    ensure!(
+        matches!(hive, "HKEY_CURRENT_USER" | "HKEY_LOCAL_MACHINE")
+            && id.len() <= 512
+            && !key.bytes().any(|byte| byte.is_ascii_uppercase())
+            && !key.chars().any(char::is_control)
+            && leaf.is_some_and(|leaf| !leaf.is_empty()
+                && leaf.len() <= 255
+                && !leaf.contains('\\')
+                && leaf != "."
+                && leaf != ".."),
+        "invalid canonical Windows uninstall registry identity"
+    );
+    Ok(())
+}
+
+pub(super) fn app_identifier(value: &Value, key: &str) -> Result<String> {
+    let id = value[key]
+        .as_str()
+        .with_context(|| format!("{key} is required"))?;
+    validate_app_id(id)?;
+    Ok(id.into())
+}
+
 pub(super) fn identifier(value: &Value, key: &str) -> Result<String> {
     let id = value[key]
         .as_str()
@@ -1001,6 +1040,27 @@ mod tests {
             serde_json::from_value::<RootIdentity>(serde_json::to_value(&id).unwrap()).unwrap(),
             id
         );
+    }
+
+    #[test]
+    fn registry_product_id_is_accepted_only_as_an_exact_app_key() -> Result<()> {
+        let prefix = r"windows-registry:HKEY_CURRENT_USER:software\microsoft\windows\currentversion\uninstall";
+        let app = format!(r"{prefix}\example app");
+        assert_eq!(app_identifier(&json!({"appId":app}), "appId")?, app);
+        assert!(validate_id(&app).is_err());
+        let root = super::super::native_capture_root_token(&app, "save")?;
+        assert_eq!(tracking_root(&root).as_deref(), Some("save"));
+        assert_ne!(
+            root,
+            logical_token(&format!(r"{prefix}\example_app"), "save")
+        );
+        for leaf in ["", "..", "Uppercase", "nested\\app", "control\n"] {
+            assert!(validate_app_id(&format!(r"{prefix}\{leaf}")).is_err());
+        }
+        assert!(
+            validate_app_id(r"windows-registry:HKEY_CLASSES_ROOT:software\uninstall\app").is_err()
+        );
+        Ok(())
     }
 
     #[test]

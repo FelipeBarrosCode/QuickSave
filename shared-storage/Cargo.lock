@@ -855,6 +855,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "noland-state-core",
+ "quicksave-volume-flush",
  "tracing",
  "uuid",
 ]
@@ -1125,12 +1126,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "quicksave-volume-flush",
  "rand",
  "serde",
  "serde_json",
  "url",
  "windows-sys",
  "zeroize",
+]
+
+[[package]]
+name = "quicksave-volume-flush"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
 ]
 
 [[package]]

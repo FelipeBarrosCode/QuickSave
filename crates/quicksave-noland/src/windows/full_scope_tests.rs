@@ -306,6 +306,51 @@ fn full_scope_never_reads_manual_siblings_or_claims_their_parent_metadata() {
 }
 
 #[test]
+fn full_scope_manual_leaf_rejects_out_of_root_hard_links() {
+    let fixture = Fixture::new();
+    let leaf = "approved.dat";
+    let path = fixture.root.join("software").join(leaf);
+    std::fs::write(&path, b"fixture bytes").unwrap();
+    std::fs::hard_link(&path, fixture.root.join("outside.dat")).unwrap();
+    let binding = binding(&fixture, Some(BTreeSet::from([leaf.into()])));
+    let root = &binding.roots[0];
+    let (_, stamp) = root.handle.read_file(leaf).unwrap();
+    let node = FrozenCaptureNode {
+        id: file_id(&root.spec.logical, leaf),
+        root_id: root.spec.id.clone(),
+        logical_root: root.spec.logical.clone(),
+        path: leaf.into(),
+        kind: "file".into(),
+        size: stamp.size,
+        stamp,
+        link_target_hash: None,
+    };
+    let nodes = vec![node.clone()];
+    let owner = controller(evidence(&binding, &nodes), nodes);
+    let scope = frozen_scope(&owner);
+    let full = FullSnapshot::prepare(&binding, &scope, &owner, "fixture")
+        .unwrap()
+        .unwrap();
+    let error = full
+        .verify_nodes(
+            std::slice::from_ref(&root.spec),
+            &BTreeMap::from([(node.id.clone(), node)]),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("exactly one hard link"),
+        "{error:#}"
+    );
+    let error = capture::freeze(&binding, &scope, &owner, "fixture")
+        .err()
+        .expect("matching frozen proof must not authorize an out-of-root alias");
+    assert!(
+        error.to_string().contains("exactly one hard link"),
+        "{error:#}"
+    );
+}
+
+#[test]
 fn complete_inventory_is_independent_of_the_browse_index_and_cannot_predict_hashes() {
     let fixture = Fixture::new();
     let handle = SafeRoot::open(&fixture.root.join("software")).unwrap();

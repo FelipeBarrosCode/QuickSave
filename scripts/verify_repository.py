@@ -53,6 +53,14 @@ FORK_CRATES = frozenset(
     }
 )
 FORK_RECORDS = {"SOURCE.json", "FORK-CHANGES.sha256.json"}
+WINDOWS_REVERSE_EDGES = {
+    "shared-storage/crates/noland-state-db/Cargo.toml": (
+        "quicksave-platform", "../../../crates/quicksave-platform",
+    ),
+    "shared-storage/crates/noland-snapshot/Cargo.toml": (
+        "quicksave-volume-flush", "../../../crates/quicksave-volume-flush",
+    ),
+}
 
 
 class VerificationError(RuntimeError):
@@ -320,39 +328,38 @@ def dependency_tables(document: dict, depth: int = 0):
             yield from dependency_tables(value, depth + 1)
 
 
-def native_platform_edge(document: dict, manifest: Path, root: Path, alias: str, dependencies: dict) -> bool:
-    """One reviewed reverse edge, not a general permission to escape the fork."""
-    return (
-        manifest == root / "shared-storage/crates/noland-state-db/Cargo.toml"
-        and alias == "quicksave-platform"
-        and dependencies is document.get("target", {}).get("cfg(windows)", {}).get("dependencies")
-        and dependencies.get(alias) == {"path": "../../../crates/quicksave-platform"}
-    )
+def reviewed_windows_reverse_edge(
+    document: dict, manifest: Path, root: Path, declaration: dict,
+) -> bool:
+    """Match only the reviewed path-only dependency in its exact Cargo table."""
+    edge = WINDOWS_REVERSE_EDGES.get(manifest.relative_to(root).as_posix())
+    if edge is None:
+        return False
+    alias, path = edge
+    if declaration != {"path": path}:
+        return False
+    dependencies = table(table(table(document, "target"), "cfg(windows)"), "dependencies")
+    # An identical declaration elsewhere in the manifest earns no exception.
+    return declaration is dependencies.get(alias)
 
 
 def check_manifest_paths(document: dict, manifest: Path, boundary: Path, root: Path | None = None) -> None:
     """Check Cargo source/target paths as well as dependency paths."""
-    def paths(value: dict, depth: int = 0, trail: tuple = ()) -> None:
+    def paths(value: dict, depth: int = 0) -> None:
         require(depth <= 32, "Manifest paths exceed nesting guard")
         for key, item in value.items():
             if key == "path":
-                # Windows SQLite admission delegates actual handle/ACL/durability
-                # operations to the audited local platform crate. No other fork
-                # path, target, alias or declaration may use this reverse edge.
-                approved = (
-                    root is not None
-                    and trail == ("target", "cfg(windows)", "dependencies", "quicksave-platform")
-                    and native_platform_edge(document, manifest, root, "quicksave-platform",
-                        document["target"]["cfg(windows)"]["dependencies"])
+                approved = root is not None and reviewed_windows_reverse_edge(
+                    document, manifest, root, value
                 )
                 confined_path(manifest.parent, item, root if approved else boundary,
                     f"manifest path in {manifest}")
             elif isinstance(item, dict):
-                paths(item, depth + 1, trail + (key,))
+                paths(item, depth + 1)
             elif isinstance(item, list):
                 for entry in item:
                     if isinstance(entry, dict):
-                        paths(entry, depth + 1, trail + (key,))
+                        paths(entry, depth + 1)
 
     paths(document)
     package = document.get("package", {})
@@ -531,8 +538,8 @@ def check_dependencies(root: Path) -> dict:
                         f"Git/binary dependency is outside the audited local graph: {manifest}: {alias}",
                     )
                     if "path" in dependency:
-                        edge_boundary = root if native_platform_edge(
-                            document, manifest, root, alias, dependencies) else boundary
+                        edge_boundary = root if reviewed_windows_reverse_edge(
+                            document, manifest, root, dependency) else boundary
                         target = confined_path(
                             dependency_base, dependency["path"], edge_boundary, "dependency path"
                         )

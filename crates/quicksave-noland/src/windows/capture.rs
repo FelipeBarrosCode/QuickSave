@@ -2,6 +2,7 @@
 //! Windows portable facade for the parent's native capture controller. No Linux
 //! StateAgent/collector is linked. The receipt constructor is engine-private.
 use super::*;
+use noland_snapshot::{NativeEntryKind, WindowsMetadata};
 use serde::{Deserialize, Serialize};
 
 pub use super::full_scope::FullScopeBinding;
@@ -140,9 +141,10 @@ pub(super) fn freeze(
             );
             match node.kind.as_str() {
                 "file" => {
-                    let (_, stamp) = root.handle.read_file(&node.path)?;
+                    let (file, stamp, native) = read_source_payload(&root.handle, &node.path)?;
                     ensure!(stamp == node.stamp && stamp.size == node.size,
                         "native file no longer matches its frozen complete stamp");
+                    verify_source_payload(&root.handle, &node.path, &file, &stamp, &native)?;
                     files.push(ExpectedFile { id: node.id, root: node.logical_root, relative: node.path,
                         stamp, size: node.size, hash: String::new() });
                 }
@@ -188,11 +190,61 @@ pub(super) fn freeze(
     Ok((files, metadata, full))
 }
 
+fn payload_metadata(file: &File) -> Result<WindowsMetadata> {
+    let native = WindowsMetadata::from_file(file).map_err(source_error)?;
+    ensure!(
+        native.kind == NativeEntryKind::File,
+        "native source payload is not a regular file"
+    );
+    // A confined name and a stable file ID do not rule out an unapproved alias.
+    ensure!(
+        native.number_of_links == 1,
+        "native source payload must have exactly one hard link"
+    );
+    Ok(native)
+}
+
+pub(super) fn read_source_payload(
+    root: &SafeRoot,
+    relative: &str,
+) -> Result<(File, FileStamp, WindowsMetadata)> {
+    let (file, stamp) = root.read_file(relative)?;
+    let native = payload_metadata(&file)?;
+    ensure!(
+        stamp_from_native(&native)? == stamp,
+        "native source payload metadata changed while opening"
+    );
+    Ok((file, stamp, native))
+}
+
+pub(super) fn verify_source_payload(
+    root: &SafeRoot,
+    relative: &str,
+    file: &File,
+    stamp: &FileStamp,
+    before: &WindowsMetadata,
+) -> Result<()> {
+    ensure!(
+        before.same_file_state(&payload_metadata(file)?),
+        "native source payload handle metadata changed"
+    );
+    let (named, named_stamp) = root.read_file(relative)?;
+    ensure!(
+        &named_stamp == stamp && before.same_file_state(&payload_metadata(&named)?),
+        "named native source payload identity or metadata changed"
+    );
+    ensure!(
+        before.same_file_state(&payload_metadata(file)?),
+        "native source payload handle metadata changed during named verification"
+    );
+    Ok(())
+}
+
 pub(super) fn stamp(file: &File) -> Result<FileStamp> {
-    let metadata = noland_snapshot::SourceMetadata::from_file(file).map_err(source_error)?;
-    let id = metadata
-        .native_identity()
-        .context("native full file identity is unavailable")?;
+    stamp_from_native(&WindowsMetadata::from_file(file).map_err(source_error)?)
+}
+
+fn stamp_from_native(metadata: &WindowsMetadata) -> Result<FileStamp> {
     let modified = metadata
         .mtime_ns()
         .context("native mtime is outside exact No Land nanosecond range")?;
@@ -200,9 +252,9 @@ pub(super) fn stamp(file: &File) -> Result<FileStamp> {
         .ctime_ns()
         .context("native ctime is outside exact No Land nanosecond range")?;
     Ok(FileStamp {
-        device: id.volume,
-        file_id: id.file_id,
-        size: metadata.len(),
+        device: metadata.identity.volume,
+        file_id: metadata.identity.file_id,
+        size: metadata.size,
         modified_seconds: modified.div_euclid(1_000_000_000),
         modified_nanoseconds: modified.rem_euclid(1_000_000_000) as u32,
         changed_seconds: changed.div_euclid(1_000_000_000),

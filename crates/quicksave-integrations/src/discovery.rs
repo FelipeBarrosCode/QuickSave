@@ -90,7 +90,7 @@ pub struct DiscoveryReport {
 
 /// Reads bounded installation metadata only. No subprocess, recursive home scan,
 /// credentials, save/config contents, executable inspection or backup grant.
-/// Windows errors explicitly until a tested native no-reparse reader exists.
+/// Windows legacy discovery requires consent and remains explicitly unsupported.
 pub fn discover_applications() -> Result<serde_json::Value> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -105,7 +105,7 @@ pub fn discover_applications() -> Result<serde_json::Value> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         anyhow::bail!(
-            "application discovery is unsupported on this platform: Windows registry, Desktop and Start Menu discovery and native no-reparse reads are not implemented; select an explicit manual folder"
+            "legacy consent-free application discovery is unsupported on this platform; Windows registry inventory requires discover_software_bundles_with_approved_bases and retained native consent roots"
         )
     }
 }
@@ -163,7 +163,7 @@ pub(crate) fn capabilities() -> serde_json::Value {
                 "platforms": [Platform::Windows],
                 "status": "unsupported",
                 "available_on_current_platform": false,
-                "detail": "Native Windows handles, known folders, .lnk resolution and uninstall registry enumeration are not implemented. Use explicit manual folders.",
+                "detail": "Legacy consent-free discovery is unsupported. The approved-bases bundle API implements bounded Win32 uninstall inventory and native handle reads; Known Folder lookup, package enumeration and .lnk resolution are not implemented here.",
                 "references": [
                     "https://learn.microsoft.com/en-us/windows/win32/shell/knownfolderid",
                     "https://learn.microsoft.com/en-us/windows/win32/msi/uninstall-registry-key"

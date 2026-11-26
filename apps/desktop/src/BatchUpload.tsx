@@ -9,15 +9,21 @@ import { Button, Dialog, InlineError } from './ui'
 import { MAX_POLL_REQUESTS, POLL_INTERVAL_MS, type QuickSave } from './useQuickSave'
 
 type SelectedApp = { id: string; name: string }
+const inventoryBlockNotes = {
+  scanning: 'Batch upload waits for the native inventory check to finish.',
+  reconciliation: 'Batch upload is unavailable because native inventory reconciliation is required. Review App tracking.',
+  partial: 'Upload all is unavailable until the native inventory is reconciled. Select verified apps to request an exact native preview.',
+  unverified: 'Batch upload is unavailable until the native inventory is verified.',
+}
 const usable = (model: QuickSave) => model.ready && !model.busy
 
-function UploadBatchDialog({ preview, providerName, selected, model, onClose, onUploaded }: {
+function UploadBatchDialog({ preview, providerName, selected, model, blocked, onClose, onUploaded }: {
   preview: UploadBatchPreview; providerName: string; selected: SelectedApp[] | null
-  model: QuickSave; onClose: () => void; onUploaded: () => void
+  model: QuickSave; blocked: boolean; onClose: () => void; onUploaded: () => void
 }) {
   const [consumed, setConsumed] = useState(false)
   async function upload() {
-    if (consumed) return
+    if (consumed || blocked) return
     setConsumed(true)
     const result = await model.run('upload_all', { planSetId: preview.planSetId })
     if (result !== undefined) { onUploaded(); onClose() }
@@ -43,14 +49,18 @@ function UploadBatchDialog({ preview, providerName, selected, model, onClose, on
       </dl>
     </details>
     {consumed && !model.busy && <p className="error-text">This plan has been submitted. Close and create a fresh preview before trying again.</p>}
+    {blocked && <p className="muted">Some apps in this plan are no longer available for upload. Close and review the selection again.</p>}
     <div className="modal-actions"><Button variant="secondary" disabled={!!model.busy} onClick={onClose}>Cancel</Button>
-      <Button icon="backup" disabled={!usable(model) || consumed} onClick={() => { void upload() }}>Upload frozen app set</Button></div>
+      <Button icon="backup" disabled={!usable(model) || consumed || blocked} onClick={() => { void upload() }}>Upload frozen app set</Button></div>
   </Dialog>
 }
 
-export function UploadBatchControls({ model, selected, onUploaded, onClear }: {
-  model: QuickSave; selected: SelectedApp[]; onUploaded: () => void; onClear: () => void
+export function UploadBatchControls({ model, selected, inventoryBlock, onUploaded, onClear }: {
+  model: QuickSave; selected: SelectedApp[]; inventoryBlock: keyof typeof inventoryBlockNotes | null
+  onUploaded: () => void; onClear: () => void
 }) {
+  const allBlocked = inventoryBlock !== null
+  const selectedBlocked = allBlocked && inventoryBlock !== 'partial'
   const providers = model.dashboard?.providers.filter((provider) => provider.status === 'connected') ?? []
   const [chosenProviderId, setChosenProviderId] = useState<string | null>(null)
   const provider = providers.find((item) => item.id === chosenProviderId)
@@ -59,7 +69,7 @@ export function UploadBatchControls({ model, selected, onUploaded, onClear }: {
     preview: UploadBatchPreview; providerName: string; selected: SelectedApp[] | null
   } | null>(null)
   async function previewUpload(all: boolean) {
-    if (!provider || provider.readOnly || (!all && !selected.length)) return
+    if (!usable(model) || !provider || provider.readOnly || (all ? allBlocked : selectedBlocked || !selected.length)) return
     const requested = all ? null : selected.map((item) => ({ ...item }))
     const plan: UploadBatchPlan = {
       providerId: provider.id, ...(requested ? { softwareIds: requested.map((item) => item.id) } : {}),
@@ -67,8 +77,13 @@ export function UploadBatchControls({ model, selected, onUploaded, onClear }: {
     const providerName = provider.name
     const response = await model.run('preview_upload_all', plan)
     if (response === undefined) return
-    try { setReview({ preview: normalizeUploadBatchPreview(response, plan), providerName, selected: requested }) }
-    catch (reason) { model.reportError(reason) }
+    try {
+      const preview = normalizeUploadBatchPreview(response, plan)
+      if (preview.selection && preview.selection !== (all ? 'all_approved_apps' : 'selected_apps')) {
+        throw new Error('The native frozen app selection does not match this batch.')
+      }
+      setReview({ preview, providerName, selected: requested })
+    } catch (reason) { model.reportError(reason) }
   }
   const disabled = !usable(model) || !provider || provider.readOnly
   return <section className="card batch-controls" aria-label="Batch upload">
@@ -83,15 +98,17 @@ export function UploadBatchControls({ model, selected, onUploaded, onClear }: {
       </label>
     </div>
     <div className="row-actions">
-      <Button icon="backup" variant="secondary" disabled={disabled} onClick={() => { void previewUpload(true) }}>Preview upload all</Button>
-      <Button icon="backup" variant="secondary" disabled={disabled || !selected.length}
+      <Button icon="backup" variant="secondary" disabled={disabled || allBlocked} onClick={() => { void previewUpload(true) }}>Preview upload all</Button>
+      <Button icon="backup" variant="secondary" disabled={disabled || selectedBlocked || !selected.length}
         onClick={() => { void previewUpload(false) }}>Preview selected apps{selected.length ? ` (${number(selected.length)})` : ''}</Button>
       {!!selected.length && <button className="text-button" type="button" disabled={!usable(model)} onClick={onClear}>Clear app selection</button>}
     </div>
+    {inventoryBlock && <p className="muted">{inventoryBlockNotes[inventoryBlock]}</p>}
     {provider?.readOnly && <p className="muted">This connection is read-only. Use the separate native “Enable uploads” grant in Connect providers.</p>}
     {!!selected.length && <p className="muted">Selected apps must already be assigned to this provider. Change an app’s provider separately; this batch cannot widen its native approval.</p>}
     {review && <UploadBatchDialog key={review.preview.planSetId} preview={review.preview}
       providerName={review.providerName} selected={review.selected} model={model}
+      blocked={review.selected ? selectedBlocked || review.selected.some((app) => !selected.some((current) => current.id === app.id)) : allBlocked}
       onClose={() => setReview(null)} onUploaded={onUploaded} />}
   </section>
 }

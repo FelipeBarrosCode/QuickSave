@@ -243,6 +243,69 @@ fn id_from(report: &Value) -> String {
     report["bundles"][0]["id"].as_str().unwrap().to_owned()
 }
 
+#[test]
+fn preparation_releases_apps_and_uncertainty_race_fails_before_publication() {
+    let h = full_harness();
+    let base = h.root("staged-race");
+    let root = h.root("staged-race/App.app");
+    fs::write(root.join("actual"), b"isolated metadata only").unwrap();
+    let plan = candidate("synthetic.staged-race", &root);
+    let sealed = authority(&h, &base, std::slice::from_ref(&plan), true);
+    let issued_before = h.store.issued_grants.load(Ordering::Acquire);
+
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let entered_hook = entered.clone();
+    let release_hook = release.clone();
+    *h.tracker
+        .shared
+        .materialization_prepare_hook
+        .lock()
+        .unwrap() = Some(Arc::new(move || {
+        entered_hook.wait();
+        release_hook.wait();
+    }));
+
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            h.tracker
+                .materialize_bundles(std::slice::from_ref(&plan), &sealed)
+                .unwrap()
+        });
+        entered.wait();
+        assert!(
+            h.tracker.software().unwrap().is_empty(),
+            "unrelated reads must proceed while native preparation is blocked"
+        );
+        h.tracker
+            .shared
+            .uncertainty_epoch
+            .fetch_add(1, Ordering::AcqRel);
+        release.wait();
+        let report = worker.join().unwrap();
+        assert!(report["bundles"].as_array().unwrap().is_empty(), "{report}");
+        assert!(
+            report["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry["message"]
+                        .as_str()
+                        .is_some_and(|message| message.contains("workspace uncertainty changed"))
+                }),
+            "{report}"
+        );
+    });
+
+    assert!(h.store.records.lock().unwrap().is_empty());
+    assert_eq!(
+        h.store.issued_grants.load(Ordering::Acquire),
+        issued_before,
+        "CAS failure must precede tracking/index/manifest grant issuance"
+    );
+}
+
 fn indexed_candidate(instance: &str, canonical: &str, root: &Path) -> Value {
     let mut plan = candidate(instance, root);
     plan["sourceIdentity"] = json!({
@@ -2099,6 +2162,212 @@ fn unknown_generation_counters_are_checked_before_mutating_or_persisting() {
 }
 
 #[test]
+fn metadata_commit_admission_serializes_concurrent_revision_until_bookkeeping_finishes() {
+    let h = Harness::new();
+    let base = h.root("apps");
+    let root = h.root("apps/Admission.app");
+    fs::write(root.join("data"), b"original").unwrap();
+    let report = materialize(
+        &h,
+        &base,
+        &[indexed_candidate(
+            "synthetic.admission",
+            "native:admission",
+            &root,
+        )],
+    );
+    let id = id_from(&report);
+    let frozen = h.tracker.freeze_metadata_index(&id).unwrap();
+    let revision = frozen.header().unwrap()["revisionId"].clone();
+    let (attempting, attempted) = std::sync::mpsc::sync_channel(0);
+    let (finished, completion) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|threads| {
+        let worker = frozen
+            .with_metadata_admission(|record, authority| {
+                assert_eq!(record["id"], id);
+                assert_eq!(authority["scope"]["softwareId"], id);
+                fs::write(root.join("data"), b"new native metadata revision").unwrap();
+                let tracker = &h.tracker;
+                let id = &id;
+                let worker = threads.spawn(move || {
+                    assert!(matches!(
+                        tracker.shared.apps.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    attempting.send(()).unwrap();
+                    let result = tracker.scan_metadata(id);
+                    finished.send(result).unwrap();
+                });
+                attempted
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                // At this deterministic precommit boundary, the actual revision
+                // mutex is held. Simulated DB commit and bookkeeping remain inside.
+                assert!(matches!(
+                    completion.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                assert_eq!(record["bundleIndexSource"]["revisionId"], revision);
+                assert!(matches!(
+                    completion.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                Ok(worker)
+            })
+            .unwrap();
+        completion
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+    });
+    let mut called = false;
+    assert!(frozen
+        .with_metadata_admission(|_, _| {
+            called = true;
+            Ok(())
+        })
+        .is_err());
+    assert!(!called, "stale collected pages must not enter commit");
+}
+
+#[test]
+fn metadata_batch_admission_rejects_stale_members_and_serializes_bookkeeping() {
+    let h = Harness::new();
+    let base = h.root("batch-apps");
+    let first_root = h.root("batch-apps/First.app");
+    let second_root = h.root("batch-apps/Second.app");
+    fs::write(first_root.join("data"), b"first revision").unwrap();
+    fs::write(second_root.join("data"), b"second revision").unwrap();
+    let candidates = [
+        indexed_candidate("synthetic.batch-first", "native:batch-first", &first_root),
+        indexed_candidate(
+            "synthetic.batch-second",
+            "native:batch-second",
+            &second_root,
+        ),
+    ];
+    let report = materialize(&h, &base, &candidates);
+    let ids = report["bundles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|bundle| {
+            (
+                bundle["appId"].as_str().unwrap().to_owned(),
+                bundle["id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let first_id = ids["synthetic.batch-first"].clone();
+    let second_id = ids["synthetic.batch-second"].clone();
+    let mut first = h.tracker.freeze_metadata_index(&first_id).unwrap();
+    let mut second = h.tracker.freeze_metadata_index(&second_id).unwrap();
+
+    // Duplicate/oversized requests are rejected before attempting the apps lock.
+    let apps = h.tracker.shared.apps().unwrap();
+    std::thread::scope(|threads| {
+        let (finished, result) = std::sync::mpsc::sync_channel(1);
+        let worker = threads.spawn(|| {
+            let duplicate = NativeMetadataIndex::with_metadata_admission_batch(
+                &[first.as_ref(), first.as_ref()],
+                |_| Ok(()),
+            );
+            finished.send(duplicate).unwrap();
+        });
+        assert!(result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .is_err());
+        worker.join().unwrap();
+    });
+    drop(apps);
+    let oversized = vec![first.as_ref(); model::MAX_SOFTWARE + 1];
+    assert!(NativeMetadataIndex::with_metadata_admission_batch(&oversized, |_| Ok(())).is_err());
+    assert!(NativeMetadataIndex::with_metadata_admission_batch(&[], |_| Ok(())).is_err());
+
+    // A change to either member invalidates the entire admission before callback.
+    fs::write(second_root.join("data"), b"second changed revision").unwrap();
+    h.tracker.scan_metadata(&second_id).unwrap();
+    let mut called = false;
+    assert!(NativeMetadataIndex::with_metadata_admission_batch(
+        &[first.as_ref(), second.as_ref()],
+        |_| {
+            called = true;
+            Ok(())
+        },
+    )
+    .is_err());
+    assert!(!called);
+    second = h.tracker.freeze_metadata_index(&second_id).unwrap();
+
+    fs::write(first_root.join("data"), b"first changed revision").unwrap();
+    h.tracker.scan_metadata(&first_id).unwrap();
+    assert!(NativeMetadataIndex::with_metadata_admission_batch(
+        &[first.as_ref(), second.as_ref()],
+        |_| {
+            called = true;
+            Ok(())
+        },
+    )
+    .is_err());
+    assert!(!called);
+    first = h.tracker.freeze_metadata_index(&first_id).unwrap();
+
+    let bookkeeping = Arc::new(Mutex::new(Vec::new()));
+    let (attempting, attempted) = std::sync::mpsc::sync_channel(0);
+    let (finished, completion) = std::sync::mpsc::sync_channel(1);
+    std::thread::scope(|threads| {
+        let worker = NativeMetadataIndex::with_metadata_admission_batch(
+            &[second.as_ref(), first.as_ref()],
+            |views| {
+                assert_eq!(views.len(), 2);
+                assert!(views[0].software_id() < views[1].software_id());
+                for view in views {
+                    assert_eq!(view.record().id, view.software_id());
+                    assert_eq!(view.tracking_scope()["softwareId"], view.software_id());
+                    assert!(!view.revision_id().is_empty());
+                    assert!(!view.metadata_identity().is_empty());
+                }
+                fs::write(second_root.join("data"), b"mutation waits for bookkeeping").unwrap();
+                let tracker = &h.tracker;
+                let second_id = &second_id;
+                let worker = threads.spawn(move || {
+                    assert!(matches!(
+                        tracker.shared.apps.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ));
+                    attempting.send(()).unwrap();
+                    let result = tracker.scan_metadata(second_id);
+                    finished.send(result).unwrap();
+                });
+                attempted
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+                bookkeeping
+                    .lock()
+                    .unwrap()
+                    .extend(views.iter().map(|view| view.software_id().to_owned()));
+                assert!(matches!(
+                    completion.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Empty)
+                ));
+                Ok(worker)
+            },
+        )
+        .unwrap();
+        completion
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        worker.join().unwrap();
+    });
+    let committed = bookkeeping.lock().unwrap();
+    assert_eq!(committed.len(), 2);
+    assert!(committed[0] < committed[1]);
+}
+
+#[test]
 fn frozen_native_index_reuses_actual_metadata_arc_and_never_issues_capture_or_saved_proofs() {
     let h = full_harness();
     let base = h.root("apps");
@@ -2157,6 +2426,27 @@ fn frozen_native_index_reuses_actual_metadata_arc_and_never_issues_capture_or_sa
     assert_eq!(header["reconciliationRequired"], true);
     assert_eq!(header["saved"], false);
     assert_eq!(header["coverageTrusted"], false);
+    let typed = frozen.typed_node_page(0, 500).unwrap();
+    assert_eq!(typed.offset, 0);
+    assert_eq!(typed.next_offset, None);
+    assert_eq!(typed.node_count, 3);
+    assert_eq!(typed.revision_id, header["revisionId"].as_str().unwrap());
+    assert_eq!(
+        typed.metadata_identity,
+        header["snapshotIdentity"].as_str().unwrap()
+    );
+    assert_eq!(typed.nodes.len(), 3);
+    for node in &typed.nodes {
+        assert!(!node.id.is_empty() && !node.root_id.is_empty() && !node.path.is_empty());
+        assert_eq!(node.stamp.size, node.size);
+        match node.metadata {
+            NativeNodeMetadata::Unix { link_count, .. } => assert!(link_count > 0),
+            NativeNodeMetadata::Windows { .. } => panic!("Unix fixture returned Windows metadata"),
+        }
+        if node.kind == NativeMetadataNodeKind::Symlink {
+            assert!(node.link_target_hash.is_some());
+        }
+    }
     let page = frozen.node_page(0, 500).unwrap();
     assert_eq!(page["nextOffset"], Value::Null);
     let nodes = page["nodes"].as_array().unwrap();

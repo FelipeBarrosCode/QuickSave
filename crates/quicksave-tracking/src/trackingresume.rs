@@ -357,16 +357,9 @@ fn verify_authority(shared: &Shared, app: &Runtime, frame: &FrozenFrame) -> Resu
             && app.record.tracking_scope() == frame.record.tracking_scope()
             && app.record.tracking_grant == frame.record.tracking_grant
             && app.record.autosave_scope() == frame.record.autosave_scope()
-            && shared.store.verify_grant(
-                "tracking",
-                &frame.record.tracking_scope(),
-                &frame.record.tracking_grant
-            )?,
+            && shared.verify_tracking_record(&frame.record)?,
         "original root/provider/instance/source authority was changed or revoked"
     );
-    if let Some(enrollment) = &frame.record.auto_enrollment {
-        enrollment.verify_record(&frame.record, shared.store.as_ref(), &shared.policy)?;
-    }
     if let Some(reference) = &frame.record.baseline {
         ensure!(
             shared.store.verify_grant(

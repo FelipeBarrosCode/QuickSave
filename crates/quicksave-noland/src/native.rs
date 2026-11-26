@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::{provider_probe::probe_repository, ProviderProbeFailure};
 use anyhow::{bail, ensure, Context, Result};
 use noland_crypto::MasterKey;
 use noland_rclone_adapter::EphemeralRcloneSession;
@@ -13,7 +14,7 @@ use noland_state_agent::{
     AgentConfig, StateAgent,
 };
 use noland_state_core::{AgentPaths, AppId, AppIdentity, BundleManifest, StateError};
-use noland_storage::{write_guarded_ephemeral_session, RcloneStorage, SharedStorageProvider};
+use noland_storage::{write_guarded_ephemeral_session, RcloneStorage};
 use quicksave_platform::{ensure_private_directory, SafeRoot};
 use quicksave_state::ProviderAccess;
 use serde_json::{json, Value};
@@ -84,7 +85,6 @@ impl SourceRuntime {
         for flag in [
             "--immutable",
             "--checksum",
-            "--checksum-choice",
             "--files-from-raw",
             "--no-traverse",
             "--error-on-no-transfer",
@@ -688,82 +688,83 @@ impl NativeEngine {
     /// Read-only connection evidence. No probe writes a test object, creates a
     /// repository, acquires a write lease or treats configuration as success.
     pub async fn probe(&self, access: &ProviderAccess) -> Result<Value> {
-        self.preflight().await?;
+        use ProviderProbeFailure as Failure;
+
+        self.preflight().await.map_err(|_| Failure::TransportSetup)?;
         let _slot = self
             .reads
             .try_acquire()
-            .context("native metadata reader is at capacity")?;
-        let private = self.private_access(access, None)?;
+            .map_err(|_| Failure::TransportSetup)?;
+        let private = self
+            .private_access(access, None)
+            .map_err(|_| Failure::TransportSetup)?;
         let (config, guard) =
             write_guarded_ephemeral_session(&self.agent.config.paths.run_root, &private.session)
-                .map_err(public_source_error)?;
-        let result = async {
-        let provider = RcloneStorage::try_from_session(&private.session, &config)
-            .map_err(public_source_error)?;
-        let observed = chrono::Utc::now();
-        let listed = provider.health_check().await.map_err(public_source_error)?;
-        if !listed.ok {
-            return Ok(
-                json!({"providerId":access.provider_id,"canList":false,"canRead":false,
-                "repositoryAccessible":false,"repositoryEmpty":null,"keyVerified":false,
-                "observedAt":observed,"evidence":"provider_list_failed",
-                "error":"Provider listing failed; private provider output withheld."}),
-            );
-        }
-        let head = provider
-            .stat(&noland_storage::RemoteKey::new(
-                noland_state_core::catalog_latest_key(),
-            ))
+                .map_err(|_| Failure::TransportSetup)?;
+        let result = match RcloneStorage::try_from_session(&private.session, &config) {
+            Ok(provider) => probe_repository(&provider, &private.master, &access.provider_id).await,
+            Err(_) => Err(Failure::TransportSetup),
+        };
+        guard.finish().map_err(|_| Failure::TransportFinalization)?;
+        Ok(result?)
+    }
+
+    pub async fn create_drive_folder(
+        &self,
+        access: &ProviderAccess,
+        guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<Value> {
+        use crate::{drive_folder, ProviderRootCreationFailure as Creation};
+        use ProviderProbeFailure as Failure;
+
+        drive_folder::authorize_scope(self.workspace.as_ref(), access, guard.as_ref())?;
+        ensure!(
+            serde_json::to_vec(&access.session)
+                .map_err(|_| Creation::InvalidScope)?
+                .len()
+                <= MAX_SESSION,
+            Creation::InvalidScope
+        );
+        self.preflight()
             .await
-            .map_err(public_source_error)?;
-        if head.is_none() {
-            // An absent head alone is not proof of a new repository. Existing
-            // packs/bundles with a missing pointer must not be adopted under a
-            // new key as though they were an empty verified account.
-            for prefix in [
-                "catalog",
-                "bundles",
-                "packs",
-                "checkpoints",
-                "instances",
-                "maintenance",
-                "deletions",
-            ] {
-                let entries = provider
-                    .list_prefix(&noland_storage::RemoteKey::new(prefix))
-                    .await
-                    .map_err(public_source_error)?;
-                if entries.iter().any(|entry| !entry.is_prefix) {
-                    return Ok(
-                        json!({"providerId":access.provider_id,"canList":true,"canRead":false,
-                        "repositoryAccessible":false,"repositoryEmpty":false,"keyVerified":false,
-                        "observedAt":observed,"evidence":"missing_catalog_head_with_existing_repository_objects",
-                        "error":"Existing repository objects lack a verifiable catalog head; recovery is required."}),
-                    );
-                }
+            .map_err(|_| Failure::TransportSetup)?;
+        let _slot = self
+            .reads
+            .try_acquire()
+            .map_err(|_| Failure::TransportSetup)?;
+        drive_folder::check_authority(guard.as_ref())?;
+        let workspace = self.workspace.as_ref().ok_or(Creation::InvalidScope)?;
+        let context = crate::provider_lifecycle::prepare_native_provider_context(
+            workspace.clone(),
+            access,
+            &Uuid::new_v4().to_string(),
+            &self.agent.config.paths.run_root,
+        )
+        .map_err(|_| Failure::TransportSetup)?;
+        let lifecycle = Arc::new(context.lifecycle);
+        let private = PrivateAccess::with_lifecycle(&context.access, Some(lifecycle.clone()))
+            .map_err(|_| Failure::TransportSetup)?;
+        let (config, session) =
+            write_guarded_ephemeral_session(&self.agent.config.paths.run_root, &private.session)
+                .map_err(|_| Failure::TransportSetup)?;
+        let result = match RcloneStorage::try_from_session(&private.session, &config) {
+            Ok(provider) => {
+                let authorized = || guard().is_ok();
+                drive_folder::create_missing_root(
+                    guard.as_ref(),
+                    || probe_repository(&provider, &private.master, &private.provider_id),
+                    || provider.create_configured_root(&authorized),
+                )
+                .await
             }
-            return Ok(
-                json!({"providerId":access.provider_id,"canList":true,"canRead":false,
-                "repositoryAccessible":true,"repositoryEmpty":true,"keyVerified":false,
-                "observedAt":observed,"evidence":"provider_root_list_and_empty_repository_namespace_inventory",
-                "error":null}),
-            );
+            Err(_) => Err(Failure::TransportSetup.into()),
+        };
+        let checkpoint = lifecycle.checkpoint();
+        let finished = session.finish();
+        if checkpoint.is_err() || finished.is_err() {
+            return Err(Failure::TransportFinalization.into());
         }
-        match noland_storage::load_catalog(&provider, &private.master).await {
-            Ok(_) => Ok(
-                json!({"providerId":access.provider_id,"canList":true,"canRead":true,
-                "repositoryAccessible":true,"repositoryEmpty":false,"keyVerified":true,
-                "observedAt":observed,"evidence":"authenticated_live_catalog","error":null}),
-            ),
-            Err(_) => Ok(
-                json!({"providerId":access.provider_id,"canList":true,"canRead":false,
-                "repositoryAccessible":false,"repositoryEmpty":false,"keyVerified":false,
-                "observedAt":observed,"evidence":"catalog_authentication_or_read_failed",
-                "error":"Existing repository could not be authenticated with this key."}),
-            ),
-        }
-        }.await;
-        guard.finish().map_err(public_source_error)?;
+        drive_folder::check_authority(guard.as_ref())?;
         result
     }
 

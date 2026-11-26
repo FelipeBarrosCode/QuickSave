@@ -33,6 +33,7 @@ pub enum Action {
     ConnectOauth,
     DisconnectProvider,
     VerifyProvider,
+
     AuthorizeProviderWrites,
     ReauthorizeProvider,
     ExportRecoveryKey,
@@ -66,6 +67,7 @@ impl Action {
             "connect_oauth" => Self::ConnectOauth,
             "disconnect_provider" => Self::DisconnectProvider,
             "verify_provider" => Self::VerifyProvider,
+
             "authorize_provider_writes" => Self::AuthorizeProviderWrites,
             "reauthorize_provider" => Self::ReauthorizeProvider,
             "export_recovery_key" => Self::ExportRecoveryKey,
@@ -100,6 +102,7 @@ impl Action {
             Self::ConnectOauth => "connect_oauth",
             Self::DisconnectProvider => "disconnect_provider",
             Self::VerifyProvider => "verify_provider",
+
             Self::AuthorizeProviderWrites => "authorize_provider_writes",
             Self::ReauthorizeProvider => "reauthorize_provider",
             Self::ExportRecoveryKey => "export_recovery_key",
@@ -133,7 +136,7 @@ impl Action {
             Self::ConnectOauth => "Open this provider's sign-in flow",
             Self::DisconnectProvider => "Disconnect this provider (keep backups and recovery keys)",
             Self::VerifyProvider => {
-                "Check this provider's connection and authenticate its cloud metadata (read only)"
+                "Check this provider's connection and authenticate its cloud metadata"
             }
             Self::AuthorizeProviderWrites => "Allow uploads to this imported provider",
             Self::ReauthorizeProvider => "Reauthorize this exact provider without changing its repository or root; disable existing autosave grants",
@@ -261,6 +264,7 @@ impl Request {
                     ensure!(value.is_object(), "Provider credentials must be an object");
                 }
             }
+
             Action::ReauthorizeProvider => {
                 if let Some(credentials) = params.get("credentials") {
                     ensure!(
@@ -440,6 +444,28 @@ impl Request {
                 "Local vault format does not match the requested native action"
             );
         }
+        if scope.get("driveFolder").is_some() {
+            let folder = required_text(&scope, "driveFolder", 4096)?;
+            let profile = &scope["provider"];
+            ensure!(
+                match self.action {
+                    Action::ConnectOauth =>
+                        self.params["kind"] == "google_drive"
+                            && folder
+                                == self.params["fields"]["folder"]
+                                    .as_str()
+                                    .unwrap_or("QuickSave"),
+                    Action::VerifyProvider =>
+                        profile["id"] == self.params["providerId"]
+                            && profile["kind"] == "google_drive"
+                            && profile["origin"] == "quicksave"
+                            && profile["readOnly"] == false
+                            && profile["prefix"] == folder,
+                    _ => false,
+                },
+                "Folder creation requires the exact native Google Drive scope"
+            );
+        }
         if self.action == Action::DeleteCloud {
             let deletion = scope
                 .get("deletion")
@@ -519,6 +545,12 @@ impl Request {
 
     pub fn confirmation_message(&self) -> Result<String> {
         let mut message = format!("{}\n\n", self.action.description());
+        if let Some(folder) = self.scope["driveFolder"].as_str() {
+            display_text(folder, 4096)?;
+            message.push_str(&format!("Google Drive folder: {folder}\nIf the folder is missing, create this path (including missing parents) and verify it. This does not upload files or grant future writes.\n\n"));
+        } else if self.action == Action::VerifyProvider {
+            message.push_str("This is a read-only check.\n\n");
+        }
         for (label, name) in [
             ("Provider type", "kind"),
             ("Connection / software name", "name"),
@@ -1395,6 +1427,56 @@ mod tests {
             assert!(ticket.verify(&changed).is_err());
         }
         assert!(tickets.consume(id, now).is_err());
+    }
+
+    #[test]
+    fn drive_folder_consent_is_part_of_normal_connect_and_verify() {
+        assert!(Action::parse("create_drive_folder").is_err());
+        for extra in [
+            "prefix",
+            "driveFolder",
+            "credentials",
+            "_approvedDriveFolder",
+            "_scopeFingerprint",
+        ] {
+            let mut params = serde_json::json!({"providerId":"drive"});
+            params[extra] = serde_json::json!("unapproved");
+            assert!(Request::new("verify_provider", params).is_err());
+        }
+        let mut request = Request::new("verify_provider", json!({"providerId":"drive"})).unwrap();
+        assert!(request
+            .confirmation_message()
+            .unwrap()
+            .contains("read-only check"));
+        assert!(request
+            .bind_scope(
+                serde_json::json!({"driveFolder":"Backup/Test","provider":{"id":"other","kind":"google_drive",
+            "origin":"quicksave","readOnly":false,"prefix":"Backup/Test"}})
+            )
+            .is_err());
+        request
+            .bind_scope(
+                serde_json::json!({"driveFolder":"Backup/Test","provider":{"id":"drive","kind":"google_drive",
+            "origin":"quicksave","readOnly":false,"prefix":"Backup/Test"}}),
+            )
+            .unwrap();
+        let message = request.confirmation_message().unwrap();
+        assert!(message.contains("Backup/Test") && message.contains("does not upload files"));
+        let mut connect = Request::new(
+            "connect_oauth",
+            json!({"kind":"google_drive","name":"Google Drive"}),
+        )
+        .unwrap();
+        assert!(connect
+            .bind_scope(json!({"driveFolder":"Different"}))
+            .is_err());
+        connect
+            .bind_scope(json!({"driveFolder":"QuickSave"}))
+            .unwrap();
+        assert!(connect
+            .confirmation_message()
+            .unwrap()
+            .contains("Google Drive folder: QuickSave"));
     }
 
     #[test]

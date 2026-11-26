@@ -11,6 +11,9 @@ mod planner;
 #[cfg(test)]
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod tests;
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))] // Live registry calls are deliberately disabled in unit tests.
+mod windows_inventory;
 
 pub use approved::{
     discover_software_bundles_with_approved_bases, ApprovedBundleBase, ApprovedDiscoveryBase,
@@ -19,8 +22,8 @@ pub use approved::{
 pub use backend::{
     BackendKind, DirectoryEntries, FixtureBundleBackend, MacApplicationInventory,
     MacSigningEvidence, MetadataDocument, NativeIdentity, NativeNode, NativeNodeKind,
-    SoftwareBundleBackend, WindowsInstallation, WindowsKnownFolder, WindowsProductIdentity,
-    WindowsReviewedMapping,
+    SoftwareBundleBackend, WindowsInstallation, WindowsInventory, WindowsKnownFolder,
+    WindowsProductIdentity, WindowsReviewedMapping,
 };
 pub use planner::{
     discover_software_bundles, discover_software_bundles_in_scope,

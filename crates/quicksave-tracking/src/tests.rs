@@ -80,6 +80,38 @@ impl TrackingStore for FakeVaultStore {
             .insert(record["id"].as_str().unwrap().to_owned(), record.clone());
         Ok(())
     }
+    fn supports_guarded_reconcile(&self) -> bool {
+        true
+    }
+    fn commit_reconcile(
+        &self,
+        expected: &Value,
+        is_current: &dyn Fn() -> bool,
+        build: &mut ReconcileRecordBuilder<'_>,
+    ) -> Result<bool> {
+        let id = expected["id"].as_str().unwrap();
+        let mut rows = self.records.lock().unwrap();
+        if rows.get(id) != Some(expected) || !is_current() {
+            return Ok(false);
+        }
+        let patch = build(&|kind, scope| self.issue_grant(kind, scope))?;
+        if !is_current() {
+            return Ok(false);
+        }
+        ensure!(
+            !self.fail_writes.load(Ordering::Acquire),
+            "synthetic persistence failure"
+        );
+        let mut next = expected.clone();
+        next.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        next.as_object_mut()
+            .unwrap()
+            .remove("previousBundleManifest");
+        rows.insert(id.to_owned(), next);
+        Ok(true)
+    }
     fn issue_grant(&self, kind: &str, scope: &Value) -> Result<Value> {
         self.issued_grants.fetch_add(1, Ordering::AcqRel);
         if kind == "tracking" {
@@ -364,6 +396,9 @@ impl Harness {
             wake,
             stop: AtomicBool::new(false),
             reconfigure: AtomicBool::new(false),
+            background: native::BackgroundAdmission::default(),
+            preparation: crate::bundle::PreparationAdmission::default(),
+            materialization_prepare_hook: Mutex::new(None),
             uncertainty_epoch: AtomicU64::new(0),
             index_entries: AtomicUsize::new(0),
             baseline_entries: AtomicUsize::new(0),

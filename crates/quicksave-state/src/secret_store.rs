@@ -232,6 +232,80 @@ impl SecretAccess for SnapshotSecretAccess {
     }
 }
 
+fn open_selected<'a>(
+    document: &'a WorkspaceDocument,
+    anchor: &Anchor,
+    workspace_binding: &[u8; 32],
+) -> Result<(&'a EncryptedVault, VaultContents)> {
+    let selected = document
+        .encrypted_secrets
+        .as_ref()
+        .context("encrypted vault disappeared")?
+        .selected(anchor)?;
+    let contents = selected.open(
+        &anchor.key,
+        workspace_binding,
+        anchor.revision,
+        &anchor.digest,
+    )?;
+    PendingLegacy::from_contents(&contents)?;
+    Ok((selected, contents))
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_existing_encrypted_storage(
+    document: &WorkspaceDocument,
+    vault: &dyn CredentialVault,
+    binding: &[u8; 32],
+) -> Result<()> {
+    ensure!(document.encrypted_secrets.is_some(), "encrypted workspace storage is not initialized");
+    let anchor = read_native_anchor(vault, binding)?;
+    open_selected(document, &anchor, binding)?;
+    Ok(())
+}
+
+struct LockedGrantReads<'a>(&'a VaultContents);
+
+impl SecretAccess for LockedGrantReads<'_> {
+    fn read(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>> {
+        ensure!(
+            service == QUICKSAVE_VAULT_SERVICE,
+            "legacy vault fallback forbidden"
+        );
+        validate_account(account)?;
+        read_entry(self.0, account)
+    }
+
+    fn write(&self, _: &str, _: &str, _: &str) -> Result<()> {
+        anyhow::bail!("grant batch read context is read-only")
+    }
+
+    fn delete(&self, _: &str, _: &str) -> Result<()> {
+        anyhow::bail!("grant batch read context is read-only")
+    }
+}
+
+/// The caller keeps the workspace state lock throughout this synchronous call.
+/// Unlike an unlocked metadata snapshot, supported mutations cannot interleave
+/// between the two native reads. Still detect an observed anchor change.
+pub(crate) fn with_locked_grant_reads<R>(
+    document: &WorkspaceDocument,
+    vault: &dyn CredentialVault,
+    binding: &[u8; 32],
+    read: impl FnOnce(&dyn SecretAccess) -> Result<R>,
+) -> Result<R> {
+    let anchor = read_native_anchor(vault, binding)?;
+    let (_, contents) = open_selected(document, &anchor, binding)?;
+    let result = read(&LockedGrantReads(&contents))?;
+    ensure!(
+        read_native_anchor(vault, binding)? == anchor,
+        "native vault anchor changed during grant batch"
+    );
+    Ok(result)
+}
+
+pub(crate) type GrantInsertions = Vec<(String, Zeroizing<String>)>;
+
 pub(crate) struct LockedSecretAccess<'a> {
     locked: &'a LockedState<'a>,
     vault: &'a dyn CredentialVault,
@@ -361,53 +435,114 @@ impl<'a> LockedSecretAccess<'a> {
         let document =
             decode_document(&self.locked.read()?.context("workspace state disappeared")?)?;
         let anchor = self.read_anchor()?;
-        let envelope = document
-            .encrypted_secrets
-            .as_ref()
-            .context("encrypted vault disappeared")?
-            .selected(&anchor)?
-            .clone();
-        let contents = envelope.open(
-            &anchor.key,
-            &self.workspace_binding,
-            anchor.revision,
-            &anchor.digest,
-        )?;
-        PendingLegacy::from_contents(&contents)?;
+        let (envelope, contents) = open_selected(&document, &anchor, &self.workspace_binding)?;
+        let envelope = envelope.clone();
         *self.persisted.borrow_mut() = document;
         Ok((anchor, envelope, contents))
     }
 
     fn replace_document(&self, document: WorkspaceDocument) -> Result<()> {
+        self.replace_document_if(document, &|| true)?;
+        Ok(())
+    }
+
+    fn replace_document_if(
+        &self,
+        document: WorkspaceDocument,
+        is_current: &dyn Fn() -> bool,
+    ) -> Result<bool> {
         let bytes = encode_document(&document)?;
         // Refresh the observed native file version before EVERY replacement,
         // but never overwrite an intervening edit simply because it was reread.
-        let observed =
-            decode_document(&self.locked.read()?.context("workspace state disappeared")?)?;
-        ensure!(
-            observed == *self.persisted.borrow(),
-            "workspace changed during encrypted vault operation"
-        );
+        self.check_persisted()?;
+        if !is_current() {
+            return Ok(false);
+        }
         self.locked.replace(&bytes)?;
         ensure!(
             self.locked.read()?.as_deref() == Some(bytes.as_slice()),
             "encrypted workspace replacement failed read-back"
         );
         *self.persisted.borrow_mut() = document;
+        Ok(true)
+    }
+
+    fn check_persisted(&self) -> Result<()> {
+        let observed =
+            decode_document(&self.locked.read()?.context("workspace state disappeared")?)?;
+        ensure!(
+            observed == *self.persisted.borrow(),
+            "workspace changed during encrypted vault operation"
+        );
         Ok(())
     }
 
     fn mutate(&self, change: impl FnOnce(&mut VaultContents) -> Result<bool>) -> Result<()> {
-        let (mut anchor, current, mut contents) = self.load()?;
+        let (anchor, current, mut contents) = self.load()?;
         if !change(&mut contents)? {
             return Ok(());
         }
+        self.commit_candidate(anchor, current, &contents)
+    }
+
+    /// Cold grants alone may stage INSERTS before committing once. This is not
+    /// SecretAccess::write: no live value, tombstone or deferred entry can be
+    /// replaced, and no other caller receives deferred mutation semantics.
+    pub(crate) fn insert_cold_grants<R>(
+        locked: &'a LockedState<'a>,
+        vault: &'a dyn CredentialVault,
+        workspace_binding: [u8; 32],
+        document: WorkspaceDocument,
+        build: impl FnOnce(&WorkspaceDocument, &dyn SecretAccess) -> Result<(R, GrantInsertions)>,
+        check_binding: impl FnOnce() -> Result<()>,
+    ) -> Result<R> {
+        let access = Self {
+            locked,
+            vault,
+            workspace_binding,
+            persisted: RefCell::new(document),
+        };
+        let anchor = access.read_anchor()?;
+        let document = access.persisted.borrow();
+        let (current, mut contents) = open_selected(&document, &anchor, &workspace_binding)?;
+        let (result, insertions) = build(&document, &LockedGrantReads(&contents))?;
+        let current = (!insertions.is_empty()).then(|| current.clone());
+        drop(document);
+        ensure!(insertions.len() <= 4, "too many cold grant slots");
+        for (account, value) in insertions {
+            validate_account(&account)?;
+            ensure!(
+                (account == crate::DEVICE_KEY_ACCOUNT || account.starts_with("authority."))
+                    && read_entry(&contents, &account)?.is_none(),
+                "cold grant transaction cannot replace an existing entry"
+            );
+            contents.entries.insert(account, value.to_string());
+        }
+        check_binding()?;
+        ensure!(
+            access.read_anchor()? == anchor,
+            "native vault anchor changed during cold grant issuance"
+        );
+        if let Some(current) = current {
+            access.commit_candidate(anchor, current, &contents)?;
+        } else {
+            access.check_persisted()?;
+        }
+        Ok(result)
+    }
+
+    fn commit_candidate(
+        &self,
+        mut anchor: Anchor,
+        current: EncryptedVault,
+        contents: &VaultContents,
+    ) -> Result<()> {
         let revision = anchor
             .revision
             .checked_add(1)
             .context("vault revision exhausted")?;
         let candidate =
-            EncryptedVault::seal(&anchor.key, &self.workspace_binding, revision, &contents)?;
+            EncryptedVault::seal(&anchor.key, &self.workspace_binding, revision, contents)?;
         let digest = candidate.digest()?;
         // Always derive metadata from the last PERSISTED state, never from an
         // outer transaction's edited document.
@@ -519,6 +654,15 @@ impl<'a> LockedSecretAccess<'a> {
     /// Parent owns metadata generation arithmetic. This method only merges the
     /// freshly authenticated committed slot into the supplied metadata candidate.
     pub(crate) fn publish_metadata(&self, document: &WorkspaceDocument) -> Result<()> {
+        self.publish_metadata_if(document, &|| true)?;
+        Ok(())
+    }
+
+    pub(crate) fn publish_metadata_if(
+        &self,
+        document: &WorkspaceDocument,
+        is_current: &dyn Fn() -> bool,
+    ) -> Result<bool> {
         let (_, selected, contents) = self.load()?;
         let mut merged = document.clone();
         merged.encrypted_secrets = Some(EncryptedSecretsSlots {
@@ -526,7 +670,7 @@ impl<'a> LockedSecretAccess<'a> {
             candidate: None,
         });
         merged.credential_setup_pending = PendingLegacy::from_contents(&contents)?.is_some();
-        self.replace_document(merged)
+        self.replace_document_if(merged, is_current)
     }
 }
 
@@ -573,6 +717,84 @@ impl SecretAccess for LockedSecretAccess<'_> {
     }
     fn delete(&self, service: &str, account: &str) -> Result<()> {
         LockedSecretAccess::delete(self, service, account)
+    }
+}
+
+#[cfg(test)]
+mod grant_read_tests {
+    use super::*;
+    use crate::MemoryVault;
+    use serde_json::json;
+
+    #[test]
+    fn grant_batch_opens_only_the_selected_slot_and_rejects_anchor_change() -> Result<()> {
+        let binding = [7; 32];
+        let key = [22; 32];
+        let encrypt = |revision, value: &str| {
+            EncryptedVault::seal(
+                &key,
+                &binding,
+                revision,
+                &VaultContents {
+                    entries: BTreeMap::from([("authority.fixture".into(), value.into())]),
+                },
+            )
+        };
+        let current = encrypt(2, "old")?;
+        let candidate = encrypt(3, "new")?;
+        let anchor_for = |slot: &EncryptedVault| -> Result<Zeroizing<String>> {
+            Ok(Zeroizing::new(serde_json::to_string(&Anchor {
+                version: 1,
+                workspace_binding: binding,
+                key,
+                revision: slot.revision,
+                digest: slot.digest()?,
+            })?))
+        };
+        let old = anchor_for(&current)?;
+        let new = anchor_for(&candidate)?;
+        let document = WorkspaceDocument {
+            encrypted_secrets: Some(EncryptedSecretsSlots {
+                current,
+                candidate: Some(candidate),
+            }),
+            ..WorkspaceDocument::default()
+        };
+        let vault = MemoryVault::default();
+        let seed = |anchor| vault.seed(QUICKSAVE_VAULT_SERVICE, ENCRYPTED_VAULT_ACCOUNT, anchor);
+        let read =
+            |view: &dyn SecretAccess| view.read(QUICKSAVE_VAULT_SERVICE, "authority.fixture");
+        for (anchor, expected) in [(old.as_str(), "old"), (new.as_str(), "new")] {
+            seed(anchor)?;
+            let before = vault.access_log()?["reads"].as_array().unwrap().len();
+            with_locked_grant_reads(&document, &vault, &binding, |view| {
+                for _ in 0..256 {
+                    assert_eq!(read(view)?.unwrap().as_str(), expected);
+                }
+                assert!(view
+                    .write(QUICKSAVE_VAULT_SERVICE, "authority.fixture", "forbidden")
+                    .is_err());
+                Ok(())
+            })?;
+            let log = vault.access_log()?;
+            assert_eq!(log["reads"].as_array().unwrap().len() - before, 2);
+            assert_eq!(log["writes"], json!([]));
+        }
+        seed(&old)?;
+        assert!(
+            with_locked_grant_reads(&document, &vault, &binding, |view| {
+                assert_eq!(read(view)?.unwrap().as_str(), "old");
+                seed(&new)?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(with_locked_grant_reads(&document, &vault, &binding, |_| {
+            vault.deny_access(true)?;
+            Ok(())
+        })
+        .is_err());
+        Ok(())
     }
 }
 
