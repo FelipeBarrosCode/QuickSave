@@ -69,7 +69,11 @@ to the network. Only the exact `rclone.exe` member is staged as
 `resources/rclone.exe` beside the intended debug executable. The helper prints
 the executable's SHA-256 and sets `QUICKSAVE_WINDOWS_RCLONE_SHA256` in the Cargo
 child environment so the new desktop executable can authenticate that resource.
-Staging alone does **not** add the compiled pin to an existing desktop exe.
+Staging alone does **not** add the compiled pin to an existing desktop exe. A
+plain `cargo build` without the pin can overwrite the same debug executable
+with one that launches but stops before opening the OAuth browser. For a
+provider-capable rebuild using the cached package, run
+`python scripts/build_windows_desktop.py --offline`.
 
 These commands do not configure providers, read app state, or validate installer
 packaging or runtime provider behavior. The local helper does not modify desktop CI.

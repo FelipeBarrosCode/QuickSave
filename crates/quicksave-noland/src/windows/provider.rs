@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Authorization wrapper, not another storage implementation. All actual wire,
 //! transfer scheduling, immutable comparison and checksums remain in No Land.
+use super::{UploadLog, UploadPhase};
 use async_trait::async_trait;
 use bytes::Bytes;
 use noland_state_core::{AppId, Result, StateError};
 use noland_storage::*;
 use std::{
+    io::Write,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    time::Instant,
 };
 
 pub(super) type Check = Arc<dyn Fn() -> Result<()> + Send + Sync>;
@@ -22,9 +25,230 @@ pub(super) struct CheckedProvider {
     pub stream_stop: Arc<AtomicBool>,
     pub lifecycle: Option<Arc<crate::provider_lifecycle::NativeProviderLifecycle>>,
     pub publication: Option<Check>,
+    pub(super) upload: UploadLog,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MetadataObject {
+    CatalogLatest,
+    CatalogHistory,
+    CatalogCommitMarker,
+    CatalogCommit,
+    DeletionRecords,
+    RetiredPackIndex,
+    ParentPackIndex,
+}
+
+fn metadata_object(key: &str) -> Option<MetadataObject> {
+    use MetadataObject::*;
+    match key {
+        "catalog/LATEST" => Some(CatalogLatest),
+        "catalog/commits" => Some(CatalogHistory),
+        "deletions/packs/INDEX.enc" => Some(RetiredPackIndex),
+        key if key.starts_with("catalog/commits/") && key.ends_with(".COMMITTED") => {
+            Some(CatalogCommitMarker)
+        }
+        key if key.starts_with("catalog/commits/") && key.ends_with(".enc") => Some(CatalogCommit),
+        key if key == "deletions/bundles" || key.starts_with("deletions/bundles/") => {
+            Some(DeletionRecords)
+        }
+        key if key.starts_with("bundles/") && key.ends_with("/index.enc") => Some(ParentPackIndex),
+        _ => None,
+    }
+}
+
+pub(super) fn metadata_error_kind(error: &StateError) -> &'static str {
+    match error {
+        StateError::NotFound(_) => "not_found",
+        StateError::Invalid(_) => "invalid_request",
+        StateError::Conflict(message) => match message.as_str() {
+            "native operation cancelled or stopping" => "cancelled_or_stopping",
+            "native publication authority changed" => "publication_guard_rejected",
+            "native provider/device-HMAC authority changed" => "provider_authority_rejected",
+            "native owner lock changed" => "engine_owner_changed",
+            "native transfer cancelled; new retries are not authorized" => "transfer_cancelled",
+            message if message.starts_with("native credential handoff failed;") => {
+                "credential_handoff_rejected"
+            }
+            _ => "conflict",
+        },
+        StateError::UnsafePath(_) => "unsafe_path",
+        StateError::Integrity(_) => "integrity",
+        StateError::Crypto(_) => "authentication_or_decryption",
+        StateError::Json(_) => "invalid_json",
+        StateError::Database(_) => "database",
+        StateError::IncompleteCommit => "incomplete_commit",
+        StateError::Io(error) => match error.kind() {
+            std::io::ErrorKind::PermissionDenied => "permission_denied",
+            std::io::ErrorKind::TimedOut => "timed_out",
+            std::io::ErrorKind::BrokenPipe => "broken_pipe",
+            _ => "io",
+        },
+        StateError::Storage(message) => {
+            // Class labels are emitted by the shared rclone adapter. Match only
+            // its exact envelopes; do not promote a provider message to a log.
+            let kind = message
+                .strip_prefix("rclone metadata read failed (")
+                .and_then(|text| text.strip_suffix("); provider diagnostics withheld"))
+                .or_else(|| {
+                    message
+                        .strip_prefix("rclone failed (")
+                        .and_then(|text| text.strip_suffix("); private provider output withheld"))
+                })
+                .or_else(|| {
+                    message
+                        .strip_prefix("rclone pack verification failed (")
+                        .and_then(|text| text.strip_suffix("); provider diagnostics withheld"))
+                });
+            match kind {
+                Some("Authentication") => "remote_authentication",
+                Some("RateLimited") => "remote_rate_limited",
+                Some("Retryable") => "remote_retries_exhausted",
+                Some("Permanent") => "remote_permanent",
+                Some("ImmutableConflict") => "remote_immutable_conflict",
+                Some("NotFound") => "remote_not_found",
+                _ => "storage",
+            }
+        }
+        _ => "other",
+    }
+}
+
+struct MetadataTrace(Option<(uuid::Uuid, MetadataObject, &'static str, Instant)>);
+
+impl MetadataTrace {
+    fn report(&self, check: &'static str, error: &StateError) {
+        if self.0.is_some() {
+            self.write(std::io::stderr().lock(), check, error);
+        }
+    }
+
+    fn write(&self, mut output: impl Write, check: &'static str, error: &StateError) {
+        let Some((id, object, verb, started)) = self.0 else {
+            return;
+        };
+        let category = metadata_error_kind(error);
+        let outcome = if matches!(object, MetadataObject::CatalogLatest) && category == "not_found"
+        {
+            "absent"
+        } else {
+            "failed"
+        };
+        let _ = writeln!(output,
+            "[QuickSave Windows metadata] operation={} object={object:?} verb={verb} check={check} outcome={outcome} reason={category} elapsed_ms={}",
+            id.as_u128(), started.elapsed().as_millis());
+    }
+}
+
+impl UploadLog {
+    pub(super) fn pack_failure(self, error: &StateError) {
+        self.write_pack_failure(std::io::stderr().lock(), error);
+    }
+
+    fn write_pack_failure(self, mut output: impl Write, error: &StateError) {
+        if let Some(id) = self.0 {
+            let _ = writeln!(output,
+                "[QuickSave Windows upload] operation={} phase=UploadPacks reason=Failed failure_kind={}",
+                id.as_u128(), metadata_error_kind(error));
+        }
+    }
+
+    pub(super) fn metadata_failure(self, phase: UploadPhase, error: &StateError) {
+        if let Some(id) = self.0 {
+            let _ = writeln!(std::io::stderr().lock(),
+                "[QuickSave Windows metadata] operation={} phase={phase:?} outcome=failed reason={}",
+                id.as_u128(), metadata_error_kind(error));
+        }
+    }
+}
+
+#[cfg(test)]
+mod metadata_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn failed_pack_group_reports_an_allowlisted_reason_only() {
+        let log = UploadLog(Some(uuid::Uuid::from_u128(42)));
+        let mut output = Vec::new();
+        log.write_pack_failure(
+            &mut output,
+            &StateError::Storage(
+                "rclone failed (RateLimited); private provider output withheld".into(),
+            ),
+        );
+        log.write_pack_failure(
+            &mut output,
+            &StateError::Storage(
+                "rclone pack verification failed (Authentication); provider diagnostics withheld"
+                    .into(),
+            ),
+        );
+        log.write_pack_failure(
+            &mut output,
+            &StateError::Integrity("private fixture".into()),
+        );
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("phase=UploadPacks reason=Failed failure_kind=remote_rate_limited"));
+        assert!(text.contains("phase=UploadPacks reason=Failed failure_kind=remote_authentication"));
+        assert!(text.contains("phase=UploadPacks reason=Failed failure_kind=integrity"));
+        assert!(!text.contains("private fixture"));
+    }
+
+    #[test]
+    fn upload_metadata_diagnostic_reports_known_objects_and_never_raw_error_text() {
+        assert_eq!(
+            metadata_object("catalog/LATEST"),
+            Some(MetadataObject::CatalogLatest)
+        );
+        assert_eq!(
+            metadata_object("catalog/commits/example.COMMITTED"),
+            Some(MetadataObject::CatalogCommitMarker)
+        );
+        assert_eq!(
+            metadata_object("bundles/example/generation/index.enc"),
+            Some(MetadataObject::ParentPackIndex)
+        );
+        assert_eq!(metadata_object("packs/example.pack"), None);
+        let trace = MetadataTrace(Some((
+            uuid::Uuid::from_u128(42),
+            MetadataObject::CatalogLatest,
+            "read",
+            Instant::now(),
+        )));
+        let mut output = Vec::new();
+        trace.write(
+            &mut output,
+            "transport",
+            &StateError::NotFound("private diagnostic fixture".into()),
+        );
+        trace.write(
+            &mut output,
+            "after_read",
+            &StateError::Conflict("native publication authority changed".into()),
+        );
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains(
+            "object=CatalogLatest verb=read check=transport outcome=absent reason=not_found"
+        ));
+        assert!(text.contains("check=after_read outcome=failed reason=publication_guard_rejected"));
+        assert!(!text.contains("private diagnostic fixture"));
+        assert_eq!(
+            metadata_error_kind(&StateError::Storage(
+                "rclone metadata read failed (Authentication); provider diagnostics withheld"
+                    .into()
+            )),
+            "remote_authentication"
+        );
+    }
 }
 
 impl CheckedProvider {
+    fn metadata_trace(&self, key: &RemoteKey, verb: &'static str) -> MetadataTrace {
+        MetadataTrace(self.upload.0.and_then(|id| {
+            metadata_object(key.as_str()).map(|object| (id, object, verb, Instant::now()))
+        }))
+    }
+
     fn read(&self) -> Result<()> {
         (self.check)()
     }
@@ -70,9 +294,16 @@ impl SharedStorageProvider for CheckedProvider {
         self.read()
     }
     async fn stat(&self, key: &RemoteKey) -> Result<Option<RemoteMeta>> {
-        self.read()?;
-        let value = self.inner.stat(key).await?;
-        self.read()?;
+        let trace = self.metadata_trace(key, "stat");
+        self.read()
+            .inspect_err(|error| trace.report("before_read", error))?;
+        let value = self
+            .inner
+            .stat(key)
+            .await
+            .inspect_err(|error| trace.report("transport", error))?;
+        self.read()
+            .inspect_err(|error| trace.report("after_read", error))?;
         Ok(value)
     }
     async fn upload_immutable(&self, path: &Path, key: &RemoteKey) -> Result<RemoteMeta> {
@@ -91,15 +322,29 @@ impl SharedStorageProvider for CheckedProvider {
         self.download_observed(key, dest, None).await
     }
     async fn read_small(&self, key: &RemoteKey, limit: u64) -> Result<Vec<u8>> {
-        self.read()?;
-        let value = self.inner.read_small(key, limit).await?;
-        self.read()?;
-        Ok(value)
+        let trace = self.metadata_trace(key, "read");
+        self.read()
+            .inspect_err(|error| trace.report("before_read", error))?;
+        let value = self.inner.read_small(key, limit).await;
+        if value.is_ok() || matches!(&value, Err(StateError::NotFound(_))) {
+            // An authenticated miss can drive initial catalog creation, so it
+            // needs the same live authority check as a successful read.
+            self.read()
+                .inspect_err(|error| trace.report("after_read", error))?;
+        }
+        value.inspect_err(|error| trace.report("transport", error))
     }
     async fn list_prefix(&self, prefix: &RemoteKey) -> Result<Vec<RemoteEntry>> {
-        self.read()?;
-        let value = self.inner.list_prefix(prefix).await?;
-        self.read()?;
+        let trace = self.metadata_trace(prefix, "list");
+        self.read()
+            .inspect_err(|error| trace.report("before_read", error))?;
+        let value = self
+            .inner
+            .list_prefix(prefix)
+            .await
+            .inspect_err(|error| trace.report("transport", error))?;
+        self.read()
+            .inspect_err(|error| trace.report("after_read", error))?;
         Ok(value)
     }
     async fn put_small_versioned(&self, bytes: Bytes, key: &RemoteKey) -> Result<RemoteMeta> {

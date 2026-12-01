@@ -404,7 +404,7 @@ impl NativeEngine {
             .workspace
             .as_ref()
             .context("Native completion workspace is unavailable")?;
-        let record = store.software_record(software)?;
+        let record = capture_completion_record(store, software, provider, &binding)?;
         let provider_record = store
             .document()?
             .providers
@@ -556,14 +556,7 @@ impl NativeEngine {
         };
         if let Some(proof) = ready {
             check_current_root_pins(&pins)?;
-            recheck_completion_authority(
-                store,
-                software,
-                &record,
-                &tracking,
-                scope,
-                receipt_grant,
-            )?;
+            recheck_completion_authority(store, software, provider, &binding, &record, &tracking)?;
             return Ok(
                 json!({"verified":true,"operationId":operation,"workId":work,
                 "generation":generation,"committedManifestAuth":proof}),
@@ -602,12 +595,7 @@ impl NativeEngine {
                 drop(memo);
                 check_current_root_pins(&pins)?;
                 recheck_completion_authority(
-                    store,
-                    software,
-                    &record,
-                    &tracking,
-                    scope,
-                    receipt_grant,
+                    store, software, provider, &binding, &record, &tracking,
                 )?;
                 remember_capture_completion(self, operation, &device_binding, &proof)?;
                 return Ok(
@@ -657,7 +645,7 @@ impl NativeEngine {
             "Actual source worker restarted before completion verification"
         );
         check_current_root_pins(&pins)?;
-        recheck_completion_authority(store, software, &record, &tracking, scope, receipt_grant)?;
+        recheck_completion_authority(store, software, provider, &binding, &record, &tracking)?;
         let proof = digest(
             &json!({
                 "domain":"QuickSave/actual-source-capture-completion/v1",
@@ -1756,15 +1744,49 @@ fn check_current_root_pins(pins: &[CurrentRootPin]) -> Result<()> {
     Ok(())
 }
 
+fn capture_completion_record(
+    store: &quicksave_state::WorkspaceStore,
+    software: &str,
+    provider: &str,
+    binding: &Value,
+) -> Result<Value> {
+    let default = store.software_record(software)?;
+    if default["providerId"] == provider {
+        return Ok(default);
+    }
+    let record = store.software_record_for_backup_destination(software, provider)?;
+    // The compact completion binding does not authenticate the automatic flag.
+    // Only the signed original work frame can authorize a nondefault capture.
+    let pending = &record["pendingWork"];
+    let scope = &pending["scope"];
+    ensure!(
+        binding["automatic"] != true
+            && scope["automatic"] == false
+            && scope["stage"] == "source_receipt_accepted"
+            && scope["softwareId"] == software
+            && scope["providerId"] == provider
+            && scope["workId"] == binding["workId"]
+            && scope["generation"] == binding["generation"]
+            && scope["metadataIdentity"] == binding["metadataIdentity"]
+            && scope["captureReceiptHash"]
+                == hash_serialized(&record["captureReceipt"], MAX_BINDING_BYTES)?
+            && store.verify_grant("tracking_frozen_work", scope, &pending["grant"])?,
+        "Nondefault capture completion requires the authenticated original manual work"
+    );
+    Ok(record)
+}
+
 fn recheck_completion_authority(
     store: &quicksave_state::WorkspaceStore,
     software: &str,
+    provider: &str,
+    binding: &Value,
     original: &Value,
     tracking: &Value,
-    scope: &Value,
-    grant: &Value,
 ) -> Result<()> {
-    let current = store.software_record(software)?;
+    let current = capture_completion_record(store, software, provider, binding)?;
+    let scope = &binding["captureReceipt"]["scope"];
+    let grant = &binding["captureReceipt"]["grant"];
     ensure!(
         current["providerId"] == original["providerId"]
             && current["trackingGrant"] == original["trackingGrant"]
@@ -1777,7 +1799,6 @@ fn recheck_completion_authority(
             && store.verify_grant("tracking_capture_receipt", scope, grant)?,
         "Original native source completion authority changed before finalization"
     );
-    let provider = text(&current, "providerId", 128)?;
     ensure!(
         store
             .document()?

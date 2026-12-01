@@ -94,6 +94,17 @@ The desktop exposes only `workspace_query`, `workspace_prepare` and
 `workspace_execute`. Legacy local-repository/discovery commands are not a UI
 fallback; selected filesystem/provider operations require exact native tickets.
 
+### Backing up to another provider
+
+Use **Manual upload destination** on an app to upload the whole approved app or
+selected files to a different connected, writable provider. This does not
+change the app's default provider or Autosave. The same local index is reused;
+each destination keeps its own saved baseline and interrupted work. One capture
+per app can run at a time, and a retained plan can only be resumed against its
+original provider. Batch uploads still use the apps assigned to the batch
+provider. Deduplication uses the selected repository's own pack index, not
+another provider's packs; copying an existing cloud revision is a separate flow.
+
 ### Windows scanning in this revision
 
 The desktop approval flow now uses native Known Folder enrollment bases,
@@ -120,8 +131,12 @@ unsupported.
 
 Scan progress reports settled candidates (including rejections) separately from
 successful local indices, retaining the total across completion. The current-app
-label identifies the candidate being processed, not per-file progress. Existing
-safety audits may take time within one large installation.
+label identifies the candidate being processed, not per-file progress. QuickSave
+checks tracked apps at startup and when you request **Refresh app tracking**;
+it does not run a scheduled all-app scan while open. File change events still
+schedule work for the affected app. If watcher coverage is lost and the affected
+app is unknown, QuickSave keeps the old index but requires a refresh or restart
+before treating it as current.
 
 Windows durable state/index writes currently require permission to flush the
 actual NTFS/ReFS volume. A normal user session can fail with `volume flush

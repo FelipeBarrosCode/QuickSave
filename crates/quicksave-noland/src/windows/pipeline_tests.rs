@@ -18,6 +18,144 @@ fn windows_upload_diagnostic_uses_only_fixed_fields_and_numeric_operation() {
     output.clear();
     UploadLog(None).write(&mut output, UploadPhase::UploadPacks, UploadReason::Failed);
     assert!(output.is_empty());
+    UploadLog(Some(Uuid::from_u128(42))).write_finished(
+        &mut output,
+        UploadPhase::VerifyReferencedPacks,
+        12,
+        Some(3),
+    );
+    assert_eq!(std::str::from_utf8(&output).unwrap().trim_end(),
+        "[QuickSave Windows upload] operation=42 phase=VerifyReferencedPacks reason=Finished elapsed_ms=12 items=3");
+}
+
+#[tokio::test]
+async fn referenced_pack_verification_requires_every_pack_and_the_highest_referenced_offset(
+) -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let pack_id = Uuid::new_v4().to_string();
+    let key = noland_storage::RemoteKey::new(noland_state_core::pack_key(&pack_id));
+    let entry = PackIndexEntry {
+        chunk_hash: noland_cas::blake3_hex(b"chunk fixture"),
+        pack_id,
+        offset: 0,
+        ciphertext_len: 10,
+        plaintext_len: 1,
+        compression: Default::default(),
+        nonce: Vec::new(),
+    };
+    let mut last = entry.clone();
+    last.offset = 46;
+    let entries = [entry, last];
+    for (name, bytes, expected) in [
+        ("absent", None, false),
+        ("short", Some(46), false),
+        ("complete", Some(92), true),
+    ] {
+        let storage = noland_storage::LocalStorage::new(temp.path().join(name));
+        if let Some(bytes) = bytes {
+            storage
+                .put_small_versioned(bytes::Bytes::from(vec![0; bytes]), &key)
+                .await?;
+        }
+        let mut phase = None;
+        assert_eq!(
+            verify_referenced_packs(&storage, &entries, UploadLog(None), &mut phase)
+                .await
+                .is_ok(),
+            expected
+        );
+        assert!(matches!(phase, Some(UploadPhase::VerifyReferencedPacks)));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn inherited_index_handles_empty_parents_without_accepting_incomplete_history() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let master = MasterKey::from_bytes([17; 32]);
+    let app = AppId::steam(480);
+    let log = UploadLog(None);
+    let empty = noland_storage::LocalStorage::new(temp.path().join("empty"));
+    let mut phase = Some(UploadPhase::InheritedCatalog);
+    let (parent, entries) = inherited_index(&empty, &master, &app, log, &mut phase).await?;
+    assert!(parent.is_none() && entries.is_empty());
+
+    use noland_storage::RemoteKey;
+    let broken = noland_storage::LocalStorage::new(temp.path().join("broken"));
+    let commit = Uuid::new_v4();
+    for (key, payload) in [
+        (
+            format!("catalog/commits/{commit}.enc"),
+            bytes::Bytes::from_static(b"invalid ciphertext"),
+        ),
+        (
+            format!("catalog/commits/{commit}.COMMITTED"),
+            bytes::Bytes::from_static(b"COMMITTED"),
+        ),
+        (
+            "catalog/LATEST".into(),
+            bytes::Bytes::from(commit.to_string()),
+        ),
+    ] {
+        broken
+            .put_small_versioned(payload, &RemoteKey::new(key))
+            .await?;
+    }
+    phase = Some(UploadPhase::InheritedCatalog);
+    let result = inherited_index(&broken, &master, &app, log, &mut phase).await;
+    assert!(result.is_err());
+    assert!(matches!(phase, Some(UploadPhase::InheritedCatalog)));
+
+    let has_parent = noland_storage::LocalStorage::new(temp.path().join("parent"));
+    let mut manifest = BundleManifest::new(
+        ManifestApp::from(&AppIdentity::new(app.clone(), "Catalog diagnostic fixture")),
+        ManifestSource {
+            instance_id: Uuid::new_v4(),
+            image_id: "fixture".into(),
+            captured_at: chrono::Utc::now(),
+        },
+        BackupMode::Custom,
+    );
+    // The storage format permits a committed manifest without a pack index.
+    // This fixture must reach the parent read rather than fail catalog admission.
+    noland_storage::commit_bundle_with_index(&has_parent, &master, &manifest, &[], None, None)
+        .await?;
+    noland_storage::update_catalog_with_bundle(&has_parent, &master, &manifest, 0).await?;
+    phase = Some(UploadPhase::InheritedCatalog);
+    let (parent, entries) = inherited_index(&has_parent, &master, &app, log, &mut phase).await?;
+    assert_eq!(parent, Some(manifest.bundle_id));
+    assert!(entries.is_empty());
+
+    let incomplete = noland_storage::LocalStorage::new(temp.path().join("missing-index"));
+    let hash = noland_cas::blake3_hex(b"a");
+    manifest.files.push(ManifestFile {
+        logical_root: "$HOME".into(),
+        relative_path: "fixture.txt".into(),
+        source_path_hint: None,
+        file_type: "file".into(),
+        size: 1,
+        file_hash: hash.clone(),
+        chunks: vec![noland_state_core::ChunkRef { hash, size: 1 }],
+        mode: None,
+        mtime_ns: None,
+        uid: None,
+        gid: None,
+        symlink_target: None,
+        persistence_class: PersistenceClass::Unknown,
+        semantic_role: SemanticRole::Unknown,
+        association_confidence: 0.0,
+        shared_app_ids: Vec::new(),
+    });
+    noland_storage::commit_bundle_with_index(&incomplete, &master, &manifest, &[], None, None)
+        .await?;
+    noland_storage::update_catalog_with_bundle(&incomplete, &master, &manifest, 0).await?;
+    phase = Some(UploadPhase::InheritedCatalog);
+    assert!(inherited_index(&incomplete, &master, &app, log, &mut phase)
+        .await
+        .is_err());
+    assert!(matches!(phase, Some(UploadPhase::InheritedPackIndex)));
+    Ok(())
 }
 
 #[tokio::test]
@@ -172,8 +310,12 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
     })
     .unwrap()
     .stop_on_drop(failed);
+    let mut receive = receive; // Close before joining the producer on fixture failure.
     let mut waves = Vec::new();
     let mut files = 0;
+    let mut captured: Vec<_> = (0..file_count).map(|_| None).collect();
+    let mut ready_waves = vec![0; file_count];
+    let mut checkpoints = FileCheckpoints::new(file_count);
     while let Some(event) = receive.recv().await {
         match event {
             Event::Wave(wave) => waves.push(wave),
@@ -181,6 +323,18 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
                 assert_eq!(file.file.size, payload.len() as u64);
                 assert_eq!(file.file.file_hash, noland_cas::blake3_hex(&payload));
                 assert!(file.file.uid.is_none() && file.file.gid.is_none());
+                let index = file.index;
+                captured[index] = Some(file);
+                checkpoint_files(
+                    &directory,
+                    &master,
+                    operation,
+                    index,
+                    &captured,
+                    &ready_waves,
+                    &mut checkpoints,
+                )
+                .unwrap();
                 files += 1;
             }
             Event::Failure(_) => panic!("native fixture capture failed"),
@@ -188,6 +342,12 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
     }
     producer.finish().await.unwrap();
     assert_eq!(files, file_count);
+    assert_eq!(checkpoints.remaining, [1]);
+    assert!(
+        read_document::<FileBatch>(&directory, &file_batch_name(0), &master, operation)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         waves.len(),
         1,
@@ -199,19 +359,46 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
         1,
         "actual leased CAS deduplicates identical payloads"
     );
+    let budget = WaveBudget::for_wave(1, &wave).unwrap();
     let db = StateDb::open_native(&directory_path.join("fixture.db")).unwrap();
-    let check: Check = Arc::new(|| Ok(()));
-    let receipt = prepare_wave(
-        wave,
-        BTreeSet::from([noland_cas::blake3_hex(&payload)]),
-        &directory,
-        &directory_path,
-        &master,
-        operation,
-        &db,
-        &check,
-    )
+    let now = chrono::Utc::now();
+    db.upsert_operation(&OperationRecord {
+        operation_id: operation,
+        kind: "backup".into(),
+        app_id: None,
+        state: "UPLOADING".into(),
+        created_at: now,
+        updated_at: now,
+        last_error: None,
+        detail_json: json!({}),
+    })
     .unwrap();
+    let check: Check = Arc::new(|| Ok(()));
+    let codecs = CodecPool::new(1).unwrap();
+    let receipt = {
+        let directory = Arc::clone(&directory);
+        let directory_path = directory_path.clone();
+        let master = master.clone();
+        let db = db.clone();
+        let hash = noland_cas::blake3_hex(&payload);
+        codecs
+            .submit(move || {
+                prepare_wave(
+                    wave,
+                    BTreeSet::from([hash]),
+                    &directory,
+                    &directory_path,
+                    &master,
+                    operation,
+                    &db,
+                    &check,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap()
+    };
     assert_eq!(receipt.packs.len(), 1);
     assert_eq!(receipt.packs[0].entries.len(), 1);
     assert_eq!(
@@ -223,7 +410,162 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
         .unwrap(),
         payload
     );
-    drop(db);
+    let provider_root = fixture.root.join("test-repository");
+    let provider = noland_storage::LocalStorage::new(&provider_root);
+    let limits = Limits::new(2, budget.bytes, PACK_TARGET);
+    let session = PackUploadSession::new(&provider, Some(&db), Some(operation));
+    let mut uploads = RollingUploadWindow::new(limits.slots, limits.bytes);
+    let mut handoff = PackHandoff::default();
+    let expected_key = noland_state_core::pack_key(&receipt.packs[0].pack_id);
+    for replay in [false, true] {
+        let receipt = if replay {
+            read_document::<WaveReceipt>(&directory, &wave_name(0, 0), &master, operation)
+                .unwrap()
+                .unwrap()
+        } else {
+            receipt.clone()
+        };
+        assert_eq!(
+            noland_state_core::pack_key(&receipt.packs[0].pack_id),
+            expected_key
+        );
+        handoff.reserve(budget);
+        assert!(handoff.accept(budget, receipt).unwrap().is_none());
+        assert!(streaming_upload::enqueue_ready_group(
+            &mut handoff.ready,
+            &mut handoff.reserved,
+            &mut uploads,
+            &limits,
+            1,
+            false,
+            &session
+        )
+        .unwrap()
+        .is_some());
+        let packs = loop {
+            if let UploadEvent::Completed(result) =
+                streaming_upload::upload_event(&mut uploads).await
+            {
+                break result.unwrap();
+            }
+        };
+        assert_eq!(packs.len(), 1);
+        assert_eq!(handoff.uploaded(packs[0].0).unwrap(), Some((0, 0)));
+        assert!(db.sync_journal_completed(operation, &expected_key).unwrap());
+        if !replay {
+            ready_waves[0] = 1;
+        }
+        checkpoint_files(
+            &directory,
+            &master,
+            operation,
+            0,
+            &captured,
+            &ready_waves,
+            &mut checkpoints,
+        )
+        .unwrap();
+        let saved: FileBatch = read_document(&directory, &file_batch_name(0), &master, operation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.batch, 0);
+        assert_eq!(saved.files.len(), file_count);
+        assert_eq!(checkpoints.remaining, [0]);
+        assert!(uploads.is_empty() && handoff.reserved.is_empty() && handoff.remaining.is_empty());
+        assert_eq!(
+            noland_pack::extract_chunk(
+                &provider_root.join(&expected_key),
+                &packs[0].1.entries[0],
+                &master
+            )
+            .unwrap(),
+            payload
+        );
+    }
+}
+
+#[test]
+fn capture_layout_keeps_old_headers_and_new_ranges_within_receipt_batches() {
+    let operation = Uuid::new_v4();
+    let mut header: Header = serde_json::from_value(json!({
+        "operation": operation,
+        "parent": null,
+        "inherited": [],
+    }))
+    .unwrap();
+    let mut sizes = vec![1; FILE_RECEIPT_BATCH + 2];
+    sizes[1] = streaming_upload::CAPTURE_SEGMENT_BYTES + 1;
+    assert_eq!(
+        header.capture_layout.ranges(sizes.iter().copied()),
+        [
+            (0, FILE_RECEIPT_BATCH),
+            (FILE_RECEIPT_BATCH, FILE_RECEIPT_BATCH + 2)
+        ]
+    );
+
+    header.capture_layout = CaptureLayout::ByteBoundedV2;
+    let mut encoded = serde_json::to_value(&header).unwrap();
+    let decoded: Header = serde_json::from_value(encoded.clone()).unwrap();
+    let ranges = decoded.capture_layout.ranges(sizes.iter().copied());
+    assert_eq!(
+        ranges,
+        [
+            (0, 1),
+            (1, 2),
+            (2, FILE_RECEIPT_BATCH),
+            (FILE_RECEIPT_BATCH, FILE_RECEIPT_BATCH + 2)
+        ]
+    );
+    encoded["capture_layout"] = json!("unknown_layout");
+    assert!(serde_json::from_value::<Header>(encoded).is_err());
+}
+
+#[tokio::test]
+async fn codec_pool_reuses_threads_and_joins_before_returning() {
+    let pool = CodecPool::new(1).unwrap();
+    let run = || pool.submit(|| Ok(std::thread::current().id())).unwrap();
+    let first = run().await.unwrap().unwrap();
+    assert_eq!(first, run().await.unwrap().unwrap());
+    let (entered, started) = std::sync::mpsc::sync_channel(1);
+    let pending = pool
+        .submit(move || {
+            entered.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            Ok(7)
+        })
+        .unwrap();
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(pool);
+    assert_eq!(pending.await.unwrap().unwrap(), 7);
+}
+
+#[test]
+fn windows_wave_waits_for_distinct_receipts_for_all_its_packs() {
+    let budget = WaveBudget {
+        first: 2,
+        count: 2,
+        bytes: 20,
+    };
+    let mut handoff = PackHandoff::default();
+    handoff.reserve(budget);
+    let packs = ["first", "second"].map(|id| BuiltPack {
+        pack_id: id.to_owned(),
+        path: PathBuf::new(),
+        bytes: 10,
+        entries: Vec::new(),
+        checksum: String::new(),
+    });
+    let wave = WaveReceipt {
+        operation: Uuid::new_v4(),
+        file: 4,
+        wave: 1,
+        hashes: vec![],
+        packs: packs.into_iter().collect(),
+    };
+    assert!(handoff.accept(budget, wave).unwrap().is_none());
+    assert!(handoff.uploaded(3).unwrap().is_none());
+    assert!(handoff.uploaded(3).is_err());
+    assert_eq!(handoff.uploaded(2).unwrap(), Some((4, 1)));
 }
 
 #[test]

@@ -3509,7 +3509,7 @@ impl Tracker {
                 .check_previous(old, self.shared.uncertainty_epoch.load(Ordering::Acquire))?;
             if let Some(old) = old {
                 ensure!(
-                    old.pending.is_none() && old.record.pending_work.is_none(),
+                    old.pending.is_none() && old.record.pending_references().next().is_none(),
                     "bundle has active or durable original work; recover/finalize it before changing authority"
                 );
                 ensure!(
@@ -3615,6 +3615,9 @@ impl Tracker {
             app_running: old_record.and_then(|old| old.app_running),
             capture_receipt: None,
             pending_work: None,
+            backup_destinations: old_record
+                .map(|old| old.backup_destinations.clone())
+                .unwrap_or_default(),
         };
         record.validate()?;
         // Only native metadata is read here. App installations are not hashed to
@@ -4304,7 +4307,7 @@ fn pristine_metadata_enrollment(app: &crate::Runtime) -> bool {
         && !app.record.baseline_full_scope
         && app.baseline.is_none()
         && app.record.capture_receipt.is_none()
-        && app.record.pending_work.is_none()
+        && app.record.pending_references().next().is_none()
         && app.pending.is_none()
         && app.scheduler.flight.is_none()
         && app.record.previous_bundle_manifest.is_none()

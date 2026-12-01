@@ -4,7 +4,7 @@ use std::fmt;
 #[cfg(any(unix, windows))]
 use noland_state_core::StateError;
 #[cfg(any(unix, windows))]
-use noland_storage::{RemoteKey, SharedStorageProvider};
+use noland_storage::{CatalogEvidence, RemoteKey, SharedStorageProvider};
 
 /// Fixed, non-secret failure classes. None implies that a repository is empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,7 +53,7 @@ impl ProviderProbeClass {
     fn listing_message(self) -> &'static str {
         match self {
             Self::Authentication => {
-                "The provider rejected authentication or access to its root listing."
+                "The provider rejected authentication or access. If this connection uses OAuth, choose Reauthorize and sign in to the same account."
             }
             Self::RateLimited => "The provider rate-limited the root listing. Try again later.",
             Self::Retryable => "The provider root listing failed temporarily. Try again.",
@@ -106,6 +106,8 @@ impl ProviderProbeClass {
 pub enum ProviderProbeFailure {
     VaultAccess,
     TransportSetup,
+    RetainedCredentialInventory,
+    RetainedCredentialRecovery,
     RootListing(ProviderProbeClass),
     CatalogHead(ProviderProbeClass),
     NamespaceInventory(ProviderProbeClass),
@@ -121,6 +123,9 @@ impl ProviderProbeFailure {
         match self {
             Self::VaultAccess => "vault_access",
             Self::TransportSetup => "transport_setup",
+            Self::RetainedCredentialInventory | Self::RetainedCredentialRecovery => {
+                "credential_recovery"
+            }
             Self::RootListing(_) => "root_listing",
             Self::CatalogHead(_) | Self::MissingCatalogHead => "catalog_head",
             Self::NamespaceInventory(_) => "namespace_inventory",
@@ -135,6 +140,8 @@ impl ProviderProbeFailure {
         match self {
             Self::VaultAccess => "private_provider_access_failed",
             Self::TransportSetup => "native_transport_setup_failed",
+            Self::RetainedCredentialInventory => "retained_session_inventory_failed",
+            Self::RetainedCredentialRecovery => "retained_session_recovery_failed",
             Self::RootListing(class)
             | Self::CatalogHead(class)
             | Self::NamespaceInventory(class) => class.reason(),
@@ -154,13 +161,19 @@ impl ProviderProbeFailure {
             Self::TransportSetup => {
                 "QuickSave could not prepare the native transport for provider verification."
             }
+            Self::RetainedCredentialInventory => {
+                "QuickSave could not verify an earlier local provider session. The saved connection was not reset."
+            }
+            Self::RetainedCredentialRecovery => {
+                "QuickSave could not finish saving credentials from an earlier provider session. The saved connection was not reset."
+            }
             Self::RootListing(class) => class.listing_message(),
             Self::CatalogHead(_) => "QuickSave could not check for the repository catalog head.",
             Self::NamespaceInventory(_) => {
                 "QuickSave could not verify that the repository namespace is empty."
             }
             Self::MissingCatalogHead => {
-                "Existing repository objects lack a verifiable catalog head; recovery is required."
+                "Provider access worked, but backup files have no verified catalog. Recover the repository before uploading; signing in again will not repair it."
             }
             Self::CatalogVerification => {
                 "QuickSave could not read and authenticate the existing repository catalog."
@@ -182,6 +195,8 @@ impl ProviderProbeFailure {
         [
             Self::VaultAccess,
             Self::TransportSetup,
+            Self::RetainedCredentialInventory,
+            Self::RetainedCredentialRecovery,
             Self::MissingCatalogHead,
             Self::CatalogVerification,
             Self::TransportFinalization,
@@ -236,70 +251,65 @@ pub(crate) async fn probe_repository(
     if !root.ok {
         return Err(root_listing_failure(&root.detail));
     }
-    let head = provider
-        .stat(&RemoteKey::new(noland_state_core::catalog_latest_key()))
-        .await
-        .map_err(|error| Failure::CatalogHead(ProviderProbeClass::from_state_error(error)))?;
-    if head.is_none() {
-        // An absent head is not proof of an empty repository.
-        for prefix in [
-            "catalog",
-            "bundles",
-            "packs",
-            "checkpoints",
-            "instances",
-            "maintenance",
-            "deletions",
-        ] {
-            let entries = provider
-                .list_prefix(&RemoteKey::new(prefix))
-                .await
-                .map_err(|error| {
-                    Failure::NamespaceInventory(ProviderProbeClass::from_state_error(error))
-                })?;
-            if entries.iter().any(|entry| !entry.is_prefix) {
+    let verification = match noland_storage::load_catalog_with_evidence(provider, master).await {
+        Ok(Some((_, CatalogEvidence::Published))) => Ok("authenticated_live_catalog"),
+        Ok(Some((_, CatalogEvidence::RecoveredBundles))) => {
+            Ok("authenticated_committed_bundle_recovery")
+        }
+        Err(_) => Err(Failure::CatalogVerification),
+        Ok(None) => {
+            // Missing catalog evidence does not prove absence of payloads.
+            if !repository_namespace_has_payloads(provider).await? {
                 return Ok(json!({
                     "providerId":provider_id,"canList":true,"canRead":false,
-                    "repositoryAccessible":false,"repositoryEmpty":false,"keyVerified":false,
-                    "observedAt":observed,"evidence":Failure::MissingCatalogHead.reason(),
-                    "error":Failure::MissingCatalogHead.message(),
+                    "repositoryAccessible":true,"repositoryEmpty":true,"keyVerified":false,
+                    "observedAt":observed,"evidence":"provider_root_list_and_empty_repository_namespace_inventory",
+                    "error":null,
                 }));
             }
+            Err(Failure::MissingCatalogHead)
         }
-        return Ok(json!({
-            "providerId":provider_id,"canList":true,"canRead":false,
-            "repositoryAccessible":true,"repositoryEmpty":true,"keyVerified":false,
-            "observedAt":observed,"evidence":"provider_root_list_and_empty_repository_namespace_inventory",
-            "error":null,
-        }));
-    }
-
-    let verified = match noland_storage::load_catalog(provider, master).await {
-        Ok(catalog)
-            if catalog.heads.is_empty()
-                && catalog.apps.is_empty()
-                && catalog.instances.is_empty() =>
-        {
-            // If LATEST vanished after stat, the loader can return a synthetic
-            // empty document. Require a committed revision before reporting it
-            // as an authenticated catalog, even if it has no visible contents.
-            let marker = RemoteKey::new(format!(
-                "catalog/commits/{}.{}",
-                catalog.catalog_commit_id,
-                noland_state_core::COMMITTED_MARKER
-            ));
-            matches!(provider.stat(&marker).await, Ok(Some(_)))
-        }
-        Ok(_) => true,
-        Err(_) => false,
     };
+    let (evidence, error) = match verification {
+        Ok(evidence) => (evidence, None),
+        Err(failure) => (failure.reason(), Some(failure.message())),
+    };
+    let verified = error.is_none();
     Ok(json!({
         "providerId":provider_id,"canList":true,"canRead":verified,
         "repositoryAccessible":verified,"repositoryEmpty":false,"keyVerified":verified,
-        "observedAt":observed,
-        "evidence":if verified {"authenticated_live_catalog"} else {Failure::CatalogVerification.reason()},
-        "error":if verified {None} else {Some(Failure::CatalogVerification.message())},
+        "observedAt":observed,"evidence":evidence,"error":error,
     }))
+}
+
+#[cfg(any(unix, windows))]
+async fn repository_namespace_has_payloads(
+    provider: &dyn SharedStorageProvider,
+) -> Result<bool, ProviderProbeFailure> {
+    for prefix in [
+        "packs",
+        "catalog",
+        "bundles",
+        "checkpoints",
+        "instances",
+        "maintenance",
+        "deletions",
+        "objects",
+        "commits",
+    ] {
+        let entries = provider
+            .list_prefix(&RemoteKey::new(prefix))
+            .await
+            .map_err(|error| {
+                ProviderProbeFailure::NamespaceInventory(ProviderProbeClass::from_state_error(
+                    error,
+                ))
+            })?;
+        if entries.iter().any(|entry| !entry.is_prefix) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -307,6 +317,191 @@ mod tests {
     use super::*;
     use ProviderProbeClass as Class;
     use ProviderProbeFailure as Failure;
+
+    #[cfg(any(unix, windows))]
+    mod repository {
+        use super::*;
+        use noland_crypto::MasterKey;
+        use noland_state_core::{
+            catalog_commit_key, catalog_latest_key, AppId, AppIdentity, BackupMode, BundleManifest,
+            ManifestApp, ManifestSource, COMMITTED_MARKER,
+        };
+        use noland_storage::{commit_bundle, update_catalog_with_bundle, LocalStorage};
+        use std::collections::BTreeMap;
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::time::SystemTime;
+
+        async fn commit_fixture_bundle(
+            storage: &LocalStorage,
+            master: &MasterKey,
+        ) -> BundleManifest {
+            storage.ensure_root().await.unwrap();
+            let manifest = BundleManifest::new(
+                ManifestApp::from(&AppIdentity::new(
+                    AppId::desktop("probe-fixture"),
+                    "Fixture",
+                )),
+                ManifestSource {
+                    instance_id: uuid::Uuid::new_v4(),
+                    image_id: "probe-fixture".into(),
+                    captured_at: chrono::Utc::now(),
+                },
+                BackupMode::PersonalState,
+            );
+            commit_bundle(storage, master, &manifest, &[], None)
+                .await
+                .unwrap();
+            manifest
+        }
+
+        #[tokio::test]
+        async fn probe_authenticates_committed_history_without_republishing_latest() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("repository");
+            let storage = LocalStorage::new(&root);
+            let master = MasterKey::from_bytes([7; 32]);
+            let manifest = commit_fixture_bundle(&storage, &master).await;
+            let catalog = update_catalog_with_bundle(&storage, &master, &manifest, 0)
+                .await
+                .unwrap();
+            let latest = root.join(catalog_latest_key());
+            let commit = root.join(catalog_commit_key(catalog.catalog_commit_id));
+            let marker = commit.with_extension(COMMITTED_MARKER);
+            let commit_contents = fs::read(&commit).unwrap();
+            let marker_contents = fs::read(&marker).unwrap();
+            fs::remove_file(&latest).unwrap();
+
+            let report = probe_repository(&storage, &master, "fixture")
+                .await
+                .unwrap();
+            assert_eq!(report["providerId"], "fixture");
+            assert_eq!(report["canList"], true);
+            assert_eq!(report["canRead"], true);
+            assert_eq!(report["repositoryAccessible"], true);
+            assert_eq!(report["repositoryEmpty"], false);
+            assert_eq!(report["keyVerified"], true);
+            assert_eq!(report["evidence"], "authenticated_live_catalog");
+            assert!(report["error"].is_null());
+
+            let wrong_key = MasterKey::from_bytes([8; 32]);
+            let report = probe_repository(&storage, &wrong_key, "fixture")
+                .await
+                .unwrap();
+            assert_unverified(&report, Failure::CatalogVerification);
+
+            assert!(!latest.try_exists().unwrap());
+            assert_eq!(fs::read(commit).unwrap(), commit_contents);
+            assert_eq!(fs::read(marker).unwrap(), marker_contents);
+        }
+
+        #[tokio::test]
+        async fn probe_authenticates_committed_bundle_recovery_without_writes() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("repository");
+            let storage = LocalStorage::new(&root);
+            let master = MasterKey::from_bytes([7; 32]);
+            commit_fixture_bundle(&storage, &master).await;
+            assert!(fs::read_dir(root.join("catalog")).unwrap().next().is_none());
+            let before = repository_snapshot(&root);
+
+            let report = probe_repository(&storage, &master, "fixture")
+                .await
+                .unwrap();
+            assert_eq!(report["providerId"], "fixture");
+            assert_eq!(report["canList"], true);
+            assert_eq!(report["canRead"], true);
+            assert_eq!(report["repositoryAccessible"], true);
+            assert_eq!(report["repositoryEmpty"], false);
+            assert_eq!(report["keyVerified"], true);
+            assert_eq!(
+                report["evidence"],
+                "authenticated_committed_bundle_recovery"
+            );
+            assert!(report["error"].is_null());
+            assert_eq!(repository_snapshot(&root), before);
+
+            let wrong_key = MasterKey::from_bytes([8; 32]);
+            let report = probe_repository(&storage, &wrong_key, "fixture")
+                .await
+                .unwrap();
+            assert_unverified(&report, Failure::CatalogVerification);
+            assert_eq!(repository_snapshot(&root), before);
+        }
+
+        fn repository_snapshot(root: &Path) -> BTreeMap<PathBuf, (SystemTime, Option<Vec<u8>>)> {
+            let mut snapshot = BTreeMap::new();
+            for entry in fs::read_dir(root).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let metadata = entry.metadata().unwrap();
+                let contents = if metadata.is_dir() {
+                    snapshot.extend(repository_snapshot(&path));
+                    None
+                } else {
+                    assert!(metadata.is_file());
+                    Some(fs::read(&path).unwrap())
+                };
+                snapshot.insert(path, (metadata.modified().unwrap(), contents));
+            }
+            snapshot
+        }
+
+        #[tokio::test]
+        async fn probe_rejects_orphan_packs_and_foreign_repository_payloads() {
+            let master = MasterKey::from_bytes([7; 32]);
+            for key in [
+                "packs/orphan.pack",
+                "catalog/commits/staged.enc",
+                "objects/foreign",
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let storage = LocalStorage::new(temp.path());
+                let path = temp.path().join(key);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"synthetic payload").unwrap();
+
+                let report = probe_repository(&storage, &master, "fixture")
+                    .await
+                    .unwrap();
+                assert_unverified(&report, Failure::MissingCatalogHead);
+                assert!(!temp.path().join(catalog_latest_key()).try_exists().unwrap());
+                assert_eq!(fs::read(path).unwrap(), b"synthetic payload");
+            }
+        }
+
+        #[tokio::test]
+        async fn probe_accepts_a_genuinely_empty_root_without_verifying_the_key() {
+            let temp = tempfile::tempdir().unwrap();
+            let storage = LocalStorage::new(temp.path());
+            let master = MasterKey::from_bytes([7; 32]);
+
+            let report = probe_repository(&storage, &master, "fixture")
+                .await
+                .unwrap();
+            assert_eq!(report["canList"], true);
+            assert_eq!(report["canRead"], false);
+            assert_eq!(report["repositoryAccessible"], true);
+            assert_eq!(report["repositoryEmpty"], true);
+            assert_eq!(report["keyVerified"], false);
+            assert_eq!(
+                report["evidence"],
+                "provider_root_list_and_empty_repository_namespace_inventory"
+            );
+            assert!(report["error"].is_null());
+            assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+        }
+
+        fn assert_unverified(report: &serde_json::Value, failure: Failure) {
+            assert_eq!(report["canList"], true);
+            assert_eq!(report["canRead"], false);
+            assert_eq!(report["repositoryAccessible"], false);
+            assert_eq!(report["repositoryEmpty"], false);
+            assert_eq!(report["keyVerified"], false);
+            assert_eq!(report["evidence"], failure.reason());
+            assert_eq!(report["error"], failure.message());
+        }
+    }
 
     #[test]
     fn probe_failure_stages_reasons_and_activity_allowlist_are_fixed() {
@@ -320,6 +515,16 @@ mod tests {
                 Failure::TransportSetup,
                 "transport_setup",
                 "native_transport_setup_failed",
+            ),
+            (
+                Failure::RetainedCredentialInventory,
+                "credential_recovery",
+                "retained_session_inventory_failed",
+            ),
+            (
+                Failure::RetainedCredentialRecovery,
+                "credential_recovery",
+                "retained_session_recovery_failed",
             ),
             (
                 Failure::RootListing(Class::Authentication),

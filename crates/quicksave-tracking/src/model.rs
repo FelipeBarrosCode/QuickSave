@@ -7,7 +7,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
 pub const MAX_SOFTWARE: usize = 4096;
@@ -29,7 +28,6 @@ pub trait TrackingClock: std::fmt::Debug + Send + Sync + 'static {
 pub struct TrackingPolicy {
     pub(crate) data_dir: PathBuf,
     pub excluded_paths: Vec<PathBuf>,
-    pub audit_interval: Duration,
     pub supports_deletion_snapshots: bool,
     /// Set only when the native writer and publication guard support directory
     /// and confined link evidence, including genuinely empty full-root captures.
@@ -46,7 +44,7 @@ impl TrackingPolicy {
         Self {
             excluded_paths: Vec::new(),
             data_dir,
-            audit_interval: Duration::from_secs(60),
+
             supports_deletion_snapshots: false,
             supports_metadata_snapshots: false,
             max_file_bytes: 1024 * 1024 * 1024 * 1024,
@@ -57,7 +55,7 @@ impl TrackingPolicy {
     }
 
     /// Native-only test/host clock injection. Does not disable watchers, discard
-    /// hints, change production quiet/audit intervals, or imply clean data.
+    /// hints, change the quiet period, or imply clean data.
     pub fn with_clock(mut self, clock: Arc<dyn TrackingClock>) -> Self {
         self.clock = Some(clock);
         self
@@ -65,11 +63,7 @@ impl TrackingPolicy {
 
     pub(crate) fn validate(&self) -> Result<()> {
         validate_absolute(&self.data_dir)?;
-        ensure!(
-            self.audit_interval >= Duration::from_secs(5)
-                && self.audit_interval <= Duration::from_secs(60 * 60),
-            "audit interval must be between five seconds and one hour"
-        );
+
         ensure!(self.max_file_bytes > 0, "invalid streaming file bound");
         ensure!(self.excluded_paths.len() <= 128, "too many excluded roots");
         for path in &self.excluded_paths {
@@ -674,12 +668,45 @@ impl std::io::Write for HashWriter<'_> {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct BaselineReference {
     pub name: String,
     pub hash: String,
     pub grant: Value,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct BackupDestination {
+    baseline: Option<BaselineReference>,
+    baseline_full_scope: bool,
+    capture_receipt: Option<Value>,
+    pending_work: Option<Value>,
+    last_confirmed_uploaded_generation: u64,
+    last_saved_at: Option<String>,
+}
+
+impl BackupDestination {
+    fn from_record(record: &TrackedSoftware) -> Self {
+        Self {
+            baseline: record.baseline.clone(),
+            baseline_full_scope: record.baseline_full_scope,
+            capture_receipt: record.capture_receipt.clone(),
+            pending_work: record.pending_work.clone(),
+            last_confirmed_uploaded_generation: record.last_confirmed_uploaded_generation,
+            last_saved_at: record.last_saved_at.clone(),
+        }
+    }
+
+    fn apply(self, record: &mut TrackedSoftware) {
+        record.baseline = self.baseline;
+        record.baseline_full_scope = self.baseline_full_scope;
+        record.capture_receipt = self.capture_receipt;
+        record.pending_work = self.pending_work;
+        record.last_confirmed_uploaded_generation = self.last_confirmed_uploaded_generation;
+        record.last_saved_at = self.last_saved_at;
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -722,11 +749,13 @@ pub struct TrackedSoftware {
     pub(crate) auto_enrollment: Option<crate::bundle::AutoEnrollment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) app_running: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub(crate) capture_receipt: Option<Value>,
     /// Non-secret authenticated reference only; never exposed in UI DTOs.
     #[serde(default)]
     pub(crate) pending_work: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) backup_destinations: BTreeMap<String, BackupDestination>,
 }
 
 impl TrackedSoftware {
@@ -769,6 +798,141 @@ impl TrackedSoftware {
         if let Some(grant) = &self.autosave_grant {
             bounded_json(grant, 16_384)?;
         }
+        ensure!(
+            self.backup_destinations.len() <= 256,
+            "too many backup destinations"
+        );
+        for (provider, destination) in &self.backup_destinations {
+            validate_id(provider)?;
+            ensure!(
+                destination.last_confirmed_uploaded_generation <= self.dirty_generation,
+                "invalid destination generation ordering"
+            );
+            if let Some(reference) = &destination.pending_work {
+                bounded_json(reference, 64 * 1024)?;
+                ensure!(
+                    reference["scope"]["providerId"] == provider.as_str(),
+                    "pending work is bound to another destination"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pending_references(&self) -> impl Iterator<Item = &Value> {
+        self.pending_work.iter().chain(
+            self.backup_destinations
+                .values()
+                .filter_map(|state| state.pending_work.as_ref()),
+        )
+    }
+
+    fn legacy_pending_destination(&self) -> Option<&str> {
+        self.pending_work.as_ref().and_then(|reference| {
+            reference["scope"]["providerId"]
+                .as_str()
+                .or(self.provider_id.as_deref())
+        })
+    }
+
+    pub(crate) fn pending_for(&self, provider: &str) -> Option<&Value> {
+        self.pending_work
+            .as_ref()
+            .filter(|_| self.legacy_pending_destination() == Some(provider))
+            .or_else(|| {
+                self.backup_destinations
+                    .get(provider)?
+                    .pending_work
+                    .as_ref()
+            })
+    }
+
+    /// A private operation view; never persist it as the app's default record.
+    pub(crate) fn for_destination(&self, provider: &str) -> Self {
+        let mut view = self.clone();
+        if self.provider_id.as_deref() != Some(provider) {
+            self.backup_destinations
+                .get(provider)
+                .cloned()
+                .unwrap_or_default()
+                .apply(&mut view);
+            view.provider_id = Some(provider.into());
+            view.autosave = false;
+            view.autosave_grant = None;
+        }
+        view.pending_work = self.pending_for(provider).cloned();
+        view.backup_destinations.clear();
+        view
+    }
+
+    pub(crate) fn change_default_destination(&mut self, provider: Option<&str>) -> Result<()> {
+        let old = self.provider_id.clone();
+        if let Some(detached) = self
+            .legacy_pending_destination()
+            .filter(|id| Some(*id) != old.as_deref())
+            .map(str::to_owned)
+        {
+            let entry = self.backup_destinations.entry(detached).or_default();
+            ensure!(
+                entry.pending_work.is_none(),
+                "conflicting retained backup destinations"
+            );
+            entry.pending_work = self.pending_work.take();
+        }
+        let incoming = provider
+            .and_then(|id| self.backup_destinations.get_mut(id))
+            .map(std::mem::take)
+            .unwrap_or_default();
+        if let Some(old) = old {
+            let previous = BackupDestination::from_record(self);
+            self.backup_destinations.insert(old, previous);
+        } else {
+            ensure!(
+                self.pending_work.is_none(),
+                "original backup destination is unknown"
+            );
+        }
+        self.provider_id = provider.map(str::to_owned);
+        incoming.apply(self);
+        Ok(())
+    }
+
+    pub(crate) fn update_destination(&mut self, destination: &Self) -> Result<()> {
+        let provider = destination
+            .provider_id
+            .as_deref()
+            .context("missing backup destination")?;
+        ensure!(
+            self.id == destination.id,
+            "backup destination belongs to another app"
+        );
+        let state = BackupDestination::from_record(destination);
+        if self.provider_id.as_deref() == Some(provider) {
+            // Older builds could leave a retained frame in the single slot after
+            // the default changed. Preserve it verbatim under its signed target.
+            if let Some(previous) = self
+                .legacy_pending_destination()
+                .filter(|id| *id != provider)
+                .map(str::to_owned)
+            {
+                let entry = self.backup_destinations.entry(previous).or_default();
+                ensure!(
+                    entry.pending_work.is_none(),
+                    "conflicting retained backup destinations"
+                );
+                entry.pending_work = self.pending_work.take();
+            }
+            if let Some(existing) = self.backup_destinations.get_mut(provider) {
+                // Explicit nulls retire old map fields across merge-patch stores.
+                *existing = BackupDestination::default();
+            }
+            state.apply(self);
+        } else {
+            if self.legacy_pending_destination() == Some(provider) {
+                self.pending_work = None;
+            }
+            self.backup_destinations.insert(provider.to_owned(), state);
+        }
         Ok(())
     }
 
@@ -787,7 +951,11 @@ impl TrackedSoftware {
     }
 
     pub(crate) fn autosave_scope(&self) -> Value {
-        json!({"version": 1, "tracking": self.tracking_scope(), "providerId": self.provider_id})
+        self.backup_scope(self.provider_id.as_deref())
+    }
+
+    pub(crate) fn backup_scope(&self, provider: Option<&str>) -> Value {
+        json!({"version": 1, "tracking": self.tracking_scope(), "providerId": provider})
     }
 
     pub(crate) fn baseline_scope(&self, name: &str, hash: &str) -> Value {

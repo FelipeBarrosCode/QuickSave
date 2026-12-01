@@ -23,7 +23,7 @@ pub use profile::{
     TransferProfile,
 };
 pub use providers::{adapter_for, Dispatcher};
-pub use resources::WorkerResources;
+pub use resources::{WorkerResources, BACKUP_MEMORY_PER_WORKER};
 pub use session::{session_from_input, TokenMode};
 pub use tuning::{
     classify_remote_error, ProviderRootIdentity, RemoteErrorClass, TransferTuning, TransferWorkload,

@@ -1024,6 +1024,7 @@ pub fn validate_query(name: &str, params: &Value) -> Result<()> {
         | "vault_status"
         | "vault_readiness"
         | "provider_types"
+        | "resume_saved_connections"
         | "software"
         | "activity"
         | "noland_import_preview"

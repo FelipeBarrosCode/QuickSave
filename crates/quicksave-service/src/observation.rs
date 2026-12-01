@@ -2897,9 +2897,7 @@ mod tests {
             let mut policy = TrackingPolicy::new(&data);
             policy.supports_metadata_snapshots = true;
             policy.excluded_paths.push(data.clone());
-            // Keep periodic audits outside these bounded unit-test windows.
-            // The initial mandatory audit still runs and remains observable.
-            policy.audit_interval = Duration::from_secs(60 * 60);
+
             let (initial_audit_tx, initial_audit_rx) = sync_channel(1);
             let tracking = Arc::new(TestTrackingStore {
                 store: store.clone(),

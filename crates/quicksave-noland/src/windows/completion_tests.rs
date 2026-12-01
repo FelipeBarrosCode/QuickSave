@@ -4,6 +4,10 @@
 //! isolated fixtures. No rclone, OS vault, provider account or collector is run.
 use super::*;
 use crate::windows::tests::Fixture;
+use async_trait::async_trait;
+use bytes::Bytes;
+use noland_state_core::{bundle_dir, Result as StorageResult, COMMITTED_MARKER};
+use noland_storage::{Health, LocalStorage, RemoteEntry, RemoteKey, RemoteMeta};
 use quicksave_state::{CredentialVault, MemoryVault, QUICKSAVE_VAULT_SERVICE};
 use quicksave_tracking::{NativeCaptureReceipt, Tracker, TrackingPolicy, TrackingStore};
 
@@ -169,24 +173,11 @@ impl Drop for ActualCapture {
     }
 }
 
-async fn actual_capture(empty_full: bool) -> ActualCapture {
-    let fixture = Fixture::new();
-    let source_path = fixture.root.join("software");
-    let source = SafeRoot::open(&source_path).unwrap();
-    if !empty_full {
-        source
-            .write_new("save.dat", |file| {
-                file.write_all(b"actual native capture fixture bytes")?;
-                Ok(())
-            })
-            .unwrap();
-    }
-    let vault = Arc::new(MemoryVault::default());
-    let store = WorkspaceStore::open_with_vault(&fixture.root.join("data"), vault.clone()).unwrap();
+fn connected_provider(store: &WorkspaceStore, prefix: &str) -> String {
     let configured = store
         .connect_provider(&json!({
             "kind":"backblaze_b2","name":"Isolated completion metadata",
-            "bucket":"synthetic-bucket","prefix":"synthetic-prefix",
+            "bucket":"synthetic-bucket","prefix":prefix,
             "credentials":{"type":"backblaze_b2","value":{
                 "key_id":"synthetic-key","application_key":"synthetic-injected-secret",
             }},
@@ -205,27 +196,71 @@ async fn actual_capture(empty_full: bool) -> ActualCapture {
             }),
         )
         .unwrap(); // Fixture observation, never production permission/durability.
+    provider
+}
+
+async fn actual_capture(empty_full: bool) -> ActualCapture {
+    actual_capture_at_destination(empty_full, false).await
+}
+
+async fn actual_capture_at_destination(empty_full: bool, alternate: bool) -> ActualCapture {
+    let fixture = Fixture::new();
+    let source_path = fixture.root.join("software");
+    let source = SafeRoot::open(&source_path).unwrap();
+    if !empty_full {
+        source
+            .write_new("save.dat", |file| {
+                file.write_all(b"actual native capture fixture bytes")?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let vault = Arc::new(MemoryVault::default());
+    let store = WorkspaceStore::open_with_vault(&fixture.root.join("data"), vault.clone()).unwrap();
+    let default_provider = connected_provider(&store, "synthetic-prefix");
+    let provider = if alternate {
+        connected_provider(&store, "synthetic-alternate")
+    } else {
+        default_provider.clone()
+    };
     let mut policy = TrackingPolicy::new(fixture.root.join("data"));
     policy.supports_metadata_snapshots = true;
     policy.supports_deletion_snapshots = true;
-    policy.audit_interval = Duration::from_secs(3600);
+
     policy.max_file_bytes = 1024 * 1024;
-    let tracker = Arc::new(
-        Tracker::open(
-            Arc::new(Store(store.clone())),
-            Arc::new(|_| bail!("no automatic enqueue consent in this fixture")),
-            policy,
+    let open_tracker = || {
+        Arc::new(
+            Tracker::open(
+                Arc::new(Store(store.clone())),
+                Arc::new(|_| bail!("no automatic enqueue consent in this fixture")),
+                policy.clone(),
+            )
+            .unwrap(),
         )
-        .unwrap(),
-    );
+    };
+    let mut tracker = open_tracker();
     let mut identity = AppIdentity::new(AppId::steam(480), "Native completion fixture");
     identity.steam_app_id = Some(480);
     tracker.approve_software(&json!({
         "softwareId":SOFTWARE,"appId":INSTANCE,"name":identity.display_name,
-        "sourceIdentity":identity,"providerId":provider,
+        "sourceIdentity":identity,"providerId":default_provider,
         "roots":[{"path":source_path,"role":"save"}],
         "_approvedPaths":[{"path":source_path,"kind":"directory","identity":source.identity().unwrap()}],
     })).unwrap();
+    tracker.scan_metadata(SOFTWARE).unwrap();
+    if alternate {
+        // Leave an authentic interrupted plan on A, as after a restart.
+        tracker
+            .prepare_upload_scope(SOFTWARE, &default_provider, None)
+            .unwrap();
+        tracker.shutdown().unwrap();
+        tracker = open_tracker();
+        tracker.scan_metadata(SOFTWARE).unwrap();
+        assert!(tracker
+            .prepare_upload_scope(SOFTWARE, &default_provider, None)
+            .unwrap_err()
+            .is::<quicksave_tracking::UploadPreparationFailure>());
+    }
     let engine = NativeEngine::open(&fixture.root.join("data"), &fixture.root.join("home"))
         .unwrap()
         .with_workspace(store.clone())
@@ -498,7 +533,7 @@ impl FrozenPlan {
     }
 }
 
-async fn publish(fixture: &ActualCapture) {
+async fn write_bundle(fixture: &ActualCapture) {
     noland_storage::commit_bundle_with_pack_index_for_operation(
         &fixture.storage,
         &fixture.job.access.master,
@@ -510,6 +545,10 @@ async fn publish(fixture: &ActualCapture) {
     )
     .await
     .unwrap();
+}
+
+async fn publish(fixture: &ActualCapture) {
+    write_bundle(fixture).await;
     record_committed(
         &fixture.engine.inner,
         &fixture.job,
@@ -518,6 +557,10 @@ async fn publish(fixture: &ActualCapture) {
     )
     .await
     .unwrap();
+    drain_publication(fixture);
+}
+
+fn drain_publication(fixture: &ActualCapture) {
     if let Some(lifecycle) = &fixture.job.access.lifecycle {
         lifecycle.invalidate().unwrap();
     }
@@ -528,6 +571,103 @@ async fn publish(fixture: &ActualCapture) {
         .state(fixture.job.plan.operation, "COMPLETED", None)
         .unwrap();
     retain(&fixture.engine.inner, &fixture.job).unwrap();
+}
+
+struct MarkerIo<'a> {
+    inner: &'a LocalStorage,
+    marker: RemoteKey,
+    calls: Mutex<Vec<&'static str>>,
+}
+
+#[async_trait]
+impl SharedStorageProvider for MarkerIo<'_> {
+    async fn health_check(&self) -> StorageResult<Health> {
+        self.inner.health_check().await
+    }
+    async fn ensure_root(&self) -> StorageResult<()> {
+        self.inner.ensure_root().await
+    }
+    async fn stat(&self, key: &RemoteKey) -> StorageResult<Option<RemoteMeta>> {
+        if key == &self.marker {
+            self.calls.lock().unwrap().push("stat");
+        }
+        self.inner.stat(key).await
+    }
+    async fn upload_immutable(&self, path: &Path, key: &RemoteKey) -> StorageResult<RemoteMeta> {
+        self.inner.upload_immutable(path, key).await
+    }
+    async fn download(&self, key: &RemoteKey, dest: &Path) -> StorageResult<()> {
+        self.inner.download(key, dest).await
+    }
+    async fn read_small(&self, key: &RemoteKey, limit: u64) -> StorageResult<Vec<u8>> {
+        if key == &self.marker {
+            self.calls.lock().unwrap().push("read");
+        }
+        self.inner.read_small(key, limit).await
+    }
+    async fn list_prefix(&self, prefix: &RemoteKey) -> StorageResult<Vec<RemoteEntry>> {
+        self.inner.list_prefix(prefix).await
+    }
+    async fn put_small_versioned(
+        &self,
+        bytes: Bytes,
+        key: &RemoteKey,
+    ) -> StorageResult<RemoteMeta> {
+        self.inner.put_small_versioned(bytes, key).await
+    }
+}
+
+#[tokio::test]
+async fn post_catalog_completion_reads_marker_once_without_stat() {
+    let fixture = actual_capture(false).await;
+    write_bundle(&fixture).await;
+    let manifest = &fixture.manifest;
+    let provider = MarkerIo {
+        inner: &fixture.storage,
+        marker: RemoteKey::new(format!(
+            "{}/{COMMITTED_MARKER}",
+            bundle_dir(&manifest.app.app_id, manifest.bundle_id)
+        )),
+        calls: Mutex::default(),
+    };
+    noland_storage::update_catalog_with_bundle(&provider, &fixture.job.access.master, manifest, 0)
+        .await
+        .unwrap();
+    assert_eq!(provider.calls.lock().unwrap().as_slice(), ["stat"]);
+
+    let mut different_capture = manifest.clone();
+    different_capture.restore_plan = json!({ "different": true });
+    let error = record_committed(
+        &fixture.engine.inner,
+        &fixture.job,
+        &provider,
+        &different_capture,
+    )
+    .await
+    .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("differs from immutable prepared capture"));
+    assert!(finalize(&fixture.engine.inner, &fixture.job).is_err());
+    assert_eq!(provider.calls.lock().unwrap().as_slice(), ["stat", "read"]);
+
+    record_committed(&fixture.engine.inner, &fixture.job, &provider, manifest)
+        .await
+        .unwrap();
+    assert_eq!(
+        provider.calls.lock().unwrap().as_slice(),
+        ["stat", "read", "read"]
+    );
+    drain_publication(&fixture);
+    let result = fixture
+        .engine
+        .verify_capture_completion(
+            &fixture.job.plan.operation.to_string(),
+            fixture.binding.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["verified"], true);
 }
 
 #[tokio::test]
@@ -744,6 +884,95 @@ async fn genuine_empty_full_scope_has_distinct_workspace_installation_and_canoni
         .verify_capture_completion(&fixture.job.plan.operation.to_string(), forged)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn manual_completion_uses_the_original_nondefault_provider_receipt() {
+    let fixture = actual_capture_at_destination(false, true).await;
+    let operation = fixture.job.plan.operation.to_string();
+    let target = &fixture.job.plan.provider;
+    let default = fixture.store.software_record(SOFTWARE).unwrap();
+    let default_provider = default["providerId"].as_str().unwrap();
+    assert_ne!(default_provider, target);
+    assert!(default["captureReceipt"].is_null());
+    assert_eq!(
+        default["pendingWork"]["scope"]["providerId"],
+        default_provider
+    );
+    assert_eq!(
+        default["backupDestinations"][target.as_str()]["captureReceipt"]["scope"]["providerId"],
+        *target
+    );
+    let mut automatic = fixture.job.plan.as_ref().clone();
+    let Work::Upload {
+        capture_origin: Some(origin),
+        ..
+    } = &mut automatic.work
+    else {
+        unreachable!()
+    };
+    origin.automatic = true;
+    assert!(check_current(
+        &fixture.store,
+        &automatic,
+        &fixture.job.access,
+        &fixture.binding["captureReceipt"],
+        &|_, _, _| panic!("nondefault automatic capture must fail before grant verification"),
+    )
+    .is_err());
+    accepted(
+        &fixture.engine.inner,
+        &fixture.job,
+        &fixture.manifest,
+        &fixture.binding["sourceExpectedManifestAuth"],
+    )
+    .unwrap();
+    publish(&fixture).await;
+
+    let mut wrong = fixture.binding.clone();
+    wrong["providerId"] = default["providerId"].clone();
+    assert!(fixture
+        .engine
+        .verify_capture_completion(&operation, wrong)
+        .await
+        .is_err());
+    let proof = fixture
+        .engine
+        .verify_capture_completion(&operation, fixture.binding.clone())
+        .await
+        .unwrap();
+    assert_eq!(proof["verified"], true);
+    assert_eq!(proof["generation"], fixture.binding["generation"]);
+    let acknowledgement = fixture
+        .tracker
+        .complete_upload(
+            fixture.binding["workId"].as_str().unwrap(),
+            fixture.binding["generation"].as_u64().unwrap(),
+            true,
+        )
+        .unwrap();
+    assert_eq!(acknowledgement["sourceConfirmed"], true);
+    let after = fixture.store.software_record(SOFTWARE).unwrap();
+    assert_eq!(after["providerId"], default_provider);
+    assert_eq!(after["pendingWork"], default["pendingWork"]);
+    assert_eq!(after["baseline"], default["baseline"]);
+    assert_eq!(after["lastSavedAt"], default["lastSavedAt"]);
+    assert!(after["backupDestinations"][target.as_str()]["baseline"].is_object());
+    assert!(after["backupDestinations"][target.as_str()]["pendingWork"].is_null());
+
+    fixture.store.disconnect_provider(target).unwrap();
+    assert!(
+        fixture
+            .engine
+            .verify_capture_completion(&operation, fixture.binding.clone())
+            .await
+            .is_err(),
+        "cached completion must still require the original provider authority"
+    );
+    assert_eq!(
+        fixture.store.software_record(SOFTWARE).unwrap()["providerId"],
+        default_provider
+    );
 }
 
 #[tokio::test]

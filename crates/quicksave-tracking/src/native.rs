@@ -142,31 +142,16 @@ impl Drop for MaterializationGuard<'_> {
     }
 }
 
-struct AuditCadence {
-    completed_at: u64,
-}
-
-impl AuditCadence {
-    fn due(&self, now: u64, interval: u64) -> bool {
-        now.saturating_sub(self.completed_at) >= interval
-    }
-
-    fn completed(&mut self, now: u64) {
-        self.completed_at = now;
-    }
-}
-
 #[derive(Default)]
 struct PendingTick {
     hints: BTreeSet<String>,
     overflowed: bool,
-    audit_due: bool,
 }
 
 impl PendingTick {
     fn hint(&mut self, id: String) {
-        // Bound accumulation across arbitrarily long batches. Epochs remain the
-        // authority for events; excess hints conservatively request a full pass.
+        // Bound accumulation across arbitrarily long batches. Excess hints
+        // invalidate coverage, without granting an automatic all-app rescan.
         if self.hints.contains(&id) {
             return;
         }
@@ -227,10 +212,7 @@ pub(crate) fn start(shared: Arc<Shared>, receiver: Receiver<Hint>) -> Result<Joi
                 }
             };
             let mut registered: BTreeMap<PathBuf, RecursiveMode> = BTreeMap::new();
-            let mut audit = AuditCadence {
-                completed_at: shared.now(),
-            };
-            let mut seen_uncertainty = shared.uncertainty_epoch.load(Ordering::Acquire);
+
             let mut pending = PendingTick::default();
             while !shared.stop.load(Ordering::Acquire) {
                 match receiver.recv_timeout(TICK) {
@@ -253,22 +235,7 @@ pub(crate) fn start(shared: Arc<Shared>, receiver: Receiver<Hint>) -> Result<Joi
                 if shared.stop.load(Ordering::Acquire) {
                     break;
                 }
-                let now = shared.now();
-                let uncertainty = shared.uncertainty_epoch.load(Ordering::Acquire);
-                pending.overflowed |= uncertainty != seen_uncertainty;
-                seen_uncertainty = uncertainty;
-                let audit_ms = shared
-                    .policy
-                    .audit_interval
-                    .as_millis()
-                    .min(u64::MAX as u128) as u64;
-                let audit_due = audit.due(now, audit_ms);
-                if audit_due && !pending.audit_due {
-                    pending.audit_due = true;
-                    // Also reestablish native watches after transient permission/
-                    // mount failures. No OS service/relogin behavior is invented.
-                    shared.reconfigure.store(true, Ordering::Release);
-                }
+
                 // Drain hints but retain work and epochs without contending for apps.
                 if shared.background.deferred() {
                     continue;
@@ -283,12 +250,7 @@ pub(crate) fn start(shared: Arc<Shared>, receiver: Receiver<Hint>) -> Result<Joi
                         Err(_) => shared.uncertain(true),
                     }
                 }
-                let auditing = pending.audit_due;
-                let (requests, completed) = tick_pending(&shared, &mut pending);
-                if completed && auditing {
-                    // A slow audit must not make its successor immediately due.
-                    audit.completed(shared.now());
-                }
+                let (requests, _) = tick_pending(&shared, &mut pending);
                 for request in requests {
                     if shared.stop.load(Ordering::Acquire) {
                         break;
@@ -354,7 +316,7 @@ fn deliver(shared: &Shared, event: notify::Result<Event>) {
         }
     };
     // The OS event payload itself may contain many paths; we never retain it.
-    // Bounded routes × bounded inspected paths, then global reconciliation.
+    // Bounded routes × bounded inspected paths, otherwise invalidate coverage.
     if event.paths.len() > 1024 {
         shared.uncertain(false);
         return;
@@ -493,7 +455,7 @@ fn rebuild(
     }
     // Only new/restarted/unhealthy coverage requires a new observation. Merely
     // rebuilding unchanged registrations for another enrolled app is not a gap.
-    // Periodic audits and global gap epochs independently require reconciliation.
+    // A global gap still invalidates prior observations, even after reinstalling watches.
     for app in apps.values_mut() {
         if !app.scheduler.paused && needs_reconcile.contains(&app.record.id) {
             app.scheduler.require_reconcile();
@@ -516,13 +478,8 @@ pub(crate) fn tick(
     shared: &Shared,
     hints: BTreeSet<String>,
     overflowed: bool,
-    audit_due: bool,
 ) -> Vec<serde_json::Value> {
-    let mut pending = PendingTick {
-        hints,
-        overflowed,
-        audit_due,
-    };
+    let mut pending = PendingTick { hints, overflowed };
     tick_pending(shared, &mut pending).0
 }
 
@@ -984,6 +941,9 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
         Err(_) => return (requests, false),
     };
     pending.hints.retain(|id| ids.binary_search(id).is_ok());
+    if std::mem::take(&mut pending.overflowed) {
+        shared.uncertain(false);
+    }
     let mut reconcile = Vec::new();
     let mut upload = BTreeSet::new();
     // First account for all hints, including overflow. Interruption after this
@@ -1008,18 +968,20 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
         }
         let fence = ReconcileFence::read(shared, &app.event_epoch);
         let uncertainty = fence.uncertainty != app.observation_uncertainty_epoch;
-        if pending.audit_due
-            || pending.overflowed
-            || uncertainty
-            || fence.event != app.observation_event_epoch
-        {
+        let source_event = fence.event != app.observation_event_epoch;
+        if uncertainty || source_event {
             app.scheduler.require_reconcile();
         }
-        app.force_hash |= pending.overflowed || uncertainty;
+        app.force_hash |= uncertainty;
         let now = shared.now();
-        let hinted = pending.hints.remove(&id);
-        if (pending.overflowed || hinted) && app.scheduler.hint(now).is_err() {
+        if pending.hints.remove(&id) && app.scheduler.hint(now).is_err() {
             app.scheduler.revoke();
+        }
+        // A watcher gap invalidates every old observation but identifies no
+        // app to recheck. Leave those rows dirty until explicit or startup
+        // reconciliation; a routed event can still recheck its own app.
+        if uncertainty && !source_event {
+            continue;
         }
         if app.scheduler.can_reconcile(now) {
             reconcile.push((id, fence));
@@ -1030,7 +992,6 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
             upload.insert(id);
         }
     }
-    pending.overflowed = false;
     // Stable ID order governs quota and durable writes, not thread completion
     // order. Only two immutable inputs/results can be live at once globally.
     for wave in reconcile.chunks(RECONCILE_WORKERS) {
@@ -1081,7 +1042,6 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
     if !background_available(shared) {
         return (requests, false);
     }
-    pending.audit_due = false;
     (requests, true)
 }
 

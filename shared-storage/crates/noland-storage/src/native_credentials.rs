@@ -716,6 +716,10 @@ pub(crate) struct NativeConfigHandoff {
     directory: File,
     expected: ConfigDocument,
     recovery_original_token: Option<TokenSnapshot>,
+    #[cfg(windows)]
+    can_protect_live_rewrite: bool,
+    #[cfg(windows)]
+    config_io: Mutex<()>,
     last_token: Mutex<Option<TokenSnapshot>>,
     binding: Option<Arc<Binding>>,
     provider: String,
@@ -798,6 +802,10 @@ impl NativeConfigHandoff {
             directory: directory.try_clone()?,
             expected,
             recovery_original_token,
+            #[cfg(windows)]
+            can_protect_live_rewrite: recovery.is_none() && binding.is_some(),
+            #[cfg(windows)]
+            config_io: Mutex::new(()),
             last_token: Mutex::new(tokens),
             binding,
             provider: session.provider.clone(),
@@ -843,6 +851,8 @@ impl NativeConfigHandoff {
         let Some(binding) = &self.binding else {
             return Ok(());
         };
+        #[cfg(windows)]
+        let _config = self.config_io.lock().map_err(|_| rejected())?;
         if !binding.active.load(Ordering::Acquire) {
             return Err(rejected());
         }
@@ -962,6 +972,10 @@ impl NativeConfigHandoff {
     }
 
     fn checkpoint_expected(&self, expected_fingerprint: Option<[u8; 32]>) -> Result<()> {
+        // Serialize native config protection, readback and token CAS with
+        // other checkpoints/config writes, never with child process waits.
+        #[cfg(windows)]
+        let _config = self.config_io.lock().map_err(|_| rejected())?;
         if self.failed.load(Ordering::Acquire) {
             return Err(rejected());
         }
@@ -1041,6 +1055,25 @@ impl NativeConfigHandoff {
                 let source =
                     noland_snapshot::SourcePath::child(&self.directory, "rclone.conf".into())?;
                 let mut file = source.open_regular()?;
+                #[cfg(windows)]
+                let protected_directory = if self.can_protect_live_rewrite {
+                    crate::windows_acl::verify_live_config(&file, MAX_CONFIG as u64, || {
+                        // This fresh named handle denies directory deletion;
+                        // the config reader already denies writes and deletion.
+                        let named = self.source.open_directory()?;
+                        if crate::native_fs::identity(&named)?
+                            != crate::native_fs::identity(&self.directory)?
+                        {
+                            return Err(rejected());
+                        }
+                        self.verify_directory()?;
+                        Ok(named)
+                    })
+                } else {
+                    crate::native_fs::verify_private_file(&file).map(|_| None)
+                }
+                .map_err(|error| trace_handoff_failure("config_acl", error))?;
+                #[cfg(unix)]
                 crate::native_fs::verify_private_file(&file)
                     .map_err(|error| trace_handoff_failure("config_acl", error))?;
                 let before = crate::native_fs::FileState::read(&file)?;
@@ -1051,6 +1084,12 @@ impl NativeConfigHandoff {
                 (&mut file)
                     .take(MAX_CONFIG as u64 + 1)
                     .read_to_end(&mut bytes)?;
+                #[cfg(windows)]
+                if let Some(directory) = &protected_directory {
+                    self.verify_directory()?;
+                    crate::windows_acl::verify(directory, true)?;
+                    noland_snapshot::native_metadata::verify_private_file(&file)?;
+                }
                 if bytes.len() > MAX_CONFIG
                     || !before.same_file(&file)?
                     || !before.same_file(&source.open_regular()?)?
@@ -1244,6 +1283,10 @@ impl Drop for NativeCredentialAttempt {
         self.handoff.active_attempts.fetch_sub(1, Ordering::AcqRel);
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "native_credentials_windows_tests.rs"]
+mod native_credentials_windows_tests;
 
 #[cfg(test)]
 mod codec_tests {

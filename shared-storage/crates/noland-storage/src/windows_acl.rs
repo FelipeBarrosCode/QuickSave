@@ -62,6 +62,15 @@ unsafe extern "system" {
         needed: *mut u32,
     ) -> i32;
     fn SetKernelObjectSecurity(file: Handle, info: u32, descriptor: *const c_void) -> i32;
+    fn SetSecurityInfo(
+        file: Handle,
+        object_type: u32,
+        info: u32,
+        owner: Handle,
+        group: Handle,
+        dacl: *mut Acl,
+        sacl: *mut Acl,
+    ) -> u32;
     fn IsValidSecurityDescriptor(descriptor: *const c_void) -> i32;
     fn GetSecurityDescriptorOwner(
         descriptor: *const c_void,
@@ -181,24 +190,121 @@ fn log_verify_failure(
     writeln!(output)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AclPolicy {
+    Directory,
+    InheritedFile,
+    LiveConfigCandidate,
+}
+
+struct AclProof {
+    descriptor: Vec<u64>,
+    metadata: WindowsMetadata,
+    requires_protection: bool,
+}
+
 pub(crate) fn verify(file: &File, directory: bool) -> Result<()> {
-    // Only static check names and numeric OS error codes cross the log boundary.
-    // Keep exactly the same checks and return the original error to the caller.
+    let policy = if directory {
+        AclPolicy::Directory
+    } else {
+        AclPolicy::InheritedFile
+    };
+    inspect(file, policy).map(drop)
+}
+
+fn inspect(file: &File, policy: AclPolicy) -> Result<AclProof> {
     let mut stage = "filesystem";
     let mut ace_flags = None;
-    let result = verify_inner(file, directory, &mut stage, &mut ace_flags);
+    let result = verify_inner(file, policy, &mut stage, &mut ace_flags);
     if let Err(error) = &result {
-        let _ = log_verify_failure(io::stderr().lock(), directory, stage, ace_flags, error);
+        let _ = log_verify_failure(
+            io::stderr().lock(),
+            policy == AclPolicy::Directory,
+            stage,
+            ace_flags,
+            error,
+        );
     }
     result
 }
 
+/// The packaged Windows rclone can turn its inherited ACE into the identical
+/// explicit ACE without protecting the DACL. Never read that config as-is. If
+/// it's still exact owner-only on the fixed live leaf, protect the same DACL
+/// in place, durably verify it, and retain the named directory pin for readback.
+pub(crate) fn verify_live_config(
+    file: &File,
+    max_bytes: u64,
+    pin_directory: impl FnOnce() -> Result<File>,
+) -> Result<Option<File>> {
+    use noland_snapshot::native_metadata;
+    if native_metadata::verify_private_file(file).is_ok() {
+        return Ok(None);
+    }
+    let observed = inspect(file, AclPolicy::LiveConfigCandidate)?;
+    if !observed.requires_protection {
+        return Ok(None);
+    }
+    check(observed.metadata.size <= max_bytes)?;
+    let directory = pin_directory()?;
+    verify(&directory, true)?;
+    let control = super::native_windows::config_acl_control(&directory, &observed.metadata)?;
+    let confirmed = inspect(&control, AclPolicy::LiveConfigCandidate)?;
+    check(confirmed.requires_protection && confirmed.metadata.same_file_state(&observed.metadata))?;
+    let mut present = 0;
+    let mut defaulted = 0;
+    let mut dacl = ptr::null_mut();
+    win(unsafe {
+        GetSecurityDescriptorDacl(
+            confirmed.descriptor.as_ptr().cast(),
+            &mut present,
+            &mut dacl,
+            &mut defaulted,
+        )
+    })?;
+    check(present != 0 && defaulted == 0 && !dacl.is_null())?;
+    // SetSecurityInfo applies the protected-DACL bit for a filesystem object;
+    // passing only the validated DACL leaves owner, group and SACL untouched.
+    let status = unsafe {
+        SetSecurityInfo(
+            control.as_raw_handle(),
+            1,
+            4 | 0x8000_0000,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null_mut(),
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32).into());
+    }
+    native_metadata::flush_directory(&directory)?;
+    verify(&directory, true)?;
+    native_metadata::verify_private_file(&control)?;
+    native_metadata::verify_private_file(file)?;
+    let after = WindowsMetadata::from_file(&control)?;
+    // Protecting the DACL may change the NTFS metadata-change clock. The
+    // caller's read handle excludes writes/deletion and checks all other state.
+    let mut before = confirmed.metadata;
+    before.change_time = after.change_time;
+    check(
+        before.same_file_state(&after) && after.same_file_state(&WindowsMetadata::from_file(file)?),
+    )?;
+    let _ = writeln!(
+        io::stderr().lock(),
+        "[QuickSave credential ACL] object=file check=rclone_rewrite_protected outcome=ok"
+    );
+    Ok(Some(directory))
+}
+
 fn verify_inner(
     file: &File,
-    directory: bool,
+    policy: AclPolicy,
     stage: &mut &'static str,
     ace_flags: &mut Option<u8>,
-) -> Result<()> {
+) -> Result<AclProof> {
+    let directory = policy == AclPolicy::Directory;
     super::native_windows::verify_filesystem(file)?;
     *stage = "file_metadata";
     let before = WindowsMetadata::from_file(file)?;
@@ -281,6 +387,7 @@ fn verify_inner(
             (true, 0) => 1,
             (true, 9) => 2,   // OBJECT_INHERIT_ACE | INHERIT_ONLY_ACE
             (false, 16) => 4, // INHERITED_ACE, file-effective user-only ACE
+            (false, 0) if policy == AclPolicy::LiveConfigCandidate => 8,
             _ => return Err(denied()),
         };
         check(flags_seen & bit == 0)?;
@@ -296,9 +403,19 @@ fn verify_inner(
         )?;
     }
     *stage = "ace_set";
-    check(flags_seen == if directory { 3 } else { 4 })?;
+    let requires_protection = policy == AclPolicy::LiveConfigCandidate && flags_seen == 8;
+    check(if directory {
+        flags_seen == 3
+    } else {
+        flags_seen == 4 || requires_protection
+    })?;
     *stage = "file_changed";
-    check(before.same_file_state(&WindowsMetadata::from_file(file)?))
+    check(before.same_file_state(&WindowsMetadata::from_file(file)?))?;
+    Ok(AclProof {
+        descriptor: storage,
+        metadata: before,
+        requires_protection,
+    })
 }
 
 /// Only a newly created strict Snapshot-private directory can opt into this
@@ -397,10 +514,14 @@ mod tests {
         let file = File::open(&path)?;
         let mut stage = "filesystem";
         assert!(matches!(
-            verify_inner(&file, false, &mut stage, &mut None),
+            verify_inner(&file, AclPolicy::InheritedFile, &mut stage, &mut None),
             Err(StateError::UnsafePath(_))
         ));
         assert_eq!(stage, "link_count");
+        assert!(verify_live_config(&file, 1024, || panic!(
+            "an aliased config cannot reach ACL protection"
+        ))
+        .is_err());
         Ok(())
     }
 
@@ -441,9 +562,31 @@ mod tests {
             .stderr(Stdio::null())
             .status()?;
         assert!(status.success(), "local-only config rewrite failed");
-        native_fs::verify_private_file(&File::open(&config)?)
-            .expect("config ACL after the packaged rclone rewrite");
-        let rewritten = std::fs::read_to_string(config)?;
+        let source = noland_snapshot::SourcePath::child(&directory, "rclone.conf".into())?;
+        let mut file = source.open_regular()?;
+        let original_policy_ok = native_fs::verify_private_file(&file).is_ok();
+        if !original_policy_ok {
+            // Similar ACLs in a different held directory do not authorize
+            // touching the config inode from the original session.
+            let unrelated = temp.path().join("unrelated-session");
+            native_fs::create_private_directory(&unrelated)?;
+            let wrong_parent = native_fs::directory_handle(&unrelated)?;
+            enable_config_inheritance(&wrong_parent)?;
+            let wrong_leaf =
+                noland_snapshot::SourcePath::child(&wrong_parent, "rclone.conf".into())?;
+            drop(wrong_leaf.open_partial_private(true)?);
+            assert!(verify_live_config(&file, 1024 * 1024, || Ok(wrong_parent)).is_err());
+            assert!(native_fs::verify_private_file(&file).is_err());
+        }
+        let pin = verify_live_config(&file, 1024 * 1024, || {
+            noland_snapshot::SourcePath::new(&session)?.open_directory()
+        })?;
+        assert_eq!(pin.is_some(), !original_policy_ok);
+        noland_snapshot::native_metadata::verify_private_file(&file)
+            .expect("strict config ACL after the packaged rclone rewrite");
+        let mut rewritten = String::new();
+        use std::io::Read;
+        file.read_to_string(&mut rewritten)?;
         assert!(rewritten.contains("[second_fixture]"));
         Ok(())
     }

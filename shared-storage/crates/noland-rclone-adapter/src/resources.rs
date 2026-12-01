@@ -8,6 +8,13 @@ const UNKNOWN_MEMORY_BYTES: u64 = 512 * MIB;
 // creation, not a normal app throughput cap. Ordinary hosts scale with CPUs.
 const EMERGENCY_CPU_WORKERS: usize = 128;
 
+/// Estimated bytes per backup reader or codec for [`WorkerResources::backup_worker_budget`].
+///
+/// Covers a reader's chunk/replay buffers or a codec's verified plaintext,
+/// compression scratch/context and ciphertext. Capture receipts are disk-backed;
+/// their bounded metadata and coordinator overhead fit in the policy's headroom.
+pub const BACKUP_MEMORY_PER_WORKER: u64 = 96 * MIB;
+
 /// Raw resources on the machine performing an upload or download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerResources {
@@ -71,6 +78,16 @@ impl WorkerResources {
         } else {
             workers
         }
+    }
+
+    /// Shared backup preparation budget as `(readers, codecs)`.
+    ///
+    /// The stages share one CPU/memory/IO ceiling, with a progress floor of one
+    /// worker per stage. Readers get the extra slot when the total is odd.
+    pub fn backup_worker_budget(&self, workload: TransferWorkload) -> (usize, usize) {
+        let total = self.cpu_workers(workload, BACKUP_MEMORY_PER_WORKER).max(2);
+        let readers = total.div_ceil(2);
+        (readers, total - readers)
     }
 }
 
@@ -972,6 +989,28 @@ mod tests {
                 io_pressure: true,
             };
             assert_eq!(resources.cpu_workers(workload, 128 * MIB), expected);
+        }
+    }
+
+    #[test]
+    fn backup_worker_budget_keeps_the_memory_cost_odd_split_and_progress_floor() {
+        let three_worker_threshold = 4 * 3 * 96 * MIB;
+        for (available_memory, io_pressure, expected) in [
+            (three_worker_threshold, false, (2, 1)),
+            (three_worker_threshold - 1, false, (1, 1)),
+            (4 * 5 * 96 * MIB, true, (2, 1)),
+            (0, true, (1, 1)),
+        ] {
+            let resources = WorkerResources {
+                logical_cpus: 64,
+                available_memory: Some(available_memory),
+                io_pressure,
+            };
+            assert_eq!(
+                resources.backup_worker_budget(TransferWorkload::Throughput),
+                expected,
+                "{available_memory} bytes, IO pressure: {io_pressure}"
+            );
         }
     }
 

@@ -312,6 +312,126 @@ fn original_native_work_survives_restart_and_confirms_old_bytes_without_recaptur
 }
 
 #[test]
+fn another_destination_completes_without_replacing_default_or_retained_work() {
+    let h = full_harness();
+    let root = h.root("source");
+    fs::write(root.join("save"), b"the same source for both providers").unwrap();
+    let id = h.approve(&root);
+    h.tracker
+        .configure_autosave(&id, "provider-a", true)
+        .unwrap();
+    let first = h
+        .tracker
+        .prepare_upload_scope(&id, "provider-a", None)
+        .unwrap();
+    let saved = h.store.records.lock().unwrap()[&id].clone();
+    let reopened = restart(&h);
+    assert!(matches!(
+        reopened
+            .prepare_upload_scope(&id, "provider-a", None)
+            .unwrap_err()
+            .downcast_ref::<UploadPreparationFailure>(),
+        Some(UploadPreparationFailure::RetainedWork)
+    ));
+
+    let second = reopened
+        .prepare_upload_scope(&id, "provider-b", None)
+        .unwrap();
+    assert_eq!(second["fileIds"], first["fileIds"]);
+    assert_eq!(second["providerId"], "provider-b");
+    assert_eq!(second["authorization"]["autosaveGrant"], Value::Null);
+    let work = second["workId"].as_str().unwrap();
+    assert_eq!(
+        reopened.full_scope_evidence(work).unwrap()["providerId"],
+        "provider-b"
+    );
+    assert_eq!(load(&reopened, &first).unwrap().work().unwrap(), first);
+    reopened
+        .accept_capture_receipt(work, actual_committed_fixture(&h, &second))
+        .unwrap();
+    assert_eq!(
+        reopened.verify_capture_receipt(work).unwrap()["verified"],
+        true
+    );
+    assert_eq!(
+        reopened.capture_completion_binding(work).unwrap()["providerId"],
+        "provider-b"
+    );
+    let done = reopened
+        .complete_upload(work, second["generation"].as_u64().unwrap(), true)
+        .unwrap();
+    assert_eq!(done["sourceConfirmed"], true);
+    let after = h.store.records.lock().unwrap()[&id].clone();
+    assert_eq!(after["providerId"], "provider-a");
+    assert_eq!(after["autosaveGrant"], saved["autosaveGrant"]);
+    assert_eq!(after["pendingWork"], saved["pendingWork"]);
+    assert_eq!(after["baseline"], saved["baseline"]);
+    assert_eq!(after["lastSavedAt"], saved["lastSavedAt"]);
+    let alternate = &after["backupDestinations"]["provider-b"];
+    assert!(alternate["baseline"].is_object());
+    assert_eq!(
+        alternate["lastConfirmedUploadedGeneration"],
+        second["generation"]
+    );
+    assert_eq!(
+        alternate["captureReceipt"]["scope"]["providerId"],
+        "provider-b"
+    );
+    assert!(alternate["pendingWork"].is_null());
+    assert!(load(&reopened, &second).is_err());
+    assert!(load(&reopened, &first).is_ok());
+
+    let again = restart(&h)
+        .prepare_upload_scope(&id, "provider-b", None)
+        .unwrap();
+    assert_eq!(again["captureSource"]["baselineKind"], "full");
+}
+
+#[test]
+fn detached_legacy_frame_moves_to_its_original_destination_on_new_default_backup() {
+    let h = full_harness();
+    let root = h.root("source");
+    fs::write(root.join("save"), b"same indexed source").unwrap();
+    let id = h.approve(&root);
+    let old = h
+        .tracker
+        .prepare_upload_scope(&id, "provider-a", None)
+        .unwrap();
+    let detached = {
+        // Older versions changed this scalar without moving the retained frame.
+        let mut records = h.store.records.lock().unwrap();
+        let record = records.get_mut(&id).unwrap();
+        record["providerId"] = json!("provider-b");
+        record["pendingWork"].clone()
+    };
+    let reopened = restart(&h);
+    let new = reopened
+        .prepare_upload_scope(&id, "provider-b", None)
+        .unwrap();
+    let record = h.store.records.lock().unwrap()[&id].clone();
+    assert_eq!(record["pendingWork"]["scope"]["workId"], new["workId"]);
+    assert_eq!(
+        record["backupDestinations"]["provider-a"]["pendingWork"],
+        detached
+    );
+    assert_eq!(
+        load(&reopened, &old).unwrap().work().unwrap()["providerId"],
+        "provider-a"
+    );
+    reopened
+        .complete_upload(
+            new["workId"].as_str().unwrap(),
+            new["generation"].as_u64().unwrap(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        h.store.records.lock().unwrap()[&id]["backupDestinations"]["provider-a"]["pendingWork"],
+        detached
+    );
+}
+
+#[test]
 fn independent_frozen_work_cannot_be_created_from_a_revoked_current_index() {
     let h = full_harness();
     let root = h.root("source");

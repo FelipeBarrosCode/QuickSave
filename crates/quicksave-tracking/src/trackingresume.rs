@@ -30,6 +30,10 @@ pub(crate) struct FrameQuota {
 }
 
 impl FrameQuota {
+    fn destination_key(software: &str, provider: Option<&str>) -> String {
+        format!("{software}\0{}", provider.unwrap_or_default())
+    }
+
     fn check(&self, software: &str, bytes: u64) -> Result<()> {
         let count = self.active.len() + usize::from(!self.active.contains_key(software));
         let total = self
@@ -50,8 +54,10 @@ impl FrameQuota {
         let bytes = reference["bytes"]
             .as_u64()
             .context("native frame byte size is missing")?;
-        self.check(software, bytes)?;
-        self.active.insert(software.to_owned(), bytes);
+        let destination =
+            Self::destination_key(software, reference["scope"]["providerId"].as_str());
+        self.check(&destination, bytes)?;
+        self.active.insert(destination, bytes);
         Ok(())
     }
 }
@@ -229,7 +235,10 @@ fn write_frame(shared: &Shared, frame: &FrozenFrame) -> Result<Value> {
         .frozen_frames
         .lock()
         .map_err(|_| anyhow::anyhow!("native frame quota poisoned"))?
-        .check(&frame.record.id, bytes)?;
+        .check(
+            &FrameQuota::destination_key(&frame.record.id, frame.record.provider_id.as_deref()),
+            bytes,
+        )?;
     let safe = SafeRoot::open(&shared.policy.bundle_dir())?;
     let name = format!("work-{}.json", uuid::Uuid::new_v4());
     let hash = bundle::write_local_json_bounded(&safe, &name, frame, MAX_BASELINE_BYTES)?;
@@ -255,6 +264,7 @@ pub(crate) fn readback_reference(
     actual.validate()?;
     ensure!(
         actual.pending_work == record.pending_work
+            && actual.backup_destinations == record.backup_destinations
             && actual.tracking_scope() == record.tracking_scope()
             && actual.tracking_grant == record.tracking_grant
             && actual.autosave_scope() == record.autosave_scope()
@@ -296,8 +306,9 @@ pub(crate) fn persist_initial(shared: &Shared, app: &mut Runtime, request: &Valu
     // grant. Later reindexing may legitimately rotate these index nonces; the
     // original frame must not depend on their continued validity.
     source.verify_reference_grants(&app.record.tracking_scope(), shared.store.as_ref())?;
-    let mut record = app.record.clone();
+    let mut record = app.record.for_destination(pending.provider());
     record.pending_work = None;
+    let mut destination = record.clone();
     let frame = Arc::new(FrozenFrame {
         version: 1,
         origin_token: uuid::Uuid::new_v4().to_string(),
@@ -313,7 +324,8 @@ pub(crate) fn persist_initial(shared: &Shared, app: &mut Runtime, request: &Valu
         source_expected_manifest_auth: None,
     });
     let reference = write_frame(shared, &frame)?;
-    app.record.pending_work = Some(reference);
+    destination.pending_work = Some(reference);
+    app.record.update_destination(&destination)?;
     app.pending.as_mut().unwrap().original_frame = Some(frame);
     Ok(())
 }
@@ -338,7 +350,12 @@ pub(crate) fn persist_accepted(
     };
     let mut frame = (**original).clone(); // Snapshot Arc, not a duplicated tree.
     if frame.original_reference.is_none() {
-        frame.original_reference = app.record.pending_work.clone();
+        let provider = frame
+            .record
+            .provider_id
+            .as_deref()
+            .context("original provider is missing")?;
+        frame.original_reference = app.record.pending_for(provider).cloned();
     }
     frame.accepted_receipt = Some(sealed.clone());
     ensure!(
@@ -356,7 +373,6 @@ fn verify_authority(shared: &Shared, app: &Runtime, frame: &FrozenFrame) -> Resu
         !app.scheduler.paused
             && app.record.tracking_scope() == frame.record.tracking_scope()
             && app.record.tracking_grant == frame.record.tracking_grant
-            && app.record.autosave_scope() == frame.record.autosave_scope()
             && shared.verify_tracking_record(&frame.record)?,
         "original root/provider/instance/source authority was changed or revoked"
     );
@@ -375,6 +391,7 @@ fn verify_authority(shared: &Shared, app: &Runtime, frame: &FrozenFrame) -> Resu
     if frame.request["automatic"] == true {
         ensure!(
             app.record.autosave
+                && app.record.autosave_scope() == frame.record.autosave_scope()
                 && app.record.autosave_grant == frame.record.autosave_grant
                 && frame
                     .record
@@ -398,8 +415,7 @@ fn verify_authority(shared: &Shared, app: &Runtime, frame: &FrozenFrame) -> Resu
     );
     let current = app
         .record
-        .pending_work
-        .as_ref()
+        .pending_for(provider)
         .context("original work is no longer pending")?;
     ensure!(
         current["scope"]["originToken"] == frame.origin_token
@@ -415,7 +431,9 @@ fn verify_authority(shared: &Shared, app: &Runtime, frame: &FrozenFrame) -> Resu
 
 fn validate_frame(shared: &Shared, frame: &FrozenFrame) -> Result<()> {
     ensure!(
-        frame.version == 1 && frame.record.pending_work.is_none(),
+        frame.version == 1
+            && frame.record.pending_work.is_none()
+            && frame.record.backup_destinations.is_empty(),
         "invalid recursive native work frame"
     );
     frame.record.validate()?;
@@ -664,11 +682,9 @@ impl Tracker {
         self.shared.validate_tracking(app)?;
         let reference = app
             .record
-            .pending_work
-            .as_ref()
-            .context(
-                "legacy/original work has no durable native frame; reconciliation is required",
-            )?
+            .pending_references()
+            .find(|reference| reference["scope"]["workId"] == work_id)
+            .context("legacy/original work has no exact durable native frame; reconciliation is required")?
             .clone();
         verify_reference(self.shared.store.as_ref(), &reference)?;
         ensure!(
@@ -685,7 +701,7 @@ impl Tracker {
             .lock()
             .map_err(|_| anyhow::anyhow!("native frame quota poisoned"))?
             .loaded
-            .get(software_id)
+            .get(work_id)
             .and_then(Weak::upgrade);
         if let Some(cached) = cached {
             if cached.reference == reference {
@@ -696,6 +712,7 @@ impl Tracker {
         let frame = if let Some(frame) = app
             .pending
             .as_ref()
+            .filter(|pending| pending.work_id == work_id)
             .and_then(|pending| pending.original_frame.as_ref())
         {
             frame.clone()
@@ -761,7 +778,7 @@ impl Tracker {
             .lock()
             .map_err(|_| anyhow::anyhow!("native frame quota poisoned"))?
             .loaded
-            .insert(software_id.to_owned(), Arc::downgrade(&handle));
+            .insert(work_id.to_owned(), Arc::downgrade(&handle));
         Ok(handle)
     }
 
@@ -787,6 +804,11 @@ impl Tracker {
         let source_auth = receipt::compact_source_auth(&evidence)?;
         model::bounded_serialized(&evidence, MAX_BASELINE_BYTES)?;
         let frame = &original.frame;
+        let provider = frame
+            .record
+            .provider_id
+            .as_deref()
+            .context("original provider is missing")?;
         let captured = capture_from_original(frame, &evidence)?;
         let mut apps = self.shared.apps()?;
         let app = apps
@@ -843,8 +865,8 @@ impl Tracker {
         // A prior acknowledgement may have persisted the historical baseline
         // before losing its terminal response. Accept only that EXACT outcome,
         // not an unrelated/newer baseline or a plaintext DB completion flag.
-        let same_original_baseline = app
-            .record
+        let mut destination = app.record.for_destination(provider);
+        let same_original_baseline = destination
             .baseline
             .as_ref()
             .map(|reference| (&reference.name, &reference.hash))
@@ -860,19 +882,25 @@ impl Tracker {
                 &captured,
                 &selected,
             )?;
-            let baseline = app
-                .baseline
-                .as_ref()
-                .context("current historical baseline is unavailable")?;
-            let reference = app
-                .record
+            let baseline = if app.record.provider_id.as_deref() == Some(provider) {
+                app.baseline.clone()
+            } else {
+                scan::load_baseline(
+                    &destination,
+                    self.shared.store.as_ref(),
+                    &self.shared.policy,
+                )?
+                .map(Arc::new)
+            }
+            .context("current historical baseline is unavailable")?;
+            let reference = destination
                 .baseline
                 .as_ref()
                 .context("current historical baseline reference is missing")?;
             ensure!(baseline.identity()? == expected.identity()?
-                && app.record.capture_receipt.as_ref() == Some(&sealed)
+                && destination.capture_receipt.as_ref() == Some(&sealed)
                 && self.shared.store.verify_grant("tracking_baseline",
-                    &app.record.baseline_scope(&reference.name,&reference.hash),&reference.grant)?,
+                    &destination.baseline_scope(&reference.name,&reference.hash),&reference.grant)?,
                 "current baseline is neither the original nor this exact authenticated historical result");
         }
         receipt.revalidate()?;
@@ -885,9 +913,10 @@ impl Tracker {
         accepted.source_expected_manifest_auth = Some(source_auth.clone());
         let accepted = Arc::new(accepted);
         if frame.accepted_receipt.is_none() {
-            record.pending_work = Some(write_frame(&self.shared, &accepted)?);
+            destination.pending_work = Some(write_frame(&self.shared, &accepted)?);
         }
-        record.capture_receipt = Some(sealed.clone());
+        destination.capture_receipt = Some(sealed.clone());
+        record.update_destination(&destination)?;
         // Updating authenticated local sidecars may use only the actual cached
         // current index. Never replace today's current index with the old work.
         if let Some(current) = &app.current {
@@ -985,7 +1014,7 @@ impl Tracker {
             .frozen_frames
             .lock()
             .map_err(|_| anyhow::anyhow!("native frame quota poisoned"))?
-            .install(&app.record.id, app.record.pending_work.as_ref().unwrap())?;
+            .install(&app.record.id, app.record.pending_for(provider).unwrap())?;
         Ok(json!({
             "workId":work_id,"generation":generation,"originalWorkRestored":true,
             "historicalOnly":true,"reconciliationRequired":true,
@@ -1164,7 +1193,14 @@ fn historical_snapshot(
 /// Retire authority, never files/history. Revoke both lineage references after
 /// the record no longer points at them, so completed work is not replayable.
 pub(crate) fn retire_reference(shared: &Shared, app: &mut Runtime) -> Result<()> {
-    let Some(reference) = app.record.pending_work.clone() else {
+    let pending = app
+        .pending
+        .as_ref()
+        .context("native work is missing during retirement")?;
+    let provider = pending.provider().to_owned();
+    let work_id = pending.work_id.clone();
+    let mut destination = app.record.for_destination(&provider);
+    let Some(reference) = destination.pending_work.take() else {
         return Ok(());
     };
     // Do not retire a cached preparation if persistence actually advanced to a
@@ -1175,12 +1211,13 @@ pub(crate) fn retire_reference(shared: &Shared, app: &mut Runtime) -> Result<()>
         .as_ref()
         .and_then(|pending| pending.original_frame.as_ref())
         .and_then(|frame| frame.original_reference.clone());
-    app.record.pending_work = None;
+    let previous = app.record.clone();
+    app.record.update_destination(&destination)?;
     if let Err(error) = shared
         .persist(app)
         .and_then(|()| readback_reference(shared.store.as_ref(), &app.record))
     {
-        app.record.pending_work = Some(reference);
+        app.record = previous;
         return Err(error).context("retire exact native frame reference durably");
     }
     shared.store.revoke_grant(FRAME_KIND, &reference["scope"])?;
@@ -1191,8 +1228,11 @@ pub(crate) fn retire_reference(shared: &Shared, app: &mut Runtime) -> Result<()>
         .frozen_frames
         .lock()
         .map_err(|_| anyhow::anyhow!("native frame quota poisoned"))?;
-    quota.active.remove(&app.record.id);
-    quota.loaded.remove(&app.record.id);
+    quota.active.remove(&FrameQuota::destination_key(
+        &app.record.id,
+        Some(&provider),
+    ));
+    quota.loaded.remove(&work_id);
     Ok(())
 }
 
@@ -1211,9 +1251,17 @@ pub(crate) fn complete_recovered(
         pending.work_id == work_id && pending.generation == generation,
         "original completion identity changed"
     );
+    let provider = pending.provider().to_owned();
+    let default = app.record.provider_id.as_deref() == Some(&provider);
     if !success {
-        app.scheduler
-            .complete(work_id, generation, false, false, shared.now())?;
+        app.scheduler.complete_destination(
+            work_id,
+            generation,
+            false,
+            false,
+            shared.now(),
+            default,
+        )?;
         app.pending = None;
         app.force_hash = true;
         shared.persist(app)?;
@@ -1240,49 +1288,31 @@ pub(crate) fn complete_recovered(
         &pending.captured,
         &pending.selected,
     )?;
-    let total = shared
-        .baseline_entries
-        .load(Ordering::Acquire)
-        .checked_sub(
-            app.baseline
-                .as_ref()
-                .map_or(0, |baseline| baseline.nodes.len()),
-        )
-        .and_then(|total| total.checked_add(baseline.nodes.len()))
-        .context("historical baseline node count overflow")?;
-    let paths = shared
-        .baseline_path_bytes
-        .load(Ordering::Acquire)
-        .checked_sub(
-            app.baseline
-                .as_ref()
-                .map(|baseline| baseline.path_bytes())
-                .transpose()?
-                .unwrap_or(0),
-        )
-        .and_then(|bytes| bytes.checked_add(baseline.path_bytes().ok()?))
-        .context("historical baseline path count overflow")?;
+    let (total, paths) = shared.backup_baseline_totals(app, &baseline, default)?;
     ensure!(
         total <= MAX_FILES && paths <= model::MAX_PATH_BYTES,
         "historical baseline exceeds global metadata bounds"
     );
-    let mut record = app.record.clone();
-    record.baseline_full_scope = pending.full_scope || pending.frozen_baseline_full_scope;
-    record.baseline = Some(scan::save_baseline(
+    let mut destination = app.record.for_destination(&provider);
+    destination.baseline_full_scope = pending.full_scope || pending.frozen_baseline_full_scope;
+    destination.baseline = Some(scan::save_baseline(
         &baseline,
-        &record,
+        &destination,
         shared.store.as_ref(),
         &shared.policy,
     )?);
-    // This is historical cloud confirmation only. Current/confirmed counters,
-    // lastSavedAt and today's actual index are NOT replaced or acknowledged.
+    // Historical confirmation only: do not replace today's index or counters.
+    let mut record = app.record.clone();
+    record.update_destination(&destination)?;
     shared.store.save_record(&serde_json::to_value(&record)?)?;
     app.record = record;
-    app.baseline = Some(Arc::new(baseline));
-    shared.baseline_entries.store(total, Ordering::Release);
-    shared.baseline_path_bytes.store(paths, Ordering::Release);
+    if default {
+        app.baseline = Some(Arc::new(baseline));
+        shared.baseline_entries.store(total, Ordering::Release);
+        shared.baseline_path_bytes.store(paths, Ordering::Release);
+    }
     app.scheduler
-        .complete(work_id, generation, true, false, shared.now())?;
+        .complete_destination(work_id, generation, true, false, shared.now(), default)?;
     app.scheduler.require_reconcile();
     app.scheduler.content_dirty = true;
     app.force_hash = true;

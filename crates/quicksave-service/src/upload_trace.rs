@@ -88,8 +88,14 @@ impl UploadTrace {
     }
 
     pub(crate) fn stage_failed(&self) {
+        self.stage_failed_with_reason(None);
+    }
+
+    pub(crate) fn stage_failed_with_reason(&self, reason: Option<&'static str>) {
         if let Some(trace) = &self.0 {
-            trace.event("failed");
+            trace
+                .context
+                .event_with_reason(trace.stage, "failed", reason);
         }
     }
 
@@ -208,24 +214,41 @@ impl Trace {
 
 impl TraceContext {
     fn event(&self, stage: &'static str, outcome: &'static str) {
-        #[cfg(test)]
-        if let Some(output) = &self.output {
-            self.write_event(&mut *output.lock().unwrap(), stage, outcome);
-            return;
-        }
-        self.write_event(std::io::stderr().lock(), stage, outcome);
+        self.event_with_reason(stage, outcome, None);
     }
 
-    fn write_event(&self, mut output: impl Write, stage: &'static str, outcome: &'static str) {
+    fn event_with_reason(
+        &self,
+        stage: &'static str,
+        outcome: &'static str,
+        reason: Option<&'static str>,
+    ) {
+        #[cfg(test)]
+        if let Some(output) = &self.output {
+            self.write_event(&mut *output.lock().unwrap(), stage, outcome, reason);
+            return;
+        }
+        self.write_event(std::io::stderr().lock(), stage, outcome, reason);
+    }
+
+    fn write_event(
+        &self,
+        mut output: impl Write,
+        stage: &'static str,
+        outcome: &'static str,
+        reason: Option<&'static str>,
+    ) {
         let _ = writeln!(
             output,
-            "[QuickSave upload] {} trace={} action={} stage={} outcome={} elapsed_ms={}",
+            "[QuickSave upload] {} trace={} action={} stage={} outcome={} elapsed_ms={}{}{}",
             chrono::Utc::now().to_rfc3339(),
             self.id,
             self.action,
             stage,
             outcome,
             self.started.elapsed().as_millis(),
+            if reason.is_some() { " reason=" } else { "" },
+            reason.unwrap_or_default(),
         );
     }
 }

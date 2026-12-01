@@ -32,6 +32,8 @@ struct Data {
     activity_listing: ActivityListing,
     acknowledge_delete_without_removal: bool,
     fail_post_delete_stat: bool,
+    fail_bounded_stat: bool,
+    bounded_stats: usize,
 }
 
 #[derive(Default)]
@@ -115,6 +117,17 @@ impl SharedStorageProvider for Provider {
             key: key.clone(),
             size: bytes.len() as u64,
         }))
+    }
+
+    async fn stat_for_deletion(&self, key: &RemoteKey) -> Result<Option<RemoteMeta>> {
+        {
+            let mut data = self.data.lock().unwrap();
+            data.bounded_stats += 1;
+            if data.fail_bounded_stat {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+            }
+        }
+        self.stat(key).await
     }
 
     async fn upload_immutable(&self, _local: &Path, _key: &RemoteKey) -> Result<RemoteMeta> {
@@ -782,6 +795,7 @@ async fn successful_clear_verifies_absence_and_an_already_absent_claim_never_red
         let data = provider.data.lock().unwrap();
         assert_eq!(data.deletes.as_slice(), std::slice::from_ref(&claim_key.0));
         assert_eq!(data.stats, [claim_key.0.clone(), claim_key.0.clone()]);
+        assert_eq!(data.bounded_stats, 2);
         assert!(!data.objects.contains_key(claim_key.as_str()));
     }
     clear_repository_activity(&provider, &master, &activity)
@@ -793,6 +807,23 @@ async fn successful_clear_verifies_absence_and_an_already_absent_claim_never_red
         data.stats,
         [claim_key.0.clone(), claim_key.0.clone(), claim_key.0]
     );
+}
+
+#[tokio::test]
+async fn release_uses_bounded_stat_and_preserves_claim_on_timeout() {
+    let provider = Provider::default();
+    let master = MasterKey::generate();
+    let guard = reader(&provider, &master, "PC A", Uuid::new_v4())
+        .await
+        .unwrap();
+    let claim_key = key(guard.activity.claim_id);
+    provider.data.lock().unwrap().fail_bounded_stat = true;
+    assert!(matches!(guard.release().await, Err(StateError::Io(error))
+        if error.kind() == std::io::ErrorKind::TimedOut));
+    let data = provider.data.lock().unwrap();
+    assert_eq!(data.bounded_stats, 1);
+    assert!(data.deletes.is_empty());
+    assert!(data.objects.contains_key(claim_key.as_str()));
 }
 
 #[tokio::test]

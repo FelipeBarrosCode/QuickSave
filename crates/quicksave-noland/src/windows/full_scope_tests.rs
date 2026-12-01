@@ -58,7 +58,10 @@ impl NativeCaptureController for Controller {
 }
 
 fn binding(fixture: &Fixture, allowed_files: Option<BTreeSet<String>>) -> SoftwareBinding {
-    let path = fixture.root.join("software");
+    source_binding(fixture.root.join("software"), allowed_files)
+}
+
+fn source_binding(path: PathBuf, allowed_files: Option<BTreeSet<String>>) -> SoftwareBinding {
     let handle = SafeRoot::open(&path).unwrap();
     let app = AppId::steam(480);
     let identity = AppIdentity::new(app.clone(), "Fixture");
@@ -91,6 +94,40 @@ fn binding(fixture: &Fixture, allowed_files: Option<BTreeSet<String>>) -> Softwa
         index_revision: "fixture".into(),
         source_revision: None,
     }
+}
+
+fn tree_fixture() -> (tempfile::TempDir, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("software");
+    std::fs::create_dir(&path).unwrap();
+    (temp, path)
+}
+
+fn tree_nodes(root: &BoundRoot) -> Vec<FrozenCaptureNode> {
+    root.handle
+        .metadata_entries()
+        .unwrap()
+        .into_iter()
+        .map(|entry| {
+            let (kind, size) = match entry.kind {
+                EntryKind::File => ("file", entry.stamp.size),
+                EntryKind::Directory => ("directory", 0),
+                EntryKind::Symlink => ("symlink", 0),
+            };
+            FrozenCaptureNode {
+                id: file_id(&root.spec.logical, &entry.relative_path),
+                root_id: root.spec.id.clone(),
+                logical_root: root.spec.logical.clone(),
+                path: entry.relative_path,
+                kind: kind.into(),
+                size,
+                stamp: entry.stamp,
+                link_target_hash: entry
+                    .link
+                    .map(|link| blake3::hash(link.target.as_bytes()).to_hex().to_string()),
+            }
+        })
+        .collect()
 }
 
 fn evidence(binding: &SoftwareBinding, nodes: &[FrozenCaptureNode]) -> Value {
@@ -325,18 +362,13 @@ fn full_scope_manual_leaf_rejects_out_of_root_hard_links() {
         stamp,
         link_target_hash: None,
     };
-    let nodes = vec![node.clone()];
+    let nodes = vec![node];
     let owner = controller(evidence(&binding, &nodes), nodes);
     let scope = frozen_scope(&owner);
     let full = FullSnapshot::prepare(&binding, &scope, &owner, "fixture")
         .unwrap()
         .unwrap();
-    let error = full
-        .verify_nodes(
-            std::slice::from_ref(&root.spec),
-            &BTreeMap::from([(node.id.clone(), node)]),
-        )
-        .unwrap_err();
+    let error = full.verify_nodes(&binding.roots, &owner.nodes).unwrap_err();
     assert!(
         error.to_string().contains("exactly one hard link"),
         "{error:#}"
@@ -346,6 +378,133 @@ fn full_scope_manual_leaf_rejects_out_of_root_hard_links() {
         .expect("matching frozen proof must not authorize an out-of-root alias");
     assert!(
         error.to_string().contains("exactly one hard link"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn full_tree_census_rejects_out_of_root_hard_links_with_matching_stamps() {
+    let (temp, source) = tree_fixture();
+    let path = source.join("aliased.dat");
+    std::fs::write(&path, b"fixture bytes").unwrap();
+    std::fs::hard_link(&path, temp.path().join("outside.dat")).unwrap();
+    let binding = source_binding(source, None);
+    let nodes = tree_nodes(&binding.roots[0]);
+    assert_eq!(nodes.len(), 1);
+    let owner = controller(evidence(&binding, &nodes), nodes);
+    let error = capture::freeze(&binding, &frozen_scope(&owner), &owner, "fixture")
+        .err()
+        .expect("matching frozen metadata must not authorize an out-of-root alias");
+    assert!(
+        error.to_string().contains("exactly one hard link"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn full_tree_census_defers_payload_open_without_waiving_its_write_guard() {
+    let (_temp, source) = tree_fixture();
+    let path = source.join("data");
+    std::fs::write(&path, b"fixture bytes").unwrap();
+    let binding = source_binding(source, None);
+    let root = &binding.roots[0];
+    let nodes = tree_nodes(root);
+    let owner = controller(evidence(&binding, &nodes), nodes);
+    // No bytes are written, but a payload read cannot pin against this writer.
+    let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let (files, _, _) =
+        capture::freeze(&binding, &frozen_scope(&owner), &owner, "fixture").unwrap();
+    assert_eq!(files.len(), 1);
+    assert!(capture::read_source_payload(&root.handle, "data").is_err());
+    drop(writer);
+    let (_, stamp, _) = capture::read_source_payload(&root.handle, "data").unwrap();
+    assert_eq!(files[0].stamp, stamp);
+}
+
+#[test]
+fn full_tree_census_requires_exact_nested_coverage_and_metadata() {
+    let (_temp, source) = tree_fixture();
+    let path = source.join("nested");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("data"), b"original").unwrap();
+    let binding = source_binding(source, None);
+    let root = &binding.roots[0];
+    let original = tree_nodes(root);
+    let data = original
+        .iter()
+        .position(|node| node.path == "nested/data")
+        .unwrap();
+    let rejects = |nodes: Vec<FrozenCaptureNode>, expected: &str| {
+        let owner = controller(evidence(&binding, &nodes), nodes);
+        let error = capture::freeze(&binding, &frozen_scope(&owner), &owner, "fixture")
+            .err()
+            .expect("full tree must match its exact frozen inventory");
+        assert!(error.to_string().contains(expected), "{error:#}");
+    };
+
+    let mut wrong_size = original.clone();
+    wrong_size[data].size += 1;
+    rejects(wrong_size, "kind/identity/stamp/size changed");
+
+    let mut omitted = original.clone();
+    omitted.remove(data);
+    rejects(omitted, "unfrozen or duplicate node");
+
+    let mut ghost = original[data].clone();
+    ghost.path = "nested/missing".into();
+    ghost.id = file_id(&root.spec.logical, &ghost.path);
+    let mut extra = original.clone();
+    extra.push(ghost);
+    rejects(extra, "omitted frozen entries");
+
+    std::fs::write(path.join("data"), b"changed after freezing").unwrap();
+    rejects(original, "kind/identity/stamp/size changed");
+}
+
+#[test]
+fn full_tree_census_returns_actual_directory_link_evidence() {
+    let (_temp, path) = tree_fixture();
+    std::fs::create_dir(path.join("actual")).unwrap();
+    std::fs::write(path.join("actual/data"), b"one native path").unwrap();
+    match std::os::windows::fs::symlink_dir("actual", path.join("link")) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            eprintln!("directory symlink fixture skipped: Windows symlink privilege unavailable");
+            return;
+        }
+        Err(error) => panic!("create directory symlink fixture: {error}"),
+    }
+    let binding = source_binding(path, None);
+    let root = &binding.roots[0];
+    let mut nodes = tree_nodes(root);
+    let owner = controller(evidence(&binding, &nodes), nodes.clone());
+    let (files, metadata, _) =
+        capture::freeze(&binding, &frozen_scope(&owner), &owner, "fixture").unwrap();
+    assert_eq!(files.len(), 1, "the directory link must not be traversed");
+    let frozen = metadata
+        .iter()
+        .find(|node| node.relative == "link")
+        .unwrap();
+    let actual = root.handle.read_link("link").unwrap();
+    assert_eq!(actual.target, "actual");
+    assert_eq!(actual.target_is_directory, Some(true));
+    assert_eq!(frozen.link.as_ref(), Some(&actual));
+    assert_eq!(frozen.stamp, actual.stamp);
+    assert!(!frozen.directory, "directory links are not directories");
+
+    nodes
+        .iter_mut()
+        .find(|node| node.path == "link")
+        .unwrap()
+        .link_target_hash = Some(blake3::hash(b"different").to_hex().to_string());
+    let owner = controller(evidence(&binding, &nodes), nodes);
+    let error = capture::freeze(&binding, &frozen_scope(&owner), &owner, "fixture")
+        .err()
+        .expect("a valid link stamp cannot substitute for matching target evidence");
+    assert!(
+        error
+            .to_string()
+            .contains("link stamp/target/directory-kind"),
         "{error:#}"
     );
 }

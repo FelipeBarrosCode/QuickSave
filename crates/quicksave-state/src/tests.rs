@@ -3,6 +3,7 @@
 //! production vault/account or load a real No Land state file in these tests.
 
 use super::*;
+use crate::backup_destination_tests::pending_work_reference;
 use noland_rclone_adapter::{EphemeralRcloneSession, ProviderKind};
 use std::{fs, path::PathBuf, thread};
 use tempfile::TempDir;
@@ -60,6 +61,25 @@ fn connected(store: &WorkspaceStore) -> String {
     id
 }
 
+#[test]
+fn stale_provider_probe_cannot_clear_health_for_a_changed_profile() {
+    let (_temp, _vault, store) = fixture();
+    let id = connected(&store);
+    let original = serde_json::to_value(&store.document().unwrap().providers[0]).unwrap();
+    let failure = json!({"canList": false, "repositoryAccessible": false});
+    store.record_provider_health(&id, &failure).unwrap();
+    let healthy = json!({"canList":true,"canRead":true,"repositoryAccessible":true,"repositoryEmpty":false,"keyVerified":true});
+    assert!(store
+        .record_provider_health_for_profile(&id, &original, &healthy)
+        .is_err());
+    let current = &store.document().unwrap().providers[0];
+    assert_eq!(current.status, "error");
+    store
+        .record_provider_health_for_profile(&id, &serde_json::to_value(current).unwrap(), &healthy)
+        .unwrap();
+    assert_eq!(store.document().unwrap().providers[0].status, "connected");
+}
+
 fn oauth_credentials(access: &str, refresh: Option<&str>) -> Value {
     json!({
         "type":"o_auth2","value":{
@@ -96,7 +116,6 @@ fn connected_oauth(store: &WorkspaceStore, kind: ProviderKind) -> String {
         .unwrap();
     id
 }
-
 
 fn roots(path: &str) -> Value {
     json!([{
@@ -209,33 +228,6 @@ fn unix_manual_leaves_keep_exact_native_names_in_the_tracking_grant() {
         .update_software(&json!({"id":"native-names","roots":changed}))
         .unwrap();
     assert!(!store.verify_tracking_grant("native-names").unwrap());
-}
-
-/// Exact trackingresume::frame_scope / write_frame schema, not an authentic
-/// frame or grant. No signing API, private work file or native vault is used.
-fn pending_work_reference(software: &str, bytes: u64) -> Value {
-    let name = "work-11111111-1111-4111-8111-111111111111.json";
-    let hash = "01".repeat(32);
-    let scope = json!({
-        "version":1,"softwareId":software,
-        "workId":"22222222-2222-4222-8222-222222222222",
-        "generation":u64::MAX,"originToken":"33333333-3333-4333-8333-333333333333",
-        "appId":null,"providerId":null,
-        "trackingScopeHash":"02".repeat(32),"trackingGrantHash":"03".repeat(32),
-        "sourceIdentityHash":"04".repeat(32),"autosaveScopeHash":"05".repeat(32),
-        "authorizationHash":"06".repeat(32),"automatic":false,"unknownGeneration":u64::MAX,
-        "metadataIdentity":"07".repeat(32),"fullScopeProofHash":"08".repeat(32),
-        "baselineReferenceHash":"09".repeat(32),"selectedIdsHash":"0a".repeat(32),
-        "deletedIdsHash":"0b".repeat(32),"originalReferenceHash":"0c".repeat(32),
-        "captureReceiptHash":"0d".repeat(32),"frameHash":hash,"name":name,"bytes":bytes,
-        "stage":"metadata_frozen",
-    });
-    let account = authority_account("tracking_frozen_work", &scope).unwrap();
-    json!({
-        "version":1,"name":name,"hash":hash,"bytes":bytes,"scope":scope,
-        "grant":{"version":1,"algorithm":"hmac-sha256","kind":"tracking_frozen_work",
-            "nonce":"ce".repeat(32),"mac":"be".repeat(32),"authorityRef":account},
-    })
 }
 
 fn source_file(temp: &TempDir, secret: Option<Value>) -> PathBuf {

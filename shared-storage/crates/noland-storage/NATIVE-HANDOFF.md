@@ -42,6 +42,15 @@ handoff checks emit fixed stage/reason categories to stderr (including config
 readback, token format, vault rotation, helper exit and session cleanup), never
 error bodies, paths, or credential data.
 
+On Windows, the packaged helper may replace `rclone.conf` with a same-owner file
+whose single user-only allow entry is explicit but whose DACL is not protected.
+Only the live guarded OAuth config may be normalized: QuickSave pins that exact
+file and its protected session directory, protects the already validated DACL
+without adding access, flushes it, and requires the strict protected ACL before
+reading tokens. Other ACL shapes, aliases, changed files, and failed flushes are
+rejected. Retained recovery and general-purpose private-file verification do
+not repair ACLs or bypass the native credential CAS.
+
 `EphemeralSessionGuard::finish()` is checked and **must be propagated on success
 and error** after all children are reaped. A failed persistence retains the
 private credential artifacts. Drop is best-effort teardown, not successful

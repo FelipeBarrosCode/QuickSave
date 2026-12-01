@@ -2,12 +2,7 @@
 use super::*;
 use noland_rclone_adapter::WorkerResources;
 
-const MIN_WORKERS: usize = 2;
-// Covers each reader's chunk/replay buffers or each codec's verified plaintext,
-// compression scratch/context and ciphertext, rather than just one buffer.
-// Capture receipts queue disk-backed ChunkSources, not SEGMENT_BYTES payloads;
-// their bounded metadata and coordinator overhead fit in the policy's headroom.
-pub(super) const MEMORY_PER_WORKER: u64 = 96 * 1024 * 1024;
+pub(super) use noland_rclone_adapter::BACKUP_MEMORY_PER_WORKER as MEMORY_PER_WORKER;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Budget {
@@ -75,17 +70,8 @@ impl Budget {
         gameplay: bool,
     ) -> Self {
         let (_, workload) = backup_transfer_workloads(mode, gameplay);
-        // Pass raw available memory: shared policy reserves headroom once.
-        // Only our worker admission changes; never application CPU/GPU quotas,
-        // affinity or cgroups. One reader plus one codec is the liveness floor.
-        let total = resources
-            .cpu_workers(workload, MEMORY_PER_WORKER)
-            .max(MIN_WORKERS);
-        let hashing = total.div_ceil(2);
-        Self {
-            hashing,
-            packing: total - hashing,
-        }
+        let (hashing, packing) = resources.backup_worker_budget(workload);
+        Self { hashing, packing }
     }
 }
 
@@ -108,7 +94,7 @@ mod tests {
                 } else {
                     cpus
                 }
-                .max(MIN_WORKERS);
+                .max(2);
                 for gameplay in [false, true] {
                     let budget = Budget::for_resources(cpus, Some(64 << 30), mode, gameplay, false);
                     assert_eq!(budget.hashing + budget.packing, expected, "{cpus} CPUs");
@@ -160,7 +146,7 @@ mod tests {
                         io_pressure: false,
                     }
                     .cpu_workers(workload, MEMORY_PER_WORKER)
-                    .max(MIN_WORKERS);
+                    .max(2);
                     assert_eq!(budget.hashing + budget.packing, expected);
                     let pressured = Budget::for_resources(48, memory, mode, gameplay, true);
                     assert!(pressured.hashing + pressured.packing <= expected);

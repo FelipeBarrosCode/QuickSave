@@ -1,8 +1,11 @@
-//! Exact small-object reads with bounded pipes and one retry owner. No plaintext,
-//! stderr, command arguments, credentials or signed URLs enter errors/telemetry.
+//! Exact reads with bounded pipes: retryable metadata reads and single-attempt
+//! pack verification. Never expose private provider output.
 
 use super::*;
 use crate::fetch::{absent, validate_small_read, SmallReadBuffer};
+use noland_snapshot::{open_regular_nofollow, same_file_identity, SourceMetadata};
+use noland_state_core::constants::PACK_MAX;
+use std::borrow::Cow;
 use std::future::Future;
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
@@ -75,9 +78,90 @@ enum ReadFailure {
 
 /// Scan *all* stderr while retaining only a bounded tail. An early auth/network
 /// failure must not disappear behind a long suffix containing "not found".
+#[derive(Default)]
 struct ReadErrors {
     tail: Vec<u8>,
     signal: Option<RemoteErrorClass>,
+    truncated: bool,
+}
+
+impl ReadErrors {
+    fn classify_failure(
+        &self,
+        exit_code: Option<i32>,
+        stdout_empty: bool,
+        input_delivered: bool,
+    ) -> RemoteErrorClass {
+        let mut class = self.signal.unwrap_or_else(|| {
+            classify_remote_error(exit_code, &String::from_utf8_lossy(&self.tail))
+        });
+        // --files-from skips missing objects. Only this exact command treats
+        // --error-on-no-transfer (9) as absence; even an empty file exits 0.
+        if exit_code == Some(9)
+            && class == RemoteErrorClass::Permanent
+            && stdout_empty
+            && input_delivered
+            && !self.truncated
+            && (self.tail.is_empty()
+                || self.tail.strip_suffix(b"\n").is_some_and(|records| {
+                    records.split(|byte| *byte == b'\n').all(benign_log_record)
+                }))
+        {
+            class = RemoteErrorClass::NotFound;
+        }
+        if class == RemoteErrorClass::NotFound && (!stdout_empty || !input_delivered) {
+            // Never turn partial output or an undelivered exact key into absence.
+            class = RemoteErrorClass::Permanent;
+        }
+        class
+    }
+}
+
+fn benign_log_record(line: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Stats {
+        errors: u64,
+        #[serde(default)]
+        fatal_error: bool,
+        #[serde(default)]
+        retry_error: bool,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct LogRecord<'a> {
+        level: &'a str,
+        time: &'a str,
+        #[serde(borrow)]
+        msg: Cow<'a, str>,
+        stats: Option<Stats>,
+    }
+
+    // rclone may include fields such as source and object. Only complete
+    // UTF-8 JSON objects are eligible, not arrays or unstructured stderr.
+    let Ok(line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    if !line.starts_with('{') {
+        return false;
+    }
+    let Ok(record) = serde_json::from_str::<LogRecord<'_>>(line) else {
+        return false;
+    };
+    if !matches!(record.level, "debug" | "info" | "notice")
+        || chrono::DateTime::parse_from_rfc3339(record.time).is_err()
+        || record.msg.trim().is_empty()
+        || priority(classify_remote_error(None, &record.msg)) != 0
+        || record
+            .stats
+            .is_some_and(|stats| stats.errors != 0 || stats.fatal_error || stats.retry_error)
+    {
+        return false;
+    }
+    // Also reject ambiguous failure notices that need not be tagged as errors.
+    let message = record.msg.to_ascii_lowercase();
+    !message.trim_start().starts_with("failed to ")
+        && !(message.contains("config file") && message.contains("not found"))
 }
 
 fn priority(class: RemoteErrorClass) -> u8 {
@@ -91,10 +175,8 @@ fn priority(class: RemoteErrorClass) -> u8 {
 }
 
 async fn read_errors(mut stderr: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<ReadErrors> {
-    let mut errors = ReadErrors {
-        tail: Vec::new(),
-        signal: None,
-    };
+    const MAX_TAIL: usize = 16 * 1024;
+    let mut errors = ReadErrors::default();
     let mut buffer = [0; 4096];
     loop {
         let count = stderr.read(&mut buffer).await?;
@@ -106,8 +188,9 @@ async fn read_errors(mut stderr: impl tokio::io::AsyncRead + Unpin) -> std::io::
         if priority(class) > errors.signal.map(priority).unwrap_or(0) {
             errors.signal = Some(class);
         }
-        if errors.tail.len() > 16 * 1024 {
-            errors.tail.drain(..errors.tail.len() - 16 * 1024);
+        if errors.tail.len() > MAX_TAIL {
+            errors.truncated = true;
+            errors.tail.drain(..errors.tail.len() - MAX_TAIL);
         }
     }
 }
@@ -145,30 +228,140 @@ async fn read_stdout(
     }
 }
 
+async fn hash_pack(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    expected_size: u64,
+    mut account: impl FnMut(u64),
+) -> Result<(u64, blake3::Hash)> {
+    let mut hasher = blake3::Hasher::new();
+    let mut size = 0;
+    let mut buffer = [0; 16 * 1024];
+    loop {
+        // Read at most one probe byte past the expected size, including at PACK_MAX.
+        let limit = (expected_size - size + 1).min(buffer.len() as u64) as usize;
+        let count = reader.read(&mut buffer[..limit]).await?;
+        if count == 0 {
+            return Ok((size, hasher.finalize()));
+        }
+        size += count as u64;
+        account(count as u64);
+        if size > expected_size {
+            return Err(StateError::Integrity(
+                "pack verification input exceeds expected size".into(),
+            ));
+        }
+        hasher.update(&buffer[..count]);
+    }
+}
+
+async fn confirm_local_pack(
+    path: &Path,
+    expected_size: u64,
+    remote_hash: blake3::Hash,
+) -> Result<()> {
+    let file = open_regular_nofollow(path)?;
+    let before = SourceMetadata::from_file(&file)?;
+    if before.len() != expected_size {
+        return Err(StateError::Integrity(
+            "local sealed pack has unexpected size".into(),
+        ));
+    }
+    let mut file = tokio::fs::File::from_std(file);
+    let (size, local_hash) = hash_pack(&mut file, expected_size, |_| {}).await?;
+    let after = SourceMetadata::from_file(&file.into_std().await)?;
+    if size != expected_size || !same_file_identity(&before, &after) {
+        return Err(StateError::Integrity(
+            "local sealed pack changed during verification".into(),
+        ));
+    }
+    if local_hash != remote_hash {
+        return Err(StateError::Integrity(
+            "remote pack does not match local sealed ciphertext".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct ExactRead<T> {
+    output: T,
+    errors: ReadErrors,
+    exit_code: Option<i32>,
+    input_delivered: bool,
+}
+
+impl<T> ExactRead<T> {
+    fn into_output(self, is_empty: impl FnOnce(&T) -> bool) -> std::result::Result<T, ReadFailure> {
+        if self.exit_code == Some(0) {
+            if !self.input_delivered {
+                return Err(ReadFailure::Remote(RemoteErrorClass::Retryable));
+            }
+            return Ok(self.output);
+        }
+        Err(ReadFailure::Remote(self.errors.classify_failure(
+            self.exit_code,
+            is_empty(&self.output),
+            self.input_delivered,
+        )))
+    }
+}
+
+impl ExactRead<(u64, blake3::Hash)> {
+    fn pack_hash(
+        self,
+        expected_size: u64,
+    ) -> std::result::Result<Option<blake3::Hash>, ReadFailure> {
+        if self.exit_code == Some(0) {
+            if let Some(class) = self.errors.signal {
+                return Err(ReadFailure::Remote(class));
+            }
+        }
+        // A truncated diagnostic could hide a non-object failure behind exit 3 or 4.
+        let complete_diagnostics = !self.errors.truncated;
+        match self.into_output(|(size, _)| *size == 0) {
+            Ok((size, hash)) if size == expected_size => Ok(Some(hash)),
+            Ok(_) => Err(ReadFailure::Local(StateError::Integrity(
+                "remote pack has unexpected size".into(),
+            ))),
+            Err(ReadFailure::Remote(RemoteErrorClass::NotFound)) if complete_diagnostics => {
+                Ok(None)
+            }
+            Err(ReadFailure::Remote(RemoteErrorClass::NotFound)) => {
+                Err(ReadFailure::Remote(RemoteErrorClass::Permanent))
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 impl RcloneStorage {
-    async fn small_read_attempt(
+    async fn exact_read_attempt<T, F>(
         &self,
         args: &[String],
         key: &RemoteKey,
-        bound: usize,
-    ) -> std::result::Result<Vec<u8>, ReadFailure> {
+        metadata_local_us: Option<&AtomicU64>,
+        read: impl FnOnce(tokio::process::ChildStdout) -> F,
+    ) -> std::result::Result<ExactRead<T>, ReadFailure>
+    where
+        F: Future<Output = Result<T>>,
+    {
         let credential_attempt = self
             .begin_native_attempt()
             .await
             .map_err(ReadFailure::Local)?;
-        let local_us = AtomicU64::new(0);
-        let _timer = ProcessTimer {
+        let _timer = metadata_local_us.map(|local_us| ProcessTimer {
             metrics: &self.metrics.metadata_reads,
-            local_us: &local_us,
+            local_us,
             started: Instant::now(),
-        };
+        });
         self.metrics
             .rclone_invocations
             .fetch_add(1, Ordering::Relaxed);
-        self.metrics
-            .metadata_reads
-            .attempts
-            .fetch_add(1, Ordering::Relaxed);
+        if metadata_local_us.is_some() {
+            self.metrics
+                .metadata_reads
+                .attempts
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let mut command = self
             .command(true)
             .map_err(|error| ReadFailure::Local(error.into()))?;
@@ -187,9 +380,9 @@ impl RcloneStorage {
                 .as_ref()
                 .map(|attempt| attempt.config_handoff()),
         );
-        let mut stdin = child.stdin.take().expect("piped metadata stdin");
-        let stdout = child.stdout.take().expect("piped metadata stdout");
-        let stderr = child.stderr.take().expect("piped metadata stderr");
+        let mut stdin = child.stdin.take().expect("piped exact-read stdin");
+        let stdout = child.stdout.take().expect("piped exact-read stdout");
+        let stderr = child.stderr.take().expect("piped exact-read stderr");
         let input = async move {
             stdin.write_all(key.as_str().as_bytes()).await?;
             stdin.write_all(b"\n").await?;
@@ -200,18 +393,20 @@ impl RcloneStorage {
         let result = tokio::time::timeout(self.control_timeout, async {
             // A limit violation aborts immediately, not after draining an
             // unbounded stdout or waiting for the child to finish producing it.
-            let (bytes, (errors, status, input)) = tokio::try_join!(
-                read_stdout(stdout, bound, &self.metrics, &local_us),
-                async {
-                    let (errors, status, input) =
-                        tokio::join!(read_errors(stderr), child.wait(), input);
-                    Ok::<_, StateError>((errors?, status?, input))
-                },
-            )?;
-            Ok::<_, StateError>((bytes, errors, status, input))
+            let (output, (errors, status, input)) = tokio::try_join!(read(stdout), async {
+                let (errors, status, input) =
+                    tokio::join!(read_errors(stderr), child.wait(), input);
+                Ok::<_, StateError>((errors?, status?, input))
+            })?;
+            Ok::<_, StateError>(ExactRead {
+                output,
+                errors,
+                exit_code: status.code(),
+                input_delivered: input.is_ok(),
+            })
         })
         .await;
-        let (bytes, errors, status, input) = match result {
+        let read = match result {
             Ok(Ok(result)) => result,
             failed => {
                 // No retry may overlap a still-live child using this session.
@@ -229,31 +424,24 @@ impl RcloneStorage {
             }
         };
         Self::finish_native_attempt(credential_attempt).map_err(ReadFailure::Local)?;
-        if status.success() {
-            if input.is_err() {
-                return Err(ReadFailure::Remote(RemoteErrorClass::Retryable));
-            }
-            return Ok(bytes);
-        }
-        let mut class = errors.signal.unwrap_or_else(|| {
-            classify_remote_error(status.code(), &String::from_utf8_lossy(&errors.tail))
-        });
-        // --files-from skips missing exact objects; --error-on-no-transfer
-        // provides a structured absence status even on virtual-directory/S3
-        // backends. Only this unfiltered single-object command interprets 9.
-        // Existing empty objects count as transfers and succeed with zero bytes.
-        if status.code() == Some(9) && bytes.is_empty() && errors.tail.is_empty() && input.is_ok() {
-            class = RemoteErrorClass::NotFound;
-        }
-        if class == RemoteErrorClass::NotFound && (!bytes.is_empty() || input.is_err()) {
-            // Never turn partial output or an undelivered exact key into absence.
-            class = RemoteErrorClass::Permanent;
-        }
-        Err(ReadFailure::Remote(class))
+        Ok(read)
     }
 
-    pub(super) async fn read_small_bounded(&self, key: &RemoteKey, limit: u64) -> Result<Vec<u8>> {
-        let bound = validate_small_read(key, limit)?;
+    async fn small_read_attempt(
+        &self,
+        args: &[String],
+        key: &RemoteKey,
+        bound: usize,
+    ) -> std::result::Result<Vec<u8>, ReadFailure> {
+        let local_us = AtomicU64::new(0);
+        self.exact_read_attempt(args, key, Some(&local_us), |stdout| {
+            read_stdout(stdout, bound, &self.metrics, &local_us)
+        })
+        .await?
+        .into_output(Vec::is_empty)
+    }
+
+    fn exact_read_args(&self, unsupported: &'static str) -> Result<Vec<String>> {
         let args = self.command_builder.read_small_args(self.root_remote());
         forbid_rclone_sync(&args)?;
         if self
@@ -262,10 +450,63 @@ impl RcloneStorage {
             .chain(&args)
             .any(|arg| !noland_rclone_adapter::provider_arg_is_allowed(self.provider_kind, arg))
         {
+            return Err(StateError::Invalid(unsupported.into()));
+        }
+        Ok(args)
+    }
+
+    /// Read back a frozen pack once, only after an ambiguous Drive finalization.
+    /// Absence permits the caller to consider retrying; any inconclusive read fails closed.
+    pub(super) async fn verify_pack_after_ambiguous_upload(
+        &self,
+        upload: &ImmutableUpload,
+        expected_size: u64,
+    ) -> Result<bool> {
+        if !(1..=PACK_MAX).contains(&expected_size) {
             return Err(StateError::Invalid(
-                "unsupported provider metadata option".into(),
+                "pack verification size is outside the format bound".into(),
             ));
         }
+        // Reuse the literal-key validation, not the metadata size limit.
+        validate_small_read(&upload.key, 0)
+            .map_err(|_| StateError::UnsafePath("noncanonical pack verification key".into()))?;
+        let args = self.exact_read_args("unsupported provider pack verification option")?;
+        self.download_limiter
+            .observe_local_pressure((self.stream_policy.io_pressure)());
+        let _permit = self.download_limiter.acquire().await?;
+        self.retry_gate.wait_for_turn().await;
+        self.metrics
+            .remote_download_calls
+            .fetch_add(1, Ordering::Relaxed);
+        let outcome = self
+            .exact_read_attempt(&args, &upload.key, None, |stdout| {
+                hash_pack(stdout, expected_size, |count| {
+                    self.metrics
+                        .bytes_downloaded
+                        .fetch_add(count, Ordering::Relaxed);
+                })
+            })
+            .await
+            .and_then(|read| read.pack_hash(expected_size));
+        match outcome {
+            Ok(None) => Ok(false),
+            Ok(Some(hash)) => {
+                confirm_local_pack(&upload.local, expected_size, hash).await?;
+                Ok(true)
+            }
+            Err(ReadFailure::Local(error)) => Err(error),
+            Err(ReadFailure::Remote(class)) => {
+                self.record_remote_error(class);
+                Err(StateError::Storage(format!(
+                    "rclone pack verification failed ({class:?}); provider diagnostics withheld"
+                )))
+            }
+        }
+    }
+
+    pub(super) async fn read_small_bounded(&self, key: &RemoteKey, limit: u64) -> Result<Vec<u8>> {
+        let bound = validate_small_read(key, limit)?;
+        let args = self.exact_read_args("unsupported provider metadata option")?;
         let counters = &self.metrics.metadata_reads;
         counters.read_calls.fetch_add(1, Ordering::Relaxed);
         self.metrics
@@ -306,6 +547,194 @@ impl RcloneStorage {
             }
         }
         unreachable!("metadata reads always make at least one attempt")
+    }
+}
+
+#[cfg(test)]
+mod exact_read_classification {
+    use super::*;
+    use RemoteErrorClass::*;
+
+    const INFO: &str = r#"{"time":"2026-01-01T00:00:00.123Z","level":"info","msg":"No files transferred","source":"cmd/cmd.go:298"}"#;
+    const DEBUG: &str = r#"{"time":"2026-01-01T00:00:00-04:00","level":"debug","msg":"Using config file from \"fixture.conf\""}"#;
+    const NOTICE: &str = r#"{"time":"2026-01-01T00:00:00Z","level":"notice","msg":"No matching objects","object":"fixture","objectType":"string"}"#;
+
+    #[tokio::test]
+    async fn exit_nine_requires_benign_logs_empty_stdout_and_delivered_input() {
+        for stderr in [String::new(), format!("{INFO}\n{DEBUG}\r\n{NOTICE}\n")] {
+            let errors = read_errors(stderr.as_bytes()).await.unwrap();
+            assert_eq!(errors.classify_failure(Some(9), true, true), NotFound);
+            assert_eq!(errors.classify_failure(Some(9), false, true), Permanent);
+            assert_eq!(errors.classify_failure(Some(9), true, false), Permanent);
+            assert_eq!(errors.classify_failure(Some(1), true, true), Permanent);
+        }
+    }
+
+    #[tokio::test]
+    async fn exit_nine_rejects_unrecognized_or_failure_diagnostics() {
+        for stderr in [
+            INFO.replace("\"info\"", "\"warning\"") + "\n",
+            INFO.replace("\"info\"", "\"error\"") + "\n",
+            INFO.replace("\"info\"", "\"unknown\"") + "\n",
+            INFO.replace("No files transferred", "Failed to open backend") + "\n",
+            NOTICE.replace(
+                "No matching objects",
+                "Config file not found - using defaults",
+            ) + "\n",
+            INFO.replace("No files transferred", r"\u0066orbidden") + "\n",
+            format!("raw notice\n{INFO}\n"),
+            format!("{{\"level\":\"notice\"}}\n{INFO}\n"),
+            "[\"info\",\"2026-01-01T00:00:00Z\",\"No files transferred\",null]\n".into(),
+            INFO.replace("2026-01-01T00:00:00.123Z", "invalid time") + "\n",
+            format!("{INFO}\n{{\"level\":\n"),
+            format!(
+                "{},\"stats\":{{\"errors\":1}}}}\n",
+                INFO.trim_end_matches('}')
+            ),
+            format!(
+                "{},\"stats\":{{\"errors\":0,\"retryError\":true}}}}\n",
+                INFO.trim_end_matches('}')
+            ),
+            format!("{INFO}\n\n"),
+            INFO.to_owned(), // a cut-off final record does not establish absence
+            format!("{INFO}\n").repeat(1000), // its beginning no longer fits in the tail
+        ] {
+            let errors = read_errors(stderr.as_bytes()).await.unwrap();
+            assert_eq!(errors.classify_failure(Some(9), true, true), Permanent);
+        }
+        let errors = read_errors(&b"\xff\n"[..]).await.unwrap();
+        assert_eq!(errors.classify_failure(Some(9), true, true), Permanent);
+    }
+
+    #[tokio::test]
+    async fn early_authentication_and_network_signals_survive_the_bounded_tail() {
+        for (message, class) in [
+            ("403 Forbidden", Authentication),
+            ("connection reset", Retryable),
+            ("status code: 429", RateLimited),
+        ] {
+            let stderr = format!(
+                "{}\n{}",
+                NOTICE.replace("No matching objects", message),
+                format!("{INFO}\n").repeat(1000)
+            );
+            let errors = read_errors(stderr.as_bytes()).await.unwrap();
+            assert!(errors.truncated);
+            assert_eq!(errors.classify_failure(Some(9), true, true), class);
+            assert_eq!(errors.classify_failure(Some(4), true, true), class);
+        }
+    }
+}
+
+#[cfg(test)]
+mod pack_verification {
+    use super::*;
+
+    #[tokio::test]
+    async fn streamed_hash_matches_only_the_exact_local_ciphertext() {
+        let mut stage = StagingTree::new("pack-verification").unwrap();
+        let key = RemoteKey::new("packs/test.pack");
+        let bytes = [0, 255, 1, 42].repeat(10_000);
+        stage.write(&key, &bytes).unwrap();
+        let local = stage.path_for(&key).unwrap();
+        let expected_size = bytes.len() as u64;
+        let mut received = 0;
+        let (size, hash) = hash_pack(bytes.as_slice(), expected_size, |count| received += count)
+            .await
+            .unwrap();
+        assert_eq!(size, expected_size);
+        assert_eq!(received, expected_size);
+        assert_eq!(hash, blake3::hash(&bytes));
+        let read = ExactRead {
+            output: (size, hash),
+            errors: ReadErrors::default(),
+            exit_code: Some(0),
+            input_delivered: true,
+        };
+        assert!(matches!(read.pack_hash(expected_size), Ok(Some(actual)) if actual == hash));
+        confirm_local_pack(&local, expected_size, hash)
+            .await
+            .unwrap();
+
+        let mut other = bytes;
+        other[0] ^= 1;
+        assert!(matches!(
+            confirm_local_pack(&local, expected_size, blake3::hash(&other)).await,
+            Err(StateError::Integrity(_))
+        ));
+        assert!(matches!(
+            confirm_local_pack(&local, expected_size + 1, hash).await,
+            Err(StateError::Integrity(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn oversize_stream_reads_at_most_one_probe_byte() {
+        let mut received = 0;
+        assert!(matches!(
+            hash_pack(&b"abcdef"[..], 3, |count| received += count).await,
+            Err(StateError::Integrity(_))
+        ));
+        assert_eq!(received, 4);
+    }
+
+    #[tokio::test]
+    async fn absence_requires_an_authoritative_exit_with_no_payload() {
+        for (exit_code, bytes, input_delivered, stderr, absent) in [
+            (9, &b""[..], true, "", true),
+            (4, &b""[..], true, "object not found", true),
+            (0, &b""[..], true, "", false),
+            (0, &b"a"[..], true, "", false),
+            (9, &b""[..], false, "", false),
+            (9, &b"a"[..], true, "", false),
+            (4, &b""[..], true, "403 Forbidden", false),
+            (5, &b""[..], true, "connection reset", false),
+            (0, &b"ab"[..], true, "403 Forbidden", false),
+        ] {
+            let read = ExactRead {
+                output: hash_pack(bytes, 2, |_| {}).await.unwrap(),
+                errors: read_errors(stderr.as_bytes()).await.unwrap(),
+                exit_code: Some(exit_code),
+                input_delivered,
+            };
+            if absent {
+                assert!(matches!(read.pack_hash(2), Ok(None)));
+            } else {
+                assert!(read.pack_hash(2).is_err());
+            }
+        }
+        let read = ExactRead {
+            output: (0, blake3::hash(b"")),
+            errors: ReadErrors {
+                truncated: true,
+                ..Default::default()
+            },
+            exit_code: Some(4),
+            input_delivered: true,
+        };
+        assert!(read.pack_hash(2).is_err());
+    }
+
+    #[tokio::test]
+    async fn invalid_bounds_and_nonliteral_keys_are_rejected_without_a_process() {
+        let storage = RcloneStorage::new("unused", "unused");
+        let mut upload = ImmutableUpload::new("unused", RemoteKey::new("packs/test.pack"));
+        for size in [0, PACK_MAX + 1] {
+            assert!(matches!(
+                storage
+                    .verify_pack_after_ambiguous_upload(&upload, size)
+                    .await,
+                Err(StateError::Invalid(_))
+            ));
+        }
+        upload.key = RemoteKey::new("packs/test.pack\npacks/other.pack");
+        assert!(matches!(
+            storage
+                .verify_pack_after_ambiguous_upload(&upload, PACK_MAX)
+                .await,
+            Err(StateError::UnsafePath(_))
+        ));
+        assert_eq!(storage.operation_metrics().rclone_invocations, 0);
     }
 }
 
@@ -371,6 +800,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pack_verification_is_single_read_and_absence_needs_no_local_file() {
+        for (body, expected, received) in [
+            ("printf abc", Some(true), 3),
+            ("exit 9", Some(false), 0),
+            ("echo 'connection reset' >&2; exit 5", None, 0),
+        ] {
+            let fixture = Fixture::new(body);
+            let upload = ImmutableUpload::new(
+                fixture.root.join("local.pack"),
+                RemoteKey::new("packs/literal[?];key.pack"),
+            );
+            if expected == Some(true) {
+                std::fs::write(&upload.local, b"abc").unwrap();
+            }
+            let result = fixture
+                .storage
+                .verify_pack_after_ambiguous_upload(&upload, 3)
+                .await;
+            match expected {
+                Some(value) => assert_eq!(result.unwrap(), value),
+                None => assert!(matches!(result, Err(StateError::Storage(_)))),
+            }
+            assert_eq!(
+                std::fs::read_to_string(fixture.root.join("key")).unwrap(),
+                upload.key.as_str()
+            );
+            let operations = fixture.storage.operation_metrics();
+            assert_eq!(operations.remote_download_calls, 1);
+            assert_eq!(operations.bytes_downloaded, received);
+            assert_eq!(operations.remote_upload_calls, 0);
+            assert_eq!(fixture.storage.metadata_read_metrics(), Default::default());
+            fixture.assert_reaped(1);
+        }
+    }
+
+    #[tokio::test]
     async fn direct_read_is_binary_exact_single_process_and_has_no_stat_or_temp_download() {
         let fixture = Fixture::new("printf '\\000\\377abc'");
         let key = RemoteKey::new("catalog/ literal[?];key");
@@ -385,6 +850,7 @@ mod tests {
         let args = std::fs::read_to_string(fixture.root.join("args")).unwrap();
         assert!(args.starts_with("cat\n--files-from-raw\n-\n"));
         assert!(args.contains("--error-on-no-transfer\n"));
+        assert!(args.contains("--use-json-log\n"));
         assert!(args.ends_with("fixture:approved-root\n"));
         let operations = fixture.storage.operation_metrics();
         assert_eq!(

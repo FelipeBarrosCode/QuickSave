@@ -498,6 +498,15 @@ impl ServiceStore for StoreAdapter {
     fn record_provider_health(&self, id: &str, report: &Value) -> Result<()> {
         self.0.record_provider_health(id, report)
     }
+    fn record_provider_health_for_profile(
+        &self,
+        id: &str,
+        profile: &Value,
+        report: &Value,
+    ) -> Result<()> {
+        self.0
+            .record_provider_health_for_profile(id, profile, report)
+    }
     fn record_drive_folder_health(&self, id: &str, profile: &Value, report: &Value) -> Result<()> {
         self.0.record_drive_folder_health(id, profile, report)
     }
@@ -1213,13 +1222,11 @@ impl TrackingAdapter {
             for row in rows {
                 let current = row["tracked"] == true
                     && row["startupReadOnly"] != true
-                    && row["providerId"].as_str().is_some()
                     && row["id"]
                         .as_str()
                         .and_then(|id| acks.get(id))
                         .is_some_and(|ack| {
-                            row["providerId"].as_str() == ack.provider_id.as_deref()
-                                && row["appId"] == ack.scope.instance_id
+                            row["appId"] == ack.scope.instance_id
                                 && row["bundle"]["revisionId"] == ack.scope.revision_id
                                 && row["bundle"]["snapshotIdentity"] == ack.scope.snapshot_identity
                         });
@@ -1392,7 +1399,8 @@ impl TrackingAdapter {
     ) -> Result<()> {
         let record = self.verified(software)?;
         ensure!(
-            record["providerId"] == provider && self.store.provider_writable(provider)?,
+            (!automatic || record["providerId"] == provider)
+                && self.store.provider_writable(provider)?,
             "Provider write authority was revoked"
         );
         if automatic {
@@ -1709,7 +1717,9 @@ impl TrackingAdapter {
             }
             "begin_upload" | "prepare_upload_scope" => {
                 let software = dto::id(input, "softwareId")?;
-                self.verified(software)?;
+                self.verified(software).map_err(|error| {
+                    error.context(quicksave_tracking::UploadPreparationFailure::TrackingApproval)
+                })?;
                 let ids = input
                     .get("fileIds")
                     .filter(|value| !value.is_null())
@@ -1855,31 +1865,28 @@ impl ServiceTracking for TrackingAdapter {
                     "The current application revision is not acknowledged by the native source DB"
                 )
             })?;
-        ensure!(
-            ack.provider_id.as_deref() == Some(provider),
-            "The acknowledged application is bound to another provider"
-        );
+        // The source DB acknowledges a source revision and tracking grant,
+        // not the destination for an independently approved manual upload.
         // Do not hand out mutable access to the startup Tracker until its
         // inventory and aggregate accounting have completed hydration.
         let (record, tracker) = self.verify_with_tracker(software, || self.tracker())?;
         let current = tracker.bundle_record(software)?;
         let scope = crate::observation::source_index_scope(&current)?;
         ensure!(
-            record["providerId"] == provider
-                && current["providerId"] == provider
-                && crate::observation::source_index_scope(&record)? == scope
+            crate::observation::source_index_scope(&record)? == scope
                 && scope == ack.scope
                 && current["trackingGrant"] == record["trackingGrant"]
                 && dto::fingerprint(&record["trackingGrant"])? == ack.tracking_grant_digest
-                && self.saved_index_startup.source_ack(software)?.as_ref() == Some(&ack),
+                && self
+                    .saved_index_startup
+                    .source_ack(software)?
+                    .is_some_and(|current_ack| {
+                        current_ack.scope == ack.scope
+                            && current_ack.tracking_grant_digest == ack.tracking_grant_digest
+                    }),
             "The current application revision is not acknowledged by the native source DB"
         );
-        Ok(crate::interfaces::ManualUploadRevision {
-            fingerprint: dto::fingerprint(
-                &json!({"scope":scope,"providerId":provider,"trackingGrant":ack.tracking_grant_digest}),
-            )?,
-            snapshot_identity: scope.snapshot_identity,
-        })
+        bound_manual_upload_revision(&record, provider)
     }
 
     #[cfg(windows)]
@@ -1974,6 +1981,48 @@ impl ServiceTracking for TrackingAdapter {
         }
         Ok(())
     }
+}
+
+#[cfg(any(unix, windows))]
+pub(super) fn bound_manual_upload_revision(
+    record: &Value,
+    provider: &str,
+) -> Result<crate::interfaces::ManualUploadRevision> {
+    let scope = crate::observation::source_index_scope(record)?;
+    Ok(crate::interfaces::ManualUploadRevision {
+        fingerprint: dto::fingerprint(&json!({
+            "scope":scope, "providerId":provider,
+            "trackingGrant":dto::fingerprint(&record["trackingGrant"])?,
+        }))?,
+        snapshot_identity: scope.snapshot_identity,
+    })
+}
+
+pub(super) fn upload_registration(
+    record: &Value,
+    _provider: &str,
+    expected_revision: Option<&str>,
+) -> Result<Value> {
+    // Registration is about the approved source, not destination authority.
+    // Keep the saved default unchanged and omit projected backup history; the
+    // signed capture receipt binds the selected destination in the engine.
+    let mut registration = record.clone();
+    if let Some(object) = registration.as_object_mut() {
+        object.remove("backupDestinations");
+    }
+    if let Some(expected) = expected_revision {
+        use quicksave_tracking::UploadPreparationFailure::SourceDbRevision;
+        #[cfg(any(unix, windows))]
+        {
+            let revision =
+                bound_manual_upload_revision(record, _provider).map_err(|_| SourceDbRevision)?;
+            ensure!(revision.fingerprint == expected, SourceDbRevision);
+            registration["revisionId"] = record["bundleIndexSource"]["revisionId"].clone();
+        }
+        #[cfg(not(any(unix, windows)))]
+        bail!(SourceDbRevision);
+    }
+    Ok(registration)
 }
 
 /// Lossless authority projection shared by service comparisons and the tracker.
@@ -2387,8 +2436,7 @@ mod tests {
         )
         .unwrap();
         let (audit, audited) = std::sync::mpsc::sync_channel(1);
-        let mut policy = TrackingPolicy::new(&data);
-        policy.audit_interval = std::time::Duration::from_secs(3600);
+        let policy = TrackingPolicy::new(&data);
         let tracker = Tracker::open(
             Arc::new(AuditedStore(StoreAdapter(store.clone(), None), audit)),
             Arc::new(|_| bail!("synthetic autosave is not enabled")),

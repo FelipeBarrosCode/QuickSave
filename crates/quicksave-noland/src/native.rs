@@ -690,7 +690,9 @@ impl NativeEngine {
     pub async fn probe(&self, access: &ProviderAccess) -> Result<Value> {
         use ProviderProbeFailure as Failure;
 
-        self.preflight().await.map_err(|_| Failure::TransportSetup)?;
+        self.preflight()
+            .await
+            .map_err(|_| Failure::TransportSetup)?;
         let _slot = self
             .reads
             .try_acquire()
@@ -924,6 +926,10 @@ impl NativeEngine {
         ensure!(
             !access.read_only,
             "provider is read-only; native write consent is required"
+        );
+        ensure!(
+            selection["providerId"] == access.provider_id,
+            "Actual native capture provider differs from the frozen selection"
         );
         let _submission = self.submission.lock().await;
         let id = operation_id(&selection)?;

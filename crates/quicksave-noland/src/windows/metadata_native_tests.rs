@@ -163,7 +163,7 @@ impl Fixture {
         });
         let mut tracking = TrackingPolicy::new(&data);
         tracking.supports_metadata_snapshots = true;
-        tracking.audit_interval = Duration::from_secs(3600);
+
         let tracker = Arc::new(Tracker::open(
             store,
             Arc::new(|_| bail!("fixture prohibits uploads")),

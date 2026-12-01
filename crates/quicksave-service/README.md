@@ -63,9 +63,14 @@ lines to native stderr: a generated operation ID, action, stage, outcome, and
 fixed reason. For example, `stage=root_listing outcome=failed reason=not_found`
 means the configured folder could not be listed; `stage=catalog_verification`
 means listing worked but the existing repository could not be authenticated.
-**Check connection** uses saved credentials without running OAuth again. The
-UI receives only allowlisted messages; provider output, credentials, paths and
-folder names are not logged.
+Saved OAuth profiles get one read-only verification after the startup dashboard.
+Native provider I/O renews expired access tokens and persists rotation in the
+vault; it does not open the browser or schedule a recurring connection check.
+The session reuses verified health for the same profile. **Check connection**
+is a manual fallback. A repository with backup objects but no authenticated
+catalog requires recovery, not another OAuth sign-in. The UI receives only
+allowlisted messages; provider output, credentials, paths and folder names are
+not logged.
 
 The usual Google Drive OAuth approval or explicit **Check connection** on an
 unverified QuickSave-owned writable Drive profile binds the configured folder.

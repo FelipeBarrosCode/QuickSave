@@ -36,13 +36,13 @@ struct JournalUploadObserver<'a> {
 }
 
 impl JournalUploadObserver<'_> {
-    fn persist_progress(&self, state: &mut UploadProgressState, force: bool) -> Result<()> {
+    fn persist_progress(&self, state: &mut UploadProgressState, force: bool) {
         if !force
             && state
                 .last_flush
                 .is_some_and(|last| last.elapsed() < std::time::Duration::from_millis(500))
         {
-            return Ok(());
+            return;
         }
         // One operation-wide transaction per sample, rather than one SQLite
         // transaction for every rclone process's timer tick. This telemetry is
@@ -65,6 +65,17 @@ impl JournalUploadObserver<'_> {
                 );
             }
         }
+        if self.write_progress_projection(state).is_err() {
+            tracing::debug!(
+                operation_id = %self.operation_id,
+                "discarded an upload progress sample; completion receipts remain authoritative"
+            );
+        }
+        // Rate-limit failed display samples too, without losing in-flight state.
+        state.last_flush = Some(std::time::Instant::now());
+    }
+
+    fn write_progress_projection(&self, state: &UploadProgressState) -> Result<()> {
         let summary = self
             .db
             .sync_journal_summary_for_kind(self.operation_id, ContentObjectKind::Pack)?;
@@ -88,7 +99,6 @@ impl JournalUploadObserver<'_> {
             self.db
                 .set_operation_progress(self.operation_id, Some(&progress))?;
         }
-        state.last_flush = Some(std::time::Instant::now());
         Ok(())
     }
 }
@@ -118,7 +128,8 @@ impl ImmutableUploadObserver for JournalUploadObserver<'_> {
         );
         let in_flight = state.in_flight_bytes.entry(self.transfer_id).or_default();
         *in_flight = (*in_flight).max(bytes_transferred);
-        self.persist_progress(&mut state, false)
+        self.persist_progress(&mut state, false);
+        Ok(())
     }
 
     fn transfer_diagnostics(&self, diagnostics: &crate::UploadTransferDiagnostics) -> Result<()> {
@@ -152,7 +163,8 @@ impl ImmutableUploadObserver for JournalUploadObserver<'_> {
         *in_flight = (*in_flight).max(bytes);
         // Retry/phase boundaries must be visible immediately; only repeated
         // samples within the same phase are coalesced.
-        self.persist_progress(&mut state, transition)
+        self.persist_progress(&mut state, transition);
+        Ok(())
     }
 
     fn completed(
@@ -189,7 +201,8 @@ impl ImmutableUploadObserver for JournalUploadObserver<'_> {
         if let Some(inflight) = state.in_flight_bytes.get_mut(&self.transfer_id) {
             *inflight = inflight.saturating_sub(bytes);
         }
-        self.persist_progress(&mut state, false)
+        self.persist_progress(&mut state, false);
+        Ok(())
     }
 }
 
@@ -199,7 +212,7 @@ impl Drop for JournalUploadObserver<'_> {
             state.in_flight_bytes.remove(&self.transfer_id);
             state.completed_in_transfer.remove(&self.transfer_id);
             state.diagnostic_phases.remove(&self.transfer_id);
-            let _ = self.persist_progress(&mut state, true);
+            self.persist_progress(&mut state, true);
         }
     }
 }
@@ -305,7 +318,52 @@ pub async fn load_catalog(
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
 ) -> Result<CatalogDocument> {
-    let mut catalog = load_catalog_document(provider, master).await?;
+    load_catalog_or_empty(provider, master, None).await
+}
+
+async fn load_catalog_or_empty(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    published_bundle: Option<&BundleManifest>,
+) -> Result<CatalogDocument> {
+    match load_catalog_document(provider, master, published_bundle).await? {
+        Some((catalog, _)) => Ok(catalog),
+        None => filter_catalog(provider, master, CatalogDocument::empty()).await,
+    }
+}
+
+/// Load a verified catalog view, if present. Absence does not prove the repository
+/// is empty. This operation never writes to the provider.
+pub async fn load_catalog_if_present(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+) -> Result<Option<CatalogDocument>> {
+    Ok(load_catalog_with_evidence(provider, master)
+        .await?
+        .map(|(catalog, _)| catalog))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogEvidence {
+    /// An authenticated revision from LATEST or committed catalog history.
+    Published,
+    /// A read-only projection of authenticated, independently committed bundles.
+    /// Its revision identifies the view, not a published catalog object.
+    RecoveredBundles,
+}
+
+pub async fn load_catalog_with_evidence(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+) -> Result<Option<(CatalogDocument, CatalogEvidence)>> {
+    load_catalog_document(provider, master, None).await
+}
+
+async fn filter_catalog(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    mut catalog: CatalogDocument,
+) -> Result<CatalogDocument> {
     // Do not prefetch/cache absence of tombstones before the authenticated
     // revision: a deletion may publish while a slow catalog GET is in flight.
     let deletions = provider
@@ -321,7 +379,30 @@ pub async fn load_catalog(
 async fn load_catalog_document(
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
-) -> Result<CatalogDocument> {
+    published_bundle: Option<&BundleManifest>,
+) -> Result<Option<(CatalogDocument, CatalogEvidence)>> {
+    let (latest_present, published) = load_published_catalog(provider, master).await?;
+    if let Some(catalog) = published {
+        let catalog = filter_catalog(provider, master, catalog).await?;
+        return Ok(Some((catalog, CatalogEvidence::Published)));
+    }
+    if let Some(catalog) =
+        crate::catalog_recovery::recover_from_committed_bundles(provider, master, published_bundle)
+            .await?
+    {
+        // Bundle recovery already reads deletion receipts after checking pack metadata.
+        return Ok(Some((catalog, CatalogEvidence::RecoveredBundles)));
+    }
+    if latest_present {
+        return Err(StateError::IncompleteCommit);
+    }
+    Ok(None)
+}
+
+async fn load_published_catalog(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+) -> Result<(bool, Option<CatalogDocument>)> {
     let key = RemoteKey::new(catalog_latest_key());
     let (latest_present, pointed_commit) = match download_metadata(provider, &key, 1024).await {
         Ok(bytes) => (
@@ -348,26 +429,15 @@ async fn load_catalog_document(
                 // This barrier is still mandatory: ciphertext alone cannot
                 // publish a catalog. A corrupt committed revision cannot fall
                 // back to old history or create an empty repository.
-                catalog
-            } else {
-                recover_latest_catalog(provider, master)
-                    .await?
-                    .ok_or(StateError::IncompleteCommit)
+                return Ok((true, Some(catalog?)));
             }
         } else if provider.stat(&marker).await?.is_some() {
-            fetch_catalog_commit(provider, master, id).await
-        } else {
-            recover_latest_catalog(provider, master)
-                .await?
-                .ok_or(StateError::IncompleteCommit)
-        }
-    } else {
-        match recover_latest_catalog(provider, master).await? {
-            Some(catalog) => Ok(catalog),
-            None if !latest_present => Ok(CatalogDocument::empty()),
-            None => Err(StateError::IncompleteCommit),
+            let catalog = fetch_catalog_commit(provider, master, id).await?;
+            return Ok((true, Some(catalog)));
         }
     }
+    let recovered = recover_latest_catalog(provider, master).await?;
+    Ok((latest_present, recovered))
 }
 
 async fn fetch_catalog_commit(
@@ -790,7 +860,9 @@ pub async fn update_catalog_with_bundle(
         return Err(StateError::IncompleteCommit);
     }
 
-    let mut catalog = load_catalog(provider, master).await?;
+    // Preserve recovered cloud history without projecting the just-published
+    // bundle as historical data with an unknown transfer size.
+    let mut catalog = load_catalog_or_empty(provider, master, Some(manifest)).await?;
     catalog.catalog_commit_id = Uuid::new_v4();
     catalog.created_at = chrono::Utc::now();
     catalog.upsert_bundle_from_manifest(
@@ -931,12 +1003,7 @@ pub async fn read_committed_manifest(
     app_id: &AppId,
     bundle_id: Uuid,
 ) -> Result<BundleManifest> {
-    if crate::deletion::read_deletion(provider, master, bundle_id)
-        .await?
-        .is_some()
-    {
-        return Err(StateError::NotFound("backup was explicitly deleted".into()));
-    }
+    ensure_bundle_not_deleted(provider, master, bundle_id).await?;
     let prefix = bundle_dir(app_id, bundle_id);
     if provider
         .stat(&RemoteKey::new(format!("{prefix}/{COMMITTED_MARKER}")))
@@ -945,6 +1012,59 @@ pub async fn read_committed_manifest(
     {
         return Err(StateError::IncompleteCommit);
     }
+    read_bundle_manifest(provider, master, app_id, bundle_id, &prefix).await
+}
+
+/// Read back a specific publication. A bounded marker read verifies the exact
+/// canonical commit ID without an additional stat. The authenticated manifest
+/// must match the requested application, bundle, and commit.
+pub async fn read_committed_manifest_exact(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    app_id: &AppId,
+    bundle_id: Uuid,
+    expected_commit_id: Uuid,
+) -> Result<BundleManifest> {
+    let prefix = bundle_dir(app_id, bundle_id);
+    let marker = download_metadata(
+        provider,
+        &RemoteKey::new(format!("{prefix}/{COMMITTED_MARKER}")),
+        64,
+    )
+    .await?;
+    if marker.as_slice() != expected_commit_id.to_string().as_bytes() {
+        return Err(StateError::Integrity(
+            "COMMITTED marker identity mismatch".into(),
+        ));
+    }
+    // Check after reading the marker so a tombstone published during that read
+    // cannot be hidden by an earlier absence check.
+    ensure_bundle_not_deleted(provider, master, bundle_id).await?;
+    let manifest = read_bundle_manifest(provider, master, app_id, bundle_id, &prefix).await?;
+    if manifest.commit_id != expected_commit_id {
+        return Err(StateError::Integrity("manifest commit ID mismatch".into()));
+    }
+    Ok(manifest)
+}
+
+async fn ensure_bundle_not_deleted(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    bundle_id: Uuid,
+) -> Result<()> {
+    if crate::bundle_is_deleted(provider, master, bundle_id).await? {
+        return Err(StateError::NotFound("backup was explicitly deleted".into()));
+    }
+    Ok(())
+}
+
+async fn read_bundle_manifest(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    app_id: &AppId,
+    bundle_id: Uuid,
+    prefix: &str,
+) -> Result<BundleManifest> {
     let bytes = download_metadata(
         provider,
         &RemoteKey::new(format!("{prefix}/manifest.enc")),
@@ -1163,6 +1283,23 @@ mod tests {
         (root, db, operation)
     }
 
+    fn database_fault_fixture() -> (
+        std::path::PathBuf,
+        noland_state_db::StateDb,
+        Uuid,
+        rusqlite::Connection,
+    ) {
+        let (root, memory, operation) = fixture();
+        let db_path = root.join("state.db");
+        let db = noland_state_db::StateDb::open(&db_path).unwrap();
+        db.upsert_operation(&memory.get_operation(operation).unwrap().unwrap())
+            .unwrap();
+        db.set_operation_progress(operation, Some(&OperationProgress::new("uploading", 0)))
+            .unwrap();
+        let fault = rusqlite::Connection::open(db_path).unwrap();
+        (root, db, operation, fault)
+    }
+
     fn pack(root: &Path, bytes: &[u8]) -> (String, std::path::PathBuf) {
         let id = Uuid::new_v4().to_string();
         let path = root.join(format!("{id}.pack"));
@@ -1378,7 +1515,12 @@ mod tests {
         assert_eq!(std::fs::read(&marker_path).unwrap(), marker);
 
         // Retry the same document/ID against a stale pointer, without resealing.
-        std::fs::write(&latest_path, old.catalog_commit_id.to_string()).unwrap();
+        // Recreate it through the provider so Windows uses its private ACL.
+        provider
+            .inner
+            .put_small_versioned(Bytes::from(old.catalog_commit_id.to_string()), &latest_key)
+            .await
+            .unwrap();
         provider.fail_latest.store(false, Ordering::SeqCst);
         write_catalog(&provider, &master, &newest).await.unwrap();
         assert_eq!(&provider.metadata.lock().unwrap()[writes..], &[latest_key]);
@@ -1419,6 +1561,10 @@ mod tests {
         let provider = InventoryProvider::new(&root);
         let master = MasterKey::generate();
         provider.ensure_root().await.unwrap();
+        assert!(load_catalog_if_present(&provider, &master)
+            .await
+            .unwrap()
+            .is_none());
         assert!(load_catalog(&provider, &master)
             .await
             .unwrap()
@@ -1449,9 +1595,10 @@ mod tests {
         std::fs::remove_file(&latest).unwrap();
         let writes = provider.metadata.lock().unwrap().len();
         assert_eq!(
-            load_catalog(&provider, &master)
+            load_catalog_if_present(&provider, &master)
                 .await
                 .unwrap()
+                .expect("a committed empty catalog is not absent")
                 .catalog_commit_id,
             committed.catalog_commit_id
         );
@@ -1473,6 +1620,171 @@ mod tests {
                 committed.catalog_commit_id
             );
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bundle_catalog_recovery_stays_read_only_until_a_new_backup_publishes() {
+        let (root, _, _) = fixture();
+        let provider = InventoryProvider::new(&root);
+        let master = MasterKey::generate();
+        let mut original = BundleManifest::new(
+            ManifestApp::from(&AppIdentity::new(AppId::desktop("game"), "Cloud title")),
+            ManifestSource {
+                instance_id: Uuid::new_v4(),
+                image_id: "test".into(),
+                captured_at: chrono::Utc::now(),
+            },
+            BackupMode::PersonalState,
+        );
+        let payload = b"game save";
+        let hash = format!("blake3:{}", blake3::hash(payload).to_hex());
+        original.files.push(ManifestFile {
+            logical_root: "home".into(),
+            relative_path: "save".into(),
+            source_path_hint: None,
+            file_type: "file".into(),
+            size: payload.len() as u64,
+            file_hash: hash.clone(),
+            chunks: vec![ChunkRef {
+                hash: hash.clone(),
+                size: payload.len() as u64,
+            }],
+            mode: None,
+            mtime_ns: None,
+            uid: None,
+            gid: None,
+            symlink_target: None,
+            persistence_class: PersistenceClass::Unknown,
+            semantic_role: SemanticRole::Unknown,
+            association_confidence: 1.0,
+            shared_app_ids: Vec::new(),
+        });
+        let staging = root.join("staging");
+        provider.inner.ensure_root().await.unwrap();
+        #[cfg(any(unix, windows))]
+        crate::native_fs::create_private_directory(&staging).unwrap();
+        #[cfg(not(any(unix, windows)))]
+        std::fs::create_dir(&staging).unwrap();
+        let mut builder = noland_pack::PackBuilder::new();
+        builder.add_chunk(hash, payload.to_vec());
+        let pack = builder.finish(&staging, &master).unwrap().pop().unwrap();
+        commit_bundle_with_pack_index_for_operation(
+            &provider,
+            &master,
+            &original,
+            &[(pack.pack_id.clone(), pack.path)],
+            Some(&pack.entries),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let writes = provider.metadata.lock().unwrap().len();
+        let (view, evidence) = load_catalog_with_evidence(&provider, &master)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(evidence, CatalogEvidence::RecoveredBundles);
+        assert_eq!(view.apps[0].display_name, "Cloud title");
+        assert_eq!(view.apps[0].latest_bundle_id, original.bundle_id);
+        assert_eq!(view.apps[0].bundles[0].logical_size, payload.len() as u64);
+        assert_eq!(
+            view.apps[0].bundles[0].source_instance_id,
+            original.source.instance_id
+        );
+        assert_eq!(view.apps[0].bundles[0].stored_incremental_size, 0);
+        assert_eq!(
+            load_catalog(&provider, &master)
+                .await
+                .unwrap()
+                .catalog_commit_id,
+            view.catalog_commit_id
+        );
+        assert_eq!(provider.metadata.lock().unwrap().len(), writes);
+        assert!(!provider.inner.root.join(catalog_latest_key()).exists());
+        let app = &view.apps[0];
+        let manifest =
+            read_committed_manifest(&provider, &master, &app.app_id, app.latest_bundle_id)
+                .await
+                .unwrap();
+        let index = read_pack_index(&provider, &master, &app.app_id, app.latest_bundle_id)
+            .await
+            .unwrap();
+        assert_eq!(manifest.files[0].chunks[0].hash, index[0].chunk_hash);
+        let downloaded = staging.join("restore.pack");
+        provider
+            .download(&RemoteKey::new(pack_key(&index[0].pack_id)), &downloaded)
+            .await
+            .unwrap();
+        let mut decoder = noland_pack::PackDecodeContext::new(&index[0].pack_id, &master).unwrap();
+        assert_eq!(
+            decoder.extract_chunk(&downloaded, &index[0]).unwrap(),
+            payload
+        );
+
+        // An unauthenticated, damaged pointer can use bundle recovery too.
+        provider
+            .inner
+            .put_small_versioned(
+                Bytes::from_static(b"invalid pointer"),
+                &RemoteKey::new(catalog_latest_key()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            load_catalog(&provider, &master)
+                .await
+                .unwrap()
+                .catalog_commit_id,
+            view.catalog_commit_id
+        );
+
+        let mut next = original.clone();
+        next.bundle_id = Uuid::new_v4();
+        next.commit_id = Uuid::new_v4();
+        next.parent_bundle_id = Some(original.bundle_id);
+        commit_bundle_with_pack_index_for_operation(
+            &provider,
+            &master,
+            &next,
+            &[],
+            Some(&pack.entries),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let published = update_catalog_with_bundle(&provider, &master, &next, 42)
+            .await
+            .unwrap();
+        assert_eq!(published.apps[0].bundles.len(), 2);
+        assert_eq!(published.apps[0].bundles[0].bundle_id, original.bundle_id);
+        assert_eq!(
+            published.apps[0].bundles[1].parent_bundle_id,
+            Some(original.bundle_id)
+        );
+        assert_eq!(published.apps[0].bundles[1].stored_incremental_size, 42);
+        assert_eq!(published.apps[0].latest_bundle_id, next.bundle_id);
+        let (loaded, evidence) = load_catalog_with_evidence(&provider, &master)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(evidence, CatalogEvidence::Published);
+        assert_eq!(loaded.catalog_commit_id, published.catalog_commit_id);
+
+        // Existing committed catalog failures must not be hidden by the now-valid
+        // bundle fallback, whether LATEST points to that catalog or is missing.
+        let path = provider
+            .inner
+            .root
+            .join(catalog_commit_key(loaded.catalog_commit_id));
+        let mut cipher = std::fs::read(&path).unwrap();
+        *cipher.last_mut().unwrap() ^= 1;
+        std::fs::write(path, cipher).unwrap();
+        assert!(load_catalog(&provider, &master).await.is_err());
+        std::fs::remove_file(provider.inner.root.join(catalog_latest_key())).unwrap();
+        assert!(load_catalog(&provider, &master).await.is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1597,6 +1909,99 @@ mod tests {
         )
         .await
         .is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn exact_committed_manifest_checks_marker_identity_authentication_and_tombstone() {
+        let (root, _, _) = fixture();
+        let provider = InventoryProvider::new(&root);
+        let master = MasterKey::generate();
+        let app = AppId::desktop("exact-readback");
+        let manifest = BundleManifest::new(
+            ManifestApp::from(&AppIdentity::new(app.clone(), "Exact Readback")),
+            ManifestSource {
+                instance_id: Uuid::new_v4(),
+                image_id: "test".into(),
+                captured_at: chrono::Utc::now(),
+            },
+            BackupMode::PersonalState,
+        );
+        let bundle = manifest.bundle_id;
+        let commit = manifest.commit_id;
+        let prefix = bundle_dir(&app, bundle);
+        let marker = RemoteKey::new(format!("{prefix}/{COMMITTED_MARKER}"));
+        let manifest_key = RemoteKey::new(format!("{prefix}/manifest.enc"));
+        let read = || read_committed_manifest_exact(&provider, &master, &app, bundle, commit);
+        commit_bundle(&provider, &master, &manifest, &[], None)
+            .await
+            .unwrap();
+        let stats = provider.stats.load(Ordering::SeqCst);
+        assert_eq!(read().await.unwrap().commit_id, commit);
+        assert_eq!(provider.stats.load(Ordering::SeqCst), stats);
+
+        // Leave the authentic manifest in place: it is not publication proof.
+        std::fs::remove_file(provider.inner.root.join(marker.as_str())).unwrap();
+        assert!(matches!(read().await, Err(StateError::NotFound(_))));
+        for wrong in [Uuid::new_v4().to_string(), format!("{commit}\n")] {
+            provider
+                .put_small_versioned(Bytes::from(wrong), &marker)
+                .await
+                .unwrap();
+            assert!(matches!(read().await, Err(StateError::Integrity(_))));
+        }
+        provider
+            .put_small_versioned(Bytes::from(commit.to_string()), &marker)
+            .await
+            .unwrap();
+
+        let other_key = MasterKey::generate();
+        assert!(matches!(
+            read_committed_manifest_exact(&provider, &other_key, &app, bundle, commit).await,
+            Err(StateError::Integrity(_))
+        ));
+        let keys = derive_keys(&master);
+        for field in ["app", "bundle", "commit"] {
+            let mut substituted = manifest.clone();
+            match field {
+                "app" => substituted.app.app_id = AppId::desktop("other-app"),
+                "bundle" => substituted.bundle_id = Uuid::new_v4(),
+                "commit" => substituted.commit_id = Uuid::new_v4(),
+                _ => unreachable!(),
+            }
+            let sealed = seal_metadata(&keys.manifest, b"manifest", &substituted).unwrap();
+            provider
+                .put_small_versioned(Bytes::from(sealed.envelope), &manifest_key)
+                .await
+                .unwrap();
+            assert!(
+                matches!(read().await, Err(StateError::Integrity(_))),
+                "{field}"
+            );
+        }
+        let sealed = seal_metadata(&keys.manifest, b"manifest", &manifest).unwrap();
+        provider
+            .put_small_versioned(Bytes::from(sealed.envelope), &manifest_key)
+            .await
+            .unwrap();
+
+        crate::deletion::persist_bundle_deletion_receipt(
+            &provider,
+            &master,
+            &crate::BundleDeletion {
+                app_id: app.clone(),
+                bundle_id: bundle,
+                commit_id: commit,
+            },
+            Uuid::new_v4(),
+        )
+        .await
+        .unwrap();
+        // The tombstone wins while both committed objects are still present.
+        assert!(matches!(
+            read().await,
+            Err(StateError::NotFound(reason)) if reason == "backup was explicitly deleted"
+        ));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1736,15 +2141,105 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn failed_diagnostic_samples_do_not_poison_cancellation_or_other_groups() {
-        let (root, memory, operation) = fixture();
-        let db_path = root.join("state.db");
-        let db = noland_state_db::StateDb::open(&db_path).unwrap();
-        db.upsert_operation(&memory.get_operation(operation).unwrap().unwrap())
+    #[tokio::test]
+    async fn pack_uploads_ignore_progress_write_failures_but_not_receipt_failures() {
+        let (root, db, operation, fault) = database_fault_fixture();
+        fault.execute_batch(
+            "CREATE TRIGGER reject_upload_progress BEFORE UPDATE OF progress_json ON operation_runtime
+             BEGIN SELECT RAISE(ABORT, 'fixture progress write failure'); END;",
+        ).unwrap();
+        let provider = InventoryProvider::new(&root);
+        let session = PackUploadSession::new(&provider, Some(&db), Some(operation));
+        let packs = [pack(&root, b"first"), pack(&root, b"second")];
+        session.upload(&packs).await.unwrap();
+        assert_eq!(provider.uploads.load(Ordering::SeqCst), packs.len());
+        for (id, _) in &packs {
+            assert!(db.sync_journal_completed(operation, &pack_key(id)).unwrap());
+        }
+        assert_eq!(
+            db.get_operation_progress(operation)
+                .unwrap()
+                .unwrap()
+                .completed_units,
+            0,
+            "rejected display updates must not affect durable receipts"
+        );
+
+        fault
+            .execute_batch(
+                "CREATE TRIGGER reject_pack_receipt BEFORE UPDATE OF state ON sync_journal_items
+             WHEN NEW.state = 'COMPLETED'
+             BEGIN SELECT RAISE(ABORT, 'fixture receipt failure'); END;",
+            )
             .unwrap();
+        let unreceipted = pack(&root, b"unreceipted");
+        let key = pack_key(&unreceipted.0);
+        let error = session.upload(&[unreceipted]).await.unwrap_err();
+        assert!(
+            matches!(&error, StateError::Database(reason) if reason.contains("fixture receipt failure")),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(provider.inner.root.join(&key)).unwrap(),
+            b"unreceipted"
+        );
+        assert!(!db.sync_journal_completed(operation, &key).unwrap());
+        drop(session);
+        drop(fault);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unreadable_operation_progress_does_not_abort_transfer_progress() {
+        let (root, db, operation, fault) = database_fault_fixture();
+        let key = pack_key(&Uuid::new_v4().to_string());
+        db.start_sync_journal_item(
+            operation,
+            &key,
+            ContentObjectKind::Pack,
+            SyncDirection::Upload,
+            None,
+            None,
+            Some(10),
+        )
+        .unwrap();
+        fault
+            .execute_batch("UPDATE operation_runtime SET progress_json = 'not JSON';")
+            .unwrap();
+        assert!(matches!(
+            db.get_operation_progress(operation),
+            Err(StateError::Json(_))
+        ));
+        let observer = JournalUploadObserver {
+            db: &db,
+            operation_id: operation,
+            state: Arc::default(),
+            transfer_id: Uuid::new_v4(),
+            keys: vec![key],
+        };
+        observer.transfer_started().unwrap();
+        observer.transfer_progress(4).unwrap();
+
         db.set_operation_progress(operation, Some(&OperationProgress::new("uploading", 0)))
             .unwrap();
+        observer.persist_progress(&mut observer.state.lock().unwrap(), true);
+        assert_eq!(
+            db.get_operation_progress(operation)
+                .unwrap()
+                .unwrap()
+                .completed_units,
+            4
+        );
+        drop(observer);
+        drop(fault);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_diagnostic_samples_do_not_poison_cancellation_or_other_groups() {
+        let (root, db, operation, fault) = database_fault_fixture();
         let a = pack(&root, &[0; 20]);
         let b = pack(&root, &[1; 20]);
         for (id, path) in [&a, &b] {
@@ -1784,7 +2279,6 @@ mod tests {
             ..Default::default()
         };
         first.transfer_diagnostics(&diagnostics).unwrap();
-        let fault = rusqlite::Connection::open(&db_path).unwrap();
         fault.execute_batch(&format!(
             "CREATE TRIGGER reject_cancelled_group_diagnostic BEFORE UPDATE OF detail_json ON sync_journal_items WHEN OLD.item_key='{}' BEGIN SELECT RAISE(ABORT, 'fixture diagnostic failure'); END;",
             pack_key(&a.0)
@@ -1837,7 +2331,6 @@ mod tests {
         );
         drop(fault);
         drop(db);
-        drop(memory);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -2001,9 +2494,7 @@ mod tests {
         second.transfer_started().unwrap();
         first.transfer_progress(4).unwrap();
         second.transfer_progress(7).unwrap();
-        second
-            .persist_progress(&mut second.state.lock().unwrap(), true)
-            .unwrap();
+        second.persist_progress(&mut second.state.lock().unwrap(), true);
         assert_eq!(
             db.get_operation_progress(operation)
                 .unwrap()
@@ -2017,9 +2508,7 @@ mod tests {
                 ImmutableUploadCompletion::Uploaded,
             )
             .unwrap();
-        first
-            .persist_progress(&mut first.state.lock().unwrap(), true)
-            .unwrap();
+        first.persist_progress(&mut first.state.lock().unwrap(), true);
         assert_eq!(
             db.get_operation_progress(operation)
                 .unwrap()

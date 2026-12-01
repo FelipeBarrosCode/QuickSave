@@ -3,6 +3,7 @@
 //! StateAgent/collector is linked. The receipt constructor is engine-private.
 use super::*;
 use noland_snapshot::{NativeEntryKind, WindowsMetadata};
+use quicksave_platform::NativeLinkStamp;
 use serde::{Deserialize, Serialize};
 
 pub use super::full_scope::FullScopeBinding;
@@ -35,6 +36,29 @@ pub struct FrozenCaptureNode {
     pub stamp: CaptureStamp,
     #[serde(default)]
     pub link_target_hash: Option<String>,
+}
+
+impl FrozenCaptureNode {
+    fn into_file(self) -> ExpectedFile {
+        ExpectedFile {
+            id: self.id,
+            root: self.logical_root,
+            relative: self.path,
+            stamp: self.stamp,
+            size: self.size,
+            hash: String::new(),
+        }
+    }
+
+    fn into_metadata(self, directory: bool, link: Option<NativeLinkStamp>) -> FrozenMetadata {
+        FrozenMetadata {
+            root: self.logical_root,
+            relative: self.path,
+            directory,
+            stamp: self.stamp,
+            link,
+        }
+    }
 }
 
 pub trait NativeCaptureController: Send + Sync + 'static {
@@ -94,7 +118,7 @@ pub(super) fn freeze(
     let mut files = Vec::new();
     let mut metadata = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut frozen_nodes = BTreeMap::new();
+    let mut frozen_nodes = Vec::new();
     let mut path_bytes = 0usize;
     let mut offset = 0;
     while offset < scope.node_count {
@@ -105,10 +129,6 @@ pub(super) fn freeze(
             "trusted native frozen-node page changed its exact count"
         );
         for node in nodes {
-            ensure!(
-                frozen_nodes.insert(node.id.clone(), node.clone()).is_none(),
-                "duplicate frozen native capture node"
-            );
             let root = binding
                 .roots
                 .iter()
@@ -128,10 +148,6 @@ pub(super) fn freeze(
                     .is_none_or(|leaves| leaves.contains(&node.path)),
                 "native frozen node widens a manual file leaf scope"
             );
-            ensure!(
-                root.handle.identity()? == root.spec.identity,
-                "native frozen root changed"
-            );
             path_bytes = path_bytes
                 .checked_add(node.path.len())
                 .context("native capture path overflow")?;
@@ -139,14 +155,21 @@ pub(super) fn freeze(
                 path_bytes <= 32 * 1024 * 1024,
                 "native capture path memory bound exceeded"
             );
+            if full.is_some() {
+                frozen_nodes.push(node);
+                continue;
+            }
+            ensure!(
+                root.handle.identity()? == root.spec.identity,
+                "native frozen root changed"
+            );
             match node.kind.as_str() {
                 "file" => {
                     let (file, stamp, native) = read_source_payload(&root.handle, &node.path)?;
                     ensure!(stamp == node.stamp && stamp.size == node.size,
                         "native file no longer matches its frozen complete stamp");
                     verify_source_payload(&root.handle, &node.path, &file, &stamp, &native)?;
-                    files.push(ExpectedFile { id: node.id, root: node.logical_root, relative: node.path,
-                        stamp, size: node.size, hash: String::new() });
+                    files.push(node.into_file());
                 }
                 "directory" => {
                     ensure!(node.size == 0, "native directory logical size is invalid");
@@ -154,8 +177,7 @@ pub(super) fn freeze(
                     let file = noland_snapshot::SourcePath::new(&path)
                         .and_then(|source| source.open_directory()).map_err(source_error)?;
                     ensure!(stamp(&file)? == node.stamp, "native directory changed from frozen metadata");
-                    metadata.push(FrozenMetadata { root: node.logical_root, relative: node.path,
-                        directory: true, stamp: node.stamp, link: None });
+                    metadata.push(node.into_metadata(true, None));
                 }
                 "symlink" => {
                     ensure!(node.size == 0, "native link logical size is invalid");
@@ -164,8 +186,7 @@ pub(super) fn freeze(
                         && node.link_target_hash.as_deref()
                             == Some(blake3::hash(link.target.as_bytes()).to_hex().as_str()),
                         "native link stamp/target/directory-kind proof changed or is missing");
-                    metadata.push(FrozenMetadata { root: node.logical_root, relative: node.path,
-                        directory: false, stamp: node.stamp, link: Some(link) });
+                    metadata.push(node.into_metadata(false, Some(link)));
                 }
                 _ => bail!("native capture refuses unknown node kinds; Windows link kinds are never guessed"),
             }
@@ -173,14 +194,20 @@ pub(super) fn freeze(
         offset += limit;
     }
     if let Some(full) = &full {
-        full.verify_nodes(
-            &binding
-                .roots
-                .iter()
-                .map(|root| root.spec.clone())
-                .collect::<Vec<_>>(),
-            &frozen_nodes,
-        )?;
+        let mut links = full.verify_nodes(&binding.roots, &frozen_nodes)?;
+        for node in frozen_nodes {
+            match node.kind.as_str() {
+                "file" => files.push(node.into_file()),
+                "directory" => metadata.push(node.into_metadata(true, None)),
+                "symlink" => {
+                    let link = links
+                        .remove(&node.id)
+                        .context("verified native link is missing")?;
+                    metadata.push(node.into_metadata(false, Some(link)));
+                }
+                _ => bail!("unsupported frozen full-scope node kind"),
+            }
+        }
     }
     ensure!(
         controller.node_page(scope, scope.node_count, 1)?.is_empty(),
@@ -279,8 +306,6 @@ pub(super) fn accept(inner: &Arc<Inner>, job: &Job, manifest: &BundleManifest) -
     let Work::Upload {
         capture_scope: Some(scope),
         roots,
-        files,
-        metadata,
         full_snapshot,
         ..
     } = &job.plan.work

@@ -7,7 +7,12 @@ export type Provider = {
   id: string; name: string; kind: string
   status: 'connected' | 'connecting' | 'disconnected' | 'error'
   origin?: 'quicksave' | 'noland'; readOnly?: boolean; error?: string | null
+  repositoryRecoveryRequired?: boolean
+  verifyOnUse?: boolean
 }
+export const providerSelectable = (provider: Provider) => provider.status === 'connected'
+  || (provider.status === 'connecting' && provider.verifyOnUse === true)
+
 export type Software = {
   id: string; appId?: string; name: string; tracked: boolean; providerId?: string | null
   status: 'needs_backup' | 'saved' | 'checking' | 'uploading' | 'error' | 'not_tracked'
@@ -288,6 +293,8 @@ function provider(item: Record<string, unknown>): Provider {
     status: member(item.status, ['connected', 'connecting', 'disconnected', 'error']),
     origin: item.origin == null ? undefined : member(item.origin, ['quicksave', 'noland'] as const),
     readOnly: item.readOnly == null ? item.origin === 'noland' : bool(item.readOnly), error: text(item.error),
+    ...(item.status === 'error' && item.repositoryRecoveryRequired === true ? { repositoryRecoveryRequired: true } : {}),
+    ...(item.status === 'connecting' && item.verifyOnUse === true ? { verifyOnUse: true } : {}),
   }
 }
 function software(item: Record<string, unknown>): Software {
@@ -746,6 +753,7 @@ export const api = {
   vaultStatus: async () => normalizeVaultStatus(await query('vault_status')),
   vaultReadiness: async () => normalizeVaultReadiness(await query('vault_readiness')),
   dashboard: async () => normalizeDashboard(await query('dashboard')),
+
   providerTypes: async () => normalizeProviderTypes(await query('provider_types')),
   software: async () => list(record(await query('software'))?.software, 10_000, software),
   appTracking: async () => normalizeAppTracking(await query('app_tracking')),

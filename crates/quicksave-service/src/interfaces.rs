@@ -30,6 +30,18 @@ pub trait ServiceStore: Send + Sync + 'static {
     }
     fn provider_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess>;
     fn record_provider_health(&self, id: &str, report: &Value) -> Result<()>;
+    fn record_provider_health_for_profile(
+        &self,
+        id: &str,
+        profile: &Value,
+        report: &Value,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            crate::boundary::provider_record(&self.snapshot()?, id)? == profile,
+            "The provider profile changed before health readback"
+        );
+        self.record_provider_health(id, report)
+    }
     fn record_drive_folder_health(
         &self,
         _id: &str,

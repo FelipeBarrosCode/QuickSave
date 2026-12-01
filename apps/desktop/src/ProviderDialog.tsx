@@ -15,7 +15,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
   const [loading, setLoading] = useState(model.native)
   const [error, setError] = useState<string | null>(null)
   const [round, setRound] = useState(0)
-  const [checkingProviderId, setCheckingProviderId] = useState<string | null>(null)
+  const { checkingProviderId } = model
   const [importing, setImporting] = useState(false)
   const [sources, setSources] = useState<NoLandSource[]>([])
   const [sourceId, setSourceId] = useState('')
@@ -27,7 +27,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
   const attempt = useProviderAttempt(model, useCallback((action) => {
     if (action !== 'reauthorize_provider') setValues({})
   }, []))
-  const disabled = !model.ready || !!model.busy || !!attempt.pending || loading || checkingProviderId !== null || importing
+  const disabled = !model.ready || !!model.busy || !!attempt.pending || loading || importing
   const busyOutsideConnection = !!model.busy && !['connect_oauth', 'connect_provider', 'reauthorize_provider'].includes(model.busy)
   useEffect(() => () => { importRound.current += 1 }, [])
   useEffect(() => {
@@ -110,12 +110,10 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
     const stateFile = await model.pick(chooseNoLandState)
     if (stateFile) await model.run('import_noland', { stateFile })
   }
-  async function checkConnection(providerId: string) {
-    if (disabled) return
+  function checkConnection(providerId: string) {
+    if (disabled || checkingProviderId !== null) return
     attempt.dismissError()
-    setCheckingProviderId(providerId)
-    try { await model.run('verify_provider', { providerId }) }
-    finally { setCheckingProviderId(null) }
+    void model.checkProvider(providerId)
   }
   function reauthorize(provider: Provider) {
     const schema = types.find((type) => type.kind === provider.kind)
@@ -137,7 +135,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
 
   if (reauthorizing) return <ReauthorizeDialog provider={reauthorizing.provider} schema={reauthorizing.schema} model={model}
     onClose={() => setReauthorizing(null)} />
-  return <Dialog title="Connect providers" sheet onClose={onClose} busy={busyOutsideConnection || checkingProviderId !== null || importing}>
+  return <Dialog title="Connect providers" sheet onClose={onClose} busy={busyOutsideConnection || importing}>
     <p className="dialog-note">Credentials stay in the native vault; connections require native approval.</p>
     {attempt.notice && <InlineError message={attempt.notice} onRetry={attempt.unverified ? model.resumePolling : undefined} />}
     {attempt.pending === 'reauthorize_provider' && !attempt.unverified && <p role="status">Awaiting native reauthorization…</p>}
@@ -161,8 +159,9 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
       {selected?.kind === 'google_drive' && <p className="dialog-note">
         Use a Google Cloud OAuth Desktop app client with the Drive API enabled. With native approval, QuickSave creates
         the configured folder during connection if it confirms the folder is missing.
-        Check connection can do the same for an unverified, writable Google Drive connection created in QuickSave,
-        without signing in again or uploading files. All other connection checks are read-only.
+        QuickSave refreshes saved OAuth tokens automatically when it uses the provider. Check connection can also
+        create a missing folder with native approval for an unverified, writable QuickSave Drive profile.
+        All other connection checks are read-only.
       </p>}
       {selected?.fields.map((field) => <label className={`field ${field.type === 'toggle' ? 'field-toggle' : ''}`} key={`${kind}-${field.name}`}>{field.label}{!field.required && ' (optional)'}
         {field.type === 'select'
@@ -218,28 +217,30 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
       <h3>Your connections</h3>
       <ul>{model.dashboard?.providers.map((provider) => {
         const needsCheck = provider.status === 'error' || provider.status === 'connecting'
+        const needsRecovery = provider.repositoryRecoveryRequired === true
         const canProvisionFolder = needsCheck && provider.kind === 'google_drive' && provider.origin === 'quicksave' && provider.readOnly === false
         const checking = checkingProviderId === provider.id
         return <li key={provider.id}>
           <div className="provider-copy"><strong className="truncate" title={provider.name}>{provider.name}</strong>
-            <span>{provider.status}{provider.readOnly ? ' · Read-only' : ''}</span>
+            <span>{needsRecovery ? 'Signed in · Repository recovery required'
+              : provider.verifyOnUse ? 'Saved connection · Verifies on use' : provider.status}{provider.readOnly ? ' · Read-only' : ''}</span>
             {provider.error && <span className="error-text">{provider.error}</span>}
           </div>
           <div className="row-actions">
             {needsCheck && <Button variant="secondary" icon="refresh"
               title={canProvisionFolder ? 'Check access and, with native approval, create the configured Drive folder if confirmed missing'
                 : 'Check access without writing to the cloud'}
-              disabled={disabled} aria-busy={checking} onClick={() => { void checkConnection(provider.id) }}>
-              {checking ? 'Checking connection…' : 'Check connection'}
+              disabled={disabled || checkingProviderId !== null} aria-busy={checking} onClick={() => checkConnection(provider.id)}>
+              {needsRecovery ? (checking ? 'Checking repository…' : 'Recheck repository') : (checking ? 'Checking connection…' : 'Check connection')}
             </Button>}
-            {(provider.status === 'connected' || provider.status === 'error') && <Button variant="secondary"
-              disabled={disabled || !types.some((type) => type.kind === provider.kind)}
+            {!needsRecovery && (provider.status === 'connected' || provider.status === 'error') && <Button variant="secondary"
+              disabled={disabled || checking || !types.some((type) => type.kind === provider.kind)}
               onClick={() => reauthorize(provider)}>Reauthorize</Button>}
             <Button variant="ghost" disabled={disabled}
               onClick={() => { void exportRecoveryKey(provider) }}>Export recovery key</Button>
-            <Button variant="ghost" disabled={disabled || provider.status === 'disconnected'}
+            <Button variant="ghost" disabled={disabled || checking || provider.status === 'disconnected'}
               onClick={() => { void model.run('disconnect_provider', { providerId: provider.id }) }}>Disconnect</Button>
-            {provider.readOnly && <Button variant="secondary" disabled={disabled || provider.status !== 'connected'}
+            {provider.readOnly && <Button variant="secondary" disabled={disabled || checking || provider.status !== 'connected'}
               onClick={() => { void model.run('authorize_provider_writes', { providerId: provider.id }) }}>Enable uploads</Button>}
           </div>
         </li>

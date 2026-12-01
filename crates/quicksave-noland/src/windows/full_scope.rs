@@ -8,7 +8,9 @@ use super::*;
 use capture::{FrozenCaptureNode, NativeCaptureController, NativeFullScopeAuthority};
 use noland_snapshot::{NativeEntryKind, WindowsMetadata};
 use noland_state_core::{ManifestFile, ManifestTombstone};
+use quicksave_platform::{NativeLinkStamp, WindowsMetadataEntry, WindowsNativeMetadata};
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 #[cfg(test)]
 #[path = "full_scope_tests.rs"]
 mod tests;
@@ -184,6 +186,25 @@ impl NativeMetadata {
             change_time: native.change_time,
             attributes: native.attributes,
             link_count: native.number_of_links,
+            reparse_tag: native.reparse_tag,
+        }
+    }
+
+    fn from_census(native: &WindowsNativeMetadata) -> Self {
+        Self {
+            platform: Platform::Windows,
+            identity: RootIdentity {
+                device: native.stamp.device,
+                file_id: native.stamp.file_id,
+            },
+            kind: native.kind,
+            size: native.stamp.size,
+            creation_time: native.creation_time,
+            last_access_time: native.last_access_time,
+            last_write_time: native.last_write_time,
+            change_time: native.change_time,
+            attributes: native.attributes,
+            link_count: native.link_count,
             reparse_tag: native.reparse_tag,
         }
     }
@@ -373,6 +394,51 @@ fn root_capture(root: &RootSpec) -> Result<RootCapture> {
         allowed_files: root.allowed_files.clone(),
         metadata_scope: RootMetadataScope::for_root(root)?,
     })
+}
+
+fn verify_census_node(
+    node: &FrozenCaptureNode,
+    entry: WindowsMetadataEntry,
+) -> Result<Option<NativeLinkStamp>> {
+    let WindowsMetadataEntry { native, link, .. } = entry;
+    let (kind, size) = match native.kind {
+        EntryKind::File => ("file", native.stamp.size),
+        EntryKind::Directory => ("directory", 0),
+        EntryKind::Symlink => ("symlink", 0),
+    };
+    ensure!(
+        node.kind == kind && node.stamp == native.stamp && node.size == size,
+        "full native inventory kind/identity/stamp/size changed"
+    );
+    let directory = native.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    if native.kind == EntryKind::Symlink {
+        let link = link.context("full native inventory link observation is missing")?;
+        ensure!(
+            link.stamp == native.stamp
+                && link.target_is_directory == Some(directory)
+                && node.link_target_hash.as_deref()
+                    == Some(blake3::hash(link.target.as_bytes()).to_hex().as_str()),
+            "full native inventory link stamp/target/directory-kind proof changed or is missing"
+        );
+        return Ok(Some(link));
+    }
+    ensure!(
+        directory == (native.kind == EntryKind::Directory)
+            && link.is_none()
+            && node.link_target_hash.is_none(),
+        "full native inventory has inconsistent file/directory metadata"
+    );
+    if native.kind == EntryKind::File {
+        ensure!(
+            native.link_count == 1,
+            "native source file must have exactly one hard link"
+        );
+    }
+    // Preserve the nanosecond range checks made by the old file/directory opens.
+    mtime_ns_from_stamp(&native.stamp)?;
+    i64::try_from((i128::from(native.change_time) - 116_444_736_000_000_000) * 100)
+        .context("native ctime is outside exact No Land nanosecond range")?;
+    Ok(None)
 }
 
 impl FullSnapshot {
@@ -698,27 +764,31 @@ impl FullSnapshot {
 
     pub(super) fn verify_nodes(
         &self,
-        roots: &[RootSpec],
-        nodes: &BTreeMap<String, FrozenCaptureNode>,
-    ) -> Result<()> {
-        self.verify_ids(&nodes.keys().cloned().collect())?;
+        roots: &[Arc<BoundRoot>],
+        nodes: &[FrozenCaptureNode],
+    ) -> Result<BTreeMap<String, NativeLinkStamp>> {
+        let mut remaining = nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node))
+            .collect::<BTreeMap<_, _>>();
         ensure!(
-            self.deleted
-                .iter()
-                .all(|deleted| !nodes.contains_key(&deleted.id)),
-            "deleted native node is also present in frozen scope"
+            remaining.len() == nodes.len(),
+            "duplicate frozen native capture node"
         );
-        let mut seen = BTreeSet::new();
-        for root in roots {
-            let handle = SafeRoot::open(&root.path)?;
-            ensure!(
-                handle.identity()? == root.identity,
-                "full native inventory root changed"
-            );
+        self.verify_ids(&remaining.keys().map(|&id| id.to_owned()).collect())?;
+        let mut links = BTreeMap::new();
+        for bound in roots {
+            let root = &bound.spec;
+            let handle = &bound.handle;
             if let Some(leaves) = &root.allowed_files {
+                // A manual parent is only an anchor for its exact named leaves.
+                ensure!(
+                    handle.identity()? == root.identity,
+                    "full native inventory root changed"
+                );
                 for leaf in leaves {
                     let id = file_id(&root.logical, leaf);
-                    let (file, stamp, native) = match capture::read_source_payload(&handle, leaf) {
+                    let (file, stamp, native) = match capture::read_source_payload(handle, leaf) {
                         Ok(file) => file,
                         Err(error)
                             if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -726,52 +796,71 @@ impl FullSnapshot {
                             }) =>
                         {
                             ensure!(
-                                !nodes.contains_key(&id),
+                                !remaining.contains_key(id.as_str()),
                                 "missing manual leaf is still present in the frozen inventory"
                             );
                             continue;
                         }
                         Err(error) => return Err(error),
                     };
-                    let expected = nodes
-                        .get(&id)
+                    let expected = remaining
+                        .remove(id.as_str())
                         .context("manual full scope contains an unfrozen leaf")?;
                     ensure!(
-                        expected.kind == "file" && expected.stamp == stamp && seen.insert(id),
+                        expected.root_id == root.id
+                            && expected.logical_root == root.logical
+                            && expected.path == *leaf
+                            && expected.kind == "file"
+                            && expected.stamp == stamp
+                            && expected.size == stamp.size,
                         "native full manual file identity/stamp changed"
                     );
-                    capture::verify_source_payload(&handle, leaf, &file, &stamp, &native)?;
+                    capture::verify_source_payload(handle, leaf, &file, &stamp, &native)?;
                 }
             } else {
-                for entry in handle.metadata_entries()? {
+                // This census replaces only preflight. The capture worker still
+                // opens and revalidates actual payloads when producing receipts.
+                let expected = self
+                    .roots
+                    .iter()
+                    .find(|capture| capture.id == root.id)
+                    .context("full native root capture disappeared")?;
+                let actual = handle.visit_windows_source_metadata(&root.identity, |entry| {
                     let id = file_id(&root.logical, &entry.relative_path);
-                    let node = nodes
-                        .get(&id)
-                        .context("full native inventory contains an unfrozen node")?;
-                    let kind = match entry.kind {
-                        EntryKind::File => "file",
-                        EntryKind::Directory => "directory",
-                        EntryKind::Symlink => "symlink",
-                    };
+                    let node = remaining
+                        .remove(id.as_str())
+                        .context("full native inventory contains an unfrozen or duplicate node")?;
                     ensure!(
-                        node.kind == kind && node.stamp == entry.stamp && seen.insert(id),
-                        "full native inventory kind/identity/stamp changed"
+                        node.root_id == root.id
+                            && node.logical_root == root.logical
+                            && node.path == entry.relative_path,
+                        "full native inventory root/path mapping changed"
                     );
-                    if let Some(link) = &entry.link {
-                        ensure!(
-                            node.link_target_hash.as_deref()
-                                == Some(blake3::hash(link.target.as_bytes()).to_hex().as_str()),
-                            "full native inventory link target changed"
-                        );
+                    if let Some(link) = verify_census_node(node, entry)? {
+                        links.insert(id, link);
                     }
-                }
+                    Ok(())
+                })?;
+                ensure!(
+                    actual.stamp == expected.stamp
+                        && expected.metadata.as_ref().is_some_and(|expected| {
+                            expected.same_state(&NativeMetadata::from_census(&actual))
+                        }),
+                    "full native census root metadata/stamp changed"
+                );
             }
         }
         ensure!(
-            seen.len() == nodes.len(),
-            "full native source omitted or duplicated frozen entries"
+            remaining.is_empty(),
+            "full native source omitted frozen entries"
         );
-        self.revalidate_roots(roots)
+        self.revalidate_roots(
+            &roots
+                .iter()
+                .map(|root| root.spec.clone())
+                .collect::<Vec<_>>(),
+        )?;
+        Ok(links)
     }
 
     pub(super) fn verify_ids(&self, ids: &BTreeSet<String>) -> Result<()> {

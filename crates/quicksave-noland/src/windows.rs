@@ -85,12 +85,16 @@ enum UploadPhase {
     RecoverRepositoryClaims,
     ReserveRepository,
     LocalStaging,
-    InheritedIndex,
+    InheritedCatalog,
+    InheritedPackIndex,
     CapturePipeline,
     SourceCapture,
     PreparePack,
     UploadPacks,
     VerifyPacks,
+    ReadRetiredPackIndex,
+    BuildPackBounds,
+    VerifyReferencedPacks,
     AcceptCapture,
     CommitManifest,
     PublishCatalog,
@@ -111,6 +115,10 @@ enum UploadReason {
     GateRejected,
     SessionCreateFailed,
     AdapterInitFailed,
+    NoParent,
+    ParentHasNoChunks,
+    Loaded,
+    Finished,
 }
 
 #[derive(Clone, Copy)]
@@ -137,8 +145,69 @@ impl UploadLog {
         }
     }
 
+    fn capture_budget(
+        self,
+        ranges: usize,
+        readers: usize,
+        codecs: usize,
+        limits: &noland_storage::streaming_upload::Limits,
+    ) {
+        if let Some(operation) = self.0 {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "[QuickSave Windows upload] operation={} phase=CapturePipeline ranges={ranges} readers={readers} codecs={codecs} upload_slots={} upload_bytes={}",
+                operation.as_u128(), limits.slots, limits.bytes,
+            );
+        }
+    }
+
     fn on_failure<E>(self, phase: UploadPhase) -> impl FnOnce(&E) {
         move |_| self.event(phase, UploadReason::Failed)
+    }
+
+    fn begin(self, phase: UploadPhase) -> UploadTiming {
+        self.event(phase, UploadReason::Started);
+        UploadTiming {
+            log: self,
+            phase,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    fn write_finished(
+        self,
+        mut sink: impl Write,
+        phase: UploadPhase,
+        elapsed_ms: u128,
+        items: Option<usize>,
+    ) {
+        if let Some(operation) = self.0 {
+            let reason = UploadReason::Finished;
+            let _ = write!(sink, "[QuickSave Windows upload] operation={} phase={phase:?} reason={reason:?} elapsed_ms={elapsed_ms}", operation.as_u128());
+            if let Some(items) = items {
+                let _ = write!(sink, " items={items}");
+            }
+            let _ = writeln!(sink);
+        }
+    }
+}
+
+struct UploadTiming {
+    log: UploadLog,
+    phase: UploadPhase,
+    started: std::time::Instant,
+}
+
+impl UploadTiming {
+    fn finish(self, items: Option<usize>) {
+        if self.log.0.is_some() {
+            self.log.write_finished(
+                std::io::stderr().lock(),
+                self.phase,
+                self.started.elapsed().as_millis(),
+                items,
+            );
+        }
     }
 }
 
@@ -767,7 +836,7 @@ impl NativeEngine {
             .map_err(|_| Failure::TransportSetup)?;
         let private = self
             .private_access(access, None)
-            .map_err(|_| Failure::TransportSetup)?;
+            .map_err(probe_preflight_failure)?;
         let session = self
             .session(&private, None, Arc::new(AtomicBool::new(false)), false)
             .map_err(|_| Failure::TransportSetup)?;
@@ -798,7 +867,7 @@ impl NativeEngine {
         drive_folder::check_authority(guard.as_ref())?;
         let private = self
             .private_access(access, None)
-            .map_err(|_| Failure::TransportSetup)?;
+            .map_err(probe_preflight_failure)?;
         // Use the existing owner/stop/authority fence, but do not acquire general
         // write authority. The exact caller guard authorizes only the mkdir below.
         let mut session = self
@@ -934,6 +1003,10 @@ impl NativeEngine {
         ensure!(
             !access.read_only,
             "provider is read-only; native write authority is required"
+        );
+        ensure!(
+            selection["providerId"] == access.provider_id,
+            "actual native capture provider differs from the frozen selection"
         );
         ensure!(
             selection["captureSource"]["stage"] == "awaiting_native_capture_receipt",
@@ -1974,6 +2047,7 @@ impl Inner {
                 stream_stop,
                 lifecycle: access.lifecycle.clone(),
                 publication: None,
+                upload,
             },
             guard: Some(session),
             finalization_failed: Arc::clone(&self.finalization_failed),

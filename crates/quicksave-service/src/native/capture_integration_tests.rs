@@ -48,7 +48,6 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
 };
 use tempfile::TempDir;
 use tokio::sync::oneshot;
@@ -444,7 +443,7 @@ impl Fixture {
         policy.supports_metadata_snapshots = true;
         policy.supports_deletion_snapshots = true;
         policy.max_file_bytes = MAX_APP_BYTES as u64;
-        policy.audit_interval = Duration::from_secs(3600);
+
         policy.excluded_paths = vec![source_data.clone(), home.clone(), remote.clone()];
         let tracking = Arc::new(TrackingAdapter {
             tracker: Mutex::new(None),

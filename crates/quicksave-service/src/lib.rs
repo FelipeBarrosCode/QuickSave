@@ -57,6 +57,7 @@ use uuid::Uuid;
 const AUTOSAVE_QUEUE: usize = 16;
 const PREVIEW_LIMIT: usize = 32;
 const PREVIEW_LIFETIME: Duration = Duration::from_secs(10 * 60);
+const UPLOAD_AUTHORITY_RECHECK: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Lifetime {
@@ -142,6 +143,11 @@ struct RetryPlan {
     scope: String,
 }
 
+struct ManualUploadApproval {
+    source_scope: String,
+    revision: Option<String>,
+}
+
 struct Operation {
     activity: Value,
     native_id: Option<String>,
@@ -178,6 +184,46 @@ impl Drop for PublicationLease {
         if let Ok(mut payload) = self.0.lock() {
             payload.take();
         }
+    }
+}
+
+// Progress polling must not wait on the tracker/global workspace locks. The
+// engine still calls the full live guard at its authority boundaries; this
+// audit also detects revocation while an admitted transfer is in flight.
+struct UploadAuthorityAudit {
+    guard: PublishGuard,
+    task: Option<JoinHandle<Result<()>>>,
+    next_check: Instant,
+    revoked: bool,
+}
+
+impl UploadAuthorityAudit {
+    fn new(guard: PublishGuard, now: Instant) -> Self {
+        Self {
+            guard,
+            task: None,
+            next_check: now,
+            revoked: false,
+        }
+    }
+
+    async fn poll(&mut self, now: Instant) -> bool {
+        if self.task.as_ref().is_some_and(|task| task.is_finished()) {
+            self.finish().await;
+            self.next_check = now + UPLOAD_AUTHORITY_RECHECK;
+        }
+        if !self.revoked && self.task.is_none() && now >= self.next_check {
+            let guard = self.guard.clone();
+            self.task = Some(tokio::task::spawn_blocking(move || guard()));
+        }
+        self.revoked
+    }
+
+    async fn finish(&mut self) -> bool {
+        if let Some(task) = self.task.take() {
+            self.revoked |= !matches!(task.await, Ok(Ok(())));
+        }
+        self.revoked
     }
 }
 
@@ -258,6 +304,14 @@ fn enqueue(sender: mpsc::Sender<QueueItem>, lifetime: Arc<Lifetime>) -> Enqueue 
     })
 }
 
+#[derive(Clone)]
+struct CheckedProviderHealth {
+    scope: String,
+    issue: Option<&'static str>,
+}
+
+type ProviderHealthGate = tokio::sync::Mutex<()>;
+
 pub struct WorkspaceService {
     store: Arc<dyn ServiceStore>,
     engine: Arc<dyn ServiceEngine>,
@@ -275,7 +329,9 @@ pub struct WorkspaceService {
     app_tracking: Mutex<Value>,
     tracking_authorization_issues: Mutex<Vec<Value>>,
     history_initialization_failed: AtomicBool,
-    healthy: Mutex<BTreeMap<String, String>>,
+    provider_health: Mutex<BTreeMap<String, CheckedProviderHealth>>,
+    provider_health_gates: Mutex<BTreeMap<String, Weak<ProviderHealthGate>>>,
+    saved_provider_check: tokio::sync::OnceCell<bool>,
     drive_folder_creation: tokio::sync::Mutex<()>,
     catalog: catalog::CatalogCache,
     batch: tokio::sync::OnceCell<Arc<batch::NativeBatchRuntime>>,
@@ -368,7 +424,9 @@ impl WorkspaceService {
             app_tracking: Mutex::new(
                 json!({"enabled":false,"state":"disabled","scanning":false,"canRefresh":false,"diagnostics":[]}),
             ),
-            healthy: Mutex::new(BTreeMap::new()),
+            provider_health: Mutex::new(BTreeMap::new()),
+            provider_health_gates: Mutex::new(BTreeMap::new()),
+            saved_provider_check: tokio::sync::OnceCell::new(),
             drive_folder_creation: tokio::sync::Mutex::new(()),
             catalog: catalog::CatalogCache::new(),
             batch: tokio::sync::OnceCell::new(),
@@ -519,7 +577,12 @@ impl WorkspaceService {
         let method = method.to_owned();
         tokio::task::spawn_blocking(move || tracking.call(&method, &input)).await
             .map_err(|_| anyhow!("The native tracking worker failed"))?
-            .map_err(|_| anyhow!("Native source identity, signed authority or reconciliation could not be verified"))
+            .map_err(|error| {
+                if let Some(failure) = error.downcast_ref::<quicksave_tracking::UploadPreparationFailure>() {
+                    return anyhow!(*failure);
+                }
+                anyhow!("Native source identity, signed authority or reconciliation could not be verified")
+            })
     }
 
     async fn access(
@@ -560,6 +623,13 @@ impl WorkspaceService {
         ensure!(params.is_object(), "Query parameters must be an object");
         match name {
             "dashboard" => self.dashboard().await,
+            "resume_saved_connections" => {
+                ensure!(
+                    params.as_object().is_some_and(|value| value.is_empty()),
+                    "Saved connection verification does not accept authority or options"
+                );
+                Ok(json!({"checked":self.resume_saved_connections().await?}))
+            }
             "provider_types" => {
                 let types = self.store.provider_types();
                 dto::bounded(&types, dto::MAX_OUTPUT_BYTES)?;
@@ -677,8 +747,8 @@ impl WorkspaceService {
 
     async fn dashboard(&self) -> Result<Value> {
         let snapshot = self.snapshot()?;
-        let healthy = self
-            .healthy
+        let health = self
+            .provider_health
             .lock()
             .map_err(|_| anyhow!("Provider health lock failed"))?
             .clone();
@@ -687,13 +757,31 @@ impl WorkspaceService {
             .unwrap()
             .iter()
             .map(|provider| {
-                let verified = provider["id"]
+                let checked = provider["id"]
                     .as_str()
-                    .and_then(|id| healthy.get(id))
-                    .is_some_and(|expected| {
-                        provider_health_scope(provider).is_ok_and(|scope| &scope == expected)
+                    .and_then(|id| health.get(id))
+                    .filter(|entry| {
+                        provider_health_scope(provider).is_ok_and(|scope| scope == entry.scope)
                     });
-                dto::provider(provider, verified)
+                let verified = checked.is_some_and(|entry| entry.issue.is_none());
+                let mut dto = dto::provider(provider, verified)?;
+                // A previously verified connection may be selected before this
+                // process has probed it. Actual use still checks native access.
+                if provider["status"] == "connected" && checked.is_none() {
+                    dto["verifyOnUse"] = json!(true);
+                }
+                if provider["status"] != "disconnected" {
+                    if let Some(issue) = checked.and_then(|entry| entry.issue) {
+                        dto["status"] = json!("error");
+                        dto["error"] = json!(issue);
+                        if issue
+                            == quicksave_noland::ProviderProbeFailure::MissingCatalogHead.message()
+                        {
+                            dto["repositoryRecoveryRequired"] = json!(true);
+                        }
+                    }
+                }
+                Ok(dto)
             })
             .collect::<Result<Vec<_>>>()?;
         let software = self.software().await?;
@@ -816,7 +904,7 @@ impl WorkspaceService {
     /// Deterministic native-dialog context. Never opens newly selected paths,
     /// reads an import source, or obtains provider/vault credentials.
     pub async fn approval_scope(&self, action: &str, params: &Value) -> Result<Value> {
-        self.approval_with_manual_revision(action, params)
+        self.approval_details(action, params)
             .await
             .map(|(scope, _)| scope)
     }
@@ -853,11 +941,11 @@ impl WorkspaceService {
         .context("Native manual upload readiness worker failed")?
     }
 
-    async fn approval_with_manual_revision(
+    async fn approval_details(
         &self,
         action: &str,
         params: &Value,
-    ) -> Result<(Value, Option<String>)> {
+    ) -> Result<(Value, Option<ManualUploadApproval>)> {
         dto::validate_action(action, params)?;
         let manual_revision = if action == "upload" {
             self.manual_upload_revision(params, false)
@@ -926,25 +1014,36 @@ impl WorkspaceService {
         }
         if let Some(software_id) = params.get("softwareId").and_then(Value::as_str) {
             let software = dto::software_record(&snapshot, software_id)?;
-            summary["software"] =
-                dto::copy_fields(software, &["id", "name", "appId", "providerId"]);
-            summary["software"]["roots"] = native::authority_roots(software)?;
-            authority["software"] = dto::copy_fields(
+            let manual = action == "upload";
+            summary["software"] = dto::copy_fields(
                 software,
-                &[
-                    "id",
-                    "appId",
-                    "sourceIdentity",
-                    "name",
-                    "tracked",
-                    "providerId",
-                    "roots",
-                    "trackingGrant",
-                    "autosave",
-                    "autosaveGrant",
-                    "authorityGeneration",
-                ],
+                if manual {
+                    &["id", "name", "appId"]
+                } else {
+                    &["id", "name", "appId", "providerId"]
+                },
             );
+            summary["software"]["roots"] = native::authority_roots(software)?;
+            let fields = [
+                "id",
+                "appId",
+                "sourceIdentity",
+                "name",
+                "tracked",
+                "providerId",
+                "roots",
+                "trackingGrant",
+                "autosave",
+                "autosaveGrant",
+                "authorityGeneration",
+            ];
+            let fields = fields
+                .into_iter()
+                .filter(|field| {
+                    !manual || !matches!(*field, "providerId" | "autosave" | "autosaveGrant")
+                })
+                .collect::<Vec<_>>();
+            authority["software"] = dto::copy_fields(software, &fields);
             summary["software"]["authorityGeneration"] =
                 json!(dto::fingerprint(&authority["software"])?);
         }
@@ -1060,7 +1159,15 @@ impl WorkspaceService {
             }
         }
         summary["scopeFingerprint"] = json!(dto::fingerprint(&authority)?);
-        Ok((summary, manual_revision))
+        let manual = if action == "upload" {
+            Some(ManualUploadApproval {
+                source_scope: Self::source_scope_from(&snapshot, params, true)?,
+                revision: manual_revision,
+            })
+        } else {
+            None
+        };
+        Ok((summary, manual))
     }
 
     pub async fn confirmation_details(&self, action: &str, params: &Value) -> Result<Value> {
@@ -1079,19 +1186,16 @@ impl WorkspaceService {
         };
         let approval_fingerprint = params["_scopeFingerprint"].as_str().map(str::to_owned);
         let mut approved_drive_folder = None;
-        let manual_revision = if let Some(expected) = approval_fingerprint.as_deref() {
-            let (scope, manual_revision) =
-                self.approval_with_manual_revision(action, &params).await?;
-            ensure!(
-                scope["scopeFingerprint"] == expected,
-                "The approved workspace scope changed; obtain new native approval"
-            );
-            approved_drive_folder = scope["driveFolder"].as_str().map(str::to_owned);
-            manual_revision
-        } else if action == "upload" {
-            self.manual_upload_revision(&params, false)
-                .await?
-                .map(|revision| revision.fingerprint)
+        let manual_upload = if approval_fingerprint.is_some() || action == "upload" {
+            let (scope, manual_upload) = self.approval_details(action, &params).await?;
+            if let Some(expected) = approval_fingerprint.as_deref() {
+                ensure!(
+                    scope["scopeFingerprint"] == expected,
+                    "The approved workspace scope changed; obtain new native approval"
+                );
+                approved_drive_folder = scope["driveFolder"].as_str().map(str::to_owned);
+            }
+            manual_upload
         } else {
             None
         };
@@ -1126,7 +1230,12 @@ impl WorkspaceService {
                     .map_err(|_| anyhow!("Recovery key could not be exported safely to the new external private file"))
             }
             "upload" => {
-                if let Some(revision) = manual_revision {
+                let manual =
+                    manual_upload.context("Native manual upload approval scope is missing")?;
+                // This scope comes from the same snapshot as approval, and is
+                // kept in the original RetryPlan rather than rebound on retry.
+                params["_manualUploadScope"] = json!(manual.source_scope);
+                if let Some(revision) = manual.revision {
                     params["_manualUploadRevision"] = json!(revision);
                 }
                 self.start_operation("upload", "upload", params, None, None, None)
@@ -1242,7 +1351,7 @@ impl WorkspaceService {
                     .await
                     .map_err(|_| anyhow!("The provider state worker failed"))?
                     .map_err(|_| anyhow!("Provider disconnection could not be committed"))?;
-                self.healthy
+                self.provider_health
                     .lock()
                     .map_err(|_| anyhow!("Provider health lock failed"))?
                     .remove(&provider);
@@ -1255,42 +1364,37 @@ impl WorkspaceService {
             "verify_provider" => {
                 let _active = Active::acquire(&self.lifetime, false)?;
                 let provider = dto::id(&params, "providerId")?.to_owned();
+                let gate = self.provider_health_gate(&provider)?;
+                let _flight = gate.lock().await;
                 let snapshot = self.snapshot()?;
                 let profile = dto::provider_record(&snapshot, &provider)?;
                 ensure!(profile["status"] != "disconnected",
                     "This provider was disconnected and its credentials were removed; connect it again or reimport its profile.");
                 // Only an explicit, exact native ticket can enable missing-folder
                 // creation. Background health and every other profile are read-only.
-                self.healthy
-                    .lock()
-                    .map_err(|_| anyhow!("Provider health lock failed"))?
-                    .remove(&provider);
                 if let (Some(_), Some(expected)) = (approved_drive_folder, approval_fingerprint) {
                     provider_control::verify_drive_folder_approval(profile, &provider, &expected)?;
                     let operation = Uuid::new_v4().to_string();
                     let trace = provider_control::ProviderTrace::new(&operation, "check_provider");
-                    self.verify_or_create_drive_folder(
-                        &provider,
-                        profile.clone(),
-                        &operation,
-                        &trace,
-                    )
-                    .await?;
+                    if let Err(error) = self
+                        .verify_or_create_drive_folder(
+                            &provider,
+                            profile.clone(),
+                            &operation,
+                            &trace,
+                        )
+                        .await
+                    {
+                        self.remember_provider_health(
+                            &provider,
+                            provider_health_scope(profile)?,
+                            Some(dto::engine_error(&error)),
+                        )?;
+                        return Err(error);
+                    }
                     return self.dashboard().await;
                 }
-                if let Err(error) = self.ensure_provider_health(&provider).await {
-                    let store = self.store.clone();
-                    let id = provider.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        store.record_provider_health(&id,&json!({
-                        "providerId":id,"canList":false,"canRead":false,
-                        "repositoryAccessible":false,"repositoryEmpty":false,"keyVerified":false,
-                        "error":"Native provider access could not be verified",
-                    }))
-                    })
-                    .await;
-                    return Err(error);
-                }
+                self.verify_saved_provider(&provider, profile).await?;
                 self.dashboard().await
             }
             "authorize_provider_writes" | "approve_provider_writes" => {
@@ -1330,7 +1434,14 @@ impl WorkspaceService {
     }
 
     fn source_scope(&self, params: &Value) -> Result<String> {
-        let snapshot = self.snapshot()?;
+        Self::transfer_scope_from(&self.snapshot()?, params)
+    }
+
+    fn transfer_scope_from(snapshot: &Value, params: &Value) -> Result<String> {
+        Self::source_scope_from(snapshot, params, params.get("_manualUploadScope").is_some())
+    }
+
+    fn source_scope_from(snapshot: &Value, params: &Value, manual_upload: bool) -> Result<String> {
         let mut scope = json!({});
         if params.get("restorePreviewId").is_some() {
             scope["restore"] = dto::copy_fields(
@@ -1348,7 +1459,7 @@ impl WorkspaceService {
         }
         if let Some(id) = params.get("providerId").and_then(Value::as_str) {
             scope["provider"] = dto::copy_fields(
-                dto::provider_record(&snapshot, id)?,
+                dto::provider_record(snapshot, id)?,
                 &[
                     "id",
                     "kind",
@@ -1367,12 +1478,16 @@ impl WorkspaceService {
         }
         if let Some(id) = params.get("softwareId").and_then(Value::as_str) {
             scope["software"] = dto::copy_fields(
-                dto::software_record(&snapshot, id)?,
+                dto::software_record(snapshot, id)?,
                 &[
                     "id",
                     "appId",
                     "sourceIdentity",
-                    "providerId",
+                    if manual_upload {
+                        "tracked"
+                    } else {
+                        "providerId"
+                    },
                     "roots",
                     "trackingGrant",
                     "authorityGeneration",
@@ -1407,6 +1522,12 @@ impl WorkspaceService {
             _ => "Delete confirmed cloud backups",
         };
         let scope = self.source_scope(&params)?;
+        ensure!(
+            params["_manualUploadScope"]
+                .as_str()
+                .is_none_or(|approved| approved == scope),
+            "The approved provider/root scope changed; obtain new native approval"
+        );
         let plan = RetryPlan {
             action: action.to_owned(),
             params: params.clone(),
@@ -1588,7 +1709,11 @@ impl WorkspaceService {
             self.patch_operation(id,json!({"state":"running","phase":"checking_native_prerequisites","canCancel":false}));
             match self.engine_call("preflight", None, json!({})).await {
                 Err(error) => {
-                    trace.event("preflight", "failed", "native_storage_prerequisite_failed");
+                    trace.event(
+                        "preflight",
+                        "failed",
+                        provider_control::preflight_failure_reason(&error),
+                    );
                     self.finish_with_message(id, "failed", true, Some(dto::engine_error(&error)));
                     guard.finalized = true;
                     return;
@@ -1689,10 +1814,7 @@ impl WorkspaceService {
             self.persist_provider_health(&provider_id, report).await?;
             let snapshot = self.snapshot()?;
             let scope = provider_health_scope(dto::provider_record(&snapshot, &provider_id)?)?;
-            self.healthy
-                .lock()
-                .map_err(|_| anyhow!("Provider health lock failed"))?
-                .insert(provider_id.clone(), scope);
+            self.remember_provider_health(&provider_id, scope, None)?;
             Ok::<(), anyhow::Error>(())
         }
         .await;
@@ -1755,42 +1877,141 @@ impl WorkspaceService {
         Ok(())
     }
 
-    async fn ensure_provider_health(&self, provider_id: &str) -> Result<()> {
-        let snapshot = self.snapshot()?;
-        let provider = dto::provider_record(&snapshot, provider_id)?;
-        let scope = provider_health_scope(provider)?;
-        let already_verified = self
-            .healthy
+    fn provider_health_gate(&self, provider_id: &str) -> Result<Arc<ProviderHealthGate>> {
+        let mut gates = self
+            .provider_health_gates
+            .lock()
+            .map_err(|_| anyhow!("Provider verification lock failed"))?;
+        if let Some(gate) = gates.get(provider_id).and_then(Weak::upgrade) {
+            return Ok(gate);
+        }
+        gates.retain(|_, gate| gate.strong_count() != 0);
+        ensure!(
+            gates.len() < 256,
+            "Too many provider verifications are active"
+        );
+        let gate = Arc::new(ProviderHealthGate::new(()));
+        gates.insert(provider_id.to_owned(), Arc::downgrade(&gate));
+        Ok(gate)
+    }
+
+    fn remember_provider_health(
+        &self,
+        provider_id: &str,
+        scope: String,
+        issue: Option<&'static str>,
+    ) -> Result<()> {
+        self.provider_health
+            .lock()
+            .map_err(|_| anyhow!("Provider health lock failed"))?
+            .insert(
+                provider_id.to_owned(),
+                CheckedProviderHealth { scope, issue },
+            );
+        Ok(())
+    }
+
+    fn provider_verified(&self, provider_id: &str, profile: &Value) -> Result<bool> {
+        if profile["status"] != "connected" {
+            return Ok(false);
+        }
+        let scope = provider_health_scope(profile)?;
+        Ok(self
+            .provider_health
             .lock()
             .map_err(|_| anyhow!("Provider health lock failed"))?
             .get(provider_id)
-            .is_some_and(|verified| verified == &scope);
-        if already_verified && provider["status"] == "connected" {
+            .is_some_and(|entry| entry.scope == scope && entry.issue.is_none()))
+    }
+
+    async fn resume_saved_connections(&self) -> Result<bool> {
+        self.saved_provider_check
+            .get_or_try_init(|| async {
+                let _active = Active::acquire(&self.lifetime, false)?;
+                let snapshot = self.snapshot()?;
+                let mut checked = false;
+                for profile in snapshot["providers"].as_array().into_iter().flatten() {
+                    if !matches!(profile["status"].as_str(), Some("connected" | "error"))
+                        || !matches!(
+                            profile["kind"].as_str(),
+                            Some(
+                                "google_drive"
+                                    | "microsoft_onedrive"
+                                    | "microsoft_one_drive"
+                                    | "dropbox"
+                                    | "box"
+                            )
+                        )
+                    {
+                        continue;
+                    }
+                    // Restore previously saved accounts using the checked OAuth
+                    // handoff in each native health probe. No browser or writes to
+                    // the cloud. Never run this from a status poll.
+                    if let Some(id) = profile["id"].as_str() {
+                        checked = true;
+                        let _ = self.ensure_provider_health(id).await;
+                    }
+                }
+                Ok::<_, anyhow::Error>(checked)
+            })
+            .await
+            .copied()
+    }
+
+    async fn ensure_provider_health(&self, provider_id: &str) -> Result<()> {
+        let snapshot = self.snapshot()?;
+        if self.provider_verified(provider_id, dto::provider_record(&snapshot, provider_id)?)? {
             return Ok(());
         }
+        let gate = self.provider_health_gate(provider_id)?;
+        let _flight = gate.lock().await;
+        let snapshot = self.snapshot()?;
+        let profile = dto::provider_record(&snapshot, provider_id)?;
+        if self.provider_verified(provider_id, profile)? {
+            return Ok(());
+        }
+        self.verify_saved_provider(provider_id, profile).await
+    }
+
+    async fn verify_saved_provider(&self, provider_id: &str, profile: &Value) -> Result<()> {
+        ensure!(
+            profile["status"] != "disconnected",
+            "Provider is disconnected"
+        );
+        let scope = provider_health_scope(profile)?;
         let operation = Uuid::new_v4().to_string();
         let trace = provider_control::ProviderTrace::new(&operation, "check_provider");
         let result = async {
             let report = self
                 .probe_connection_health(provider_id, &operation, &trace)
                 .await?;
-            self.persist_provider_health(provider_id, report).await
+            let store = self.store.clone();
+            let id = provider_id.to_owned();
+            let expected = profile.clone();
+            tokio::task::spawn_blocking(move || {
+                store.record_provider_health_for_profile(&id, &expected, &report)
+            })
+            .await
+            .map_err(|_| quicksave_noland::ProviderProbeFailure::PersistHealth)?
+            .map_err(|_| quicksave_noland::ProviderProbeFailure::PersistHealth)?;
+            let current = self.snapshot()?;
+            let provider = dto::provider_record(&current, provider_id)?;
+            ensure!(
+                scope == provider_health_scope(provider)? && provider["status"] == "connected",
+                "Provider configuration changed during health verification"
+            );
+            Ok::<_, anyhow::Error>(())
         }
         .await;
         if let Err(error) = result {
             trace.failure(&error);
+            // A failed read is not disconnection. Keep the prior saved
+            // profile and tokens, but show the actual scoped verification issue.
+            self.remember_provider_health(provider_id, scope, Some(dto::engine_error(&error)))?;
             return Err(error);
         }
-        let current = self.snapshot()?;
-        let provider = dto::provider_record(&current, provider_id)?;
-        ensure!(
-            scope == provider_health_scope(provider)? && provider["status"] == "connected",
-            "Provider configuration changed during health verification"
-        );
-        self.healthy
-            .lock()
-            .map_err(|_| anyhow!("Provider health lock failed"))?
-            .insert(provider_id.to_owned(), scope);
+        self.remember_provider_health(provider_id, scope, None)?;
         trace.event("persist_health", "ok", "verified");
         Ok(())
     }
@@ -1853,12 +2074,12 @@ impl WorkspaceService {
                 !service.cancelled(&id),
                 "The native operation was cancelled"
             );
+            let snapshot = service.snapshot()?;
             ensure!(
-                payload.scope == service.source_scope(params)?,
+                payload.scope == Self::transfer_scope_from(&snapshot, params)?,
                 "The approved provider/root scope was revoked or changed"
             );
             let provider = dto::id(params, "providerId")?;
-            let snapshot = service.snapshot()?;
             ensure!(
                 dto::provider_record(&snapshot, provider)?["status"] == "connected",
                 "The provider is no longer connected"
@@ -1880,6 +2101,12 @@ impl WorkspaceService {
                 ensure!(
                     record["autosaveGrant"] == work["authorization"]["autosaveGrant"],
                     "The frozen autosave grant was replaced or revoked"
+                );
+            } else if params.get("_nativeBatchPlanId").is_some() {
+                let record = dto::software_record(&snapshot, dto::id(params, "softwareId")?)?;
+                ensure!(
+                    record["providerId"] == provider,
+                    "The batch default provider changed"
                 );
             }
             if let Some(expected) = params["_manualUploadRevision"].as_str() {
@@ -2043,7 +2270,9 @@ impl WorkspaceService {
                 trace.worker_result(&state);
             }
             Err(error) => {
-                trace.stage_failed();
+                use quicksave_tracking::UploadPreparationFailure as Failure;
+                let preparation = error.downcast_ref::<Failure>().copied();
+                trace.stage_failed_with_reason(preparation.map(Failure::reason));
                 if let Some(work) = &work {
                     trace.stage("finalize_tracking");
                     if self.finalize_work(work, false).await.is_err() {
@@ -2054,15 +2283,26 @@ impl WorkspaceService {
                         self.patch_operation(id, json!({"phase":"durable_finalization_required"}));
                     }
                 }
-                let state = if self.cancelled(id) {
-                    "cancelled"
-                } else {
-                    "failed"
-                };
-                self.finish(id, state, !self.cancelled(id));
-                if !self.cancelled(id) {
-                    self.patch_operation(id, json!({"error":dto::engine_error(&error)}));
+                let failed = !self.cancelled(id);
+                let state = if failed { "failed" } else { "cancelled" };
+                // Retry the original interrupted job, not a rejected duplicate
+                // or a ticket for a revision that needs fresh approval.
+                if matches!(
+                    preparation,
+                    Some(Failure::WorkPending | Failure::RetainedWork | Failure::SourceDbRevision)
+                ) {
+                    if let Ok(mut operations) = self.operations.lock() {
+                        if let Some(operation) = operations.get_mut(id) {
+                            operation.retry = None;
+                        }
+                    }
                 }
+                self.finish_with_message(
+                    id,
+                    state,
+                    failed,
+                    failed.then(|| dto::engine_error(&error)),
+                );
                 trace.worker_result(state);
             }
         }
@@ -2101,12 +2341,15 @@ impl WorkspaceService {
                 let expected = plan.params["_manualUploadRevision"].as_str();
                 let early = if plan.params.get("_nativeBatchPlanId").is_none() {
                     self.manual_upload_revision(&plan.params, expected.is_some())
-                        .await?
+                        .await
+                        .context(quicksave_tracking::UploadPreparationFailure::SourceDbRevision)?
                 } else {
                     None
                 };
-                ensure!(early.as_ref().map(|revision| revision.fingerprint.as_str()) == expected,
-                    "Native upload readiness changed; obtain new approval for the current application revision");
+                ensure!(
+                    early.as_ref().map(|revision| revision.fingerprint.as_str()) == expected,
+                    quicksave_tracking::UploadPreparationFailure::SourceDbRevision
+                );
                 let begin = self
                     .tracking_call(
                         if self.engine.native_capture_supported() {
@@ -2114,16 +2357,20 @@ impl WorkspaceService {
                         } else {
                             "begin_upload"
                         },
-                        plan.params.clone(),
+                        dto::copy_fields(&plan.params, &["softwareId", "providerId", "fileIds"]),
                     )
                     .await?;
                 *work = Some(begin);
                 if let Some(early) = early {
                     let captured = work.as_ref().unwrap();
-                    ensure!(captured["automatic"] == false
-                        && captured["captureSource"]["stage"] == "awaiting_native_capture_receipt"
-                        && captured["captureSource"]["snapshotIdentity"] == early.snapshot_identity,
-                        "The prepared capture does not match the acknowledged application revision; refresh tracking and retry");
+                    ensure!(
+                        captured["automatic"] == false
+                            && captured["captureSource"]["stage"]
+                                == "awaiting_native_capture_receipt"
+                            && captured["captureSource"]["snapshotIdentity"]
+                                == early.snapshot_identity,
+                        quicksave_tracking::UploadPreparationFailure::SourceDbRevision
+                    );
                 }
             }
             let captured = work.as_ref().unwrap();
@@ -2163,14 +2410,25 @@ impl WorkspaceService {
                 );
             }
             let snapshot = self.snapshot()?;
-            let record = dto::software_record(&snapshot, &software_id)?.clone();
+            let record = dto::software_record(&snapshot, &software_id)?;
             ensure!(
                 record["tracked"] == true
-                    && native::authority_roots(captured)? == native::authority_roots(&record)?,
+                    && native::authority_roots(captured)? == native::authority_roots(record)?,
                 "Captured native root/allowlist scope changed"
             );
+            if plan.params.get("_manualUploadScope").is_some() {
+                ensure!(
+                    plan.scope == Self::transfer_scope_from(&snapshot, &plan.params)?,
+                    "Approved source/provider scope changed before registration"
+                );
+            }
             trace.stage("register_capture_scope");
-            self.engine_call("register", None, record).await?;
+            let registration = native::upload_registration(
+                record,
+                &provider,
+                plan.params["_manualUploadRevision"].as_str(),
+            )?;
+            self.engine_call("register", None, registration).await?;
             self.verify_pin(pin.as_ref().unwrap()).await?;
             plan.captured = Some(capture_summary(captured, &plan.params)?);
             let retained = retain_retry(plan);
@@ -2296,33 +2554,45 @@ impl WorkspaceService {
             json!({"state":"running","phase":"native_operation","canCancel":true}),
         );
         trace.stage("native_transfer");
+        let mut upload_audit = publication_guard
+            .as_ref()
+            .filter(|_| plan.action == "upload")
+            .map(|guard| UploadAuthorityAudit::new(guard.clone(), Instant::now()));
         let mut interval = tokio::time::interval(Duration::from_millis(250));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
-            let revoked = if let Some(guard) = &publication_guard {
-                Self::check_publication_guard(guard).await.is_err()
-            } else {
-                self.snapshot()
-                    .ok()
-                    .and_then(|snapshot| {
-                        dto::provider_record(&snapshot, &provider)
-                            .ok()
-                            .map(|provider| provider["status"] == "disconnected")
-                    })
-                    .unwrap_or(true)
-            };
             let cancellation = if self.cancelled(id) {
                 Some(NativeCancelCause::Requested)
-            } else if revoked {
-                Some(NativeCancelCause::PublicationGuard)
-            } else if let Some(pin) = pin.as_ref() {
-                self.verify_pin(pin)
+            } else if let Some(audit) = &mut upload_audit {
+                // The upload guard already verifies the pinned source identity.
+                audit
+                    .poll(Instant::now())
                     .await
-                    .is_err()
-                    .then_some(NativeCancelCause::SourcePin)
+                    .then_some(NativeCancelCause::PublicationGuard)
             } else {
-                None
+                let revoked = if let Some(guard) = &publication_guard {
+                    Self::check_publication_guard(guard).await.is_err()
+                } else {
+                    self.snapshot()
+                        .ok()
+                        .and_then(|snapshot| {
+                            dto::provider_record(&snapshot, &provider)
+                                .ok()
+                                .map(|provider| provider["status"] == "disconnected")
+                        })
+                        .unwrap_or(true)
+                };
+                if revoked {
+                    Some(NativeCancelCause::PublicationGuard)
+                } else if let Some(pin) = pin.as_ref() {
+                    self.verify_pin(pin)
+                        .await
+                        .is_err()
+                        .then_some(NativeCancelCause::SourcePin)
+                } else {
+                    None
+                }
             };
             if let Some(cause) = cancellation {
                 trace.native_cancel_requested(cause);
@@ -2366,8 +2636,18 @@ impl WorkspaceService {
                     }
                     self.patch_operation(id, projection);
                     if terminal {
-                        if status["state"] == "completed" {
+                        let completed = status["state"] == "completed";
+                        if completed {
                             trace.stage("verify_post_native_authority");
+                        }
+                        if let Some(audit) = &mut upload_audit {
+                            let revoked = audit.finish().await;
+                            ensure!(
+                                !completed || !revoked,
+                                "Upload authority changed during the active attempt"
+                            );
+                        }
+                        if completed {
                             if let Some(guard) = &publication_guard {
                                 Self::check_publication_guard(guard).await?;
                             }

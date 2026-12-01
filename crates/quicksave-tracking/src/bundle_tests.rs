@@ -1562,7 +1562,7 @@ fn autosave_freezes_the_entire_manifest_not_only_changed_files() {
     Arc::get_mut(&mut h.tracker.shared).unwrap().origin = Instant::now()
         .checked_sub(std::time::Duration::from_secs(30))
         .unwrap();
-    let requests = native::tick(&h.tracker.shared, BTreeSet::new(), false, false);
+    let requests = native::tick(&h.tracker.shared, BTreeSet::new(), false);
     assert_eq!(requests.len(), 1);
     let work = &requests[0];
     assert_eq!(work["automatic"], true);
@@ -1598,7 +1598,7 @@ fn unsupported_autosave_deletion_stays_explicitly_pending_without_losing_the_bas
     Arc::get_mut(&mut h.tracker.shared).unwrap().origin = Instant::now()
         .checked_sub(std::time::Duration::from_secs(30))
         .unwrap();
-    let requests = native::tick(&h.tracker.shared, BTreeSet::new(), false, false);
+    let requests = native::tick(&h.tracker.shared, BTreeSet::new(), false);
     assert!(requests.is_empty());
     let apps = h.tracker.shared.apps().unwrap();
     assert!(apps[&id].record.dirty);
@@ -2893,7 +2893,8 @@ fn capture_completion_binding_rejects_tampered_cache_reference_mac_and_provider_
         let before = h.tracker.performance_counters();
         match failure {
             "provider" => {
-                h.tracker.set_provider(&id, Some("provider-b")).unwrap();
+                assert!(h.tracker.set_provider(&id, Some("provider-b")).is_err());
+                h.store.offline.store(true, Ordering::Release);
             }
             "tracking" => h
                 .store
@@ -2977,7 +2978,7 @@ fn frozen_native_clock_isolates_cached_polls_without_disabling_required_source_r
     for _ in 0..20 {
         h.tracker.software().unwrap();
         h.tracker.file_listing(&id, None, 10).unwrap();
-        assert!(native::tick(&h.tracker.shared, BTreeSet::new(), false, false).is_empty());
+        assert!(native::tick(&h.tracker.shared, BTreeSet::new(), false).is_empty());
     }
     assert_eq!(h.tracker.performance_counters(), before);
     assert!(
@@ -2986,7 +2987,7 @@ fn frozen_native_clock_isolates_cached_polls_without_disabling_required_source_r
             .needs_reconcile
     );
     clock.0.store(scheduler::QUIET_MS, Ordering::Release);
-    assert!(native::tick(&h.tracker.shared, BTreeSet::new(), false, false).is_empty());
+    assert!(native::tick(&h.tracker.shared, BTreeSet::new(), false).is_empty());
     assert_eq!(
         h.tracker.performance_counters()["fsWalks"]
             .as_u64()

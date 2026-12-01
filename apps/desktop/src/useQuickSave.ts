@@ -35,6 +35,7 @@ export function useQuickSave() {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [busy, setBusy] = useState<Action | 'picker' | null>(null)
+  const [checkingProviderId, setCheckingProviderId] = useState<string | null>(null)
   const [activity, setActivity] = useState<Activity[]>([])
   const [batches, setBatches] = useState<BatchReference[]>([])
   const [tracking, setTracking] = useState<AppTracking | null>(null)
@@ -46,6 +47,7 @@ export function useQuickSave() {
   const mounted = useRef(false)
   const lock = useRef(false)
   const pendingConsent = useRef<AbortController | null>(null)
+  const providerCheck = useRef<AbortController | null>(null)
   const dashboardRefresh = useRef({ pending: null as Promise<void> | null, queued: false, superseded: false })
   const lastTracking = useRef<AppTracking | null>(null)
   const trackingPromise = useRef<Promise<AppTracking> | null>(null)
@@ -60,7 +62,11 @@ export function useQuickSave() {
   }, [])
   useEffect(() => {
     mounted.current = true
-    return () => { mounted.current = false; pendingConsent.current?.abort() }
+    return () => {
+      mounted.current = false
+      pendingConsent.current?.abort()
+      providerCheck.current?.abort()
+    }
   }, [])
 
   const acceptDashboard = useCallback((next: Dashboard) => {
@@ -169,6 +175,7 @@ export function useQuickSave() {
     if (workspaceReady) void refreshTracking()
   }, [workspaceReady, refreshTracking])
 
+
   useEffect(() => {
     if (!native || !tracking?.scanning) return
     let disposed = false
@@ -268,8 +275,41 @@ export function useQuickSave() {
     if (mounted.current) setNotice(safeError(reason))
   }, [])
 
+  const ready = native && workspaceReady
+
+  async function checkProvider(providerId: string) {
+    if (!mounted.current || !ready || lock.current || providerCheck.current) return
+    if (!dashboard?.providers.some((provider) => provider.id === providerId
+      && (provider.status === 'connecting' || provider.status === 'error'))) return
+    const consent = new AbortController()
+    providerCheck.current = consent
+    setCheckingProviderId(providerId)
+    setNotice(null)
+    try {
+      const result = await api.action('verify_provider', { providerId }, consent.signal)
+      if (!mounted.current) return
+      const checked = normalizeDashboard(result).providers.find((provider) => provider.id === providerId)
+      if (!checked) throw new Error('The selected provider was missing from the native check result.')
+      // Other actions can finish while a provider is being checked. Apply only
+      // the selected provider, not an older snapshot of software or activity.
+      setDashboard((current) => {
+        if (!current?.providers.some((provider) => provider.id === providerId)) return current
+        const providers = current.providers.map((provider) => provider.id === providerId ? checked : provider)
+        return { ...current, providers, summary: { ...current.summary,
+          connectedProviders: providers.filter((provider) => provider.status === 'connected').length } }
+      })
+      if (dashboardRefresh.current.pending) void refresh('fresh')
+    } catch (reason) {
+      reportError(reason)
+      void refresh('fresh')
+    } finally {
+      providerCheck.current = null
+      if (mounted.current) setCheckingProviderId(null)
+    }
+  }
+
   async function run<A extends Action>(action: A, params: ActionParams[A]): Promise<unknown | undefined> {
-    if (!mounted.current || !native || loading || error || lock.current) return undefined
+    if (!mounted.current || !ready || lock.current) return undefined
     lock.current = true
     const consent = new AbortController()
     pendingConsent.current = consent
@@ -307,7 +347,7 @@ export function useQuickSave() {
         } else {
           reportError('The batch request was accepted, but its original operation ID is unavailable. Check native Activity; do not resubmit the plan.')
         }
-        await refresh('fresh')
+        void refresh('fresh')
         return result
       }
       if (record(result)?.summary) {
@@ -331,7 +371,7 @@ export function useQuickSave() {
             reportError(`The request was accepted; its status is unknown. ${safeError(reason)}`)
           }
         }
-        await refresh('fresh')
+        void refresh('fresh')
       }
       return result
     } catch (reason) {
@@ -345,7 +385,7 @@ export function useQuickSave() {
       // A native failure can follow configuration but precede health verification.
       // Refresh sanitized state so an unverified profile is shown as such, not
       // hidden or optimistically treated as connected.
-      await refresh('fresh')
+      void refresh('fresh')
       return undefined
     } finally {
       lock.current = false
@@ -355,7 +395,7 @@ export function useQuickSave() {
   }
 
   async function pick<T>(picker: () => Promise<T>): Promise<T | undefined> {
-    if (!mounted.current || !native || loading || error || lock.current) return undefined
+    if (!mounted.current || !ready || lock.current) return undefined
     lock.current = true
     setBusy('picker')
     try {
@@ -368,20 +408,10 @@ export function useQuickSave() {
   const trackedSoftware = useMemo(() => dashboard?.software.filter((item) =>
     item.verificationPending || item.startupReadOnly || (item.tracked && item.status !== 'not_tracked')) ?? [], [dashboard?.software])
 
-  // The tracker may still be busy reconciling after startup hydration settles.
-  // Re-read the display-only fallback without blocking the existing dashboard.
-  useEffect(() => {
-    if (tracking?.state !== 'ready' || tracking.scanning || error
-        || !trackedSoftware.some((item) => item.verificationPending || item.startupReadOnly)) return
-    const timer = setTimeout(() => { void refresh() }, 5000)
-    return () => clearTimeout(timer)
-  }, [tracking, error, trackedSoftware, refresh])
-
   return {
     native, dashboard, trackedSoftware, activity, batches, tracking, trackingError, trackingPollIssue,
-    loading, error, notice, busy, pollIssue,
-    ready: native && !loading && !error && dashboard !== null,
-    refresh, refreshTracking, run, pick, reportError,
+    loading, error, notice, busy, pollIssue, ready, checkingProviderId,
+    refresh, refreshTracking, run, pick, checkProvider, reportError,
     dismissNotice: () => setNotice(null),
     resumePolling: () => { setPollIssue(null); setPollRound((round) => round + 1); void refresh() },
     resumeTrackingPolling: () => {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useEffect, useRef, useState } from 'react'
 import {
-  api, normalizeUploadBatchPreview, safeError,
+  api, normalizeUploadBatchPreview, providerSelectable, safeError,
   type BatchReference, type BatchStatus, type UploadBatchPlan, type UploadBatchPreview,
 } from './api'
 import { bytes, number } from './format'
@@ -61,7 +61,7 @@ export function UploadBatchControls({ model, selected, inventoryBlock, onUploade
 }) {
   const allBlocked = inventoryBlock !== null
   const selectedBlocked = allBlocked && inventoryBlock !== 'partial'
-  const providers = model.dashboard?.providers.filter((provider) => provider.status === 'connected') ?? []
+  const providers = model.dashboard?.providers.filter(providerSelectable) ?? []
   const [chosenProviderId, setChosenProviderId] = useState<string | null>(null)
   const provider = providers.find((item) => item.id === chosenProviderId)
     ?? (chosenProviderId === null ? providers.find((item) => !item.readOnly) : undefined)

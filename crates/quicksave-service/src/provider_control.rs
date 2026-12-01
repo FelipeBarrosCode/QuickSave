@@ -69,6 +69,18 @@ impl ProviderTrace {
     }
 }
 
+pub(super) fn preflight_failure_reason(error: &anyhow::Error) -> &'static str {
+    if let Some(failure) = error.downcast_ref::<ProviderProbeFailure>() {
+        return failure.reason();
+    }
+    match dto::engine_error(error) {
+        #[cfg(windows)]
+        dto::WINDOWS_RCLONE_PACKAGE_UNAVAILABLE => "rclone_package_unavailable",
+        dto::MISSING_RCLONE => "rclone_missing",
+        _ => "native_storage_prerequisite_failed",
+    }
+}
+
 pub(super) fn unverified_report(report: &Value) -> ProviderProbeFailure {
     match report["evidence"].as_str() {
         Some("missing_catalog_head_with_existing_repository_objects") => {
@@ -203,10 +215,8 @@ impl WorkspaceService {
                 provider["status"] == "connected" && provider_health_scope(provider)? == scope,
                 ProviderProbeFailure::PersistHealth
             );
-            self.healthy
-                .lock()
-                .map_err(|_| ProviderProbeFailure::PersistHealth)?
-                .insert(provider_id.to_owned(), scope);
+            self.remember_provider_health(provider_id, scope, None)
+                .map_err(|_| ProviderProbeFailure::PersistHealth)?;
             Ok::<(), anyhow::Error>(())
         }
         .await;
@@ -276,7 +286,7 @@ impl WorkspaceService {
                 .map_err(|_| anyhow!("Native credential persistence worker failed"))??;
             // Explicit sign-in changes authority and revokes old autosave grants.
             // A token alone is not proof of the original provider account.
-            self.healthy.lock().map_err(|_| anyhow!("Provider health lock failed"))?.remove(&provider_id);
+            self.provider_health.lock().map_err(|_| anyhow!("Provider health lock failed"))?.remove(&provider_id);
             self.patch_operation(id,json!({"phase":"verifying_provider_access"}));
             self.ensure_provider_health(&provider_id).await?;
             Ok::<(),anyhow::Error>(())

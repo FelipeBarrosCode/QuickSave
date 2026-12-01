@@ -350,6 +350,7 @@ impl RcloneCommandBuilder {
             "-".into(),
             "--no-traverse".into(),
             "--error-on-no-transfer".into(),
+            "--use-json-log".into(),
             "--checkers".into(),
             "1".into(),
             "--transfers".into(),
@@ -430,6 +431,7 @@ pub struct RcloneStorage {
     retry_gate: Arc<SharedRetryGate>,
     upload_limiter: Arc<AdaptiveConcurrency>,
     upload_peers: PeerRates,
+    drive_pack_chunk_mib: AtomicU64,
     #[cfg(test)]
     upload_executable: Option<PathBuf>,
     download_limiter: Arc<AdaptiveConcurrency>,
@@ -473,6 +475,7 @@ impl RcloneStorage {
             retry_gate: Arc::new(SharedRetryGate::new(tuning.clone())),
             upload_limiter: AdaptiveConcurrency::for_uploads(&tuning),
             upload_peers: PeerRates::default(),
+            drive_pack_chunk_mib: AtomicU64::new(upload::DRIVE_PACK_INITIAL_MIB),
             #[cfg(test)]
             upload_executable: None,
             download_limiter: AdaptiveConcurrency::for_downloads(&tuning),
@@ -545,6 +548,7 @@ impl RcloneStorage {
             retry_gate: Arc::new(SharedRetryGate::new(tuning.clone())),
             upload_limiter: AdaptiveConcurrency::for_uploads(&tuning),
             upload_peers: PeerRates::default(),
+            drive_pack_chunk_mib: AtomicU64::new(upload::DRIVE_PACK_INITIAL_MIB),
             #[cfg(test)]
             upload_executable: None,
             download_limiter: AdaptiveConcurrency::for_downloads(&tuning),
@@ -2178,8 +2182,19 @@ impl EphemeralSessionGuard {
         }
         #[cfg(any(unix, windows))]
         {
-            remove_pinned_session_files(&self.directory_path, &self.directory_handle).map_err(
-                |error| crate::native_credentials::trace_handoff_failure("session_cleanup", error),
+            remove_pinned_session_files(&self.directory_path, &self.directory_handle).or_else(
+                |error| {
+                    #[cfg(windows)]
+                    if matches!(&error, StateError::Io(io) if io.kind() == std::io::ErrorKind::DirectoryNotEmpty)
+                        && windows_session_residue(&self.directory_path, &self.directory_handle, false).is_ok()
+                    {
+                        use std::io::Write;
+                        let _ = writeln!(std::io::stderr().lock(),
+                            "[QuickSave native credential] stage=session_cleanup outcome=ok reason=only_transfer_staging_retained");
+                        return Ok(());
+                    }
+                    Err(crate::native_credentials::trace_handoff_failure("session_cleanup", error))
+                },
             )?;
             if let Some(handoff) = &self.credential_handoff {
                 handoff.retire();
@@ -2465,6 +2480,62 @@ fn shred_owned_session_dir(directory: &Path) -> Result<()> {
     }
 }
 
+const SESSION_LEAVES: &[&str] = &[
+    "auth.json",
+    "rclone.conf",
+    "session.json",
+    "rclone-native.tmp",
+];
+
+#[cfg(windows)]
+fn windows_session_residue(
+    source: &noland_snapshot::SourcePath,
+    directory: &std::fs::File,
+    allow_session_leaves: bool,
+) -> Result<()> {
+    use noland_snapshot::native_metadata::directory_names;
+    let held = crate::native_fs::identity(directory)?;
+    let unexpected =
+        || StateError::UnsafePath("unrecognized artifact in private credential session".into());
+    if crate::native_fs::path_identity(source)? != held {
+        return Err(unexpected());
+    }
+    crate::native_fs::verify_private_directory(directory)?;
+    let names = directory_names(directory)?;
+    if names.len() > 1024 {
+        return Err(unexpected());
+    }
+    for name in names {
+        let leaf = name.to_str().ok_or_else(unexpected)?;
+        if allow_session_leaves && SESSION_LEAVES.contains(&leaf) {
+            continue;
+        }
+        // Transfer staging holds repository objects, not rclone configuration.
+        // Never follow it recursively, delete it here, or ignore unknown leaves.
+        let id = ["metadata-single", "metadata", "immutable", "single"]
+            .iter()
+            .find_map(|label| {
+                leaf.strip_prefix(".noland-rclone-")?
+                    .strip_prefix(label)?
+                    .strip_prefix('-')
+            })
+            .and_then(|id| {
+                uuid::Uuid::parse_str(id)
+                    .ok()
+                    .filter(|parsed| parsed.to_string() == id)
+            });
+        if !id.is_some_and(|id| id.get_version_num() == 4) {
+            return Err(unexpected());
+        }
+        let child = noland_snapshot::SourcePath::child(directory, name)?.open_directory()?;
+        crate::native_fs::verify_private_directory(&child)?;
+    }
+    if crate::native_fs::path_identity(source)? != held {
+        return Err(unexpected());
+    }
+    Ok(())
+}
+
 #[cfg(any(unix, windows))]
 fn remove_pinned_session_files(
     source: &noland_snapshot::SourcePath,
@@ -2480,12 +2551,11 @@ fn remove_pinned_session_files(
     // Unlink only known leaves through the owned directory. Never overwrite an
     // inode: a hard link could make that an out-of-scope data wipe. Never sweep
     // unknown files/subdirectories, and do not claim SSD secure erasure.
-    for filename in [
-        "auth.json",
-        "rclone.conf",
-        "session.json",
-        "rclone-native.tmp",
-    ] {
+    // Refuse unknown residue before deleting the recovery document, so a
+    // failed legacy-layout cleanup cannot leave an unidentifiable session.
+    #[cfg(windows)]
+    windows_session_residue(source, directory, true)?;
+    for &filename in SESSION_LEAVES {
         let child = noland_snapshot::SourcePath::child(directory, filename.into())?;
         let expected = match child.metadata() {
             Ok(metadata) => metadata,
@@ -2652,7 +2722,26 @@ pub fn retained_credential_sessions(run_root: &Path) -> Result<Vec<RetainedCrede
             .into_string()
             .map_err(|_| StateError::UnsafePath("invalid retained session name".into()))?;
         validate_session_component(&execution_id)?;
-        let retained = read_retained_session(&entry.path())?;
+        let retained = match read_retained_session(&entry.path()) {
+            Ok(retained) => retained,
+            #[cfg(windows)]
+            Err(StateError::Io(ref error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                // Older builds could delete all credential leaves and then
+                // fail to remove the directory if transfer staging remained.
+                // Only the exact private credential-free shape may be skipped.
+                let path = entry.path();
+                let source = noland_snapshot::SourcePath::new(&path)?;
+                let directory = crate::native_fs::directory_handle(&path)?;
+                windows_session_residue(&source, &directory, false).map_err(|error| {
+                    crate::native_credentials::trace_handoff_failure(
+                        "retained_session_inventory",
+                        error,
+                    )
+                })?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let session = &retained.session;
         if ProviderKind::parse(&session.provider).is_some_and(|kind| kind.is_oauth()) {
             out.push(RetainedCredentialSession {

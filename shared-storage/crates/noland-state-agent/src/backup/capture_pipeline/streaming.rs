@@ -4,12 +4,16 @@
 // No Land e81238a7536aae201540956ce76981364fd36595. Original notices preserved.
 use super::*;
 use noland_cas::{ChunkSourceReader, ChunkStreamResult};
+use noland_storage::streaming_upload::{
+    enqueue_ready_group, reservation_snapshot, upload_event, upload_slots, CaptureQueue, Limits,
+    Ready, UploadEvent, CAPTURE_SEGMENT_BYTES as SEGMENT_BYTES, CHUNK_RECORD_BYTES,
+    MAX_CHUNK_PACK_BYTES, PACK_HEADER_BYTES,
+};
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::Mutex;
 
-const SEGMENT_BYTES: u64 = 32 * 1024 * 1024;
 const FIRST_PACK_BYTES: u64 = 64 * 1024 * 1024;
 // Preserve the default until comparable benchmarks select a better target.
 const PACK_BYTES: u64 = constants::PACK_TARGET;
@@ -17,9 +21,7 @@ const PACK_BYTES: u64 = constants::PACK_TARGET;
 mod durability;
 mod scheduler;
 use durability::PlanWriter;
-use scheduler::{
-    reservation_snapshot, CaptureQueue, Limits, QueuedPlan, Ready, UploadEvent, WaitTime,
-};
+use scheduler::{QueuedPlan, WaitTime};
 
 #[cfg(test)]
 mod automatic_ceilings;
@@ -60,14 +62,6 @@ fn codec_job_bound(sizes: impl Iterator<Item = u64>, frozen_plans: usize) -> usi
     })
 }
 
-fn upload_slots(tuning: &TransferTuning) -> usize {
-    // 32 is the rolling window's global safety bound, not an app-level 8-slot cap.
-    tuning
-        .max_parallel_uploads
-        .min(tuning.max_bulk_files)
-        .clamp(1, 32)
-}
-
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct CapturedChunk {
     file: usize,
@@ -91,8 +85,9 @@ struct Plan {
 }
 impl Plan {
     fn bytes(&self) -> Result<u64> {
-        self.chunks.iter().try_fold(24u64, |n, c| {
-            Ok(n.saturating_add(c.source.len()?).saturating_add(52))
+        self.chunks.iter().try_fold(PACK_HEADER_BYTES, |n, c| {
+            Ok(n.saturating_add(c.source.len()?)
+                .saturating_add(CHUNK_RECORD_BYTES))
         })
     }
     fn packing(&self) -> packing::PackPlan {
@@ -213,7 +208,13 @@ fn capture_workers(
     ceilings: WorkerCeilings,
 ) -> CaptureWorkers {
     let (sender, receiver) = tokio::sync::mpsc::channel(ceilings.capture_queue);
-    let queue = Arc::new(CaptureQueue::new(&state));
+    let queue = Arc::new(CaptureQueue::new(
+        state
+            .ranges
+            .iter()
+            .map(|&(start, end)| state.jobs[start..end].iter().map(|(_, file)| file.size)),
+        noland_cas::SMALL_FILE_THRESHOLD,
+    ));
     let mut pool = CaptureWorkers {
         receiver,
         stop: stop.clone(),
@@ -1054,7 +1055,7 @@ async fn run_with_counters(
     let mut capture_closed = false;
     let mut pending_chunks = VecDeque::<CapturedChunk>::new();
     let mut builders: [Vec<CapturedChunk>; 2] = [Vec::new(), Vec::new()];
-    let mut builder_bytes = [24u64; 2];
+    let mut builder_bytes = [PACK_HEADER_BYTES; 2];
     let mut builder_started: [Option<Instant>; 2] = [None, None];
     let mut ready = VecDeque::<Ready>::new();
     // These reservations are owned by sealing/ready items only. On upload
@@ -1141,8 +1142,8 @@ async fn run_with_counters(
                 } else {
                     pack_target
                 };
-                let record_bytes = chunk.source.len()? + scheduler::CHUNK_RECORD_BYTES;
-                if 24 + record_bytes > pack_max {
+                let record_bytes = chunk.source.len()? + CHUNK_RECORD_BYTES;
+                if PACK_HEADER_BYTES + record_bytes > pack_max {
                     return Err(StateError::Invalid(
                         "streaming chunk exceeds transfer byte budget".into(),
                     ));
@@ -1158,7 +1159,7 @@ async fn run_with_counters(
                     plan_writer.submit(plan)?;
                     plan_persisting = true;
                     next_plan += 1;
-                    builder_bytes[kind] = 24;
+                    builder_bytes[kind] = PACK_HEADER_BYTES;
                     builder_started[kind] = None;
                     advanced = true;
                     break;
@@ -1176,7 +1177,7 @@ async fn run_with_counters(
                     plan_writer.submit(plan)?;
                     plan_persisting = true;
                     next_plan += 1;
-                    builder_bytes[kind] = 24;
+                    builder_bytes[kind] = PACK_HEADER_BYTES;
                     builder_started[kind] = None;
                     advanced = true;
                     break;
@@ -1204,7 +1205,7 @@ async fn run_with_counters(
                         plan_writer.submit(plan)?;
                         plan_persisting = true;
                         next_plan += 1;
-                        builder_bytes[kind] = 24;
+                        builder_bytes[kind] = PACK_HEADER_BYTES;
                         builder_started[kind] = None;
                         advanced = true;
                         break;
@@ -1281,29 +1282,18 @@ async fn run_with_counters(
             || !plans.is_empty()
             || plan_persisting
             || codec_count > 0;
-        loop {
-            let count =
-                scheduler::ready_group_len(&ready, &uploads, &limits, group_limit, prepare_more);
-            if count == 0 {
-                break;
-            }
-            let mut packs = Vec::with_capacity(count);
-            let mut bytes = 0u64;
-            for item in ready.drain(..count) {
-                let wait = item.since.elapsed().as_micros() as u64;
-                ready_wait_us = ready_wait_us.saturating_add(wait);
-                max_ready_wait_us = max_ready_wait_us.max(wait);
-                let owned = reserved.remove(&item.index).ok_or_else(|| {
-                    StateError::Integrity("missing ready pack reservation".into())
-                })?;
-                if owned != item.pack.bytes {
-                    return Err(StateError::Integrity(
-                        "ready pack reservation mismatch".into(),
-                    ));
-                }
-                bytes += item.pack.bytes;
-                packs.push((item.index, item.pack));
-            }
+        while let Some(group) = enqueue_ready_group(
+            &mut ready,
+            &mut reserved,
+            &mut uploads,
+            &limits,
+            group_limit,
+            prepare_more,
+            &session,
+        )? {
+            let count = group.count;
+            ready_wait_us = ready_wait_us.saturating_add(group.ready_wait_us);
+            max_ready_wait_us = max_ready_wait_us.max(group.max_ready_wait_us);
             first_upload_ms.get_or_insert(elapsed_ms(started));
             upload_started.get_or_insert_with(Instant::now);
             if let Some(since) = refill_since.take() {
@@ -1312,15 +1302,6 @@ async fn run_with_counters(
                 max_completion_to_refill_us = max_completion_to_refill_us.max(wait);
                 refill_samples += 1;
             }
-            let session = &session;
-            uploads.push_tracked(count, bytes, |reservation| async move {
-                let files = packs
-                    .iter()
-                    .map(|(_, pack)| (pack.pack_id.clone(), pack.path.clone()))
-                    .collect::<Vec<_>>();
-                session.upload_reserved(&files, reservation).await?;
-                Ok(packs)
-            })?;
             peak_group_size = peak_group_size.max(count);
             upload_groups += 1;
             if count > 1 {
@@ -1392,7 +1373,7 @@ async fn run_with_counters(
                 accept_sealed(result, &mut reserved, &mut ready, prepared, &mut prepared_bytes)?;
                 peak_ready = peak_ready.max(ready.len());
             }
-            event = scheduler::upload_event(&mut uploads), if !uploads.is_empty() => {
+            event = upload_event(&mut uploads), if !uploads.is_empty() => {
                 refill_since.get_or_insert_with(Instant::now);
                 if let UploadEvent::Completed(result) = event {
                     for (_, pack) in result? {
@@ -1433,7 +1414,7 @@ async fn run_with_counters(
                 extend_details(&mut progress.detail_json["streaming_pipeline"], serde_json::json!({
                     "capture_durability_us":counters.capture_durability_us.load(Ordering::Relaxed),
                     "pack_target_bytes":pack_target, "pack_max_bytes":pack_max,
-                    "codec_lookahead_bytes":limits.lookahead_bytes, "codec_lookahead_required":prepare_more, "max_chunk_pack_bytes":scheduler::MAX_CHUNK_PACK_BYTES,
+                    "codec_lookahead_bytes":limits.lookahead_bytes, "codec_lookahead_required":prepare_more, "max_chunk_pack_bytes":MAX_CHUNK_PACK_BYTES,
                     "reserved_count":reserved_count, "reserved_count_limit":capacity, "peak_reserved_count":peak_reserved_count,
                     "plan_persist_pending":plan_persisting, "plan_persist_duration_ms":plan_persist_ms,
                     "peak_codecs":counters.peak_codecs.load(Ordering::Relaxed), "peak_ready_packs":peak_ready,
@@ -1551,7 +1532,7 @@ async fn run_with_counters(
         serde_json::json!({
             "capture_durability_us":counters.capture_durability_us.load(Ordering::Relaxed),
             "pack_target_bytes":pack_target, "pack_max_bytes":pack_max,
-            "codec_lookahead_bytes":limits.lookahead_bytes, "codec_lookahead_required":false, "max_chunk_pack_bytes":scheduler::MAX_CHUNK_PACK_BYTES,
+            "codec_lookahead_bytes":limits.lookahead_bytes, "codec_lookahead_required":false, "max_chunk_pack_bytes":MAX_CHUNK_PACK_BYTES,
             "reserved_count":0, "reserved_count_limit":capacity, "peak_reserved_count":peak_reserved_count,
             "plan_persist_pending":false, "plan_persist_duration_ms":plan_persist_ms,
             "peak_codecs":counters.peak_codecs.load(Ordering::Relaxed), "peak_ready_packs":peak_ready,

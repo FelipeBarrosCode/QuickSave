@@ -288,20 +288,25 @@ pub fn prepare_native_provider_context(
     let mut access = store.provider_access(&original.provider_id, operation_id)?;
     let session = check_scope(&access)?;
     if kind.is_oauth() {
-        for retained in noland_storage::retained_credential_sessions(run_root).map_err(|_| {
-            anyhow::anyhow!("retained native credential inventory requires recovery")
-        })? {
+        for retained in noland_storage::retained_credential_sessions(run_root)
+            .map_err(|_| crate::ProviderProbeFailure::RetainedCredentialInventory)?
+        {
             if retained.provider != session.provider
                 || retained.remote_name != session.remote_name
                 || retained.root != session.root
             {
                 continue;
             }
-            let recovery = register_access(store.clone(), &access, &retained.operation_id, true)?;
+            let recovery = register_access(store.clone(), &access, &retained.operation_id, true)
+                .map_err(|_| crate::ProviderProbeFailure::RetainedCredentialRecovery)?;
             let mut expected = check_scope(&access)?;
             expected.operation_id = retained.operation_id.clone();
-            noland_storage::finish_retained_credential_session(run_root, &retained.execution_id, &expected)
-                .map_err(|_| anyhow::anyhow!("retained OAuth handoff could not be verified; native reauthorization is required"))?;
+            noland_storage::finish_retained_credential_session(
+                run_root,
+                &retained.execution_id,
+                &expected,
+            )
+            .map_err(|_| crate::ProviderProbeFailure::RetainedCredentialRecovery)?;
             drop(recovery);
             access = store.provider_access(&original.provider_id, operation_id)?;
             check_scope(&access)?;

@@ -39,8 +39,9 @@ pub use migration::WindowsStorageInspection;
 pub use migration::{migration_error_message, MigrationStage};
 pub use model::{
     AppTrackingBaseDirectory, AppTrackingIdentityPolicy, AppTrackingPolicyScope,
-    AppTrackingSettings, NativeFileStampID, ProviderRecord, ScopeProviderId, StateAutoEnrollment,
-    StateRoot, StateSoftware, WorkspaceDocument, WorkspaceSettings,
+    AppTrackingSettings, BackupDestinationState, NativeFileStampID, ProviderRecord,
+    ScopeProviderId, StateAutoEnrollment, StateRoot, StateSoftware, WorkspaceDocument,
+    WorkspaceSettings,
 };
 pub use tracking_reconcile::{TrackingReconcileBuilder, TrackingReconcileSigner};
 pub use vault::{
@@ -1146,6 +1147,17 @@ impl WorkspaceStore {
         self.record_provider_health_inner(id, report, None)
     }
 
+    /// Do not apply a health result to a profile changed during the probe.
+    pub fn record_provider_health_for_profile(
+        &self,
+        id: &str,
+        profile: &Value,
+        report: &Value,
+    ) -> Result<()> {
+        bounded_json(profile, 256 * 1024)?;
+        self.record_provider_health_inner(id, report, Some(profile))
+    }
+
     /// Folder-creation readback belongs to the exact profile approved before
     /// the remote operation. Compare again inside the health transaction.
     pub fn record_drive_folder_health(
@@ -1154,8 +1166,13 @@ impl WorkspaceStore {
         profile: &Value,
         report: &Value,
     ) -> Result<()> {
-        bounded_json(profile, 256 * 1024)?;
-        self.record_provider_health_inner(id, report, Some(profile))
+        ensure!(
+            profile["kind"] == "google_drive"
+                && profile["origin"] == "quicksave"
+                && profile["readOnly"] == false,
+            "Invalid Drive folder health profile"
+        );
+        self.record_provider_health_for_profile(id, profile, report)
     }
 
     fn record_provider_health_inner(
@@ -1199,11 +1216,8 @@ impl WorkspaceStore {
             );
             if let Some(expected) = expected_profile {
                 ensure!(
-                    provider.kind == "google_drive"
-                        && provider.origin == "quicksave"
-                        && !provider.read_only
-                        && serde_json::to_value(&*provider)? == *expected,
-                    "The approved Drive profile changed before health readback"
+                    serde_json::to_value(&*provider)? == *expected,
+                    "The approved provider profile changed before health readback"
                 );
             }
             // A modified prefix/ref/read-only flag cannot be legitimized by a
@@ -1250,6 +1264,46 @@ impl WorkspaceStore {
         Ok(serde_json::to_value(software)?)
     }
 
+    /// Native read projection, not a write patch or proof of destination access.
+    /// Callers must still verify the signed source, work and provider bindings.
+    pub fn software_record_for_backup_destination(
+        &self,
+        id: &str,
+        provider_id: &str,
+    ) -> Result<Value> {
+        validate_id(id)?;
+        validate_id(provider_id)?;
+        let mut software = self
+            .document()?
+            .software
+            .into_iter()
+            .find(|software| software.id == id)
+            .context("software not found")?;
+        let destination = software
+            .backup_destinations
+            .remove(provider_id)
+            .unwrap_or_default();
+        software.backup_destinations.clear();
+        software.pending_work = software
+            .pending_work
+            .filter(|reference| model::pending_work_provider_id(reference) == Some(provider_id))
+            .or(destination.pending_work);
+        if software.provider_id.as_deref() != Some(provider_id) {
+            software.provider_id = Some(provider_id.into());
+            software.baseline = destination.baseline;
+            software.baseline_full_scope = destination.baseline_full_scope;
+            software.capture_receipt = destination.capture_receipt;
+            software.last_confirmed_uploaded_generation =
+                destination.last_confirmed_uploaded_generation;
+            software.last_saved_at = destination.last_saved_at;
+            software.last_confirmed_version = None;
+            software.confirmed_generation = None;
+            software.autosave = false;
+            software.autosave_grant = None;
+        }
+        Ok(serde_json::to_value(software)?)
+    }
+
     /// Bounded typed merge patch. Omitted baseline/grant/generation fields survive
     /// coalesced updates. Native authority is never inferred from tracked=true.
     pub fn pause_tracking_authorization(&self, record: &Value) -> Result<()> {
@@ -1279,6 +1333,8 @@ impl WorkspaceStore {
     }
 
     /// Native record persistence; changing scope still requires fresh authority.
+    /// Destination patches merge by provider and then by field; optional fields
+    /// clear on explicit null. A destination projection is not a write patch.
     pub fn update_software(&self, patch: &Value) -> Result<Value> {
         bounded_json(patch, 3 * 1024 * 1024)?;
         let id = required_str(patch, "id")?.to_owned();
@@ -1286,18 +1342,21 @@ impl WorkspaceStore {
         let patch = patch
             .as_object()
             .context("software update must be an object")?;
-        if let Some(reference) = patch.get("pendingWork").filter(|value| !value.is_null()) {
-            // Reject malformed private locators before any merge revocation or
-            // native source admission. This validates shape only, never grants.
-            model::validate_pending_work_reference(reference, &id)?;
-        }
+        let destinations_patch = patch
+            .get("backupDestinations")
+            .map(|value| {
+                value
+                    .as_object()
+                    .context("backup destinations must be an object")
+            })
+            .transpose()?;
         self.transaction_with_secrets(|document, vault| {
             let position = document
                 .software
                 .iter()
                 .position(|software| software.id == id);
-            let previous = position.map(|position| document.software[position].clone());
-            let initial = match &previous {
+            let previous = position.map(|position| &document.software[position]);
+            let mut initial = match previous {
                 Some(previous) => previous.clone(),
                 None => {
                     ensure!(
@@ -1314,16 +1373,45 @@ impl WorkspaceStore {
                     )
                 }
             };
+            let mut destinations = std::mem::take(&mut initial.backup_destinations);
+            if let Some(patch) = destinations_patch {
+                for (provider_id, fields) in patch {
+                    ensure!(
+                        destinations.len() < model::MAX_PROVIDERS
+                            || destinations.contains_key(provider_id),
+                        "too many backup destinations"
+                    );
+                    let fields = fields
+                        .as_object()
+                        .context("backup destination must be an object")?;
+                    let mut merged = serde_json::Map::new();
+                    if let Some(existing) = destinations.get(provider_id) {
+                        let Value::Object(object) = serde_json::to_value(existing)? else {
+                            bail!("invalid backup destination state");
+                        };
+                        merged = object;
+                    }
+                    merged.extend(fields.clone());
+                    let destination =
+                        serde_json::from_value(Value::Object(merged)).map_err(|_| {
+                            anyhow::anyhow!("backup destination contains unknown or invalid fields")
+                        })?;
+                    destinations.insert(provider_id.clone(), destination);
+                }
+            }
             let mut merged = serde_json::to_value(&initial)?;
             let object = merged
                 .as_object_mut()
                 .context("invalid software document")?;
             for (key, value) in patch {
-                object.insert(key.clone(), value.clone());
+                if key != "backupDestinations" {
+                    object.insert(key.clone(), value.clone());
+                }
             }
             let mut candidate: StateSoftware = serde_json::from_value(merged).map_err(|_| {
                 anyhow::anyhow!("software update contains unknown or invalid fields")
             })?;
+            candidate.backup_destinations = destinations;
             ensure!(candidate.id == id, "software identity changed");
             ensure!(
                 candidate.unknown_generation >= initial.unknown_generation,
@@ -1355,6 +1443,16 @@ impl WorkspaceStore {
                 || initial.auto_enrollment != candidate.auto_enrollment
                 || initial.tracked != candidate.tracked;
             let provider_changed = initial.provider_id != candidate.provider_id;
+            // Invalid metadata must not trigger independently durable grant revocations.
+            candidate.validate()?;
+            model::validate_pending_work_quota(
+                document
+                    .software
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, record)| (Some(index) != position).then_some(record))
+                    .chain(std::iter::once(&candidate)),
+            )?;
             if initial.tracking_grant.is_some() && candidate.tracking_grant.is_none() {
                 self.revoke_bound(vault, "tracking", &json!({"softwareId":id}))?;
             }
@@ -1374,7 +1472,6 @@ impl WorkspaceStore {
                 candidate.autosave = false;
                 candidate.autosave_grant = None;
             }
-            candidate.validate()?;
             if let Some(stored) = candidate
                 .tracking_grant
                 .as_ref()
@@ -1805,7 +1902,9 @@ impl WorkspaceStore {
         else {
             return Ok(false);
         };
-        self.remember_verified(&payload, signature)?;
+        if authority_slot_provider(&kind, scope)?.is_none() {
+            self.remember_verified(&payload, signature)?;
+        }
         Ok(true)
     }
 
@@ -1818,6 +1917,15 @@ impl WorkspaceStore {
         scope: &Value,
         signature: &Value,
     ) -> Result<Option<Value>> {
+        let Ok(accounts) = authority_accounts(kind, scope) else {
+            return Ok(None);
+        };
+        let Some(reference) = signature.get("authorityRef").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        if !accounts.contains(reference) {
+            return Ok(None);
+        }
         let payload = match signature_payload(document, kind, scope, signature) {
             Ok(value) => value,
             Err(_) => return Ok(None),
@@ -1828,8 +1936,18 @@ impl WorkspaceStore {
         if !grant::verify(&key, &payload, signature)? {
             return Ok(None);
         }
-        let account = authority_account(kind, scope)?;
-        let Some(stored) = vault.read(QUICKSAVE_VAULT_SERVICE, &account)? else {
+        let current = vault.read(QUICKSAVE_VAULT_SERVICE, &accounts.current)?;
+        let stored = if reference == accounts.current {
+            current
+        } else if current.is_none() {
+            // The MAC still authenticates the original scope/provider. Only an
+            // absent slot permits legacy fallback; a tombstone or corrupt slot
+            // must not resurrect the legacy signature.
+            vault.read(QUICKSAVE_VAULT_SERVICE, reference)?
+        } else {
+            None
+        };
+        let Some(stored) = stored else {
             return Ok(None);
         };
         let authority: Value = serde_json::from_str(&stored)
@@ -1850,6 +1968,8 @@ impl WorkspaceStore {
         kind: &str,
         scope: &Value,
     ) -> Result<Value> {
+        let accounts = authority_accounts(kind, scope)?;
+        let account = &accounts.current;
         let key = self
             .device_key(vault, true)?
             .context("device authority key missing")?;
@@ -1858,20 +1978,21 @@ impl WorkspaceStore {
             .try_fill_bytes(random.as_mut())
             .map_err(|_| anyhow::anyhow!("OS randomness unavailable"))?;
         let nonce = hex::encode(random.as_ref());
-        let account = authority_account(kind, scope)?;
-        let (payload, signature) = seal_bound_grant(&key, document, kind, scope, &nonce, &account)?;
+        let (payload, signature) = seal_bound_grant(&key, document, kind, scope, &nonce, account)?;
         let registry = Zeroizing::new(serde_json::to_string(
             &json!({"version":1,"active":true,"nonce":nonce}),
         )?);
-        vault.write(QUICKSAVE_VAULT_SERVICE, &account, &registry)?;
+        vault.write(QUICKSAVE_VAULT_SERVICE, account, &registry)?;
         // Rotating a scope's native nonce invalidates every previously issued
         // signature, including a state.json rollback to an earlier "enabled".
         self.inner
             .verified_grants
             .lock()
             .map_err(|_| anyhow::anyhow!("authority cache poisoned"))?
-            .retain(|_, (existing_account, _)| existing_account != &account);
-        self.remember_verified(&payload, &signature)?;
+            .retain(|_, (existing_account, _)| existing_account != account);
+        if accounts.legacy.is_none() {
+            self.remember_verified(&payload, &signature)?;
+        }
         Ok(signature)
     }
 
@@ -1923,6 +2044,14 @@ impl WorkspaceStore {
             return Ok(false);
         }
         let (kind, scope) = normalize_scope(scope)?;
+        let accounts = authority_accounts(&kind, scope)?;
+        if accounts.legacy.is_some()
+            || signature.get("authorityRef").and_then(Value::as_str) != Some(&accounts.current)
+        {
+            // Provider-scoped grants need fresh slot checks even if a legacy MAC
+            // was seen earlier or another WorkspaceStore changed the registry.
+            return Ok(false);
+        }
         let payload = signature_payload(document, &kind, scope, signature)?;
         let Some(mac) = signature.get("mac").and_then(Value::as_str) else {
             return Ok(false);
@@ -2083,7 +2212,41 @@ fn normalize_scope(scope: &Value) -> Result<(String, &Value)> {
     Ok((kind.into(), scope))
 }
 
+struct AuthorityAccounts {
+    current: String,
+    legacy: Option<String>,
+}
+
+impl AuthorityAccounts {
+    fn contains(&self, reference: &str) -> bool {
+        reference == self.current || self.legacy.as_deref() == Some(reference)
+    }
+}
+
+fn authority_slot_provider<'a>(kind: &str, scope: &'a Value) -> Result<Option<&'a str>> {
+    let provider = match kind {
+        "tracking_baseline"
+        | "tracking_frozen_work"
+        | "tracking_full_capture"
+        | "tracking_capture_receipt" => scope.get("providerId"),
+        "tracking_capture_receipt_sidecar" => scope["captureScope"].get("providerId"),
+        _ => None,
+    };
+    let Some(provider) = provider.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let provider = provider
+        .as_str()
+        .context("grant provider ID is not a string")?;
+    validate_id(provider)?;
+    Ok(Some(provider))
+}
+
 fn authority_account(kind: &str, scope: &Value) -> Result<String> {
+    Ok(authority_accounts(kind, scope)?.current)
+}
+
+fn authority_accounts(kind: &str, scope: &Value) -> Result<AuthorityAccounts> {
     validate_id(kind)?;
     ensure!(kind.len() <= 64, "authority kind exceeds limit");
     bounded_json(scope, 2 * 1024 * 1024)?;
@@ -2100,12 +2263,19 @@ fn authority_account(kind: &str, scope: &Value) -> Result<String> {
         }
         None => hex::encode(Sha256::digest(grant::canonical(scope)?)),
     };
-    // One durable registry slot per software/purpose, not an unbounded entry per
-    // file baseline, root revision or autosave toggle.
-    Ok(format!(
-        "authority.{}",
-        hex::encode(Sha256::digest(serde_json::to_vec(&(kind, subject))?))
-    ))
+    let account =
+        |identity: Vec<u8>| format!("authority.{}", hex::encode(Sha256::digest(identity)));
+    let legacy = account(serde_json::to_vec(&(kind, &subject))?);
+    Ok(match authority_slot_provider(kind, scope)? {
+        Some(provider) => AuthorityAccounts {
+            current: account(serde_json::to_vec(&(kind, &subject, provider))?),
+            legacy: Some(legacy),
+        },
+        None => AuthorityAccounts {
+            current: legacy,
+            legacy: None,
+        },
+    })
 }
 
 fn seal_bound_grant(
@@ -2141,11 +2311,6 @@ fn signature_payload(
     ensure!(
         nonce.len() == 64 && nonce.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "invalid grant nonce"
-    );
-    let account = authority_account(kind, scope)?;
-    ensure!(
-        signature.get("authorityRef").and_then(Value::as_str) == Some(account.as_str()),
-        "grant authority slot mismatch"
     );
     Ok(json!({"scope":bind_scope(document,scope)?,"kind":kind,"nonce":nonce}))
 }
@@ -2344,6 +2509,567 @@ pub(crate) fn zeroize_json(value: &mut Value) {
 
 #[cfg(all(test, unix))]
 mod tests;
+
+#[cfg(all(test, any(unix, windows)))]
+mod backup_destination_tests {
+    use super::*;
+
+    // Structurally valid only; no signed frame, file or native vault is used.
+    pub(super) fn pending_work_reference(software: &str, bytes: u64) -> Value {
+        let name = format!("work-{software}.json");
+        let hash = "01".repeat(32);
+        let scope = json!({
+            "version":1,"softwareId":software,
+            "workId":"22222222-2222-4222-8222-222222222222",
+            "generation":u64::MAX,"originToken":"33333333-3333-4333-8333-333333333333",
+            "appId":null,"providerId":null,
+            "trackingScopeHash":"02".repeat(32),"trackingGrantHash":"03".repeat(32),
+            "sourceIdentityHash":"04".repeat(32),"autosaveScopeHash":"05".repeat(32),
+            "authorizationHash":"06".repeat(32),"automatic":false,"unknownGeneration":u64::MAX,
+            "metadataIdentity":"07".repeat(32),"fullScopeProofHash":"08".repeat(32),
+            "baselineReferenceHash":"09".repeat(32),"selectedIdsHash":"0a".repeat(32),
+            "deletedIdsHash":"0b".repeat(32),"originalReferenceHash":"0c".repeat(32),
+            "captureReceiptHash":"0d".repeat(32),"frameHash":hash,"name":name,"bytes":bytes,
+            "stage":"metadata_frozen",
+        });
+        let account = authority_account("tracking_frozen_work", &scope).unwrap();
+        json!({
+            "version":1,"name":name,"hash":hash,"bytes":bytes,"scope":scope,
+            "grant":{"version":1,"algorithm":"hmac-sha256","kind":"tracking_frozen_work",
+                "nonce":"ce".repeat(32),"mac":"be".repeat(32),"authorityRef":account},
+        })
+    }
+
+    fn destination_reference(software: &str, provider_id: &str, bytes: u64) -> Value {
+        let mut reference = pending_work_reference(software, bytes);
+        let name = format!("work-{software}-{provider_id}.json");
+        reference["name"] = json!(name);
+        reference["scope"]["name"] = json!(name);
+        reference["scope"]["providerId"] = json!(provider_id);
+        reference
+    }
+
+    #[test]
+    fn schema_defaults_are_compatible_and_destination_fields_are_strict() -> Result<()> {
+        let legacy: StateSoftware = serde_json::from_value(json!({"id":"app","name":"Fixture"}))?;
+        assert!(legacy.backup_destinations.is_empty());
+        assert!(serde_json::to_value(legacy)?
+            .get("backupDestinations")
+            .is_none());
+        let state: StateSoftware = serde_json::from_value(json!({
+            "id":"app","name":"Fixture","backupDestinations":{"alternate":{}},
+        }))?;
+        assert_eq!(
+            state.backup_destinations["alternate"],
+            BackupDestinationState::default()
+        );
+        assert_eq!(
+            serde_json::to_value(state)?["backupDestinations"]["alternate"],
+            json!({
+                "baseline":null,"baselineFullScope":false,"captureReceipt":null,"pendingWork":null,
+                "lastConfirmedUploadedGeneration":0,"lastSavedAt":null,
+            })
+        );
+        for invalid in [
+            r#"{"alternate":null}"#,
+            r#"{"alternate":[]}"#,
+            r#"{"alternate":{"lastConfirmedVersion":"not in this schema"}}"#,
+            r#"{"alternate":{"lastConfirmedUploadedGeneration":-1}}"#,
+            r#"{"alternate":{},"alternate":{}}"#,
+        ] {
+            let input =
+                format!(r#"{{"id":"app","name":"Fixture","backupDestinations":{invalid}}}"#);
+            assert!(
+                serde_json::from_str::<StateSoftware>(&input).is_err(),
+                "{input}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn projection_scopes_history_and_prefers_legacy_pending_for_its_signed_provider() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("workspace");
+        let vault = MemoryVault::default();
+        let store = WorkspaceStore::open_with_vault(&path, Arc::new(vault.clone()))?;
+        let default = "current";
+        let detached = "detached";
+        let id = "synthetic-app";
+        let legacy = destination_reference(id, detached, 1024);
+        let default_pending = destination_reference(id, default, 512);
+        let alternate_pending = destination_reference(id, "alternate", 256);
+        let mut other_detached_work = legacy.clone();
+        other_detached_work["name"] = json!("work-another-detached-work.json");
+        other_detached_work["scope"]["name"] = other_detached_work["name"].clone();
+        store.transaction(|document| {
+            document.providers.push(ProviderRecord {
+                id: default.into(), name: "Synthetic default".into(),
+                kind: "backblaze_b2".into(), status: "disconnected".into(),
+                origin: "quicksave".into(), read_only: false, bucket: None, prefix: None,
+                public_scope: BTreeMap::new(), credential_ref: format!("provider.{default}"),
+                repository_key_ref: REPOSITORY_KEY_ACCOUNT.into(), source_profile_id: None,
+                authority_revision: 0, error: None,
+            });
+            document.software.push(serde_json::from_value(json!({
+                "id":id,"name":"Fixture","appId":"steam:480@fixture",
+                "sourceIdentity":{"app_id":"steam:480"},"providerId":default,"dirtyGeneration":9,
+                "confirmedGeneration":9,"lastConfirmedUploadedGeneration":9,
+                "lastConfirmedVersion":"default-version","lastSavedAt":"default-time",
+                "baseline":{"fixture":"default"},"baselineFullScope":true,
+                "captureReceipt":{"fixture":"default-receipt"},"pendingWork":legacy,
+                "autosave":true,"autosaveGrant":{"fixture":"autosave"},
+                "trackingGrant":{"fixture":"tracking"},
+                "bundleIndexSource":{"revisionId":"common-index"},
+                "backupDestinations":{
+                    (default):{"pendingWork":default_pending,"baseline":{"fixture":"shadow"}},
+                    (detached):{"baseline":{"fixture":"detached"},"pendingWork":other_detached_work},
+                    "alternate":{"baseline":{"fixture":"alternate"},"baselineFullScope":true,
+                        "captureReceipt":{"fixture":"alternate-receipt"},"pendingWork":alternate_pending,
+                        "lastConfirmedUploadedGeneration":3,"lastSavedAt":"alternate-time"},
+                },
+            }))?);
+            Ok(())
+        })?;
+        vault.deny_access(true)?;
+        let store = WorkspaceStore::open_with_vault(&path, Arc::new(vault.clone()))?;
+        let before = std::fs::read(path.join("state.json"))?;
+        let stored = store.software_record(id)?;
+        assert_eq!(stored["pendingWork"], legacy);
+        let current = store.software_record_for_backup_destination(id, default)?;
+        assert_eq!(current["pendingWork"], default_pending);
+        for field in [
+            "baseline",
+            "baselineFullScope",
+            "captureReceipt",
+            "lastSavedAt",
+            "confirmedGeneration",
+            "lastConfirmedUploadedGeneration",
+            "lastConfirmedVersion",
+            "autosave",
+            "autosaveGrant",
+        ] {
+            assert_eq!(current[field], stored[field], "default changed {field}");
+        }
+        let recovered = store.software_record_for_backup_destination(id, detached)?;
+        assert_eq!(recovered["pendingWork"], legacy);
+        assert_eq!(recovered["baseline"]["fixture"], detached);
+        let alternate = store.software_record_for_backup_destination(id, "alternate")?;
+        assert_eq!(alternate["providerId"], "alternate");
+        assert_eq!(alternate["pendingWork"], alternate_pending);
+        for field in [
+            "baseline",
+            "baselineFullScope",
+            "captureReceipt",
+            "lastSavedAt",
+            "lastConfirmedUploadedGeneration",
+        ] {
+            assert_eq!(
+                alternate[field],
+                stored["backupDestinations"]["alternate"][field]
+            );
+        }
+        for field in [
+            "id",
+            "appId",
+            "name",
+            "sourceIdentity",
+            "roots",
+            "trackingGrant",
+            "bundleIndexSource",
+            "dirtyGeneration",
+        ] {
+            assert_eq!(
+                alternate[field], stored[field],
+                "common field changed: {field}"
+            );
+        }
+        assert_eq!(alternate["autosave"], false);
+        for field in [
+            "autosaveGrant",
+            "lastConfirmedVersion",
+            "confirmedGeneration",
+        ] {
+            assert!(alternate[field].is_null());
+        }
+        let empty = store.software_record_for_backup_destination(id, "fresh")?;
+        for field in ["pendingWork", "baseline", "captureReceipt", "lastSavedAt"] {
+            assert!(empty[field].is_null(), "alternate inherited {field}");
+        }
+        assert_eq!(empty["baselineFullScope"], false);
+        assert_eq!(empty["lastConfirmedUploadedGeneration"], 0);
+        for projection in [
+            &current,
+            &recovered,
+            &alternate,
+            &empty,
+            &store.sanitized()?["software"][0],
+        ] {
+            assert!(projection.get("backupDestinations").is_none());
+        }
+        assert!(store
+            .software_record_for_backup_destination(id, "invalid/name")
+            .is_err());
+        assert_eq!(std::fs::read(path.join("state.json"))?, before);
+        store.transaction(|document| {
+            document.software[0].backup_destinations.remove(default);
+            Ok(())
+        })?;
+        assert!(store
+            .software_record_for_backup_destination(id, default)?
+            .get("pendingWork")
+            .is_none());
+        assert_eq!(store.software_record(id)?["pendingWork"], legacy);
+        assert_eq!(vault.access_log()?["reads"], json!([]));
+        assert_eq!(vault.access_log()?["writes"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn destination_patches_preserve_other_fields_and_reject_bad_references_atomically() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let vault = MemoryVault::default();
+        let store = WorkspaceStore::open_with_vault(
+            &temp.path().join("workspace"),
+            Arc::new(vault.clone()),
+        )?;
+        vault.deny_access(true)?;
+        let id = "app";
+        let legacy = destination_reference(id, "detached", 64);
+        let pending = destination_reference(id, "a", 128);
+        store.update_software(&json!({
+            "id":id,"name":"Fixture","pendingWork":legacy,
+            "backupDestinations":{"a":{"pendingWork":pending,"baseline":{"old":true}},
+                "b":{"captureReceipt":{"other":true}}},
+        }))?;
+        let merged = store.update_software(&json!({
+            "id":id,"backupDestinations":{"a":{"baseline":null,"lastSavedAt":"saved"}},
+        }))?;
+        assert_eq!(merged["pendingWork"], legacy);
+        assert_eq!(merged["backupDestinations"]["a"]["pendingWork"], pending);
+        assert_eq!(merged["backupDestinations"]["a"]["lastSavedAt"], "saved");
+        assert!(merged["backupDestinations"]["a"]["baseline"].is_null());
+        assert_eq!(
+            merged["backupDestinations"]["b"]["captureReceipt"],
+            json!({"other":true})
+        );
+        let before = store.document()?;
+        for invalid in [
+            json!({"b":{"pendingWork":pending}}), // Signed provider is a, not b.
+            json!({"detached":{"pendingWork":legacy}}), // Duplicates the singular locator.
+            json!({"a":{"pendingWork":pending_work_reference("another-app", 128)}}),
+            json!({"a":{"captureReceipt":{"payload":"x".repeat(128 * 1024)}}}),
+            json!({"a":{"baseline":{"payload":"x".repeat(2 * 1024 * 1024)}}}),
+            json!({"a":{"baseline":{"password":"not permitted"}}}),
+            json!({"invalid/path":{}}),
+        ] {
+            assert!(store
+                .update_software(&json!({"id":id,"backupDestinations":invalid}))
+                .is_err());
+            assert_eq!(store.document()?, before);
+        }
+        let cleared = store.update_software(&json!({
+            "id":id,"backupDestinations":{"a":{"pendingWork":null}},
+        }))?;
+        assert!(cleared["backupDestinations"]["a"]["pendingWork"].is_null());
+        assert_eq!(cleared["pendingWork"], legacy);
+        assert_eq!(vault.access_log()?["reads"], json!([]));
+        assert_eq!(vault.access_log()?["writes"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn quota_counts_legacy_and_mapped_frames_together_across_software() -> Result<()> {
+        let mut document = WorkspaceDocument::default();
+        let mut legacy = StateSoftware::new("legacy".into(), "Fixture".into());
+        legacy.pending_work = Some(pending_work_reference("legacy", 2 * 1024 * 1024));
+        let mut alternate = StateSoftware::new("alternate".into(), "Fixture".into());
+        for index in 0..63 {
+            let provider = format!("provider-{index}");
+            alternate.backup_destinations.insert(
+                provider.clone(),
+                BackupDestinationState {
+                    pending_work: Some(destination_reference(
+                        "alternate",
+                        &provider,
+                        2 * 1024 * 1024,
+                    )),
+                    ..Default::default()
+                },
+            );
+        }
+        document.software.extend([legacy, alternate]);
+        document.validate()?;
+        let mut duplicate = document.clone();
+        let reference = duplicate.software[0].pending_work.as_mut().unwrap();
+        let reused_name = json!("work-alternate-provider-0.json");
+        reference["name"] = reused_name.clone();
+        reference["scope"]["name"] = reused_name;
+        assert!(duplicate
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("duplicate native work"));
+        let reference = document.software[0].pending_work.as_mut().unwrap();
+        reference["bytes"] = json!(2 * 1024 * 1024 + 1);
+        reference["scope"]["bytes"] = reference["bytes"].clone();
+        assert!(document
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("128 MiB"));
+        let reference = document.software[0].pending_work.as_mut().unwrap();
+        reference["bytes"] = json!(1);
+        reference["scope"]["bytes"] = json!(1);
+        document.software[1].backup_destinations.insert(
+            "extra".into(),
+            BackupDestinationState {
+                pending_work: Some(destination_reference("alternate", "extra", 1)),
+                ..Default::default()
+            },
+        );
+        assert!(document
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("64 frames"));
+        Ok(())
+    }
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod provider_authority_tests {
+    use super::*;
+
+    const SOFTWARE: &str = "synthetic-app";
+    const KINDS: [&str; 5] = [
+        "tracking_baseline",
+        "tracking_frozen_work",
+        "tracking_full_capture",
+        "tracking_capture_receipt",
+        "tracking_capture_receipt_sidecar",
+    ];
+
+    fn fixture() -> Result<(tempfile::TempDir, MemoryVault, WorkspaceStore)> {
+        let temp = tempfile::tempdir()?;
+        let vault = MemoryVault::default();
+        let store = WorkspaceStore::open_with_vault(
+            &temp.path().join("workspace"),
+            Arc::new(vault.clone()),
+        )?;
+        store.transaction(|document| {
+            for id in ["a", "b"] {
+                document.providers.push(ProviderRecord {
+                    id: id.into(),
+                    name: format!("Synthetic destination {id}"),
+                    kind: "backblaze_b2".into(),
+                    status: "disconnected".into(),
+                    origin: "quicksave".into(),
+                    read_only: false,
+                    bucket: None,
+                    prefix: None,
+                    public_scope: BTreeMap::new(),
+                    credential_ref: format!("provider.{id}"),
+                    repository_key_ref: REPOSITORY_KEY_ACCOUNT.into(),
+                    source_profile_id: None,
+                    authority_revision: 0,
+                    error: None,
+                });
+            }
+            Ok(())
+        })?;
+        Ok((temp, vault, store))
+    }
+
+    fn scope_for(kind: &str, provider: Option<&str>) -> Value {
+        let tracking = json!({"softwareId":SOFTWARE,"roots":[]});
+        let capture = json!({"softwareId":SOFTWARE,"providerId":provider,"generation":1});
+        match kind {
+            "tracking_baseline" => json!({"tracking":tracking,"providerId":provider,
+                "name":"baseline-fixture.json","hash":"01".repeat(32)}),
+            "tracking_frozen_work" => {
+                let mut reference = backup_destination_tests::pending_work_reference(SOFTWARE, 64);
+                reference["scope"]["providerId"] = json!(provider);
+                reference["scope"].take()
+            }
+            "tracking_capture_receipt_sidecar" => json!({"tracking":tracking,
+                "captureScope":capture,"name":"receipt-fixture.json","hash":"02".repeat(32)}),
+            "autosave" => json!({"tracking":tracking,"providerId":provider}),
+            _ => capture,
+        }
+    }
+
+    fn legacy_account(kind: &str) -> Result<String> {
+        // Pin the pre-partition account derivation independently of the new code.
+        let identity = serde_json::to_vec(&(kind, SOFTWARE))?;
+        Ok(format!(
+            "authority.{}",
+            hex::encode(Sha256::digest(identity))
+        ))
+    }
+
+    #[test]
+    fn scoped_issuance_rotation_and_revocation_leave_other_provider_grants_live() -> Result<()> {
+        let (_temp, _vault, store) = fixture()?;
+        for kind in KINDS {
+            let a = scope_for(kind, Some("a"));
+            let b = scope_for(kind, Some("b"));
+            let grant_a = store.issue_grant(kind, &a)?;
+            let grant_b = store.issue_grant(kind, &b)?;
+            assert_ne!(grant_a["authorityRef"], grant_b["authorityRef"], "{kind}");
+            assert_ne!(grant_a["authorityRef"], legacy_account(kind)?, "{kind}");
+            assert_eq!(
+                store.verify_grant_batch(&[(kind, &a, &grant_a), (kind, &b, &grant_b)])?,
+                [true, true],
+                "{kind}"
+            );
+            let mut wrong_provider = grant_a.clone();
+            wrong_provider["authorityRef"] = grant_b["authorityRef"].clone();
+            assert!(!store.verify_grant(kind, &b, &wrong_provider)?, "{kind}");
+            let next_b = store.issue_grant(kind, &b)?;
+            assert!(!store.verify_grant(kind, &b, &grant_b)?, "{kind}");
+            assert!(store.verify_grant(kind, &b, &next_b)?, "{kind}");
+            store.revoke_grant(kind, &b)?;
+            assert!(!store.verify_grant(kind, &b, &next_b)?, "{kind}");
+            assert!(store.verify_grant(kind, &a, &grant_a)?, "{kind}");
+
+            if kind == "tracking_frozen_work" {
+                let mut reference = backup_destination_tests::pending_work_reference(SOFTWARE, 64);
+                reference["scope"] = a;
+                reference["grant"] = grant_a;
+                store.update_software(&json!({"id":SOFTWARE,"name":"Synthetic work",
+                    "backupDestinations":{"a":{"pendingWork":reference}}}))?;
+                assert_eq!(
+                    store.software_record_for_backup_destination(SOFTWARE, "a")?["pendingWork"],
+                    reference
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_grants_keep_original_binding_until_their_own_slot_exists() -> Result<()> {
+        for encrypted in [false, true] {
+            let (temp, vault, writer) = fixture()?;
+            let document = writer.document()?;
+            let key = [0x42; 32];
+            let nonce = "12".repeat(32);
+            vault.seed(
+                QUICKSAVE_VAULT_SERVICE,
+                DEVICE_KEY_ACCOUNT,
+                &hex::encode(key),
+            )?;
+            let mut legacy = Vec::new();
+            for kind in KINDS {
+                let a = scope_for(kind, Some("a"));
+                let account = legacy_account(kind)?;
+                let (_, signature) = seal_bound_grant(&key, &document, kind, &a, &nonce, &account)?;
+                vault.seed(
+                    QUICKSAVE_VAULT_SERVICE,
+                    &account,
+                    &json!({"version":1,"active":true,"nonce":nonce}).to_string(),
+                )?;
+                legacy.push((kind, a, signature));
+            }
+            if encrypted {
+                writer.migrate_to_encrypted_state()?;
+            }
+            let reader = WorkspaceStore::open_with_vault(
+                &temp.path().join("workspace"),
+                Arc::new(vault.clone()),
+            )?;
+            for (kind, a, legacy) in &legacy {
+                let b = scope_for(kind, Some("b"));
+                assert!(reader.verify_grant(kind, a, legacy)?, "{kind}");
+                assert!(!reader.verify_grant(kind, &b, legacy)?, "{kind}");
+                let envelope = json!({"kind":kind,"scope":a});
+                assert!(
+                    !reader.cached_verify(&reader.document()?, &envelope, legacy)?,
+                    "{kind}"
+                );
+                let grant_b = writer.issue_grant(kind, &b)?;
+                assert!(reader.verify_grant(kind, a, legacy)?, "{kind}");
+                assert!(reader.verify_grant(kind, &b, &grant_b)?, "{kind}");
+                writer.revoke_grant(kind, &b)?;
+                let prior_snapshot = reader.read_snapshot()?;
+                assert!(prior_snapshot.verify_grant(kind, a, legacy)?, "{kind}");
+                assert!(!reader.verify_grant(kind, &b, &grant_b)?, "{kind}");
+
+                if !encrypted {
+                    // Revoking a provider that has never had a scoped grant
+                    // must durably shadow just that provider's legacy nonce.
+                    writer.revoke_grant(kind, a)?;
+                } else {
+                    let grant_a = writer.issue_grant(kind, a)?;
+                    assert!(reader.verify_grant(kind, a, &grant_a)?, "{kind}");
+                }
+                assert!(!reader.verify_grant(kind, a, legacy)?, "{kind}");
+                let stale = prior_snapshot.verify_grant(kind, a, legacy);
+                if encrypted {
+                    assert!(
+                        stale.unwrap_err().is::<MetadataProjectionChanged>(),
+                        "{kind}"
+                    );
+                } else {
+                    assert!(!stale?, "{kind}");
+                }
+                assert!(
+                    !reader.read_snapshot()?.verify_grant(kind, a, legacy)?,
+                    "{kind}"
+                );
+                assert!(
+                    !reader.with_metadata_verification_snapshot(
+                        || reader.verify_grant(kind, a, legacy)
+                    )?,
+                    "{kind}"
+                );
+                assert_eq!(
+                    reader.with_metadata_admission(|admission| {
+                        admission.verify_grant_batch(&[(kind, a, legacy)])
+                    })?,
+                    [false],
+                    "{kind}"
+                );
+                assert!(
+                    !reader.cached_verify(&reader.document()?, &envelope, legacy)?,
+                    "{kind}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn null_provider_fixtures_and_tracking_autosave_keep_shared_legacy_slots() -> Result<()> {
+        let (_temp, _vault, store) = fixture()?;
+        for kind in KINDS.into_iter().chain(["tracking", "autosave"]) {
+            let mut a = scope_for(kind, None);
+            let b = if matches!(kind, "tracking" | "autosave") {
+                a = scope_for(kind, Some("a"));
+                scope_for(kind, Some("b"))
+            } else {
+                let mut omitted = a.clone();
+                let target = if kind == "tracking_capture_receipt_sidecar" {
+                    &mut omitted["captureScope"]
+                } else {
+                    &mut omitted
+                };
+                target.as_object_mut().unwrap().remove("providerId");
+                omitted
+            };
+            let first = store.issue_grant(kind, &a)?;
+            let next = store.issue_grant(kind, &b)?;
+            assert_eq!(first["authorityRef"], legacy_account(kind)?, "{kind}");
+            assert_eq!(first["authorityRef"], next["authorityRef"], "{kind}");
+            assert!(!store.verify_grant(kind, &a, &first)?, "{kind}");
+            assert!(store.verify_grant(kind, &b, &next)?, "{kind}");
+        }
+        Ok(())
+    }
+}
 
 #[cfg(all(test, any(unix, windows)))]
 mod drive_folder_health_tests {

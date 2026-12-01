@@ -17,6 +17,8 @@ pub struct UploadTransferDiagnostics {
     pub controller_epoch: u64,
     pub attempt: u32,
     pub attempt_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drive_chunk_mib: Option<u64>,
     /// Rclone-reported payload bytes, including failed attempts (not protocol overhead).
     pub sent_bytes: u64,
     pub transfer_wait_us: u64,
@@ -31,6 +33,8 @@ pub struct UploadTransferDiagnostics {
     pub finalization_restarts: u32,
     pub exit_restarts: u32,
     pub completed_objects: usize,
+    pub packs_verified_after_timeout: usize,
+    pub last_failure_kind: Option<String>,
     pub phase: String,
 }
 
@@ -70,6 +74,259 @@ fn copied_object(value: &serde_json::Value) -> Option<&str> {
         .flatten()
 }
 
+struct FinalizingObject {
+    since: Instant,
+    observed: bool,
+}
+
+#[derive(Default)]
+struct UploadFinalization<'a> {
+    active: HashMap<&'a str, FinalizingObject>,
+    aggregate_since: Option<Instant>,
+    // Keep the last stats cutoff for throughput even after receipts clear the watchdogs.
+    sample_since: Option<Instant>,
+}
+
+impl<'a> UploadFinalization<'a> {
+    fn observe(
+        &mut self,
+        stats: &serde_json::Value,
+        all_payload_sent: bool,
+        sizes: &'a HashMap<String, u64>,
+        completed: &HashSet<String>,
+        now: Instant,
+    ) {
+        if completed.len() == sizes.len() {
+            return;
+        }
+        if let Some(transfers) = stats.get("transferring").and_then(|v| v.as_array()) {
+            for transfer in transfers {
+                let payload_sent = transfer
+                    .get("percentage")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|percent| percent >= 100.0)
+                    || transfer
+                        .get("size")
+                        .and_then(|v| v.as_u64())
+                        .is_some_and(|size| {
+                            size > 0
+                                && transfer
+                                    .get("bytes")
+                                    .and_then(|v| v.as_u64())
+                                    .is_some_and(|bytes| bytes >= size)
+                        });
+                if !payload_sent {
+                    continue;
+                }
+                let Some(name) = transfer.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !completed.contains(name) {
+                    // Borrow keys from the staged set; unrecognized names cannot start timers.
+                    if let Some((key, _)) = sizes.get_key_value(name) {
+                        self.active
+                            .entry(key.as_str())
+                            .and_modify(|object| object.observed = true)
+                            .or_insert(FinalizingObject {
+                                since: now,
+                                observed: true,
+                            });
+                    }
+                }
+            }
+        }
+        self.active
+            .retain(|_, object| std::mem::take(&mut object.observed));
+        if self.active.is_empty() && all_payload_sent {
+            self.aggregate_since.get_or_insert(now);
+        } else {
+            self.aggregate_since = None;
+        }
+        self.sample_since = self.oldest_since();
+    }
+
+    fn completed(&mut self, key: &str) {
+        self.active.remove(key);
+        // Aggregate-only stats can't say which member was finalizing.
+        self.aggregate_since = None;
+    }
+
+    fn oldest_since(&self) -> Option<Instant> {
+        self.active
+            .values()
+            .map(|object| object.since)
+            .min()
+            .or(self.aggregate_since)
+    }
+
+    fn may_have_landed(&self, key: &str) -> bool {
+        self.aggregate_since.is_some() || self.active.contains_key(key)
+    }
+
+    fn pause_for(&mut self, elapsed: Duration) {
+        for object in self.active.values_mut() {
+            object.since += elapsed;
+        }
+        if let Some(since) = self.aggregate_since.as_mut() {
+            *since += elapsed;
+        }
+        if let Some(since) = self.sample_since.as_mut() {
+            *since += elapsed;
+        }
+    }
+}
+
+const MAX_UPLOAD_ERROR_TAIL: usize = 16 * 1024;
+
+#[derive(Default)]
+struct UploadErrors {
+    tail: String,
+    signal: Option<RemoteErrorClass>,
+}
+
+fn error_priority(class: RemoteErrorClass) -> u8 {
+    // Match the exact-read path: a definitive rejection wins over transient noise.
+    match class {
+        RemoteErrorClass::Authentication => 4,
+        RemoteErrorClass::ImmutableConflict => 3,
+        RemoteErrorClass::RateLimited => 2,
+        RemoteErrorClass::Retryable => 1,
+        _ => 0,
+    }
+}
+
+fn tail_boundary(text: &str, max_bytes: usize) -> usize {
+    let mut start = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    start
+}
+
+impl UploadErrors {
+    fn record(&mut self, line: &str) {
+        if self.signal != Some(RemoteErrorClass::Authentication) {
+            let class = classify_remote_error(None, line);
+            if error_priority(class) > self.signal.map_or(0, error_priority) {
+                self.signal = Some(class);
+            }
+        }
+        let available = MAX_UPLOAD_ERROR_TAIL - 1; // Leave room for the newline.
+        let start = tail_boundary(line, available);
+        if start > 0 {
+            self.tail.clear();
+        } else {
+            let discard = tail_boundary(&self.tail, available - line.len());
+            if discard > 0 {
+                self.tail.drain(..discard);
+            }
+        }
+        self.tail.push_str(&line[start..]);
+        self.tail.push('\n');
+    }
+
+    fn definitive_failure(&self) -> Option<RcloneFailure> {
+        let class = self.signal.filter(|class| error_priority(*class) > 1)?;
+        Some(RcloneFailure {
+            class,
+            message: "upload helper reported a classified provider error before its deadline"
+                .into(),
+        })
+    }
+
+    fn into_failure(self, code: Option<i32>) -> RcloneFailure {
+        RcloneFailure {
+            class: self
+                .signal
+                .unwrap_or_else(|| classify_remote_error(code, &self.tail)),
+            message: self.tail.trim().into(),
+        }
+    }
+}
+
+fn failure_kind(class: RemoteErrorClass) -> &'static str {
+    match class {
+        RemoteErrorClass::Authentication => "authentication",
+        RemoteErrorClass::ImmutableConflict => "immutable_conflict",
+        RemoteErrorClass::RateLimited => "rate_limited",
+        RemoteErrorClass::Retryable => "retryable_transport",
+        RemoteErrorClass::NotFound => "not_found",
+        RemoteErrorClass::Permanent => "permanent",
+    }
+}
+
+const FINALIZATION_TIMEOUT: &str = "provider_finalization_timeout";
+const BYTE_PROGRESS_TIMEOUT: &str = "byte_progress_timeout";
+pub(super) const DRIVE_PACK_INITIAL_MIB: u64 = 8;
+
+fn is_canonical_pack_key(key: &str) -> bool {
+    key.starts_with("packs/")
+        && key
+            .rsplit('/')
+            .next()
+            .and_then(|leaf| leaf.strip_suffix(".pack"))
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .is_some_and(|id| noland_state_core::pack_key(&id.to_string()) == key)
+}
+
+/// rclone buffers one Drive chunk per transfer. A large buffered chunk can
+/// take longer than the progress watchdog to send, even on a working link.
+/// Only the transport request size changes; retries still use the same pack.
+struct DrivePackChunks {
+    chunk: (usize, u64),
+    cutoff: (usize, u64),
+}
+
+impl DrivePackChunks {
+    fn for_upload(
+        provider: ProviderKind,
+        args: &[String],
+        objects: &[ImmutableUpload],
+    ) -> Option<Self> {
+        if provider != ProviderKind::GoogleDrive
+            || objects.is_empty()
+            || !args.iter().any(|arg| arg == "--immutable")
+            || !objects
+                .iter()
+                .all(|object| is_canonical_pack_key(object.key.as_str()))
+        {
+            return None;
+        }
+        // The typed backend profile emits these options in whole MiB. Leave
+        // unfamiliar/custom flags untouched rather than append conflicting flags.
+        let option = |flag: &str| {
+            let index = args.iter().position(|arg| arg == flag)? + 1;
+            let mib = args.get(index)?.strip_suffix('M')?.parse::<u64>().ok()?;
+            (mib > 0).then_some((index, mib))
+        };
+        let chunk = option("--drive-chunk-size")?;
+        let cutoff = option("--drive-upload-cutoff")?;
+        chunk.1.is_power_of_two().then_some(Self { chunk, cutoff })
+    }
+
+    fn apply(&self, args: &mut [String], limit: &AtomicU64) -> u64 {
+        let chunk_mib = self.chunk.1.min(limit.load(Ordering::Relaxed));
+        args[self.chunk.0] = format!("{chunk_mib}M");
+        // Keep intermediate-size packs resumable when the chunk limit drops.
+        args[self.cutoff.0] = format!("{}M", self.cutoff.1.min(chunk_mib));
+        chunk_mib
+    }
+
+    fn on_retry(
+        limit: &AtomicU64,
+        diagnostics: &UploadTransferDiagnostics,
+        watchdog: Option<&str>,
+    ) {
+        if watchdog == Some(BYTE_PROGRESS_TIMEOUT) && diagnostics.attempt_bytes > 0 {
+            if let Some(chunk_mib) = diagnostics.drive_chunk_mib {
+                // Monotonic for this storage session, including concurrent
+                // groups. All sizes are power-of-two multiples of 256 KiB.
+                limit.fetch_min((chunk_mib / 2).max(1), Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 impl RcloneStorage {
     /// One retry owner. Internal rclone retries are disabled so all attempts are
     /// visible, bounded, and reaped before replaying the same sealed ciphertext.
@@ -92,6 +349,7 @@ impl RcloneStorage {
                 "invalid provider option {arg}"
             )));
         }
+        let drive_chunks = DrivePackChunks::for_upload(self.provider_kind, &args, objects);
         args.extend([
             "--retries".into(),
             "1".into(),
@@ -146,6 +404,9 @@ impl RcloneStorage {
             diagnostics.retry_wait_us += stream::micros(wait.elapsed());
             diagnostics.attempt = attempt;
             diagnostics.attempt_bytes = 0;
+            diagnostics.drive_chunk_mib = drive_chunks
+                .as_ref()
+                .map(|chunks| chunks.apply(&mut args, &self.drive_pack_chunk_mib));
             let expected = sizes
                 .iter()
                 .filter(|(key, _)| !completed.contains(*key))
@@ -196,12 +457,12 @@ impl RcloneStorage {
             let mut sample_stable = true;
             let mut slow_tracker = SlowPeerTracker::new();
             let mut slow_bytes = 0;
-            let mut supervised_restart = false;
-            let mut finalizing_since = None;
+            let mut watchdog = None;
+            let mut finalization = UploadFinalization::default();
             let mut exit_since = None;
             let mut status = None;
             let mut eof = false;
-            let mut error_output = String::new();
+            let mut errors = UploadErrors::default();
             let mut attempt_copied = 0u64;
             let mut tick = tokio::time::interval(policy.tick);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -215,24 +476,18 @@ impl RcloneStorage {
                                 Some(line) => {
                                     if line.len() > 256 * 1024 { return Err(StateError::Storage("oversized rclone progress record".into())); }
                                     let value = serde_json::from_str::<serde_json::Value>(&line).ok();
-                                    if let Some(bytes) = value.as_ref().and_then(|v| v.get("stats")).and_then(|s| s.get("bytes")).and_then(|b| b.as_u64()) {
+                                    if let Some((stats, bytes)) = value.as_ref().and_then(|v| v.get("stats")).and_then(|s| Some((s, s.get("bytes")?.as_u64()?))) {
+                                        let now = Instant::now();
                                         let delta = bytes.saturating_sub(diagnostics.attempt_bytes);
                                         diagnostics.attempt_bytes = diagnostics.attempt_bytes.max(bytes);
                                         diagnostics.sent_bytes = diagnostics.sent_bytes.saturating_add(delta);
                                         self.metrics.bytes_uploaded.fetch_add(delta, Ordering::Relaxed);
-                                        if delta > 0 { last_progress = Instant::now(); }
-                                        let object_finalizing = value.as_ref().and_then(|v| v.get("stats")).and_then(|s| s.get("transferring")).and_then(|v| v.as_array()).is_some_and(|transfers| transfers.iter().any(|transfer| {
-                                            transfer.get("percentage").and_then(|v| v.as_f64()).is_some_and(|percent| percent >= 100.0)
-                                                || transfer.get("size").and_then(|v| v.as_u64()).is_some_and(|size| size > 0 && transfer.get("bytes").and_then(|v| v.as_u64()).is_some_and(|bytes| bytes >= size))
-                                        }));
-                                        if bytes >= expected || object_finalizing {
-                                            finalizing_since.get_or_insert(Instant::now());
-                                        } else {
-                                            finalizing_since = None;
-                                        }
+                                        if delta > 0 { last_progress = now; }
+                                        finalization.observe(stats, bytes >= expected, &sizes, &completed, now);
                                     } else if let Some(key) = value.as_ref().and_then(copied_object) {
                                         if let Some(upload) = objects.iter().find(|upload| upload.key.as_str() == key) {
                                             if completed.insert(key.to_owned()) {
+                                                finalization.completed(key);
                                                 attempt_copied = attempt_copied.saturating_add(sizes[key]);
                                                 let local = Instant::now();
                                                 if let Some(observer) = observer { observer.completed(std::slice::from_ref(upload), ImmutableUploadCompletion::Uploaded)?; }
@@ -241,18 +496,14 @@ impl RcloneStorage {
                                                 diagnostics.observer_us += stream::micros(elapsed);
                                                 last_progress = Instant::now();
                                                 last_tick += elapsed;
+                                                finalization.pause_for(elapsed);
                                                 diagnostics.completed_objects = completed.len();
                                                 if completed.len() == objects.len() { exit_since.get_or_insert(Instant::now()); }
                                             }
                                         }
                                     } else {
-                                        error_output.push_str(&line);
-                                        error_output.push('\n');
-                                        if error_output.len() > 16 * 1024 {
-                                            let mut boundary = error_output.len() - 16 * 1024;
-                                            while !error_output.is_char_boundary(boundary) { boundary += 1; }
-                                            error_output.drain(..boundary);
-                                        }
+                                        // Only the diagnostic path does error classification.
+                                        errors.record(&line);
                                     }
                                 }
                             }
@@ -273,6 +524,7 @@ impl RcloneStorage {
                             diagnostics.reserved_transfer_slots = self.upload_limiter.active();
                             diagnostics.queued_transfer_requests = self.upload_limiter.queued();
                             diagnostics.controller_epoch = self.upload_limiter.epoch();
+                            let finalizing_since = finalization.oldest_since();
                             diagnostics.phase = if exit_since.is_some() {
                                 diagnostics.process_exit_wait_us += elapsed; "waiting_exit"
                             } else if finalizing_since.is_some() {
@@ -288,11 +540,11 @@ impl RcloneStorage {
                                 last_progress = now;
                             }
                             let reason = if exit_since.is_some_and(|time| time.elapsed() >= policy.exit) {
-                                diagnostics.exit_restarts += 1; Some("upload process or stderr exit timeout")
-                            } else if finalizing_since.is_some_and(|time| time.elapsed() >= policy.finalization) {
-                                diagnostics.finalization_restarts += 1; Some("upload provider finalization timeout")
+                                diagnostics.exit_restarts += 1; Some("process_exit_timeout")
+                            } else if exit_since.is_none() && finalizing_since.is_some_and(|time| time.elapsed() >= policy.finalization) {
+                                diagnostics.finalization_restarts += 1; Some(FINALIZATION_TIMEOUT)
                             } else if finalizing_since.is_none() && exit_since.is_none() && last_progress.elapsed() >= policy.idle && !local_io {
-                                diagnostics.idle_restarts += 1; Some("upload byte-progress idle timeout")
+                                diagnostics.idle_restarts += 1; Some(BYTE_PROGRESS_TIMEOUT)
                             } else { None };
                             let delta = diagnostics.attempt_bytes.saturating_sub(slow_bytes);
                             slow_bytes = diagnostics.attempt_bytes;
@@ -305,25 +557,26 @@ impl RcloneStorage {
                                 slow_tracker.reset();
                                 false
                             };
-                            let reason = reason.or_else(|| if slow { diagnostics.slow_restarts += 1; Some("upload slower than healthy peers") } else { None });
+                            let reason = reason.or_else(|| if slow { diagnostics.slow_restarts += 1; Some("slow_peer") } else { None });
                             let local = Instant::now();
                             if let Some(observer) = observer { observer.transfer_diagnostics(&diagnostics)?; }
                             let elapsed = local.elapsed();
                             diagnostics.observer_us += stream::micros(elapsed);
                             last_progress += elapsed; last_tick += elapsed;
-                            if let Some(time) = finalizing_since.as_mut() { *time += elapsed; }
+                            finalization.pause_for(elapsed);
                             if let Some(time) = exit_since.as_mut() { *time += elapsed; }
                             if let Some(reason) = reason {
-                                supervised_restart = true;
+                                if let Some(failure) = errors.definitive_failure() {
+                                    return Ok(Some(failure));
+                                }
+                                watchdog = Some(reason);
                                 return Ok(Some(RcloneFailure { class: RemoteErrorClass::Retryable, message: reason.into() }));
                             }
                         }
                     }
                 }
                 let status = status.expect("exit observed");
-                Ok(if status.success() { None } else {
-                    Some(RcloneFailure { class: classify_remote_error(status.code(), &error_output), message: error_output.trim().into() })
-                })
+                Ok((!status.success()).then(|| errors.into_failure(status.code())))
             }.await;
             if !matches!(&outcome, Ok(None)) {
                 kill_and_reap_for_retry(&mut child).await?;
@@ -342,19 +595,83 @@ impl RcloneStorage {
                 Err(error) => return Err(error),
             };
             if let Some(failure) = failure {
-                diagnostics.phase = "retrying".into();
+                diagnostics.last_failure_kind = Some(
+                    watchdog
+                        .unwrap_or_else(|| failure_kind(failure.class))
+                        .into(),
+                );
+                // The old helper has exited and its credential handoff has been
+                // checkpointed. Only Drive packs with ambiguous completion need
+                // a readback; do not probe healthy copies or publication markers.
+                if watchdog == Some(FINALIZATION_TIMEOUT)
+                    && self.provider_kind == ProviderKind::GoogleDrive
+                    && args.iter().any(|arg| arg == "--immutable")
+                {
+                    for upload in objects {
+                        let key = upload.key.as_str();
+                        if completed.contains(key)
+                            || !finalization.may_have_landed(key)
+                            || !is_canonical_pack_key(key)
+                        {
+                            continue;
+                        }
+                        if diagnostics.phase != "verifying_remote_pack" {
+                            diagnostics.phase = "verifying_remote_pack".into();
+                            if let Some(observer) = observer {
+                                observer.transfer_diagnostics(&diagnostics)?;
+                            }
+                        }
+                        match self
+                            .verify_pack_after_ambiguous_upload(upload, sizes[key])
+                            .await
+                        {
+                            Ok(true) => {
+                                if let Some(observer) = observer {
+                                    // Readback proves presence, not which attempt wrote it.
+                                    observer.completed(
+                                        std::slice::from_ref(upload),
+                                        ImmutableUploadCompletion::ReusedRemote,
+                                    )?;
+                                }
+                                completed.insert(key.to_owned());
+                                release(upload, sizes[key])?;
+                                diagnostics.completed_objects = completed.len();
+                                diagnostics.packs_verified_after_timeout += 1;
+                            }
+                            Ok(false) => {} // Only authoritative absence permits replay.
+                            Err(error) => {
+                                diagnostics.phase = "remote_pack_verification_failed".into();
+                                if let Some(observer) = observer {
+                                    observer.transfer_diagnostics(&diagnostics)?;
+                                }
+                                return Err(error);
+                            }
+                        }
+                    }
+                    if completed.len() == objects.len() {
+                        diagnostics.phase = "complete".into();
+                        if let Some(observer) = observer {
+                            observer.transfer_diagnostics(&diagnostics)?;
+                        }
+                        return Ok(started.elapsed());
+                    }
+                }
+                let retry =
+                    failure.class.is_retryable() && attempt < self.tuning.max_attempts.max(1);
+                diagnostics.phase = if retry { "retrying" } else { "failed" }.into();
                 if let Some(observer) = observer {
                     observer.transfer_diagnostics(&diagnostics)?;
                 }
                 // An isolated watchdog/straggler replay is not a provider-wide
                 // congestion response. Real child/provider failures still train
                 // backpressure, including rate-limit responses.
-                if !supervised_restart {
+                if watchdog.is_none() {
                     self.record_remote_error(failure.class);
                 }
-                if !failure.class.is_retryable() || attempt == self.tuning.max_attempts.max(1) {
+                if !retry {
                     return Err(failure.into_state_error());
                 }
+                DrivePackChunks::on_retry(&self.drive_pack_chunk_mib, &diagnostics, watchdog);
                 // Completed objects stay durable. Remove only our staging links
                 // after reaping, so a retry cannot consume released group slots.
                 for upload in objects
@@ -421,7 +738,8 @@ impl RcloneStorage {
             let pressured = (policy.io_pressure)();
             self.upload_limiter.observe_local_pressure(pressured);
             if !pressured {
-                let transfer = finalizing_since
+                let transfer = finalization
+                    .sample_since
                     .unwrap_or_else(Instant::now)
                     .saturating_duration_since(started)
                     .saturating_sub(Duration::from_micros(
@@ -444,6 +762,297 @@ impl RcloneStorage {
             return Ok(elapsed);
         }
         unreachable!("at least one upload attempt")
+    }
+}
+
+#[cfg(test)]
+mod supervision_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_still_finalizing_members_keep_their_deadlines() {
+        let sizes = HashMap::from([("packs/first".into(), 8), ("packs/second".into(), 4)]);
+        let mut completed = HashSet::new();
+        let mut finalization = UploadFinalization::default();
+        let start = Instant::now();
+        let both_finalizing = json!({"transferring": [
+            {"name": "packs/first", "percentage": 100},
+            {"name": "packs/second", "size": 4, "bytes": 4}
+        ]});
+        finalization.observe(
+            &json!({"transferring": [
+                {"name": "packs/unknown", "percentage": 100}
+            ]}),
+            false,
+            &sizes,
+            &completed,
+            start,
+        );
+        assert_eq!(finalization.oldest_since(), None);
+        finalization.observe(
+            &json!({"transferring": [
+                {"name": "packs/first", "percentage": 100},
+                {"name": "packs/second", "percentage": 50}
+            ]}),
+            false,
+            &sizes,
+            &completed,
+            start,
+        );
+        let second_started = start + Duration::from_millis(70);
+        finalization.observe(&both_finalizing, true, &sizes, &completed, second_started);
+        assert_eq!(finalization.oldest_since(), Some(start));
+        assert!(finalization.may_have_landed("packs/first"));
+        assert!(finalization.may_have_landed("packs/second"));
+
+        completed.insert("packs/first".into());
+        finalization.completed("packs/first");
+        // The next stats record can still include the completed member.
+        finalization.observe(
+            &both_finalizing,
+            true,
+            &sizes,
+            &completed,
+            start + Duration::from_millis(90),
+        );
+        assert_eq!(finalization.oldest_since(), Some(second_started));
+        assert!(!finalization.may_have_landed("packs/first"));
+        assert!(finalization.may_have_landed("packs/second"));
+        finalization.pause_for(Duration::from_millis(10));
+        assert_eq!(
+            finalization.oldest_since(),
+            Some(second_started + Duration::from_millis(10))
+        );
+
+        finalization.observe(
+            &json!({"transferring": [{"name": "packs/second", "percentage": 50}]}),
+            false,
+            &sizes,
+            &completed,
+            start + Duration::from_millis(100),
+        );
+        assert_eq!(finalization.oldest_since(), None);
+    }
+
+    #[test]
+    fn aggregate_only_finalization_cannot_inherit_a_completed_members_wait() {
+        let sizes = HashMap::from([("packs/first".into(), 8), ("packs/second".into(), 4)]);
+        let mut completed = HashSet::new();
+        let mut finalization = UploadFinalization::default();
+        let start = Instant::now();
+        let stats = json!({"bytes": 12});
+        finalization.observe(&stats, true, &sizes, &completed, start);
+        assert_eq!(finalization.oldest_since(), Some(start));
+
+        completed.insert("packs/first".into());
+        finalization.completed("packs/first");
+        assert_eq!(finalization.oldest_since(), None);
+        let next = start + Duration::from_millis(80);
+        finalization.observe(&stats, true, &sizes, &completed, next);
+        assert_eq!(finalization.oldest_since(), Some(next));
+
+        completed.insert("packs/second".into());
+        finalization.completed("packs/second");
+        finalization.observe(&stats, true, &sizes, &completed, next);
+        assert_eq!(finalization.oldest_since(), None);
+        assert_eq!(finalization.sample_since, Some(next));
+    }
+
+    #[test]
+    fn bounded_upload_error_tail_preserves_actionable_classes() {
+        let filler = "☃".repeat(MAX_UPLOAD_ERROR_TAIL / 3 + 1) + "benign suffix";
+        for (line, class) in [
+            (
+                r#"{"level":"error","msg":"connection reset"}"#,
+                RemoteErrorClass::Retryable,
+            ),
+            ("rclone: http error 401", RemoteErrorClass::Authentication),
+            ("rclone: http error 429", RemoteErrorClass::RateLimited),
+            (
+                "rclone: immutable file modified",
+                RemoteErrorClass::ImmutableConflict,
+            ),
+        ] {
+            let mut errors = UploadErrors::default();
+            errors.record(line);
+            errors.record(&filler);
+            assert!(errors.tail.len() <= MAX_UPLOAD_ERROR_TAIL);
+            assert!(!errors.tail.contains(line));
+            let failure = errors.into_failure(Some(1));
+            assert_eq!(failure.class, class);
+            assert!(failure.message.ends_with("benign suffix"));
+        }
+    }
+
+    #[test]
+    fn timeout_preserves_definitive_provider_errors_without_private_text() {
+        for (message, kind) in [
+            ("401 Unauthorized", "authentication"),
+            ("429 rate limit", "rate_limited"),
+            ("immutable file modified", "immutable_conflict"),
+        ] {
+            let mut errors = UploadErrors::default();
+            errors.record(&format!("{message}: private-fixture-value"));
+            errors.record("connection reset");
+            let failure = errors.definitive_failure().unwrap();
+            assert_eq!(failure_kind(failure.class), kind);
+            assert!(!failure.message.contains("private-fixture-value"));
+        }
+        let mut errors = UploadErrors::default();
+        errors.record("connection reset");
+        assert!(errors.definitive_failure().is_none());
+    }
+
+    fn pack() -> ImmutableUpload {
+        ImmutableUpload {
+            local: PathBuf::from("synthetic.pack"),
+            key: RemoteKey::new(noland_state_core::pack_key(
+                "01abcdef-0000-4000-8000-000000000000",
+            )),
+        }
+    }
+
+    fn drive_args(immutable: bool) -> Vec<String> {
+        let provider = ProviderKind::GoogleDrive;
+        let profile = TransferProfile::for_provider(provider, provider.backend_type()).unwrap();
+        RcloneCommandBuilder::new(provider, provider.backend_type(), profile)
+            .unwrap()
+            .upload_copy_args(
+                &TransferTuning::default(),
+                "stage".into(),
+                "remote:".into(),
+                immutable,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn drive_chunks_are_scoped_to_immutable_pack_uploads() {
+        let pack = pack();
+        let objects = std::slice::from_ref(&pack);
+        let mut args = drive_args(true);
+        let plan = DrivePackChunks::for_upload(ProviderKind::GoogleDrive, &args, objects).unwrap();
+        // The underlying No Land profile still uses 64 MiB; only pack execution changes.
+        assert_eq!(args[plan.chunk.0], "64M");
+        let limit = AtomicU64::new(DRIVE_PACK_INITIAL_MIB);
+        assert_eq!(plan.apply(&mut args, &limit), 8);
+        assert_eq!(args[plan.chunk.0], "8M");
+        assert_eq!(args[plan.cutoff.0], "8M");
+        assert_eq!(
+            args.iter()
+                .filter(|arg| *arg == "--drive-chunk-size")
+                .count(),
+            1
+        );
+        assert!(args.iter().any(|arg| arg == "--immutable"));
+        assert!(DrivePackChunks::for_upload(ProviderKind::Local, &args, objects).is_none());
+        assert!(DrivePackChunks::for_upload(
+            ProviderKind::GoogleDrive,
+            &drive_args(false),
+            objects
+        )
+        .is_none());
+        for key in [
+            "catalog/LATEST",
+            "bundles/test/COMMITTED",
+            "packs/wrong.pack",
+        ] {
+            let metadata = ImmutableUpload {
+                key: RemoteKey::new(key),
+                local: pack.local.clone(),
+            };
+            assert!(DrivePackChunks::for_upload(
+                ProviderKind::GoogleDrive,
+                &args,
+                &[pack.clone(), metadata]
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn drive_idle_retries_reduce_chunk_and_share_the_cap_with_later_groups() {
+        let pack = pack();
+        let objects = std::slice::from_ref(&pack);
+        let mut args = drive_args(true);
+        let plan = DrivePackChunks::for_upload(ProviderKind::GoogleDrive, &args, objects).unwrap();
+        let limit = AtomicU64::new(DRIVE_PACK_INITIAL_MIB);
+        for (current, next) in [(8, 4), (4, 2), (2, 1), (1, 1)] {
+            assert_eq!(plan.apply(&mut args, &limit), current);
+            let mut sample = UploadTransferDiagnostics {
+                drive_chunk_mib: Some(current),
+                ..Default::default()
+            };
+            DrivePackChunks::on_retry(&limit, &sample, Some(BYTE_PROGRESS_TIMEOUT));
+            assert_eq!(
+                limit.load(Ordering::Relaxed),
+                current,
+                "no progress does not train chunk size"
+            );
+            sample.attempt_bytes = current * 1024 * 1024;
+            for other_cause in [None, Some(FINALIZATION_TIMEOUT), Some("slow_peer")] {
+                DrivePackChunks::on_retry(&limit, &sample, other_cause);
+                assert_eq!(limit.load(Ordering::Relaxed), current);
+            }
+            DrivePackChunks::on_retry(&limit, &sample, Some(BYTE_PROGRESS_TIMEOUT));
+            assert_eq!(limit.load(Ordering::Relaxed), next);
+        }
+        let stale_sample = UploadTransferDiagnostics {
+            drive_chunk_mib: Some(8),
+            attempt_bytes: 8 * 1024 * 1024,
+            ..Default::default()
+        };
+        DrivePackChunks::on_retry(&limit, &stale_sample, Some(BYTE_PROGRESS_TIMEOUT));
+        let mut later = drive_args(true);
+        let later_plan =
+            DrivePackChunks::for_upload(ProviderKind::GoogleDrive, &later, objects).unwrap();
+        assert_eq!(later_plan.apply(&mut later, &limit), 1);
+        assert_eq!(later[later_plan.chunk.0], "1M");
+        assert_eq!(later[later_plan.cutoff.0], "1M");
+    }
+
+    #[test]
+    fn only_canonical_pack_objects_are_eligible_for_timeout_readback() {
+        let id = "01abcdef-0000-4000-8000-000000000000";
+        assert!(is_canonical_pack_key(&noland_state_core::pack_key(id)));
+        for key in [
+            "catalog/LATEST".to_owned(),
+            format!("packs/02/{id}.pack"),
+            format!("bundles/01/{id}.pack"),
+            "packs/te/test.pack".to_owned(),
+        ] {
+            assert!(!is_canonical_pack_key(&key), "{key}");
+        }
+    }
+
+    #[test]
+    fn definitive_upload_errors_outrank_retries_and_exit_code_is_a_fallback() {
+        let mut errors = UploadErrors::default();
+        for (line, class) in [
+            ("connection reset", RemoteErrorClass::Retryable),
+            ("rate limit", RemoteErrorClass::RateLimited),
+            (
+                "immutable file modified",
+                RemoteErrorClass::ImmutableConflict,
+            ),
+            ("rate limit", RemoteErrorClass::ImmutableConflict),
+            ("unauthorized", RemoteErrorClass::Authentication),
+            ("connection reset", RemoteErrorClass::Authentication),
+        ] {
+            errors.record(line);
+            assert_eq!(errors.signal, Some(class));
+        }
+        assert_eq!(
+            errors.into_failure(Some(5)).class,
+            RemoteErrorClass::Authentication
+        );
+        let mut errors = UploadErrors::default();
+        errors.record("unclassified helper failure");
+        assert_eq!(
+            errors.into_failure(Some(5)).class,
+            RemoteErrorClass::Retryable
+        );
     }
 }
 
@@ -723,13 +1332,99 @@ echo '{"level":"info","object":"packs/test.pack","msg":"Copied (new)"}' >&2
     }
 
     #[tokio::test]
+    async fn drive_finalization_timeout_checks_the_exact_pack_before_replaying() {
+        let key = noland_state_core::pack_key("01abcdef-0000-4000-8000-000000000000");
+        for (remote, result, invocations) in [
+            ("printf 12345678", Some(true), 2),
+            ("exit 9", Some(false), 3),
+            ("printf 87654321", None, 2),
+        ] {
+            let (root, mut storage, mut objects) = fixture(
+                &format!(
+                    r#"
+if [ ! -f previous ]; then
+  echo $$ > previous
+  echo '{{"stats":{{"bytes":8}}}}' >&2
+  exec sleep 10
+fi
+[ "$(cat checked-key)" = '{key}' ] || exit 7
+printf '%s\n' '{{"level":"info","object":"{key}","msg":"Copied (new)"}}' >&2
+"#
+                ),
+                2,
+            );
+            // All subprocesses are fixtures; only select the Drive recovery branch.
+            storage.provider_kind = ProviderKind::GoogleDrive;
+            objects[0].key = RemoteKey::new(key.clone());
+            let read = root.join("read.sh");
+            std::fs::write(&read, format!(
+                "cd '{}'\nif kill -0 \"$(cat previous)\" 2>/dev/null; then exit 7; fi\ncat > checked-key\n{remote}\n",
+                root.display()
+            )).unwrap();
+            storage.control_executable = Some(read);
+            let observer = Observer::default();
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(5),
+                storage.run_upload(
+                    vec!["copy".into(), "--immutable".into()],
+                    &objects,
+                    Some(&observer),
+                    |_, _| Ok(()),
+                    Duration::ZERO,
+                    policy(),
+                ),
+            )
+            .await
+            .unwrap();
+            let snapshots = observer.snapshots.lock().unwrap();
+            let last = snapshots.last().unwrap();
+            match result {
+                Some(recovered) => {
+                    outcome.unwrap();
+                    assert_eq!(
+                        observer.completed.lock().unwrap().as_slice(),
+                        &[key.clone()]
+                    );
+                    assert_eq!(last.packs_verified_after_timeout, usize::from(recovered));
+                    assert_eq!(last.attempt, if recovered { 1 } else { 2 });
+                }
+                None => {
+                    assert!(matches!(outcome, Err(StateError::Integrity(_))));
+                    assert!(observer.completed.lock().unwrap().is_empty());
+                }
+            }
+            assert_eq!(
+                last.last_failure_kind.as_deref(),
+                Some(FINALIZATION_TIMEOUT)
+            );
+            assert_eq!(storage.operation_metrics().rclone_invocations, invocations);
+            assert_eq!(storage.operation_metrics().remote_download_calls, 1);
+            assert_eq!(
+                std::fs::read_to_string(root.join("checked-key"))
+                    .unwrap()
+                    .trim_end(),
+                key
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn immutable_conflicts_do_not_retry_or_publish_stats_as_completions() {
         let (root, storage, objects) = fixture(
-            "echo '{\"stats\":{\"bytes\":8}}' >&2\necho 'immutable file modified' >&2\nexit 3",
+            r#"
+echo '{"stats":{"bytes":8}}' >&2
+echo 'immutable file modified' >&2
+printf '%20000s\n' 'benign follow-up' >&2
+exit 5
+"#,
             4,
         );
         let observer = Observer::default();
-        assert!(run(&storage, &objects, &observer, policy()).await.is_err());
+        let error = run(&storage, &objects, &observer, policy())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("ImmutableConflict"), "{error}");
         assert_eq!(storage.operation_metrics().rclone_invocations, 1);
         assert!(observer.completed.lock().unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();
@@ -794,6 +1489,45 @@ echo '{"level":"info","object":"packs/second.pack","msg":"Copied (new)"}' >&2
     }
 
     #[tokio::test]
+    async fn consecutive_group_members_get_independent_finalization_deadlines() {
+        let (root, storage, mut objects) = fixture(
+            r#"
+echo '{"stats":{"bytes":8,"transferring":[{"name":"packs/test.pack","percentage":100}]}}' >&2
+sleep 0.35
+printf '%s\n' '{"level":"info","object":"packs/test.pack","msg":"Copied (new)"}' '{"stats":{"bytes":12,"transferring":[{"name":"packs/second.pack","size":4,"bytes":4}]}}' >&2
+sleep 0.35
+echo '{"level":"info","object":"packs/second.pack","msg":"Copied (new)"}' >&2
+"#,
+            1,
+        );
+        std::fs::write(root.join("second"), b"more").unwrap();
+        objects.push(ImmutableUpload::new(
+            root.join("second"),
+            RemoteKey::new("packs/second.pack"),
+        ));
+        let observer = Observer::default();
+        let test_policy = UploadPolicy {
+            idle: Duration::from_secs(2),
+            finalization: Duration::from_millis(500),
+            ..policy()
+        };
+        run(&storage, &objects, &observer, test_policy)
+            .await
+            .unwrap();
+        assert_eq!(
+            observer.completed.lock().unwrap().as_slice(),
+            ["packs/test.pack", "packs/second.pack"]
+        );
+        let snapshots = observer.snapshots.lock().unwrap();
+        assert!(snapshots
+            .iter()
+            .any(|item| item.phase == "provider_finalizing"));
+        assert_eq!(snapshots.last().unwrap().finalization_restarts, 0);
+        assert_eq!(storage.operation_metrics().rclone_invocations, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_group_releases_only_confirmed_objects_and_retry_omits_their_staging_links() {
         let (root, storage, mut objects) = fixture(
             r#"
@@ -801,7 +1535,8 @@ if [ ! -f retried ]; then
   touch retried
   echo '{"level":"info","object":"packs/test.pack","msg":"Copied (new)"}' >&2
   echo 'connection reset' >&2
-  exit 5
+  printf '%20000s\n' 'benign follow-up' >&2
+  exit 1
 fi
 test ! -f pack || exit 9
 test -f second || exit 9
@@ -929,7 +1664,14 @@ echo '{"level":"info","object":"packs/test.pack","msg":"Copied (new)"}' >&2
 
     #[tokio::test]
     async fn actual_provider_rate_limit_still_reduces_network_admission() {
-        let (root, storage, objects) = fixture("echo '429 rate limit exceeded' >&2\nexit 5", 1);
+        let (root, storage, objects) = fixture(
+            r#"
+echo '429 rate limit exceeded' >&2
+printf '%20000s\n' 'benign follow-up' >&2
+exit 1
+"#,
+            1,
+        );
         let storage = storage.with_transfer_tuning(TransferTuning {
             max_parallel_uploads: 4,
             max_attempts: 1,

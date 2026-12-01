@@ -168,7 +168,8 @@ pub(crate) fn verify_pending_receipt(
         .as_ref()
         .context("source capture receipt seal is missing")?;
     ensure!(
-        pending.scope == app.record.autosave_scope()
+        pending.matches_source(&app.record)
+            && sealed["scope"]["providerId"] == pending.provider()
             && shared.store.verify_grant(
                 "tracking_capture_receipt",
                 &sealed["scope"],
@@ -242,7 +243,7 @@ impl Tracker {
         );
         let pending = app.pending.as_ref().unwrap();
         ensure!(
-            pending.full_scope && pending.scope == app.record.autosave_scope(),
+            pending.full_scope && pending.matches_source(&app.record),
             "selected-node or changed-provider work is not full-scope authority"
         );
         let proof = pending
@@ -366,7 +367,7 @@ impl Tracker {
         }
         let value = json!({
             "version": 1, "workId": pending.work_id, "softwareId": app.record.id,
-            "sourceIdentity": app.record.source_identity, "providerId": app.record.provider_id,
+            "sourceIdentity": app.record.source_identity, "providerId": pending.provider(),
             "generation": pending.generation, "metadataIdentity": pending.frozen_metadata_identity,
             "fullScope": true, "completeFileList": true, "keepsVersionHistory": true,
             "coverageScope": "approved_evidenced_roots_only",
@@ -418,7 +419,7 @@ impl Tracker {
             || app.record.unknown_generation != pending.unknown_generation
             || self.shared.watch_reset_requested.load(Ordering::Acquire)
                 > self.shared.watch_reset_confirmed.load(Ordering::Acquire)
-            || pending.scope != app.record.autosave_scope()
+            || !pending.matches_source(&app.record)
             || app.event_epoch.load(Ordering::Acquire) != pending.event_epoch
             || self.shared.uncertainty_epoch.load(Ordering::Acquire) != pending.uncertainty_epoch
             || app
@@ -562,7 +563,7 @@ impl Tracker {
             "capture receipt is already frozen for this work"
         );
         ensure!(
-            pending.scope == app.record.autosave_scope(),
+            pending.matches_source(&app.record),
             "source capture selection/provider changed"
         );
         ensure!(
@@ -661,9 +662,10 @@ impl Tracker {
         }
         receipt.revalidate()?;
         let files = expected_files(&pending.selected, &captured)?;
+        let provider = pending.provider().to_owned();
         let scope = json!({
             "version": 1, "workId": pending.work_id, "generation": pending.generation,
-            "softwareId": app.record.id, "providerId": app.record.provider_id,
+            "softwareId": app.record.id, "providerId": provider,
             "trackingScopeHash": bundle::digest(&app.record.tracking_scope())?,
             "metadataIdentity": pending.frozen_metadata_identity,
             "unknownGeneration": pending.unknown_generation,
@@ -692,15 +694,17 @@ impl Tracker {
             &self.shared.policy,
         )?;
         let sealed = json!({"scope": scope, "grant": grant, "reference": reference});
-        let mut record = app.record.clone();
-        record.capture_receipt = Some(sealed.clone());
+        let mut destination = app.record.for_destination(&provider);
+        destination.capture_receipt = Some(sealed.clone());
         let accepted_frame = crate::trackingresume::persist_accepted(
             &self.shared,
             app,
-            &mut record,
+            &mut destination,
             &sealed,
             &source_auth,
         )?;
+        let mut record = app.record.clone();
+        record.update_destination(&destination)?;
         record.bundle_index_source = Some(bundle::write_index(
             &captured,
             &record,
@@ -721,7 +725,7 @@ impl Tracker {
         pending.immutable_prepared_capture = immutable_prepared_capture;
         pending.original_frame = accepted_frame;
         app.record = record;
-        if let Some(reference) = &app.record.pending_work {
+        if let Some(reference) = app.record.pending_for(&provider) {
             self.shared
                 .frozen_frames
                 .lock()
@@ -769,11 +773,7 @@ impl Tracker {
         );
         let pending = app.pending.as_ref().unwrap();
         verify_pending_receipt(&self.shared, app, pending)?;
-        let provider = app
-            .record
-            .provider_id
-            .as_deref()
-            .context("capture provider is missing")?;
+        let provider = pending.provider();
         ensure!(
             self.shared.store.provider_writable(provider)?,
             "capture provider is no longer writable"
@@ -811,11 +811,7 @@ impl Tracker {
         );
         let pending = app.pending.as_ref().unwrap();
         verify_pending_receipt(&self.shared, app, pending)?;
-        let provider = app
-            .record
-            .provider_id
-            .as_deref()
-            .context("capture completion provider is missing")?;
+        let provider = pending.provider();
         ensure!(
             self.shared.store.provider_writable(provider)?,
             "capture completion provider is no longer writable"

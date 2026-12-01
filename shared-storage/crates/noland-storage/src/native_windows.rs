@@ -233,6 +233,16 @@ pub(crate) fn directory_acl_control(directory: &File) -> Result<File> {
     Ok(control)
 }
 
+/// Open only the known live config leaf with DACL-write rights. The caller's
+/// original reader stays open without write/delete sharing throughout readback.
+pub(crate) fn config_acl_control(directory: &File, observed: &WindowsMetadata) -> Result<File> {
+    let control = open(directory, "rclone.conf", false, 0x80 | 0x20000 | 0x40000, 1)?;
+    if !WindowsMetadata::from_file(&control)?.same_file_state(observed) {
+        return Err(rejected());
+    }
+    Ok(control)
+}
+
 pub(crate) fn replace_private_config(directory: &File) -> Result<()> {
     replace_private_file(directory, "rclone-native.tmp", "rclone.conf")
 }

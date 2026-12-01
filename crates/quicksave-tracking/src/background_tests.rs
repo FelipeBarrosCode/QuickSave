@@ -2,7 +2,9 @@
 //! Worker scheduling fixtures: private temporary sources, no Tracker startup,
 //! credential vault, live application, upload or durability bypass.
 use super::*;
-use crate::{metadata_index, trackingresume, Scheduler, Tracker, TrackingStore};
+use crate::{
+    metadata_index, trackingresume, Scheduler, Tracker, TrackingStore, UploadPreparationFailure,
+};
 use serde_json::{json, Value};
 use std::sync::{atomic::AtomicBool, Mutex, RwLock};
 
@@ -157,6 +159,7 @@ fn fixture() -> (
         app_running: None,
         capture_receipt: None,
         pending_work: None,
+        backup_destinations: Default::default(),
     };
     let runtime = Runtime {
         authorization_paused: false,
@@ -221,10 +224,7 @@ fn batch_defers_ticks_without_apps_lock_and_preserves_events_until_resume() {
     // A worker must return while another thread owns apps; no lock inversion.
     let worker_shared = shared.clone();
     let pending = std::thread::spawn(move || {
-        let mut pending = PendingTick {
-            audit_due: true,
-            ..Default::default()
-        };
+        let mut pending = PendingTick::default();
         for _ in 0..78 {
             deliver(
                 &worker_shared,
@@ -257,7 +257,7 @@ fn batch_defers_ticks_without_apps_lock_and_preserves_events_until_resume() {
     assert!(!tick_pending(&shared, &mut pending).1);
     assert!(!rebuild(&shared, &mut watcher, &mut registered).unwrap());
     drop(second);
-    assert!(pending.audit_due && pending.overflowed);
+    assert!(pending.overflowed);
     assert_eq!(pending.hints.len(), 1);
     clock.0.store(10_000, Ordering::Release);
     // Deterministic failure after both real namespace walks, before persistence.
@@ -352,13 +352,7 @@ fn guard_releases_on_batch_error_unwind_and_only_last_exit_wakes() {
 }
 
 #[test]
-fn long_audits_wait_a_full_interval_and_pending_hints_are_bounded() {
-    let mut audit = AuditCadence { completed_at: 0 };
-    assert!(audit.due(60_000, 60_000));
-    audit.completed(900_000);
-    assert!(!audit.due(900_000, 60_000));
-    assert!(!audit.due(959_999, 60_000));
-    assert!(audit.due(960_000, 60_000));
+fn pending_hints_are_bounded() {
     let mut pending = PendingTick::default();
     for index in 0..10_000 {
         pending.hint(format!("app-{index}"));
@@ -408,6 +402,90 @@ fn add_fixture_app(shared: &Shared, store: &Store, id: &str) {
             policy_pending: false,
         },
     );
+}
+
+#[test]
+fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources() {
+    let (_temp, shared, store, clock, receiver) = fixture();
+    add_fixture_app(&shared, &store, "second-app");
+    let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
+    let mut registered = BTreeMap::new();
+    assert!(rebuild(&shared, &mut watcher, &mut registered).unwrap());
+    let tracker = Tracker {
+        shared: shared.clone(),
+        worker: Mutex::new(None),
+    };
+    let mut pending = PendingTick::default();
+    clock.0.store(10_000, Ordering::Release);
+    assert!(tick_pending(&shared, &mut pending).1);
+    assert_eq!(shared.io.value()["fsWalks"], 4);
+    assert!(shared
+        .apps()
+        .unwrap()
+        .values()
+        .all(|app| !app.scheduler.needs_reconcile));
+    let idle_verifications = store.verifications.load(Ordering::Relaxed);
+    for elapsed in [70_000, 130_000, 3_600_000] {
+        clock.0.store(elapsed, Ordering::Release);
+        assert!(tick_pending(&shared, &mut pending).1);
+    }
+    assert_eq!(shared.io.value()["fsWalks"], 4);
+    assert_eq!(
+        store.verifications.load(Ordering::Relaxed),
+        idle_verifications
+    );
+
+    shared.uncertain(false);
+    assert!(tick_pending(&shared, &mut pending).1);
+    assert_eq!(
+        shared.io.value()["fsWalks"],
+        4,
+        "unknown gap must not start a scan"
+    );
+    assert!(shared
+        .apps()
+        .unwrap()
+        .values()
+        .all(|app| app.scheduler.needs_reconcile && app.force_hash));
+    let rows = tracker.software().unwrap();
+    assert!(rows
+        .iter()
+        .all(|row| row["status"] == "error" && row["dirty"] == true));
+
+    let source = shared.apps().unwrap()["fixture-app"].record.roots[0]
+        .path
+        .join("data");
+    deliver(&shared, Ok(Event::new(EventKind::Any).add_path(source)));
+    for hint in receiver.try_iter() {
+        if let Hint::Software(id) = hint {
+            pending.hint(id);
+        }
+    }
+    assert!(tick_pending(&shared, &mut pending).1);
+    clock.0.store(3_602_000, Ordering::Release);
+    assert!(tick_pending(&shared, &mut pending).1);
+    assert_eq!(
+        shared.io.value()["fsWalks"],
+        6,
+        "reconcile only the app with a routed event"
+    );
+    assert!(
+        !shared.apps().unwrap()["fixture-app"]
+            .scheduler
+            .needs_reconcile
+    );
+    assert!(
+        shared.apps().unwrap()["second-app"]
+            .scheduler
+            .needs_reconcile
+    );
+    tracker.scan_metadata("second-app").unwrap();
+    assert!(
+        !shared.apps().unwrap()["second-app"]
+            .scheduler
+            .needs_reconcile
+    );
+    assert_eq!(shared.io.value()["fsWalks"], 8);
 }
 
 #[test]
@@ -832,6 +910,25 @@ fn guarded_identical_audit_keeps_the_arc_and_avoids_a_rewrite() {
 }
 
 #[test]
+fn upload_reconcile_reuses_the_measured_index_identity() {
+    let (_temporary, shared, _store, _clock, _receiver) = fixture();
+    let mut apps = shared.apps().unwrap();
+    let app = apps.get_mut("fixture-app").unwrap();
+    shared.reconcile_mode(app, false, false).unwrap();
+    let original = app.index_identity.clone();
+    model::SNAPSHOT_IDENTITY_PASSES.set(0);
+    bundle::INDEX_EMISSION_CALLS.set(0);
+    shared.reconcile_mode(app, false, false).unwrap();
+    assert_eq!(app.index_identity, original);
+    assert_eq!(
+        model::SNAPSHOT_IDENTITY_PASSES.get(),
+        2,
+        "only the scan bound and the signed index reuse check need a pass"
+    );
+    assert_eq!(bundle::INDEX_EMISSION_CALLS.get(), 0);
+}
+
+#[test]
 fn upload_scope_cannot_label_an_older_snapshot_with_a_new_event_epoch() {
     let (_temporary, shared, store, clock, _receiver) = fixture();
     let _slots = ReconcileSlots::acquire(&shared, 1).unwrap();
@@ -848,9 +945,10 @@ fn upload_scope_cannot_label_an_older_snapshot_with_a_new_event_epoch() {
     let error = shared
         .prepare_upload_mode(app, "synthetic-provider", None, false, true)
         .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("source changed while the upload scope was prepared"));
+    assert!(matches!(
+        error.downcast_ref::<UploadPreparationFailure>(),
+        Some(UploadPreparationFailure::SourceChanged)
+    ));
     assert!(app.pending.is_none() && app.scheduler.flight.is_none());
     assert_eq!(app.observation_event_epoch, 0);
     assert_eq!(app.event_epoch.load(Ordering::Acquire), 1);

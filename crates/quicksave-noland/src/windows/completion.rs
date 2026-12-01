@@ -3,8 +3,8 @@
 //! publication authority. Uses this Windows adapter's actual QSWREC1 + No Land
 //! metadata envelopes, never the Unix source agent's private envelope schema.
 use super::*;
-use noland_state_core::{bundle_dir, BundleManifest};
-use noland_storage::{RemoteKey, SharedStorageProvider};
+use noland_state_core::BundleManifest;
+use noland_storage::{read_committed_manifest_exact, SharedStorageProvider};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 #[path = "completion_tests.rs"]
@@ -252,6 +252,15 @@ fn verify_scope(
 
 type CheckGrant<'a> = dyn Fn(&str, &Value, &Value) -> Result<bool> + 'a;
 
+fn capture_record(store: &WorkspaceStore, plan: &FrozenPlan) -> Result<Value> {
+    let (software, _, _, _, origin) = upload_context(plan)?;
+    if origin.automatic {
+        store.software_record(software)
+    } else {
+        store.software_record_for_backup_destination(software, &plan.provider)
+    }
+}
+
 /// Current settings only, not current file contents. A newer dirty generation
 /// remains dirty: this barrier never writes state or substitutes its generation.
 fn check_current(
@@ -262,7 +271,7 @@ fn check_current(
     grant: &CheckGrant<'_>,
 ) -> Result<Value> {
     let (software, instance, app, _, origin) = upload_context(plan)?;
-    let record = store.software_record(software)?;
+    let record = capture_record(store, plan)?;
     let document = store.document()?;
     let provider = document
         .providers
@@ -382,8 +391,7 @@ pub(super) fn accepted(
     source_auth: &Value,
 ) -> Result<()> {
     let store = workspace(inner)?;
-    let (software, _, _, _, _) = upload_context(&job.plan)?;
-    let record = store.software_record(software)?;
+    let record = capture_record(&store, &job.plan)?;
     let receipt = json!({"scope":record["captureReceipt"]["scope"],"grant":record["captureReceipt"]["grant"]});
     verify_scope(
         &job.plan,
@@ -446,25 +454,12 @@ pub(super) async fn record_committed(
         .get(&job.plan.operation)
         .cloned()
         .context("original accepted native capture proof is missing")?;
-    let marker_key = RemoteKey::new(format!(
-        "{}/COMMITTED",
-        bundle_dir(&prepared.app.app_id, prepared.bundle_id)
-    ));
-    let marker = provider
-        .read_small(&marker_key, 64)
-        .await
-        .map_err(source_error)?;
-    let marker = std::str::from_utf8(&marker)
-        .context("source COMMITTED marker is not canonical UUID text")?;
-    ensure!(
-        marker == prepared.commit_id.to_string(),
-        "actual source COMMITTED marker belongs to another publication"
-    );
-    let actual = read_committed_manifest(
+    let actual = read_committed_manifest_exact(
         provider,
         &job.access.master,
         &prepared.app.app_id,
         prepared.bundle_id,
+        prepared.commit_id,
     )
     .await
     .map_err(source_error)?;
@@ -489,7 +484,7 @@ pub(super) async fn record_committed(
         instance: inner.instance,
         repository_binding: repository.clone(),
         accepted,
-        marker: marker.into(),
+        marker: commit.to_string(),
         manifest: actual,
     };
     let hash = full_scope::metadata_digest(&document)?;
@@ -784,7 +779,7 @@ impl NativeEngine {
                 .lock()
                 .map_err(poison)?
                 .contains_key(&operation)
-                && store.software_record(software)? == current,
+                && capture_record(&store, &plan)? == current,
             "native completion authority changed during verification"
         );
         // Fresh nonce revocation check at this explicit barrier, never a status

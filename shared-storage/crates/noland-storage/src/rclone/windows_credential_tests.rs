@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Windows-only synthetic files, ACLs and callbacks. Never starts a helper,
-//! browser, account request or native credential vault.
+//! Windows-only synthetic files, ACLs and callbacks. Only the ignored local
+//! transport test starts a verified helper; no account or vault is used.
 use super::*;
 use crate::{register_native_private_credential_sink, NativePrivateCredentialSink};
 use noland_rclone_adapter::{session_from_input, AdapterCredential, AdapterInput, TokenMode};
@@ -75,13 +75,9 @@ impl Fixture {
             file.write_all(text.as_bytes()).unwrap();
             file.sync_all().unwrap();
         }
-        let file = noland_snapshot::SourcePath::new(&temporary)
-            .unwrap()
-            .open_regular()
-            .unwrap();
-        crate::native_fs::verify_private_file(&file).unwrap();
-        assert!(noland_snapshot::native_metadata::verify_private_file(&file).is_err());
-        drop(file);
+        // Windows can materialize the ACE as inherited or explicit. The
+        // production verifier checks (and if needed protects) the published
+        // rclone.conf leaf, never the helper's temporary file.
         fs::rename(temporary, config).unwrap();
     }
 }
@@ -140,6 +136,63 @@ fn windows_failed_handoff_survives_startup_then_checked_recovery() {
     finish_retained_credential_session(&run, &execution, &fixture.session).unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(!config.parent().unwrap().exists());
+}
+
+#[test]
+fn windows_staging_residue_does_not_block_drive_refresh_or_its_next_session() {
+    let fixture = Fixture::new();
+    let (registration, calls) = fixture.sink(false);
+    let run = fixture.root.join("run");
+    let (config, guard) = write_guarded_ephemeral_session(&run, &fixture.session).unwrap();
+    let namespace = config.parent().unwrap();
+    let stage = StagingTree::create_under(namespace, "metadata-single").unwrap();
+    let scratch = stage.root.clone();
+    // Model a crash before the temporary repository object could be recorded
+    // for staged cleanup. This fixture never contains provider credentials.
+    fs::write(scratch.join("encrypted-object"), b"synthetic ciphertext").unwrap();
+    drop(stage);
+    assert!(scratch.is_dir());
+    fixture.replace_as_rclone(&config);
+    guard.finish().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    registration.checkpoint().unwrap();
+    assert!(scratch.is_dir());
+    assert!(!config.exists());
+    assert!(!namespace.join("session.json").exists());
+    assert!(retained_credential_sessions(&run).unwrap().is_empty());
+    let (_, next) = write_guarded_ephemeral_session(&run, &fixture.session).unwrap();
+    next.finish().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn windows_missing_session_document_never_ignores_remaining_credentials_or_unknown_files() {
+    let fixture = Fixture::new();
+    let run = fixture.root.join("run");
+    let (config, guard) = write_guarded_ephemeral_session(&run, &{
+        let mut session = fixture.session.clone();
+        session.provider = "local".into();
+        session.backend_type = "local".into();
+        session.config_ini = format!("[{}]\ntype = local\n", session.remote_name);
+        session
+    })
+    .unwrap();
+    let namespace = config.parent().unwrap().to_owned();
+    guard.finish().unwrap();
+    crate::native_fs::create_private_directory(&namespace).unwrap();
+    for name in [
+        "rclone.conf",
+        "rclone-native.tmp",
+        "unrecognized.tmp",
+        ".noland-rclone-metadata-single-12345678-1234-4234-8234-123456789abc",
+    ] {
+        let path = namespace.join(name);
+        fs::write(&path, b"synthetic retained data").unwrap();
+        assert!(retained_credential_sessions(&run).is_err(), "{name}");
+        assert_eq!(fs::read(&path).unwrap(), b"synthetic retained data");
+        fs::remove_file(path).unwrap();
+    }
+    assert!(retained_credential_sessions(&run).unwrap().is_empty());
 }
 
 #[test]
@@ -222,4 +275,86 @@ fn windows_immutable_batch_staging_unlinks_readonly_leases_without_mutating_the_
     let mut permissions = fs::metadata(&pack).unwrap().permissions();
     permissions.set_readonly(false);
     fs::set_permissions(&pack, permissions).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "run alone with a verified Windows rclone helper and native volume-flush permission"]
+async fn windows_guarded_exact_read_accepts_benign_rclone_json_stderr() -> Result<()> {
+    // Run this one test in its own process with --ignored --exact: the native
+    // runtime is process-local and cannot be reset. The expected digest must
+    // come from a trusted package, not from hashing an unverified input path.
+    let helper = PathBuf::from(
+        std::env::var_os("QUICKSAVE_TEST_RCLONE_EXE")
+            .expect("set an absolute path to the verified packaged helper"),
+    );
+    let digest = blake3::Hash::from_hex(
+        std::env::var("QUICKSAVE_TEST_RCLONE_BLAKE3").expect("set the verified helper digest"),
+    )
+    .expect("expected a BLAKE3 digest in hex");
+    crate::pin_native_rclone_resource(&helper, *digest.as_bytes())?;
+
+    struct Sandbox(PathBuf);
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!("quicksave-exact-local-{}", uuid::Uuid::new_v4()));
+    crate::native_fs::create_private_directory(&root)?;
+    let sandbox = Sandbox(root);
+    let remote = sandbox.0.join("cloud");
+    let literal_key = "catalog/ literal[!];key";
+    fs::create_dir_all(remote.join("catalog/dir"))?;
+    fs::write(remote.join(literal_key), b"\x00\xffabc")?;
+    fs::write(remote.join("catalog/empty"), [])?;
+    fs::write(remote.join("catalog/dir/child"), b"must not be returned")?;
+    crate::install_native_rclone_for_local_tests(&helper, &sandbox.0)?;
+
+    let session = EphemeralRcloneSession {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        provider: "local".into(),
+        backend_type: "local".into(),
+        remote_name: "exact_read_fixture".into(),
+        root: remote.to_str().unwrap().into(),
+        config_ini: "[exact_read_fixture]\ntype = local\n".into(),
+        expires_at_unix: 0,
+        upload_concurrency: None,
+    };
+    let (config, guard) = write_guarded_ephemeral_session(&sandbox.0.join("run"), &session)?;
+    let mut storage = RcloneStorage::try_from_session(&session, &config)?;
+    assert!(storage.credential_handoff.is_some());
+    // Explicit stats produce one NOTICE record on exit, without relying on
+    // timing or changing what the guarded local read selects.
+    storage
+        .extra_args
+        .extend(["--stats=1h", "--stats-log-level=NOTICE"].map(str::to_owned));
+
+    assert!(matches!(
+        storage
+            .read_small(&RemoteKey::new("catalog/missing"), 5)
+            .await,
+        Err(StateError::NotFound(_))
+    ));
+    assert!(storage
+        .read_small(&RemoteKey::new("catalog/empty"), 0)
+        .await?
+        .is_empty());
+    assert_eq!(
+        storage.read_small(&RemoteKey::new(literal_key), 5).await?,
+        b"\x00\xffabc"
+    );
+    assert!(matches!(
+        storage.read_small(&RemoteKey::new("catalog/dir"), 64).await,
+        Err(StateError::Storage(_))
+    ));
+    assert!(matches!(
+        storage.read_small(&RemoteKey::new(literal_key), 4).await,
+        Err(StateError::Integrity(_))
+    ));
+    assert_eq!(storage.metadata_read_metrics().attempts, 5);
+    assert_eq!(storage.operation_metrics().remote_stat_calls, 0);
+    assert_eq!(storage.download_limiter.active(), 0);
+    guard.finish()?;
+    assert!(!config.exists());
+    Ok(())
 }

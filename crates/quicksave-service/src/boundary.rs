@@ -31,6 +31,9 @@ pub fn engine_error(error: &anyhow::Error) -> &'static str {
     if let Some(message) = crate::provider_health_diagnostic(error) {
         return message;
     }
+    if let Some(failure) = error.downcast_ref::<quicksave_tracking::UploadPreparationFailure>() {
+        return failure.message();
+    }
     #[cfg(windows)]
     if error.is::<quicksave_noland::WindowsRclonePackageUnavailable>() {
         return WINDOWS_RCLONE_PACKAGE_UNAVAILABLE;
@@ -69,7 +72,9 @@ pub fn engine_error(error: &anyhow::Error) -> &'static str {
 }
 
 fn public_activity_error(error: &str) -> &'static str {
-    if let Some(message) = quicksave_noland::ProviderProbeFailure::approved_message(error) {
+    if let Some(message) = quicksave_noland::ProviderProbeFailure::approved_message(error)
+        .or_else(|| quicksave_tracking::UploadPreparationFailure::approved_message(error))
+    {
         return message;
     }
     match error {

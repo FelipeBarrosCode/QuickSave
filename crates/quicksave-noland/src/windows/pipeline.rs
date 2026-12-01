@@ -16,17 +16,29 @@ use noland_state_core::{
     BackupMode, ConsistencyKind, ManifestApp, ManifestFile, ManifestSource, PersistenceClass,
     SemanticRole,
 };
-use noland_storage::{PackUploadSession, RollingUploadWindow};
+use noland_storage::{
+    streaming_upload::{
+        self, CaptureQueue, Limits, Ready, UploadEvent, CHUNK_RECORD_BYTES, PACK_HEADER_BYTES,
+    },
+    PackUploadSession, RollingUploadWindow,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use std::sync::atomic::AtomicUsize;
+use std::collections::VecDeque;
 #[cfg(test)]
 #[path = "pipeline_tests.rs"]
 mod tests;
 
 const WAVE_BYTES: u64 = PACK_TARGET;
 const MAX_WAVE_CHUNKS: usize = 16_384;
+const WAVE_PACK_SLOTS: usize = 2;
+// A Windows wave seals at PACK_TARGET, so one bounded tail pack is possible.
+const MAX_WAVE_PACK_BYTES: u64 = WAVE_BYTES
+    + FASTCDC_MAX
+    + MAX_WAVE_CHUNKS as u64 * CHUNK_RECORD_BYTES
+    + WAVE_PACK_SLOTS as u64 * PACK_HEADER_BYTES;
 const MAX_WAVES: usize = 200_000;
 const FILE_RECEIPT_BATCH: usize = 1024;
+const CAPTURE_PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 const RECEIPT_MAGIC: &[u8; 8] = b"QSWREC1\0";
 
 /// Device authentication protects captured hashes in metadata-only plans:
@@ -72,7 +84,47 @@ struct Header {
     operation: Uuid,
     parent: Option<Uuid>,
     inherited: Vec<PackIndexEntry>,
+    #[serde(default)]
+    capture_layout: CaptureLayout,
 }
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CaptureLayout {
+    #[default]
+    LegacyFixedV1,
+    // Changes to the shared range boundaries require a new layout version.
+    ByteBoundedV2,
+}
+impl CaptureLayout {
+    fn ranges(self, sizes: impl ExactSizeIterator<Item = u64>) -> Vec<(usize, usize)> {
+        let count = sizes.len();
+        match self {
+            Self::LegacyFixedV1 => (0..count)
+                .step_by(FILE_RECEIPT_BATCH)
+                .map(|start| (start, (start + FILE_RECEIPT_BATCH).min(count)))
+                .collect(),
+            Self::ByteBoundedV2 => {
+                // A small-file wave and all of its members must stay inside
+                // one durable FileBatch. Keep its ordinals and name unchanged.
+                let mut sizes = sizes;
+                let mut ranges = Vec::new();
+                for start in (0..count).step_by(FILE_RECEIPT_BATCH) {
+                    ranges.extend(
+                        streaming_upload::capture_ranges(
+                            sizes.by_ref().take(FILE_RECEIPT_BATCH),
+                            FILE_RECEIPT_BATCH,
+                        )
+                        .into_iter()
+                        .map(|(first, end)| (start + first, start + end)),
+                    );
+                }
+                ranges
+            }
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WaveReceipt {
@@ -114,6 +166,132 @@ struct Wave {
     lease: Option<Arc<CasLease>>,
     cached: Option<WaveReceipt>,
 }
+#[derive(Clone, Copy)]
+struct WaveBudget {
+    first: usize,
+    count: usize,
+    bytes: u64,
+}
+
+impl WaveBudget {
+    fn for_wave(sequence: usize, wave: &Wave) -> Result<Self> {
+        let (count, bytes) = if let Some(saved) = &wave.cached {
+            let bytes = saved
+                .packs
+                .iter()
+                .try_fold(0u64, |sum, pack| sum.checked_add(pack.bytes))
+                .context("retained native wave byte bound overflow")?;
+            (saved.packs.len().max(1), bytes)
+        } else {
+            let body = wave
+                .hashes
+                .iter()
+                .try_fold(0u64, |sum, (_, size)| {
+                    sum.checked_add(*size)?.checked_add(CHUNK_RECORD_BYTES)
+                })
+                .context("native wave byte bound overflow")?;
+            let count = if body.saturating_add(PACK_HEADER_BYTES) > PACK_TARGET {
+                2
+            } else {
+                1
+            };
+            (
+                count,
+                body.checked_add(count as u64 * PACK_HEADER_BYTES)
+                    .context("native wave byte bound overflow")?,
+            )
+        };
+        ensure!(
+            count <= WAVE_PACK_SLOTS && bytes <= MAX_WAVE_PACK_BYTES,
+            "native wave exceeds shared pack admission bounds"
+        );
+        Ok(Self {
+            first: sequence * WAVE_PACK_SLOTS,
+            count,
+            bytes,
+        })
+    }
+}
+
+#[derive(Default)]
+struct PackHandoff {
+    reserved: HashMap<usize, u64>,
+    ready: VecDeque<Ready>,
+    // Volatile scheduling ordinals never enter a local receipt or remote key.
+    // A wave can complete only when every pack in its durable receipt does.
+    remaining: HashMap<usize, (usize, usize, usize)>,
+}
+
+impl PackHandoff {
+    fn reserve(&mut self, budget: WaveBudget) {
+        self.reserved.insert(budget.first, budget.bytes);
+        for pack in 1..budget.count {
+            self.reserved.insert(budget.first + pack, 0);
+        }
+    }
+
+    fn accept(
+        &mut self,
+        budget: WaveBudget,
+        receipt: WaveReceipt,
+    ) -> Result<Option<(usize, usize)>> {
+        let (file, wave) = (receipt.file, receipt.wave);
+        ensure!(
+            receipt.packs.len() <= budget.count
+                && receipt
+                    .packs
+                    .iter()
+                    .try_fold(0u64, |sum, pack| sum.checked_add(pack.bytes))
+                    .is_some_and(|size| size <= budget.bytes),
+            "native sealed packs exceed their shared reservation"
+        );
+        for pack in 0..budget.count {
+            let expected = if pack == 0 { budget.bytes } else { 0 };
+            ensure!(
+                self.reserved.remove(&(budget.first + pack)) == Some(expected),
+                "missing native wave reservation"
+            );
+        }
+        if receipt.packs.is_empty() {
+            return Ok(Some((file, wave)));
+        }
+        let remaining = (1 << receipt.packs.len()) - 1;
+        ensure!(
+            self.remaining
+                .insert(budget.first, (file, wave, remaining))
+                .is_none(),
+            "duplicate native wave admission"
+        );
+        for (ordinal, pack) in receipt.packs.into_iter().enumerate() {
+            let id = budget.first + ordinal;
+            self.reserved.insert(id, pack.bytes);
+            self.ready.push_back(Ready::new(id, pack));
+        }
+        Ok(None)
+    }
+
+    fn uploaded(&mut self, id: usize) -> Result<Option<(usize, usize)>> {
+        let first = id / WAVE_PACK_SLOTS * WAVE_PACK_SLOTS;
+        let (file, wave, remaining) = self
+            .remaining
+            .get_mut(&first)
+            .context("uploaded pack has no native wave owner")?;
+        let flag = 1 << (id - first);
+        ensure!(
+            *remaining & flag != 0,
+            "duplicate/foreign native wave pack completion"
+        );
+        *remaining &= !flag;
+        if *remaining == 0 {
+            let wave = (*file, *wave);
+            self.remaining.remove(&first);
+            Ok(Some(wave))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 struct SmallBatch {
     owner: Option<usize>,
     wave: Option<WaveBuilder>,
@@ -198,6 +376,72 @@ impl<T> Drop for OwnedWorker<T> {
     }
 }
 
+type CodecTask = Box<dyn FnOnce() + Send>;
+
+/// Codec concurrency is independent of provider slots. Dropping the scheduler
+/// discards queued work and joins every codec before the operation can return.
+struct CodecPool {
+    send: Option<std::sync::mpsc::SyncSender<CodecTask>>,
+    workers: Vec<JoinHandle<()>>,
+    closing: Arc<AtomicBool>,
+}
+impl CodecPool {
+    fn new(workers: usize) -> Result<Self> {
+        let (send, receive) = std::sync::mpsc::sync_channel::<CodecTask>(workers);
+        let receive = Arc::new(Mutex::new(receive));
+        let mut pool = Self {
+            send: Some(send),
+            workers: Vec::with_capacity(workers),
+            closing: Arc::new(AtomicBool::new(false)),
+        };
+        for _ in 0..workers {
+            let receive = Arc::clone(&receive);
+            let closing = Arc::clone(&pool.closing);
+            pool.workers.push(
+                std::thread::Builder::new()
+                    .name("quicksave-win-pack".into())
+                    .spawn(move || loop {
+                        let task = receive
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .recv();
+                        match task {
+                            Ok(task) if !closing.load(Ordering::Acquire) => task(),
+                            _ => break,
+                        }
+                    })?,
+            );
+        }
+        Ok(pool)
+    }
+
+    fn submit<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<T>>> {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        self.send
+            .as_ref()
+            .context("native codec pool closed")?
+            .try_send(Box::new(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("native codec panicked")));
+                let _ = send.send(result);
+            }))
+            .map_err(|_| anyhow::anyhow!("native codec queue unavailable"))?;
+        Ok(receive)
+    }
+}
+impl Drop for CodecPool {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        self.send.take();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
 struct Capture {
     plan: Arc<FrozenPlan>,
     master: MasterKey,
@@ -226,6 +470,86 @@ pub(super) async fn upload(
         Some(phase) => result.inspect_err(log.on_failure(phase)),
         None => result, // The first streaming error was already logged before draining.
     }
+}
+
+async fn inherited_index(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    app: &AppId,
+    log: UploadLog,
+    phase: &mut Option<UploadPhase>,
+) -> Result<(Option<Uuid>, Vec<PackIndexEntry>)> {
+    let catalog = load_catalog(provider, master).await.map_err(|error| {
+        log.metadata_failure(UploadPhase::InheritedCatalog, &error);
+        source_error(error)
+    })?;
+    log.event(UploadPhase::InheritedCatalog, UploadReason::Loaded);
+    let parent = catalog
+        .apps
+        .iter()
+        .find(|candidate| &candidate.app_id == app)
+        .map(|candidate| candidate.latest_bundle_id);
+    *phase = Some(UploadPhase::InheritedPackIndex);
+    let Some(parent) = parent else {
+        log.event(UploadPhase::InheritedPackIndex, UploadReason::NoParent);
+        return Ok((None, Vec::new()));
+    };
+    log.event(UploadPhase::InheritedPackIndex, UploadReason::Started);
+    let inherited = match noland_storage::read_pack_index(provider, master, app, parent).await {
+        Ok(index) => index,
+        Err(missing @ StateError::NotFound(_)) => {
+            // The older writer could omit index.enc entirely. Only an exact,
+            // authenticated, committed manifest with no payload proves that
+            // nothing is missing. Preserve its lineage without reusing packs.
+            let manifest = read_committed_manifest(provider, master, app, parent)
+                .await
+                .map_err(|error| {
+                    log.metadata_failure(UploadPhase::InheritedPackIndex, &error);
+                    source_error(error)
+                })?;
+            let declared_commit = catalog
+                .apps
+                .iter()
+                .find(|candidate| &candidate.app_id == app)
+                .and_then(|candidate| {
+                    candidate
+                        .bundles
+                        .iter()
+                        .find(|entry| entry.bundle_id == parent)
+                })
+                .map(|entry| entry.commit_id);
+            ensure!(
+                declared_commit == Some(manifest.commit_id),
+                "parent manifest commit does not match the authenticated catalog"
+            );
+            if manifest.files.iter().all(|file| {
+                file.chunks.is_empty()
+                    && match file.file_type.as_str() {
+                        "file" => file.size == 0,
+                        "directory" | "symlink" => true,
+                        _ => false,
+                    }
+            }) {
+                log.event(
+                    UploadPhase::InheritedPackIndex,
+                    UploadReason::ParentHasNoChunks,
+                );
+                return Ok((Some(parent), Vec::new()));
+            }
+            log.metadata_failure(UploadPhase::InheritedPackIndex, &missing);
+            return Err(source_error(missing));
+        }
+        Err(error) => {
+            log.metadata_failure(UploadPhase::InheritedPackIndex, &error);
+            return Err(source_error(error));
+        }
+    };
+    ensure!(
+        inherited.len() <= MAX_CHUNKS,
+        "native inherited pack-index bound exceeded"
+    );
+    log.event(UploadPhase::InheritedPackIndex, UploadReason::Loaded);
+    Ok((Some(parent), inherited))
 }
 
 async fn upload_exact(
@@ -284,30 +608,15 @@ async fn upload_exact(
                     header
                 }
                 None => {
-                    *phase = Some(UploadPhase::InheritedIndex);
-                    log.event(UploadPhase::InheritedIndex, UploadReason::Started);
-                    let catalog = load_catalog(provider, master).await.map_err(source_error)?;
-                    let parent = catalog
-                        .apps
-                        .iter()
-                        .find(|candidate| &candidate.app_id == app)
-                        .map(|candidate| candidate.latest_bundle_id);
-                    let inherited = match parent {
-                        Some(parent) => {
-                            noland_storage::read_pack_index(provider, master, app, parent)
-                                .await
-                                .map_err(source_error)?
-                        }
-                        None => Vec::new(),
-                    };
-                    ensure!(
-                        inherited.len() <= MAX_CHUNKS,
-                        "native inherited pack-index bound exceeded"
-                    );
+                    *phase = Some(UploadPhase::InheritedCatalog);
+                    log.event(UploadPhase::InheritedCatalog, UploadReason::Started);
+                    let (parent, inherited) =
+                        inherited_index(provider, master, app, log, phase).await?;
                     let header = Header {
                         operation: job.plan.operation,
                         parent,
                         inherited,
+                        capture_layout: CaptureLayout::ByteBoundedV2,
                     };
                     *phase = Some(UploadPhase::LocalStaging);
                     write_document(
@@ -340,20 +649,23 @@ async fn upload_exact(
                 inherited.insert(entry.chunk_hash.clone(), entry);
             }
             let inherited = Arc::new(inherited);
-            let resources = WorkerResources::detect();
-            // Shared aggregate resource policy: FastCDC/compression workspaces,
-            // stack and decoder buffers are not each given a whole-machine budget.
-            let budget = resources
-                .cpu_workers(
-                    TransferWorkload::Throughput,
-                    3 * FASTCDC_MAX + 2 * 1024 * 1024,
-                )
-                .clamp(2, 16);
-            let capture_workers = (budget / 3).clamp(1, 4).min(files.len());
-            let pack_workers = budget
-                .saturating_sub(capture_workers)
-                .clamp(1, 4)
-                .min(provider.transfer_tuning().max_parallel_uploads.max(1));
+            let ranges = header
+                .capture_layout
+                .ranges(files.iter().map(|file| file.size));
+            let (readers, codecs) =
+                WorkerResources::detect().backup_worker_budget(TransferWorkload::Throughput);
+            let tuning = provider.transfer_tuning().normalized();
+            let upload_slots = streaming_upload::upload_slots(&tuning);
+            // The provider window runs independently of CPU preparation. Keep
+            // the legacy whole-wave floor so retained ciphertext can still drain.
+            let byte_limit = tuning
+                .max_bulk_bytes
+                .max(MAX_WAVE_PACK_BYTES)
+                .min(MAX_WAVE_PACK_BYTES * upload_slots as u64);
+            let limits = Limits::new(upload_slots, byte_limit, PACK_TARGET);
+            let capture_workers = readers.min(ranges.len());
+            let pack_workers = codecs.min(limits.capacity);
+            log.capture_budget(ranges.len(), capture_workers, pack_workers, &limits);
             let cas_path = inner.paths.cache.join("cas").join("chunks");
             ensure_private_directory(&cas_path)?;
             let cas = LocalCas::new(&cas_path).map_err(source_error)?;
@@ -366,7 +678,7 @@ async fn upload_exact(
                 );
                 handles.insert(root.logical.clone(), Arc::new(handle));
             }
-            let (send, mut receive) = mpsc::channel(pack_workers * 2);
+            let (send, capture_events) = mpsc::channel(pack_workers * 2);
             let failed = Arc::new(AtomicBool::new(false));
             let previous: BTreeMap<String, (FileStamp, ManifestFile)> =
                 match read_document(&directory, "unchanged.enc", master, job.plan.operation)? {
@@ -401,30 +713,31 @@ async fn upload_exact(
             log.event(UploadPhase::SourceCapture, UploadReason::Started);
             let producer = {
                 let capture = Arc::clone(&capture);
+                let queue = CaptureQueue::new(
+                    ranges
+                        .iter()
+                        .map(|&(start, end)| files[start..end].iter().map(|file| file.size)),
+                    noland_cas::SMALL_FILE_THRESHOLD,
+                );
                 OwnedWorker::start("quicksave-win-capture", move || {
-                    let next = AtomicUsize::new(0);
                     std::thread::scope(|scope| {
                         let mut workers = Vec::new();
-                        for _ in 0..capture_workers {
+                        for worker in 0..capture_workers {
                             let capture = Arc::clone(&capture);
-                            let next = &next;
+                            let queue = &queue;
+                            let ranges = &ranges;
                             workers.push(scope.spawn(move || {
                                 loop {
                                     if capture.stopped() {
                                         break;
                                     }
-                                    let index =
-                                        next.fetch_add(FILE_RECEIPT_BATCH, Ordering::AcqRel);
-                                    let count = match &capture.plan.work {
-                                        Work::Upload { files, .. } => files.len(),
-                                        _ => 0,
-                                    };
-                                    if index >= count {
+                                    let Some(range) =
+                                        queue.claim(worker == 0 && capture_workers > 1)
+                                    else {
                                         break;
-                                    }
-                                    if let Err(error) = capture
-                                        .batch(index, (index + FILE_RECEIPT_BATCH).min(count))
-                                    {
+                                    };
+                                    let (start, end) = ranges[range];
+                                    if let Err(error) = capture.batch(start, end) {
                                         capture.failed.store(true, Ordering::Release);
                                         let _ = capture.send.try_send(Event::Failure(error));
                                         return Err(anyhow::anyhow!(
@@ -456,22 +769,26 @@ async fn upload_exact(
             // Only worker clones keep event senders alive. Retaining this Arc
             // would make EOF depend on the consumer itself.
             drop(capture);
+            // Drop the receiver before joining the producer on every early exit.
+            // This wakes any readers blocked on a full channel without polling.
+            let mut receive = capture_events;
+            let codecs = CodecPool::new(pack_workers)?;
             let session =
                 PackUploadSession::new(provider, Some(&inner.db), Some(job.plan.operation));
-            let upload_started = AtomicBool::new(false);
-            let mut window = RollingUploadWindow::new(
-                pack_workers,
-                provider
-                    .transfer_tuning()
-                    .max_bulk_bytes
-                    .max(WAVE_BYTES + FASTCDC_MAX)
-                    .min((WAVE_BYTES + FASTCDC_MAX) * pack_workers as u64),
-            );
+            let group_limit = limits.group_limit(provider);
+            let mut preparing = RollingUploadWindow::new(pack_workers, byte_limit);
+            let mut uploads = RollingUploadWindow::new(limits.slots, byte_limit);
+            let mut handoff = PackHandoff::default();
+            let mut waiting = None::<(WaveBudget, Wave)>;
+            let mut prepared = None;
+            let mut completed_waves = Vec::new();
+            let mut upload_started = false;
             let mut results: Vec<Option<FileReceipt>> = (0..files.len()).map(|_| None).collect();
             let mut ready_waves = vec![0usize; files.len()];
             let mut ready_wave_ids = BTreeSet::new();
-            let mut ready_batches = BTreeSet::new();
+            let mut batches = FileCheckpoints::new(files.len());
             let mut captured_files = 0u64;
+            let mut last_progress = std::time::Instant::now();
             let mut index = (*inherited).clone();
             let mut known = inherited.keys().cloned().collect::<BTreeSet<_>>();
             let mut packed_bytes = 0u64;
@@ -486,10 +803,145 @@ async fn upload_exact(
                 Some(files.len() as u64),
                 "files",
             )?;
-            while !eof || !window.is_empty() {
-                let room = window.can_push(WAVE_BYTES + FASTCDC_MAX);
+            loop {
+                // Collect already-sealed work before selecting a group. Do not
+                // wait for another Windows codec just to make a larger upload.
+                loop {
+                    let result = if let Some(result) = prepared.take() {
+                        Some(result)
+                    } else {
+                        tokio::select! {
+                            biased;
+                            result = preparing.next(), if !preparing.is_empty() => result,
+                            _ = std::future::ready(()) => None,
+                        }
+                    };
+                    let Some(result) = result else { break };
+                    match result {
+                        Ok((budget, receipt)) if first_error.is_none() => {
+                            if let Some(wave) = handoff.accept(budget, receipt)? {
+                                completed_waves.push(wave);
+                            }
+                        }
+                        Err(error) if first_error.is_none() => {
+                            first_error = Some(source_error(error));
+                            failed.store(true, Ordering::Release);
+                            receive.close();
+                        }
+                        _ => {}
+                    }
+                }
+                if first_error.is_some() {
+                    break;
+                }
+                {
+                    for (file, wave) in completed_waves.drain(..) {
+                        ensure!(
+                            file < ready_waves.len() && ready_wave_ids.insert((file, wave)),
+                            "duplicate/foreign prepared native wave receipt"
+                        );
+                        ready_waves[file] += 1;
+                        checkpoint_files(
+                            &directory,
+                            master,
+                            job.plan.operation,
+                            file,
+                            &results,
+                            &ready_waves,
+                            &mut batches,
+                        )?;
+                    }
+                    if let Some((budget, _)) = &waiting {
+                        let (objects, bytes) =
+                            streaming_upload::reservation_snapshot(&handoff.reserved, &uploads);
+                        if preparing.can_push(budget.bytes)
+                            && objects + budget.count <= limits.capacity
+                            && bytes + budget.bytes <= limits.bytes
+                        {
+                            let (budget, wave) = waiting.take().unwrap();
+                            handoff.reserve(budget);
+                            let admitted = if let Some(cached) = &wave.cached {
+                                for entry in cached.packs.iter().flat_map(|pack| &pack.entries) {
+                                    known.insert(entry.chunk_hash.clone());
+                                }
+                                BTreeSet::new()
+                            } else {
+                                wave.hashes
+                                    .iter()
+                                    .filter(|(hash, _)| known.insert(hash.clone()))
+                                    .map(|(hash, _)| hash.clone())
+                                    .collect::<BTreeSet<_>>()
+                            };
+                            let master = master.clone();
+                            let directory = Arc::clone(&directory);
+                            let path = path.clone();
+                            let operation = job.plan.operation;
+                            let db = inner.db.clone();
+                            let check = Arc::clone(&provider.check);
+                            if wave_count == 1 {
+                                log.event(UploadPhase::PreparePack, UploadReason::Started);
+                            }
+                            *phase = Some(UploadPhase::PreparePack);
+                            let worker = codecs.submit(move || {
+                                prepare_wave(
+                                    wave, admitted, &directory, &path, &master, operation, &db,
+                                    &check,
+                                )
+                            })?;
+                            *phase = Some(UploadPhase::CapturePipeline);
+                            preparing
+                                .push(budget.bytes, async move {
+                                    worker
+                                        .await
+                                        .context("native codec result unavailable")
+                                        .and_then(|result| result)
+                                        .map(|receipt| (budget, receipt))
+                                        .inspect_err(log.on_failure(UploadPhase::PreparePack))
+                                        .map_err(|_| {
+                                            StateError::Storage(
+                                                "native prepared wave failed".into(),
+                                            )
+                                        })
+                                })
+                                .map_err(source_error)?;
+                        }
+                    }
+                    let prepare_more = !eof || waiting.is_some() || !preparing.is_empty();
+                    *phase = Some(UploadPhase::UploadPacks);
+                    while streaming_upload::enqueue_ready_group(
+                        &mut handoff.ready,
+                        &mut handoff.reserved,
+                        &mut uploads,
+                        &limits,
+                        group_limit,
+                        prepare_more,
+                        &session,
+                    )
+                    .map_err(source_error)?
+                    .is_some()
+                    {
+                        if !upload_started {
+                            log.event(UploadPhase::UploadPacks, UploadReason::Started);
+                            upload_started = true;
+                        }
+                    }
+                    *phase = Some(UploadPhase::CapturePipeline);
+                }
+                if eof
+                    && waiting.is_none()
+                    && handoff.ready.is_empty()
+                    && preparing.is_empty()
+                    && uploads.is_empty()
+                {
+                    break;
+                }
+                // Every blocked wave must have admitted work to release its budget.
+                ensure!(
+                    (!eof && waiting.is_none()) || !preparing.is_empty() || !uploads.is_empty(),
+                    "native shared scheduler has no work able to release capacity"
+                );
                 tokio::select! {
-                    event = receive.recv(), if !eof && (room || first_error.is_some()) => {
+                    event = receive.recv(), if !eof && waiting.is_none() => {
                         match event {
                             None => eof = true,
                             Some(Event::Failure(error)) => {
@@ -511,10 +963,14 @@ async fn upload_exact(
                                     results[file_index] = Some(receipt);
                                     captured_files += 1;
                                     checkpoint_files(&directory, master, job.plan.operation, file_index,
-                                        &results, &ready_waves, &mut ready_batches)?;
-                                    inner.progress(job.plan.operation, "capturing_and_uploading",
-                                        captured_files,
-                                        Some(files.len() as u64), "files")?;
+                                        &results, &ready_waves, &mut batches)?;
+                                    if captured_files == 1 || captured_files == files.len() as u64
+                                        || last_progress.elapsed() >= CAPTURE_PROGRESS_INTERVAL
+                                    {
+                                        inner.progress(job.plan.operation, "capturing_and_uploading",
+                                            captured_files, Some(files.len() as u64), "files")?;
+                                        last_progress = std::time::Instant::now();
+                                    }
                                 }
                             }
                             Some(Event::Wave(wave)) if first_error.is_none() => {
@@ -526,76 +982,55 @@ async fn upload_exact(
                                     receive.close();
                                     continue;
                                 }
-                                let admitted = if let Some(cached) = &wave.cached {
-                                    for entry in cached.packs.iter().flat_map(|pack| &pack.entries) {
-                                        known.insert(entry.chunk_hash.clone());
+                                match WaveBudget::for_wave(wave_count, &wave) {
+                                    Ok(budget) => waiting = Some((budget, wave)),
+                                    Err(error) => {
+                                        log.event(UploadPhase::PreparePack, UploadReason::Failed);
+                                        first_error = Some(error);
+                                        failed.store(true, Ordering::Release);
+                                        receive.close();
                                     }
-                                    BTreeSet::new()
-                                } else {
-                                    wave.hashes.iter().filter(|(hash, _)| known.insert(hash.clone()))
-                                        .map(|(hash, _)| hash.clone()).collect::<BTreeSet<_>>()
-                                };
-                                let master = master.clone();
-                                let directory = Arc::clone(&directory);
-                                let path = path.clone();
-                                let operation = job.plan.operation;
-                                let db = inner.db.clone();
-                                let check = Arc::clone(&provider.check);
-                                if wave_count == 1 {
-                                    log.event(UploadPhase::PreparePack, UploadReason::Started);
                                 }
-                                *phase = Some(UploadPhase::PreparePack);
-                                let worker = OwnedWorker::start("quicksave-win-pack", move || {
-                                    prepare_wave(wave, admitted, &directory, &path, &master, operation, &db, &check)
-                                })?;
-                                *phase = Some(UploadPhase::CapturePipeline);
-                                let session = &session;
-                                let upload_started = &upload_started;
-                                window.push(WAVE_BYTES + FASTCDC_MAX, async move {
-                                    let receipt = worker.finish().await.inspect_err(log.on_failure(UploadPhase::PreparePack))
-                                        .map_err(|_| StateError::Storage("native prepared wave failed".into()))?;
-                                    let packs = receipt.packs.iter().map(|pack|
-                                        (pack.pack_id.clone(), pack.path.clone())).collect::<Vec<_>>();
-                                    // Session work includes local journaling and may reuse packs without a copy.
-                                    if !packs.is_empty() && !upload_started.swap(true, Ordering::Relaxed) {
-                                        log.event(UploadPhase::UploadPacks, UploadReason::Started);
-                                    }
-                                    session.upload(&packs).await.inspect_err(log.on_failure(UploadPhase::UploadPacks))?;
-                                    Ok(receipt)
-                                }).map_err(source_error)?;
                             }
                             Some(_) => {} // Failure drain: never admit more work.
                         }
                     }
-                    result = window.next(), if !window.is_empty() => {
-                        match result {
-                            Some(Ok(receipt)) => {
-                                ensure!(receipt.file < ready_waves.len()
-                                    && ready_wave_ids.insert((receipt.file, receipt.wave)),
-                                    "duplicate/foreign prepared native wave receipt");
-                                ready_waves[receipt.file] += 1;
-                                checkpoint_files(&directory, master, job.plan.operation, receipt.file,
-                                    &results, &ready_waves, &mut ready_batches)?;
-                                for pack in receipt.packs {
+                    result = preparing.next(), if !preparing.is_empty() => {
+                        prepared = result;
+                    }
+                    event = streaming_upload::upload_event(&mut uploads), if !uploads.is_empty() => {
+                        match event {
+                            UploadEvent::Completed(Ok(packs)) if first_error.is_none() => {
+                                for (ordinal, pack) in packs {
                                     packed_bytes = packed_bytes.saturating_add(pack.bytes);
                                     for entry in pack.entries {
                                         ensure!(index.len() < MAX_CHUNKS || index.contains_key(&entry.chunk_hash),
                                             "native prepared pack-index bound exceeded");
                                         index.insert(entry.chunk_hash.clone(), entry);
                                     }
+                                    if let Some(wave) = handoff.uploaded(ordinal)? {
+                                        completed_waves.push(wave);
+                                    }
                                 }
                             }
-                            Some(Err(error)) => {
-                                if first_error.is_none() { first_error = Some(source_error(error)); }
+                            UploadEvent::Completed(Err(error)) if first_error.is_none() => {
+                                log.pack_failure(&error);
+                                first_error = Some(source_error(error));
                                 failed.store(true, Ordering::Release);
                                 receive.close();
                             }
-                            None => {}
+                            _ => {}
                         }
                     }
                 }
             }
             receive.close();
+            // Window futures own the reaped helper and its checked credential
+            // attempt. Stop siblings instead of polling their retry budgets;
+            // durable pack receipts and ciphertext survive for the same plan.
+            drop(uploads);
+            drop(preparing);
+            drop(codecs);
             let producer_result = producer.finish().await;
             if let Some(error) = first_error {
                 *phase = None;
@@ -603,6 +1038,13 @@ async fn upload_exact(
             }
             *phase = Some(UploadPhase::SourceCapture);
             producer_result?;
+            ensure!(
+                handoff.reserved.is_empty()
+                    && handoff.remaining.is_empty()
+                    && ready_wave_ids.len() == wave_count
+                    && batches.remaining.iter().all(|&count| count == 0),
+                "native capture drained without all shared upload receipts"
+            );
             let mut files = results
                 .into_iter()
                 .map(|file| {
@@ -724,10 +1166,13 @@ async fn upload_exact(
     *phase = Some(UploadPhase::VerifyPacks);
     (provider.check)().map_err(source_error)?;
     check_roots(roots)?;
-    log.event(UploadPhase::VerifyPacks, UploadReason::Started);
+    let verify = log.begin(UploadPhase::VerifyPacks);
+    inner.progress(job.plan.operation, "verifying_packs", 0, None, "packs")?;
     // No recapture or changed selection on retries. All packs were uploaded
     // before prepared.enc; the source's immutable completion receipts remain the
     // authority for retransmission, not local plaintext or a UI enabled bit.
+    *phase = Some(UploadPhase::ReadRetiredPackIndex);
+    let read_retired = log.begin(UploadPhase::ReadRetiredPackIndex);
     let retired = noland_storage::retired_pack_ids(provider, master)
         .await
         .map_err(source_error)?;
@@ -738,11 +1183,17 @@ async fn upload_exact(
             .any(|entry| retired.contains(&entry.pack_id)),
         "original frozen revision references explicitly deleted packs"
     );
-    verify_referenced_packs(provider, &prepared.index).await?;
+    read_retired.finish(Some(retired.len()));
+    verify_referenced_packs(provider, &prepared.index, log, phase).await?;
+    verify.finish(None);
     *phase = Some(UploadPhase::AcceptCapture);
+    let accept = log.begin(UploadPhase::AcceptCapture);
+    inner.progress(job.plan.operation, "validating_capture", 0, None, "files")?;
     capture::accept(inner, job, &prepared.manifest)?;
     (provider.check)().map_err(source_error)?;
+    accept.finish(None);
     *phase = Some(UploadPhase::CommitManifest);
+    let commit_manifest = log.begin(UploadPhase::CommitManifest);
     inner.progress(job.plan.operation, "publishing_manifest", 0, None, "files")?;
     noland_storage::commit_bundle_with_pack_index_for_operation(
         provider,
@@ -755,7 +1206,9 @@ async fn upload_exact(
     )
     .await
     .map_err(source_error)?;
+    commit_manifest.finish(None);
     *phase = Some(UploadPhase::PublishCatalog);
+    let publish_catalog = log.begin(UploadPhase::PublishCatalog);
     (provider.check)().map_err(source_error)?;
     check_roots(roots)?;
     inner.progress(job.plan.operation, "publishing_catalog", 0, None, "files")?;
@@ -776,6 +1229,7 @@ async fn upload_exact(
             .any(|candidate| candidate.bundle_id == *bundle && candidate.commit_id == *commit),
         "native committed revision was not verified in the live catalog"
     );
+    publish_catalog.finish(None);
     *phase = Some(UploadPhase::CommittedReceipt);
     (provider.check)().map_err(source_error)?;
     check_roots(roots)?;
@@ -797,23 +1251,11 @@ impl Capture {
     fn stopped(&self) -> bool {
         self.stop.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire)
     }
-    fn send_event(&self, mut event: Event) -> Result<()> {
-        loop {
-            ensure!(!self.stopped(), "native capture consumer stopped");
-            match self.send.try_send(event) {
-                Ok(()) => return Ok(()),
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    bail!("native capture consumer closed")
-                }
-                Err(mpsc::error::TrySendError::Full(pending)) => {
-                    event = pending;
-                    // Bounded native producer backpressure, interruptible by
-                    // failure/shutdown. No blocking_send may outlive its receiver
-                    // and deadlock an error-path joined worker.
-                    std::thread::park_timeout(Duration::from_millis(5));
-                }
-            }
-        }
+    fn send_event(&self, event: Event) -> Result<()> {
+        ensure!(!self.stopped(), "native capture consumer stopped");
+        self.send
+            .blocking_send(event)
+            .map_err(|_| anyhow::anyhow!("native capture consumer closed"))
     }
     fn batch(&self, start: usize, end: usize) -> Result<()> {
         (self.check)().map_err(source_error)?;
@@ -1049,6 +1491,9 @@ impl Capture {
         )
     }
     fn saved_file(&self, index: usize) -> Result<Option<FileReceipt>> {
+        let Work::Upload { files, .. } = &self.plan.work else {
+            bail!("native capture kind mismatch");
+        };
         let batch = index / FILE_RECEIPT_BATCH;
         let mut batches = self.file_batches.lock().map_err(poison)?;
         if !batches.contains_key(&batch) {
@@ -1062,8 +1507,14 @@ impl Capture {
                 ensure!(
                     saved.operation == self.plan.operation
                         && saved.batch == batch
-                        && !saved.files.is_empty()
-                        && saved.files.len() <= FILE_RECEIPT_BATCH,
+                        && saved.files.len()
+                            == (files.len() - batch * FILE_RECEIPT_BATCH).min(FILE_RECEIPT_BATCH)
+                        && saved
+                            .files
+                            .iter()
+                            .enumerate()
+                            .all(|(offset, receipt)| receipt.index
+                                == batch * FILE_RECEIPT_BATCH + offset),
                     "native stable-file receipt batch binding changed"
                 );
             }
@@ -1072,7 +1523,7 @@ impl Capture {
         Ok(batches
             .get(&batch)
             .and_then(|saved| saved.as_ref())
-            .and_then(|saved| saved.files.iter().find(|file| file.index == index))
+            .and_then(|saved| saved.files.get(index % FILE_RECEIPT_BATCH))
             .cloned())
     }
     fn check_file_receipt(
@@ -1741,6 +2192,31 @@ fn prepared_wave_index(
     Ok(index)
 }
 
+struct FileCheckpoints {
+    ready: Vec<bool>,
+    remaining: Vec<usize>,
+}
+impl FileCheckpoints {
+    fn new(files: usize) -> Self {
+        Self {
+            ready: vec![false; files],
+            remaining: (0..files)
+                .step_by(FILE_RECEIPT_BATCH)
+                .map(|start| (files - start).min(FILE_RECEIPT_BATCH))
+                .collect(),
+        }
+    }
+
+    fn mark_ready(&mut self, file: usize) -> bool {
+        if std::mem::replace(&mut self.ready[file], true) {
+            return false;
+        }
+        let remaining = &mut self.remaining[file / FILE_RECEIPT_BATCH];
+        *remaining -= 1;
+        *remaining == 0
+    }
+}
+
 fn checkpoint_files(
     directory: &ReceiptDirectory,
     master: &MasterKey,
@@ -1748,21 +2224,21 @@ fn checkpoint_files(
     file: usize,
     files: &[Option<FileReceipt>],
     ready_waves: &[usize],
-    ready: &mut BTreeSet<usize>,
+    checkpoints: &mut FileCheckpoints,
 ) -> Result<()> {
-    let batch = file / FILE_RECEIPT_BATCH;
-    if ready.contains(&batch) {
+    let Some(receipt) = &files[file] else {
+        return Ok(());
+    };
+    ensure!(
+        ready_waves[file] <= receipt.waves,
+        "extra waves for captured file"
+    );
+    if ready_waves[file] != receipt.waves || !checkpoints.mark_ready(file) {
         return Ok(());
     }
+    let batch = file / FILE_RECEIPT_BATCH;
     let start = batch * FILE_RECEIPT_BATCH;
     let end = (start + FILE_RECEIPT_BATCH).min(files.len());
-    if !(start..end).all(|index| {
-        files[index]
-            .as_ref()
-            .is_some_and(|receipt| ready_waves[index] == receipt.waves)
-    }) {
-        return Ok(());
-    }
     let name = file_batch_name(batch);
     if read_document::<FileBatch>(directory, &name, master, operation)?.is_none() {
         let batch = FileBatch {
@@ -1775,7 +2251,6 @@ fn checkpoint_files(
         };
         write_document(directory, &name, master, operation, &batch)?;
     }
-    ready.insert(batch);
     Ok(())
 }
 
@@ -1865,7 +2340,11 @@ fn previous_files(
 async fn verify_referenced_packs(
     provider: &dyn SharedStorageProvider,
     index: &[PackIndexEntry],
+    log: UploadLog,
+    phase: &mut Option<UploadPhase>,
 ) -> Result<()> {
+    *phase = Some(UploadPhase::BuildPackBounds);
+    let build = log.begin(UploadPhase::BuildPackBounds);
     let mut bounds = BTreeMap::<String, u64>::new();
     for entry in index {
         let end = entry
@@ -1878,6 +2357,10 @@ async fn verify_referenced_packs(
             .and_modify(|bound| *bound = (*bound).max(end))
             .or_insert(end);
     }
+    let count = bounds.len();
+    build.finish(Some(count));
+    *phase = Some(UploadPhase::VerifyReferencedPacks);
+    let stats = log.begin(UploadPhase::VerifyReferencedPacks);
     let width = provider
         .transfer_tuning()
         .max_parallel_downloads
@@ -1916,7 +2399,11 @@ async fn verify_referenced_packs(
             _ => {}
         }
     }
-    failure.map_or(Ok(()), Err)
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    stats.finish(Some(count));
+    Ok(())
 }
 
 pub(super) fn read_document<T: DeserializeOwned>(

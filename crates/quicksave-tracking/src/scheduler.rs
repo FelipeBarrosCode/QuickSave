@@ -50,7 +50,7 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Periodic audits do not repeatedly postpone a real event's quiet period.
+    /// Invalidating coverage does not postpone a real event's quiet period.
     pub fn require_reconcile(&mut self) {
         self.needs_reconcile = true;
     }
@@ -84,10 +84,22 @@ impl Scheduler {
     }
 
     pub fn begin(&mut self, work_id: String, now: u64) -> Result<Flight> {
+        self.begin_destination(work_id, now, true)
+    }
+
+    pub(crate) fn begin_destination(
+        &mut self,
+        work_id: String,
+        now: u64,
+        default_destination: bool,
+    ) -> Result<Flight> {
         ensure!(!self.paused, "tracking scope is paused");
         ensure!(!self.needs_reconcile, "source reconciliation is required");
         ensure!(self.flight.is_none(), "one upload per software is allowed");
-        ensure!(now >= self.retry_at, "upload is in backoff");
+        ensure!(
+            !default_destination || now >= self.retry_at,
+            "upload is in backoff"
+        );
         let flight = Flight {
             work_id,
             generation: self.dirty_generation,
@@ -125,6 +137,31 @@ impl Scheduler {
         } else {
             self.backoff(now);
         }
+        self.needs_reconcile = true;
+        Ok(())
+    }
+
+    pub(crate) fn complete_destination(
+        &mut self,
+        work_id: &str,
+        generation: u64,
+        success: bool,
+        fully_confirmed: bool,
+        now: u64,
+        default_destination: bool,
+    ) -> Result<()> {
+        if default_destination {
+            return self.complete(work_id, generation, success, fully_confirmed, now);
+        }
+        // Share the source flight, but do not reset, back off, or mark the
+        // default destination saved because of another destination's result.
+        ensure!(
+            self.flight
+                .as_ref()
+                .is_some_and(|flight| flight.work_id == work_id && flight.generation == generation),
+            "upload completion does not match the original work/generation"
+        );
+        self.flight = None;
         self.needs_reconcile = true;
         Ok(())
     }
@@ -209,6 +246,25 @@ mod tests {
         assert!(!s.ready(13_100, true)); // Must reconcile the in-flight mutation.
         s.observed(true, true).unwrap();
         assert!(s.ready(13_100, true));
+    }
+
+    #[test]
+    fn manual_alternate_destination_does_not_inherit_or_clear_default_backoff() {
+        let mut scheduler = Scheduler::new(3, 1, 0).unwrap();
+        scheduler.failed(1);
+        scheduler.observed(true, false).unwrap();
+        let retry_at = scheduler.retry_at();
+        assert!(scheduler.begin("default".into(), 2).is_err());
+        let other = scheduler
+            .begin_destination("other".into(), 2, false)
+            .unwrap();
+        scheduler
+            .complete_destination("other", other.generation, true, true, 3, false)
+            .unwrap();
+        assert_eq!(scheduler.retry_at(), retry_at);
+        assert_eq!(scheduler.last_confirmed_uploaded_generation, 1);
+        assert!(scheduler.flight.is_none());
+        assert!(scheduler.needs_reconcile);
     }
 
     #[test]

@@ -2,7 +2,7 @@ import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { MAX_POLL_REQUESTS, POLL_INTERVAL_MS, useQuickSave } from './useQuickSave'
-import { record } from './api'
+import { providerSelectable, record } from './api'
 import { activity, appTracking, dashboard, provider, respond } from './test/fixtures'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(() => true) }))
@@ -20,6 +20,41 @@ async function ready() {
   return hook
 }
 async function tick() { await act(async () => { await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS) }) }
+
+it('offers saved connections for native verification on use without probing on startup', async () => {
+  const oauth = { ...provider, kind: 'google_drive', status: 'connecting' }
+  vi.mocked(invoke).mockImplementation(async (command, args) =>
+    record(args)?.query === 'dashboard' ? {
+      ...dashboard, providers: [
+        { ...oauth, verifyOnUse: true },
+        { ...oauth, id: 'new-provider' },
+        { ...oauth, id: 'failed-provider', status: 'error', verifyOnUse: true },
+      ],
+    } : respond(command, args as Record<string, unknown>))
+  const { result } = await ready()
+  expect(result.current.ready).toBe(true)
+  expect(result.current.dashboard?.providers[0].status).toBe('connecting')
+  expect(result.current.dashboard?.providers.filter(providerSelectable).map((item) => item.id)).toEqual([provider.id])
+  await tick(); await tick()
+  expect(vi.mocked(invoke).mock.calls.map(([, args]) => record(args)?.query)).toEqual(['dashboard', 'app_tracking', 'activity'])
+})
+
+it('does not reread an idle dashboard in a loop for pending index rows', async () => {
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (record(args)?.query === 'dashboard') return { ...dashboard, software: [
+      { ...dashboard.software[0], startupReadOnly: true },
+    ] }
+    if (record(args)?.query === 'app_tracking') return { ...appTracking, state: 'ready' }
+    return respond(command, args as Record<string, unknown>)
+  })
+  const { result } = await ready()
+  expect(result.current.trackedSoftware[0].startupReadOnly).toBe(true)
+  await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+  const reads = () => vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'dashboard').length
+  expect(reads()).toBe(1)
+  await act(async () => { await result.current.refresh() })
+  expect(reads()).toBe(2)
+})
 
 describe('bounded activity polling', () => {
   it('does not queue tracking or activity reads while startup waits for Keychain consent', async () => {
@@ -243,6 +278,28 @@ describe('native state remains authoritative', () => {
     expect(result.current.ready).toBe(false)
     await act(async () => { await result.current.run('upload', { softwareId: 'test', providerId: provider.id }) })
     expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'workspace_prepare')).toHaveLength(0)
+  })
+  it('releases accepted actions before dashboard refresh and keeps controls usable if it fails', async () => {
+    let failRefresh!: (error: Error) => void
+    let reads = 0
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (record(args)?.query === 'dashboard') {
+        if (++reads === 1) return dashboard
+        return new Promise((_, reject) => { failRefresh = reject })
+      }
+      if (command === 'workspace_execute') return { operationId: activity.id }
+      return respond(command, args as Record<string, unknown>)
+    })
+    const { result } = await ready()
+    await act(async () => { await result.current.run('upload', { softwareId: 'software-test', providerId: provider.id }) })
+    expect(reads).toBe(2)
+    expect(result.current.busy).toBeNull()
+    expect(result.current.activity[0].id).toBe(activity.id)
+    await act(async () => { failRefresh(new Error('dashboard unavailable')) })
+    expect(result.current.error).toContain('dashboard unavailable')
+    expect(result.current.ready).toBe(true)
+    await act(async () => { await result.current.run('cancel', { operationId: activity.id }) })
+    expect(vi.mocked(invoke).mock.calls.filter(([command]) => command === 'workspace_execute')).toHaveLength(2)
   })
   it('abandons pending consent on unmount without executing a late ticket or cancelling running work', async () => {
     const { result, unmount } = await ready()

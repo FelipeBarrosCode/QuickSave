@@ -119,7 +119,9 @@ pub async fn clear_repository_activity(
     activity: &RepositoryActivity,
 ) -> Result<()> {
     let k = key(activity.claim_id);
-    if provider.stat(&k).await?.is_none() {
+    // Reuse the adapter's bounded exact-key stat for deletion control. It
+    // reaps a timed-out helper before returning; no extra probe is needed.
+    if provider.stat_for_deletion(&k).await?.is_none() {
         return Ok(());
     }
     let current: RepositoryActivity = open_metadata(
@@ -136,7 +138,7 @@ pub async fn clear_repository_activity(
     provider.delete_object(&k).await?;
     // An acknowledged delete is not proof that this exact execution's claim
     // disappeared. Never retry it or report release until absence is confirmed.
-    if provider.stat(&k).await?.is_some() {
+    if provider.stat_for_deletion(&k).await?.is_some() {
         return Err(StateError::Conflict(
             "repository activity cleanup requires same-instance recovery; acknowledged delete did not confirm claim absence".into(),
         ));

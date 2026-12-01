@@ -501,7 +501,7 @@ fn changed_metadata_projection_does_not_latch_authorization_denial() {
 }
 
 #[test]
-fn idle_native_ticks_skip_authority_io_but_audit_still_checks_denial() {
+fn idle_native_ticks_skip_authority_io_but_source_events_still_check_denial() {
     let mut h = Harness::new();
     let root = h.root("idle-source");
     fs::write(root.join("save.dat"), b"one").unwrap();
@@ -509,18 +509,19 @@ fn idle_native_ticks_skip_authority_io_but_audit_still_checks_denial() {
     h.scan(&id);
     let before = h.store.verification_calls.load(Ordering::Relaxed);
     for _ in 0..100 {
-        assert!(native::tick(&h.tracker.shared, BTreeSet::new(), false, false).is_empty());
+        assert!(native::tick(&h.tracker.shared, BTreeSet::new(), false).is_empty());
     }
     assert_eq!(h.store.verification_calls.load(Ordering::Relaxed), before);
     // Advance the injected worker clock beyond enrollment's quiet period.
     Arc::get_mut(&mut h.tracker.shared).unwrap().origin =
         Instant::now() - std::time::Duration::from_secs(10);
-    *h.store.failing_verification.lock().unwrap() = Some(("tracking".into(), id));
-    assert!(native::tick(&h.tracker.shared, BTreeSet::new(), false, true).is_empty());
+    *h.store.failing_verification.lock().unwrap() = Some(("tracking".into(), id.clone()));
+    increment_epoch(&h.tracker.shared.apps().unwrap()[&id].event_epoch).unwrap();
+    assert!(native::tick(&h.tracker.shared, BTreeSet::new(), false).is_empty());
     assert!(h.store.verification_calls.load(Ordering::Relaxed) > before);
     let after = h.store.verification_calls.load(Ordering::Relaxed);
     for _ in 0..10 {
-        native::tick(&h.tracker.shared, BTreeSet::new(), false, true);
+        native::tick(&h.tracker.shared, BTreeSet::new(), false);
     }
     assert_eq!(h.store.verification_calls.load(Ordering::Relaxed), after);
 }
@@ -705,7 +706,10 @@ fn changing_provider_revokes_autosave_and_requires_a_new_provider_baseline() {
     let changed = h.tracker.set_provider(&id, Some("provider-b")).unwrap();
     assert_eq!(changed["autosave"], false);
     assert_eq!(h.scan(&id)["software"]["dirty"], true);
-    assert!(h.tracker.begin_upload(&id, "provider-a", None).is_err());
+    let original = h.tracker.begin_upload(&id, "provider-a", None).unwrap();
+    assert_eq!(original["providerId"], "provider-a");
+    assert_eq!(original["captureSource"]["baselineKind"], "full");
+    h.finish(&original, true);
     assert!(h
         .tracker
         .configure_autosave(&id, "provider-a", true)

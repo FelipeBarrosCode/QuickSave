@@ -17,6 +17,73 @@ use std::{
     path::PathBuf,
 };
 
+/// Fixed capture failures safe for native traces and activity history. The
+/// underlying filesystem/store error stays private in Rust's error chain.
+#[derive(Clone, Copy, Debug)]
+pub enum UploadPreparationFailure {
+    UnresolvedRoots,
+    WorkPending,
+    RetainedWork,
+    SourceChanged,
+    TrackingApproval,
+    LocalIndex,
+    SourceDbRevision,
+    SaveFrozenWork,
+}
+
+impl UploadPreparationFailure {
+    const ALL: [Self; 8] = [
+        Self::UnresolvedRoots,
+        Self::WorkPending,
+        Self::RetainedWork,
+        Self::SourceChanged,
+        Self::TrackingApproval,
+        Self::LocalIndex,
+        Self::SourceDbRevision,
+        Self::SaveFrozenWork,
+    ];
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::UnresolvedRoots => "unresolved_roots",
+            Self::WorkPending => "work_pending",
+            Self::RetainedWork => "retained_work",
+            Self::SourceChanged => "source_changed",
+            Self::TrackingApproval => "tracking_approval",
+            Self::LocalIndex => "local_index_reconciliation",
+            Self::SourceDbRevision => "source_db_revision",
+            Self::SaveFrozenWork => "persist_frozen_work",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::UnresolvedRoots => "Some app roots could not be verified. Refresh app tracking or select a partial backup of verified files.",
+            Self::WorkPending => "A backup for this app is already in progress.",
+            Self::RetainedWork => "An interrupted backup must be recovered before starting another for this app. QuickSave kept the original plan.",
+            Self::SourceChanged => "The app files changed during preparation. Close the app or its updater if possible, then try the backup again.",
+            Self::TrackingApproval => "QuickSave could not verify this app's tracking approval. Refresh app tracking and review any native permission prompt.",
+            Self::LocalIndex => "QuickSave could not reconcile this app's local file index. Check the app's tracking diagnostics before retrying.",
+            Self::SourceDbRevision => "The approved application index is no longer the current registered revision. Review the app and approve a new backup.",
+            Self::SaveFrozenWork => "QuickSave could not verify that the local backup plan was saved. No upload started.",
+        }
+    }
+
+    pub fn approved_message(text: &str) -> Option<&'static str> {
+        Self::ALL
+            .into_iter()
+            .map(Self::message)
+            .find(|message| *message == text)
+    }
+}
+
+impl fmt::Display for UploadPreparationFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+impl std::error::Error for UploadPreparationFailure {}
+
 /// Numeric-only, debug opt-in timing. Never includes identities, paths or errors.
 /// Drop also measures failed operations; a timing line is not a success verdict.
 pub(crate) struct StageTimer {

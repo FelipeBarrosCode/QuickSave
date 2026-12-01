@@ -1087,6 +1087,7 @@ mod tests {
                 app_running: None,
                 capture_receipt: None,
                 pending_work: None,
+                backup_destinations: Default::default(),
             };
             let identity_evidence = json!([]);
             record.auto_enrollment = Some(AutoEnrollment {

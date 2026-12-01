@@ -475,6 +475,9 @@ describe('provider sheet and native privacy', () => {
     await within(row).findByRole('button', { name: 'Checking connection…' })
     await waitFor(() => expect(calls.some((call) => call.command === 'workspace_execute')).toBe(true))
     expect((within(otherRow).getByRole('button', { name: 'Check connection' }) as HTMLButtonElement).disabled).toBe(true)
+    expect((within(dialog).getByLabelText('Cloud provider') as HTMLSelectElement).disabled).toBe(false)
+    expect((within(otherRow).getByRole('button', { name: 'Disconnect' }) as HTMLButtonElement).disabled).toBe(false)
+    expect((within(row).getByRole('button', { name: 'Disconnect' }) as HTMLButtonElement).disabled).toBe(true)
     expect(within(row).getByText('error · Read-only')).toBeTruthy()
     const confirmed = structuredClone(nativeDashboard)
     confirmed.providers[0].status = 'connected'
@@ -491,6 +494,17 @@ describe('provider sheet and native privacy', () => {
     nativeDashboard.providers[0].status = status
     const dialog = await providers()
     expect(within(dialog).queryByRole('button', { name: 'Check connection' })).toBeNull()
+    expect(preparations()).toHaveLength(0)
+  })
+  it('shows saved sign-in with a catalog problem without offering to reauthorize', async () => {
+    nativeDashboard.providers = [{ ...driveProvider, status: 'error', repositoryRecoveryRequired: true,
+      error: 'Backup files have no verified catalog.' }]
+    nativeDashboard.summary.connectedProviders = 0
+    const dialog = await providers()
+    expect(within(dialog).getByText('Signed in · Repository recovery required')).toBeTruthy()
+    expect(within(dialog).getByText('Backup files have no verified catalog.')).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: 'Recheck repository' })).toBeTruthy()
+    expect(within(dialog).queryByRole('button', { name: 'Reauthorize' })).toBeNull()
     expect(preparations()).toHaveLength(0)
   })
   it('describes when a saved connection check can create a missing folder without offering a separate button', async () => {
@@ -660,6 +674,9 @@ describe('provider reauthorization and private recovery-key export', () => {
 })
 
 describe('software backup and exact file subsets', () => {
+  const alternateProvider = { ...provider, id: 'alternate-provider', name: 'Alternate drive' }
+  const manualDestination = () => screen.getByRole<HTMLSelectElement>('combobox', { name: `Manual upload destination for ${software.name}` })
+
   it.each(['error', 'failed'] as const)('keeps a terminal %s scan visible on Overview and Backup', async (state) => {
     nativeTracking = { ...appTracking, enabled: true, scanning: false, state,
       phase: 'reconciliation_required', error: 'Native application indexing could not complete safely. Existing revisions are retained; no placeholder bundles were created.',
@@ -982,6 +999,7 @@ describe('software backup and exact file subsets', () => {
     expect(preparations()).toHaveLength(0)
   })
   it('lets a verified app browse local files while another app is checking, without enabling uploads or selection', async () => {
+    nativeDashboard.providers.push(alternateProvider)
     const pending = { ...software, id: 'pending-software', name: 'Pending app', verificationPending: true }
     nativeDashboard.software = [{ ...software, startupReadOnly: true }, pending]
     nativeTracking = { ...appTracking, scanning: true, state: 'scanning', completedApps: 1, totalApps: 2,
@@ -1007,6 +1025,8 @@ describe('software backup and exact file subsets', () => {
 
     const locked = [
       list.getByRole<HTMLSelectElement>('combobox', { name: `Provider for ${software.name}` }),
+      manualDestination(),
+      list.getByRole<HTMLSelectElement>('combobox', { name: `Manual upload destination for ${pending.name}` }),
       list.getByRole<HTMLInputElement>('switch', { name: `Autosave for ${software.name}` }),
       list.getByRole<HTMLInputElement>('checkbox', { name: `Include app ${software.name} in batch` }),
       browser.getByRole<HTMLInputElement>('checkbox', { name: `Select ${files[1].path}` }),
@@ -1069,7 +1089,11 @@ describe('software backup and exact file subsets', () => {
     nativeDashboard.software = [{ ...software, verificationPending: true, previouslyIndexed: true }]
     nativeTracking = { ...appTracking, enabled: false, scanning: false, state: 'disabled',
       phase: 'provider_diagnostics_only' }
-    await backup()
+    await ready()
+    const summary = await screen.findByText('Backup status not checked')
+    expect(within(summary.parentElement!).getByText('—')).toBeTruthy()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Connect providers' }).disabled).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Backup' }))
     expect(screen.getByText(/App checks are paused for this provider diagnostics launch/)).toBeTruthy()
     expect(screen.getByText('Previously indexed')).toBeTruthy()
     for (const name of ['Add files', 'Preview upload all', 'Upload']) {
@@ -1087,6 +1111,7 @@ describe('software backup and exact file subsets', () => {
     expect(batch.getByRole<HTMLButtonElement>('button', { name: 'Preview upload all' }).disabled).toBe(true)
   })
   it('offers only explicit manual upload for an acknowledged app while another app is still scanning', async () => {
+    nativeDashboard.providers.push(alternateProvider)
     const other = { ...software, id: 'pending-software', name: 'App B' }
     nativeDashboard.software = [{ ...software, name: 'App A', manualUploadReady: true }, other]
     nativeDashboard.activity = []
@@ -1100,6 +1125,10 @@ describe('software backup and exact file subsets', () => {
     const upload = a.getByRole<HTMLButtonElement>('button', { name: 'Upload' })
     expect(upload.disabled).toBe(false)
     expect(b.getByRole<HTMLButtonElement>('button', { name: 'Upload' }).disabled).toBe(true)
+    expect(b.getByRole<HTMLSelectElement>('combobox', { name: 'Manual upload destination for App B' }).disabled).toBe(true)
+    const destination = a.getByRole<HTMLSelectElement>('combobox', { name: 'Manual upload destination for App A' })
+    expect(destination.disabled).toBe(false)
+    fireEvent.change(destination, { target: { value: alternateProvider.id } })
     expect(a.getByRole<HTMLSelectElement>('combobox', { name: 'Provider for App A' }).disabled).toBe(true)
     expect(a.getByRole<HTMLInputElement>('switch', { name: 'Autosave for App A' }).disabled).toBe(true)
     expect(a.getByRole<HTMLInputElement>('checkbox', { name: 'Include app App A in batch' }).disabled).toBe(true)
@@ -1111,10 +1140,11 @@ describe('software backup and exact file subsets', () => {
     fireEvent.click(upload)
     await waitFor(() => expect(calls.filter((call) => call.command === 'workspace_execute')).toHaveLength(1))
     expect(preparations().map((call) => call.args)).toEqual([
-      { action: 'upload', params: { softwareId: software.id, providerId: provider.id } },
+      { action: 'upload', params: { softwareId: software.id, providerId: alternateProvider.id } },
     ])
   })
   it('shows upload preparation while waiting for native approval, then explains rejection', async () => {
+    nativeDashboard.providers.push(alternateProvider)
     await backup()
     let rejectApproval!: (error: Error) => void
     const original = vi.mocked(invoke).getMockImplementation()!
@@ -1129,12 +1159,14 @@ describe('software backup and exact file subsets', () => {
     fireEvent.click(upload)
     expect(list.getByText(/Preparing upload.*native confirmation/)).toBeTruthy()
     expect(upload.disabled).toBe(true)
+    expect(manualDestination().disabled).toBe(true)
     expect(calls.some((call) => call.command === 'workspace_execute')).toBe(false)
 
     await act(async () => rejectApproval(new Error('Native authorization canceled; no new access was granted')))
     expect(await screen.findByText('Native authorization canceled; no new access was granted')).toBeTruthy()
     expect(list.queryByText(/Preparing upload/)).toBeNull()
     expect(upload.disabled).toBe(false)
+    expect(manualDestination().disabled).toBe(false)
   })
   it('shows indeterminate phase progress until native discovery reports a total', async () => {
     nativeTracking = { ...appTracking, scanning: true, state: 'scanning', completedApps: 0, totalApps: 0,
@@ -1205,7 +1237,8 @@ describe('software backup and exact file subsets', () => {
     } })
     expect(toggle.checked).toBe(false)
   })
-  it('blocks whole-app controls while allowing an exact partial upload from the file browser', async () => {
+  it('blocks whole-app controls while allowing the same exact partial upload to multiple destinations', async () => {
+    nativeDashboard.providers.push(alternateProvider)
     nativeDashboard.software = [{ ...software, fullScopeCaptureBlocked: true }]
     await backup()
     const list = within(screen.getByRole('region', { name: 'Software' }))
@@ -1231,12 +1264,23 @@ describe('software backup and exact file subsets', () => {
     expect(file.disabled).toBe(false)
     expect(browser.getByRole<HTMLButtonElement>('button', { name: 'Upload selected' }).disabled).toBe(true)
     fireEvent.click(file)
-    fireEvent.click(browser.getByRole('button', { name: 'Upload selected (1)' }))
-    await waitFor(() => expect(calls.filter((call) => call.command === 'workspace_execute').map((call) => call.args))
-      .toEqual([{ ticketId: 'ticket-upload' }]))
-    expect(preparations().map((call) => call.args)).toEqual([{ action: 'upload', params: {
-      softwareId: software.id, providerId: provider.id, fileIds: [files[1].id],
-    } }])
+    const uploadSelected = browser.getByRole<HTMLButtonElement>('button', { name: 'Upload selected (1)' })
+    fireEvent.click(uploadSelected)
+    const executed = () => calls.filter((call) => call.command === 'workspace_execute').map((call) => call.args)
+    await waitFor(() => {
+      expect(executed()).toEqual([{ ticketId: 'ticket-upload' }])
+      expect(manualDestination().disabled).toBe(false)
+    })
+    fireEvent.change(manualDestination(), { target: { value: alternateProvider.id } })
+    expect(preparations()).toHaveLength(1)
+    expect(file.checked).toBe(true)
+    expect(wholeApp.disabled).toBe(true)
+    fireEvent.click(wholeApp)
+    fireEvent.click(uploadSelected)
+    await waitFor(() => expect(executed()).toEqual([{ ticketId: 'ticket-upload' }, { ticketId: 'ticket-upload' }]))
+    expect(preparations().map((call) => call.args)).toEqual([provider.id, alternateProvider.id].map((providerId) => ({
+      action: 'upload', params: { softwareId: software.id, providerId, fileIds: [files[1].id] },
+    })))
   })
   it('lets a blocked app turn existing Autosave off, but not back on', async () => {
     nativeDashboard.software = [{ ...software, fullScopeCaptureBlocked: true, autosave: true }]
@@ -1279,11 +1323,98 @@ describe('software backup and exact file subsets', () => {
     await screen.findByRole('checkbox', { name: 'Select next-file.json' })
     expect(screen.queryByRole('checkbox', { name: `Select ${files[0].path}` })).toBeNull()
   })
-  it('leaves fileIds absent only for the explicit whole-software upload button', async () => {
+  it('uploads the same whole app to the default and an alternate without changing its default or Autosave', async () => {
+    nativeDashboard.software = [{ ...software, autosave: true }]
+    nativeDashboard.providers.push(alternateProvider,
+      { ...provider, id: 'read-only', name: 'Read-only drive', readOnly: true },
+      { ...provider, id: 'offline', name: 'Offline drive', status: 'disconnected' },
+      { ...provider, id: 'unverified', name: 'Unverified drive', status: 'error' })
     await backup()
-    fireEvent.click(screen.getByRole('button', { name: 'Upload' }))
-    await waitFor(() => expect(preparations()).toHaveLength(1))
-    expect(preparations()[0].args.params).toEqual({ softwareId: software.id, providerId: provider.id })
+    const destination = manualDestination()
+    const defaultProvider = screen.getByRole<HTMLSelectElement>('combobox', { name: `Provider for ${software.name}` })
+    const autosave = screen.getByRole<HTMLInputElement>('switch', { name: `Autosave for ${software.name}` })
+    const upload = screen.getByRole<HTMLButtonElement>('button', { name: 'Upload' })
+    expect([...destination.options].map((option) => option.text)).toEqual(['Use default provider', alternateProvider.name])
+    expect(destination.value).toBe('')
+    fireEvent.click(upload)
+    await waitFor(() => {
+      expect(calls.filter((call) => call.command === 'workspace_execute')).toHaveLength(1)
+      expect(destination.disabled).toBe(false)
+    })
+
+    fireEvent.change(destination, { target: { value: alternateProvider.id } })
+    expect(preparations()).toHaveLength(1)
+    expect(defaultProvider.value).toBe(provider.id)
+    expect(autosave.checked).toBe(true)
+    fireEvent.click(upload)
+    await waitFor(() => {
+      expect(calls.filter((call) => call.command === 'workspace_execute')).toHaveLength(2)
+      expect(autosave.disabled).toBe(false)
+    })
+    expect(defaultProvider.value).toBe(provider.id)
+    expect(autosave.checked).toBe(true)
+    fireEvent.click(autosave)
+    await waitFor(() => {
+      expect(calls.filter((call) => call.command === 'workspace_execute')).toHaveLength(3)
+      expect(autosave.disabled).toBe(false)
+    })
+    expect(preparations().map((call) => call.args)).toEqual([
+      { action: 'upload', params: { softwareId: software.id, providerId: provider.id } },
+      { action: 'upload', params: { softwareId: software.id, providerId: alternateProvider.id } },
+      { action: 'set_autosave', params: { softwareId: software.id, providerId: provider.id, enabled: false } },
+    ])
+  })
+  it('allows a verified app with no default provider to choose a destination without binding it', async () => {
+    nativeDashboard.software = [{ ...software, providerId: null, localIndexReady: true }]
+    await backup()
+    const destination = manualDestination()
+    const upload = screen.getByRole<HTMLButtonElement>('button', { name: 'Upload' })
+    const defaultProvider = screen.getByRole<HTMLSelectElement>('combobox', { name: `Provider for ${software.name}` })
+    const autosave = screen.getByRole<HTMLInputElement>('switch', { name: `Autosave for ${software.name}` })
+    expect(destination.disabled).toBe(false)
+    expect(destination.value).toBe('')
+    expect(upload.disabled).toBe(true)
+    fireEvent.click(upload)
+    fireEvent.change(destination, { target: { value: provider.id } })
+    expect(preparations()).toHaveLength(0)
+    expect(upload.disabled).toBe(false)
+    expect(upload.title).toBe('')
+    expect(defaultProvider.value).toBe('')
+    expect(autosave.disabled).toBe(true)
+    fireEvent.click(upload)
+    await waitFor(() => expect(calls.filter((call) => call.command === 'workspace_execute')).toHaveLength(1))
+    expect(preparations().map((call) => call.args)).toEqual([
+      { action: 'upload', params: { softwareId: software.id, providerId: provider.id } },
+    ])
+  })
+  it('does not fall back to the default when an explicitly selected destination becomes unavailable', async () => {
+    nativeDashboard.providers.push(alternateProvider)
+    await backup()
+    const destination = manualDestination()
+    const upload = screen.getByRole<HTMLButtonElement>('button', { name: 'Upload' })
+    fireEvent.change(destination, { target: { value: alternateProvider.id } })
+    executeResult = { ...nativeDashboard, providers: [provider, { ...alternateProvider, readOnly: true }] }
+    fireEvent.click(upload)
+    await waitFor(() => expect(within(destination).getByRole<HTMLOptionElement>('option', { name: 'Unavailable destination' }).selected).toBe(true))
+    expect(destination.value).toBe(alternateProvider.id)
+    expect(upload.disabled).toBe(true)
+    fireEvent.click(upload)
+    expect(preparations()).toHaveLength(1)
+    fireEvent.change(destination, { target: { value: '' } })
+    expect(upload.disabled).toBe(false)
+  })
+  it('blocks manual destination selection and uploads while an app upload is active', async () => {
+    nativeDashboard.providers.push(alternateProvider)
+    nativeDashboard.activity = [activity]
+    await backup()
+    const upload = screen.getByRole<HTMLButtonElement>('button', { name: 'Upload' })
+    expect(manualDestination().disabled).toBe(true)
+    expect(upload.disabled).toBe(true)
+    fireEvent.click(upload)
+    fireEvent.click(screen.getByRole('button', { name: `Browse files for ${software.name}` }))
+    expect((await screen.findByRole<HTMLInputElement>('checkbox', { name: `Select ${files[1].path}` })).disabled).toBe(true)
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Upload selected' }).disabled).toBe(true)
+    expect(preparations()).toHaveLength(0)
   })
 })
 
@@ -1558,6 +1689,11 @@ describe('frozen all-app and selected-app uploads', () => {
   it('allows only exact selected-app review during partial reconciliation and revalidates the frozen selection', async () => {
     mockPartialSavedIndexCheck()
     nativeBatchPreview = { ...batchPreview, selection: 'selected_apps' }
+    const jobs = ['first', 'second'].map((job) => ({ ...activity, id: job, softwareId: 'unrelated-app' }))
+    nativeDashboard.activity = jobs
+    const invokeFixture = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (command, args) => record(args)?.query === 'activity'
+      ? { activity: nativeDashboard.activity } : invokeFixture(command, args))
     vi.useFakeTimers()
     await act(async () => { render(<App />) })
     fireEvent.click(screen.getByRole('button', { name: 'Backup' }))
@@ -1583,7 +1719,8 @@ describe('frozen all-app and selected-app uploads', () => {
     expect(confirm.disabled).toBe(false)
 
     nativeDashboard.software = [{ ...nativeDashboard.software[0], startupReadOnly: true }, affectedApp]
-    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    nativeDashboard.activity = [{ ...jobs[0], state: 'completed' }, jobs[1]]
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
     expect(include.disabled).toBe(true)
     expect(include.checked).toBe(false)
     expect(confirm.disabled).toBe(true)
@@ -1592,7 +1729,8 @@ describe('frozen all-app and selected-app uploads', () => {
     expect(preparations().map((call) => call.args.action)).toEqual(['preview_upload_all'])
 
     nativeDashboard.software = [{ ...nativeDashboard.software[0], startupReadOnly: false }, affectedApp]
-    await act(async () => { await vi.advanceTimersByTimeAsync(5000) })
+    nativeDashboard.activity = jobs.map((job) => ({ ...job, state: 'completed' }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
     expect(include.disabled).toBe(false)
     expect(include.checked).toBe(false)
     expect(confirm.disabled).toBe(true)

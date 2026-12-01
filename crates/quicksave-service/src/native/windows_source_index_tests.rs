@@ -194,13 +194,17 @@ impl ServiceEngine for ReadinessProbe {
     }
     fn upload_captured_guarded<'a>(
         &'a self,
-        _: ProviderAccess,
+        access: ProviderAccess,
         selection: Value,
         guard: PublishGuard,
         _: Arc<dyn quicksave_noland::capture_control::NativeCaptureController>,
     ) -> NativeFuture<'a, Value> {
         Box::pin(async move {
             guard()?;
+            ensure!(
+                selection["providerId"] == access.provider_id,
+                "Fixture target mismatch"
+            );
             self.submissions.lock().unwrap().push(selection);
             bail!("Fixture stops at guarded capture admission; no provider I/O")
         })
@@ -945,21 +949,32 @@ fn saved_index_startup(
             .collect();
         // Register synthetic provider authority only. The test never opens a
         // provider session or invokes the storage transport.
-        let configured = store.connect_provider(&json!({
-            "kind":"generic_s3","name":"Synthetic readiness provider","bucket":"synthetic-fixture-bucket",
-            "prefix":"readiness-fixture","readOnly":true,"fields":{"endpoint":"https://readiness.example.invalid"},
-            "credentials":{"type":"s3","value":{"access_key_id":"SYNTHETIC","secret_access_key":"SYNTHETIC"}}
-        }))?;
-        let provider = dto::id(&configured["providers"][0], "id")?.to_owned();
-        store.record_provider_health(
-            &provider,
-            &json!({
-                "providerId":provider,"canList":true,"repositoryAccessible":true,
-                "repositoryEmpty":true,"canRead":false,"keyVerified":false,
-            }),
-        )?;
-        store.grant_provider_write(&provider)?;
-        input["defaultProviderId"] = json!(provider);
+        let configure = |name: &str, prefix: &str| -> Result<String> {
+            let configured = store.connect_provider(&json!({
+                "kind":"generic_s3","name":name,"bucket":"synthetic-fixture-bucket",
+                "prefix":prefix,"readOnly":true,"fields":{"endpoint":"https://readiness.example.invalid"},
+                "credentials":{"type":"s3","value":{"access_key_id":"SYNTHETIC","secret_access_key":"SYNTHETIC"}}
+            }))?;
+            let profile = configured["providers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|profile| profile["name"] == name)
+                .context("missing fixture provider")?;
+            let provider = dto::id(profile, "id")?.to_owned();
+            store.record_provider_health(
+                &provider,
+                &json!({
+                    "providerId":provider,"canList":true,"repositoryAccessible":true,
+                    "repositoryEmpty":true,"canRead":false,"keyVerified":false,
+                }),
+            )?;
+            store.grant_provider_write(&provider)?;
+            Ok(provider)
+        };
+        let default_provider = configure("Synthetic default", "readiness-default")?;
+        let provider = configure("Synthetic manual target", "readiness-manual")?;
+        input["defaultProviderId"] = json!(default_provider);
         let engine = Arc::new(NativeEngine::open(&data, &home)?.with_workspace(store.clone())?);
         let (preparing, source_started, resume_preparation) = Pause::new();
         let (next, next_started, resume_next) = Pause::new();
@@ -1028,6 +1043,16 @@ fn saved_index_startup(
                 .unwrap()
                 .is_empty());
             let approval = service.approval_scope("upload", &params).await?;
+            assert_eq!(approval["provider"]["id"], provider);
+            assert_eq!(
+                adapter
+                    .saved_index_startup
+                    .source_ack(&first)?
+                    .unwrap()
+                    .provider_id
+                    .as_deref(),
+                Some(default_provider.as_str())
+            );
             assert!(probe.submissions.lock().unwrap().is_empty());
             let second = &candidate_ids[&next_name];
             assert_ne!(second, &first);
@@ -1042,6 +1067,12 @@ fn saved_index_startup(
                 .await
                 .is_err());
             let readiness = adapter.manual_upload_revision(&first, &provider)?;
+            let default_readiness = adapter.manual_upload_revision(&first, &default_provider)?;
+            assert_eq!(
+                readiness.snapshot_identity,
+                default_readiness.snapshot_identity
+            );
+            assert_ne!(readiness.fingerprint, default_readiness.fingerprint);
             let mut forged = params.clone();
             forged["_manualUploadRevision"] = json!(readiness.fingerprint);
             assert!(service.execute_authorized("upload", forged).await.is_err());
@@ -1076,6 +1107,10 @@ fn saved_index_startup(
                 );
                 assert_eq!(work[0]["automatic"], false);
             }
+            assert_eq!(
+                store.software_record(&first)?["providerId"],
+                default_provider
+            );
             assert!(!scan.is_finished());
             let root = Path::new(record["roots"][0]["path"].as_str().unwrap());
             std::fs::write(

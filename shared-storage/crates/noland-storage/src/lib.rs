@@ -2,6 +2,7 @@
 //! full deletion and post-commit generation retirement use a separate protocol.
 
 mod adaptive;
+mod catalog_recovery;
 mod commit;
 mod deletion;
 mod fetch;
@@ -20,6 +21,7 @@ mod reclamation;
 pub mod repository_recovery;
 mod rolling;
 mod stream;
+pub mod streaming_upload;
 mod transfer;
 #[cfg(windows)]
 mod windows_acl;
@@ -28,8 +30,10 @@ pub use adaptive::AdaptiveConcurrency;
 pub use commit::{
     commit_bundle, commit_bundle_with_index, commit_bundle_with_index_for_operation,
     commit_bundle_with_pack_index_for_operation, commit_checkpoint, commit_seal, load_catalog,
-    read_committed_manifest, read_pack_index, read_pack_index_for_operation,
-    update_catalog_with_bundle, upload_packs_for_operation, CatalogStore, PackUploadSession,
+    load_catalog_if_present, load_catalog_with_evidence, read_committed_manifest,
+    read_committed_manifest_exact, read_pack_index, read_pack_index_for_operation,
+    update_catalog_with_bundle, upload_packs_for_operation, CatalogEvidence, CatalogStore,
+    PackUploadSession,
 };
 pub use deletion::{bundle_is_deleted, delete_bundle, BundleDeletion};
 pub use fetch::{MetadataReadMetrics, MAX_SMALL_READ_BYTES};

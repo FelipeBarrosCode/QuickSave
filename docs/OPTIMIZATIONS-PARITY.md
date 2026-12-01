@@ -14,6 +14,43 @@ query-only browsing, observation-gap and resource-admission sections. Its
 historical cloud/debug timings are **not QuickSave measurements** and are not
 copied into this benchmark.
 
+## Windows engine cutover checkpoint
+
+The Unix StateAgent and Windows host both execute No Land's extracted
+[`streaming_upload`](../shared-storage/crates/noland-storage/src/streaming_upload.rs)
+stage. This includes the same cost-based ordering of frozen capture ranges,
+ready-pack admission, bounded grouping and refill on durable member receipts.
+Windows uses the same CPU/memory worker split and independent provider upload
+slots. New operations use the shared byte-bounded range builder within each
+legacy file-receipt batch; existing authenticated headers retain their original
+range layout and ciphertext. Windows uses a joined codec pool and checkpoints
+complete file batches without rescanning them for each file event. Pack
+completion alone still cannot publish a backup.
+
+This is not a full Windows StateAgent port. Windows still owns approved root
+capture, pack-plan creation, source-index/receipt binding and finalization.
+Windows still seals large files in per-file waves and does not use StateAgent's
+independently replayable capture segments, operation-wide pack plans, or durable
+prefix replay. Full parity requires those interfaces and restart validation.
+
+## Google Drive upload chunk policy
+
+The pinned No Land profile and QuickSave both used 64 MiB Drive chunks, an
+8 MiB resumable cutoff, and a 60-second byte-progress watchdog. A Windows
+Rainbow Six Siege upload exhausted four attempts at exactly 64 MiB of
+rclone-reported progress. That counter is not evidence that Drive received or
+committed the entire pack. Rclone buffers each configured Drive chunk per
+transfer; its Drive backend requires a power of two of at least 256 KiB.
+
+The active fork now starts immutable Drive pack transfers at 8 MiB. If a retry
+follows a byte-progress timeout after some progress, later attempts/groups in
+the same storage session use a halved chunk size and lower the resumable cutoff
+accordingly, down to 1 MiB. Other errors do not train this cap. This changes
+HTTP request cadence, not ciphertext packs or their on-cloud layout. Worker
+admission, retry limits, deadlines, immutable receipts, and other providers
+are unchanged. The smaller chunks use less buffer memory but can cost more
+requests on a fast link; no live throughput improvement is assumed.
+
 ## What the new gate actually runs
 
 [`native_optimized_pipeline.rs`](../shared-storage/crates/noland-testkit/tests/native_optimized_pipeline.rs)

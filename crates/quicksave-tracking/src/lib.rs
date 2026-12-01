@@ -18,6 +18,7 @@ mod sidecar;
 mod trackingresume;
 
 pub use bundle::BundleMaterializationProgress;
+pub use diagnostics::UploadPreparationFailure;
 #[cfg(windows)]
 pub use metadata_index::FreshWindowsMetadataIndex;
 pub use metadata_index::{
@@ -84,6 +85,24 @@ use std::{
     thread::JoinHandle,
     time::Instant,
 };
+
+fn check_backup_available(app: &Runtime, provider: &str, full_scope: bool) -> Result<()> {
+    ensure!(app.pending.is_none(), UploadPreparationFailure::WorkPending);
+    ensure!(
+        app.record.pending_for(provider).is_none(),
+        UploadPreparationFailure::RetainedWork
+    );
+    ensure!(
+        !full_scope
+            || !app
+                .record
+                .auto_enrollment
+                .as_ref()
+                .is_some_and(bundle::AutoEnrollment::has_failed_roots),
+        UploadPreparationFailure::UnresolvedRoots
+    );
+    Ok(())
+}
 
 struct HydrationRecord {
     ordinal: usize,
@@ -443,6 +462,22 @@ struct Pending {
     recovered: bool,
 }
 
+impl Pending {
+    fn provider(&self) -> &str {
+        self.scope["providerId"]
+            .as_str()
+            .expect("frozen destination")
+    }
+
+    fn matches_source(&self, record: &TrackedSoftware) -> bool {
+        if self.automatic {
+            self.scope == record.autosave_scope()
+        } else {
+            self.scope == record.backup_scope(Some(self.provider()))
+        }
+    }
+}
+
 /// Keeps the Watcher worker from reconciling or admitting autosave before a
 /// startup metadata import has settled. Hints are still received and retained.
 pub struct StartupAdmission(Arc<Shared>);
@@ -647,7 +682,7 @@ impl Tracker {
                     }
                     Err(error) => return Err(error),
                 };
-                if let Some(reference) = &record.pending_work {
+                for reference in record.pending_references() {
                     if trackingresume::verify_reference(store.as_ref(), reference).is_ok() {
                         frame_quota.install(&record.id, reference)?;
                     }
@@ -691,7 +726,7 @@ impl Tracker {
                     record.authorization_pending || tracking_check.is_err();
                 let tracking_valid = matches!(tracking_check, Ok(true));
                 let mut policy_pending = false;
-                if record.pending_work.is_some() {
+                if record.pending_references().next().is_some() {
                     record.unknown_generation = record
                         .unknown_generation
                         .checked_add(1)
@@ -906,13 +941,13 @@ impl Tracker {
                     // Failure to persist cannot unpause this running instance.
                     // Source operations remain denied; a later explicit retry
                     // must durably clear the denial latch before work can proceed.
-                    if (!was_authorization_pending || record.pending_work.is_some())
+                    if (!was_authorization_pending || record.pending_references().next().is_some())
                         && store.save_record(&serde_json::to_value(&record)?).is_err()
                     {
                         restore_timing.outcome("authorization_pause_not_persisted");
                     }
                 }
-                if record.pending_work.is_some() && tracking_valid {
+                if record.pending_references().next().is_some() && tracking_valid {
                     // A restart cannot reuse the original zero-valued event/unknown
                     // partition. Persist the checked unknown transition before any
                     // native source recovery admission/readback.
@@ -1025,6 +1060,16 @@ impl Tracker {
             }
             sync_record(app);
             let mut value = app.record.sanitized();
+            if app.record.status == "checking"
+                && self.shared.uncertainty_epoch.load(Ordering::Acquire)
+                    != app.observation_uncertainty_epoch
+                && app.event_epoch.load(Ordering::Acquire) == app.observation_event_epoch
+            {
+                value["status"] = json!("error");
+                value["error"] = json!(
+                    "File watcher coverage was interrupted; explicit reconciliation is required."
+                );
+            }
             #[cfg(windows)]
             if !app.authorization_paused
                 && !app.scheduler.paused
@@ -1261,6 +1306,9 @@ impl Tracker {
             app_running: old.and_then(|old| old.record.app_running),
             capture_receipt: None,
             pending_work: None,
+            backup_destinations: old
+                .map(|old| old.record.backup_destinations.clone())
+                .unwrap_or_default(),
         };
         record.validate()?;
         if let Some(old) = old {
@@ -1467,7 +1515,7 @@ impl Tracker {
         )
     }
 
-    /// Changing a provider invalidates its old autosave grant and cloud baseline.
+    /// Changing the default revokes its autosave grant, but retains each destination's backup history.
     pub fn set_provider(&self, software_id: &str, provider_id: Option<&str>) -> Result<Value> {
         self.shared.check_running()?;
         if let Some(id) = provider_id {
@@ -1486,24 +1534,34 @@ impl Tracker {
         if app.record.provider_id.as_deref() == provider_id {
             return Ok(app.record.sanitized());
         }
+        ensure!(
+            app.pending.is_none(),
+            "finish the active backup before changing its default destination"
+        );
+        let mut record = app.record.clone();
+        record.change_default_destination(provider_id)?;
+        record.validate()?;
+        let baseline =
+            scan::load_baseline(&record, self.shared.store.as_ref(), &self.shared.policy)?;
+        let empty = Snapshot::default();
+        let (nodes, paths) =
+            self.shared
+                .backup_baseline_totals(app, baseline.as_ref().unwrap_or(&empty), true)?;
+        ensure!(
+            nodes <= MAX_FILES && paths <= model::MAX_PATH_BYTES,
+            "destination baseline exceeds the workspace metadata bound"
+        );
         self.shared.revoke_autosave(app)?;
-        app.record.provider_id = provider_id.map(str::to_owned);
-        app.record.baseline = None;
-        app.record.baseline_full_scope = false;
-        self.shared.baseline_path_bytes.fetch_sub(
-            app.baseline
-                .as_ref()
-                .map(|s| s.path_bytes())
-                .transpose()?
-                .unwrap_or(0),
-            Ordering::AcqRel,
-        );
-        self.shared.baseline_entries.fetch_sub(
-            app.baseline.as_ref().map_or(0, |s| s.nodes.len()),
-            Ordering::AcqRel,
-        );
-        app.baseline = None;
-        app.record.last_saved_at = None;
+        record.autosave = false;
+        record.autosave_grant = None;
+        app.scheduler.last_confirmed_uploaded_generation =
+            record.last_confirmed_uploaded_generation;
+        app.record = record;
+        app.baseline = baseline.map(Arc::new);
+        self.shared.baseline_entries.store(nodes, Ordering::Release);
+        self.shared
+            .baseline_path_bytes
+            .store(paths, Ordering::Release);
         app.scheduler.hint(self.shared.now())?;
         app.scheduler.content_dirty = true;
         app.force_hash = true;
@@ -1808,11 +1866,16 @@ impl Tracker {
         let app = apps
             .get_mut(software_id)
             .context("unknown tracked software")?;
-        ensure!(
-            app.pending.is_none(),
-            "an upload is already in flight for this software"
-        );
-        self.shared.reconcile_mode(app, false, false)?;
+        check_backup_available(app, provider_id, file_ids.is_none())?;
+        self.shared
+            .reconcile_mode(app, false, false)
+            .map_err(|error| {
+                if error.is::<scan::AuthorityChanged>() {
+                    error.context(UploadPreparationFailure::TrackingApproval)
+                } else {
+                    error.context(UploadPreparationFailure::LocalIndex)
+                }
+            })?;
         self.shared
             .prepare_upload_mode(app, provider_id, file_ids, false, true)
     }
@@ -2328,7 +2391,6 @@ impl Shared {
                     || !app.record.baseline_full_scope
                     || !snapshot.content_verified()
                     || app.baseline.as_deref() != Some(&snapshot);
-                let identity = snapshot.identity()?;
                 let counts = snapshot.counts()?;
                 let indexed = self.index_total_after(app, &snapshot).and_then(|_| {
                     bundle::write_index(&snapshot, &app.record, self.store.as_ref(), &self.policy)
@@ -2343,19 +2405,18 @@ impl Shared {
                         return Err(error);
                     }
                 };
-                if let Err(error) = self.replace_current(app, Arc::new(snapshot)) {
+                // write_index already measured the exact immutable snapshot.
+                if let Err(error) = self.replace_current_with_identity(
+                    app,
+                    Arc::new(snapshot),
+                    &source.snapshot_identity,
+                ) {
                     app.scheduler.failed(self.now());
                     app.force_hash = true;
                     app.record.error = Some("Workspace file index exceeds the bounded limit; approve a narrower source scope.".into());
                     self.persist(app)?;
                     return Err(error);
                 }
-                // Scope/software binds a page cursor even for identical trees.
-                app.index_identity = Some(
-                    blake3::hash(format!("{}:{identity}", app.record.id).as_bytes())
-                        .to_hex()
-                        .to_string(),
-                );
                 app.scheduler.observed(dirty, changed)?;
                 app.observation_event_epoch = event_before;
                 app.observation_uncertainty_epoch = uncertainty_before;
@@ -2457,14 +2518,19 @@ impl Shared {
     }
 
     fn capture_source(&self, app: &Runtime) -> Result<Value> {
-        Ok(json!({
+        let identity = app.current.as_ref().map(|s| s.identity()).transpose()?;
+        Ok(self.capture_source_with_identity(app, identity.as_deref()))
+    }
+
+    fn capture_source_with_identity(&self, app: &Runtime, identity: Option<&str>) -> Value {
+        json!({
             "changedDirty": app.scheduler.content_dirty || app.scheduler.needs_reconcile,
             "dirtyGeneration": app.scheduler.dirty_generation,
             "unknownGeneration": app.record.unknown_generation,
             "lastConfirmedUploadedGeneration": app.scheduler.last_confirmed_uploaded_generation,
             "baselineKind": if app.baseline.is_none() { "none" }
                 else if app.record.baseline_full_scope { "full" } else { "partial" },
-            "snapshotIdentity": app.current.as_ref().map(|s| s.identity()).transpose()?,
+            "snapshotIdentity": identity,
             "consistency": "validated_stable_files_not_application_atomic",
             "keepsLocalCopy": true
             ,"contentState": if app.current.as_ref().is_some_and(|s| s.content_verified()) {
@@ -2473,13 +2539,23 @@ impl Shared {
             "payloadReadability": "not_established",
             "fullScopeCaptureBlocked": app.record.auto_enrollment.as_ref()
                 .is_some_and(bundle::AutoEnrollment::has_failed_roots)
-        }))
+        })
     }
 
     fn replace_current(&self, app: &mut Runtime, snapshot: Arc<Snapshot>) -> Result<()> {
+        let identity = snapshot.identity()?;
+        self.replace_current_with_identity(app, snapshot, &identity)
+    }
+
+    fn replace_current_with_identity(
+        &self,
+        app: &mut Runtime,
+        snapshot: Arc<Snapshot>,
+        identity: &str,
+    ) -> Result<()> {
         let total = self.index_total_after(app, &snapshot)?;
         let paths = self.index_paths_after(app, &snapshot)?;
-        let identity = snapshot.identity()?;
+        // Scope/software binds a page cursor even for identical trees.
         app.index_identity = Some(
             blake3::hash(format!("{}:{identity}", app.record.id).as_bytes())
                 .to_hex()
@@ -2528,6 +2604,28 @@ impl Shared {
         Ok(total)
     }
 
+    fn backup_baseline_totals(
+        &self,
+        app: &Runtime,
+        baseline: &Snapshot,
+        default: bool,
+    ) -> Result<(usize, usize)> {
+        let previous = app.baseline.as_deref().filter(|_| default);
+        let nodes = self
+            .baseline_entries
+            .load(Ordering::Acquire)
+            .checked_sub(previous.map_or(0, |s| s.nodes.len()))
+            .and_then(|total| total.checked_add(baseline.nodes.len()))
+            .context("invalid baseline entry accounting")?;
+        let paths = self
+            .baseline_path_bytes
+            .load(Ordering::Acquire)
+            .checked_sub(previous.map(Snapshot::path_bytes).transpose()?.unwrap_or(0))
+            .and_then(|bytes| bytes.checked_add(baseline.path_bytes().ok()?))
+            .context("invalid baseline path accounting")?;
+        Ok((nodes, paths))
+    }
+
     fn prepare_upload(
         &self,
         app: &mut Runtime,
@@ -2546,11 +2644,15 @@ impl Shared {
         automatic: bool,
         awaiting_receipt: bool,
     ) -> Result<Value> {
-        self.validate_tracking(app)?;
-        ensure!(!app.scheduler.paused, "tracking root approval is revoked");
+        self.validate_tracking(app)
+            .context(UploadPreparationFailure::TrackingApproval)?;
         ensure!(
-            app.record.provider_id.as_deref() == Some(provider_id),
-            "upload provider differs from the approved saved selection"
+            !app.scheduler.paused,
+            UploadPreparationFailure::TrackingApproval
+        );
+        ensure!(
+            !automatic || app.record.provider_id.as_deref() == Some(provider_id),
+            "autosave provider differs from the approved saved selection"
         );
         if let Some(enrollment) = &app.record.auto_enrollment {
             enrollment.revalidate_native(self.store.as_ref(), &self.policy)?;
@@ -2566,11 +2668,22 @@ impl Shared {
             );
             ensure!(app.watch_ok, "native root watchers are not active");
         }
-        ensure!(app.pending.is_none(), "an upload is already in flight");
-        ensure!(
-            app.record.pending_work.is_none(),
-            "original durable native work requires recovery before creating new work"
-        );
+        let full_scope = file_ids.is_none();
+        check_backup_available(app, provider_id, full_scope)?;
+        let destination = app.record.for_destination(provider_id);
+        let alternate = app.record.provider_id != destination.provider_id;
+        let destination_baseline = if alternate {
+            scan::load_baseline(&destination, self.store.as_ref(), &self.policy)?.map(Arc::new)
+        } else {
+            app.baseline.clone()
+        };
+        if let Some(baseline) = &destination_baseline {
+            let (nodes, paths) = self.backup_baseline_totals(app, baseline, !alternate)?;
+            ensure!(
+                nodes <= MAX_FILES && paths <= model::MAX_PATH_BYTES,
+                "destination baseline exceeds the workspace metadata bound"
+            );
+        }
         // These are the epochs of the snapshot, not epochs to resample after
         // selection, pinning and durable proof work.
         let event_epoch = app.observation_event_epoch;
@@ -2587,21 +2700,14 @@ impl Shared {
                         && self.watch_reset_confirmed.load(Ordering::Acquire) == watch_confirmed))
                 && !self.stop.load(Ordering::Acquire)
         };
-        ensure!(
-            is_current(),
-            "source events require reconciliation before upload admission"
-        );
+        ensure!(is_current(), UploadPreparationFailure::SourceChanged);
         let captured = app
             .current
             .as_ref()
             .context("source scan is required")?
             .clone();
         let empty = Snapshot::default();
-        let baseline = app.baseline.as_deref().unwrap_or(&empty);
-        let full_scope = file_ids.is_none();
-        ensure!(!full_scope || !app.record.auto_enrollment.as_ref()
-            .is_some_and(bundle::AutoEnrollment::has_failed_roots),
-            "a discovered native root scope remains unresolved; repair/reindex it before a full-scope save/head, or explicitly select a custom partial capture");
+        let baseline = destination_baseline.as_deref().unwrap_or(&empty);
         let selected: BTreeSet<String> = if let Some(ids) = file_ids {
             ensure!(
                 !ids.is_empty() && ids.len() <= MAX_SELECTION,
@@ -2669,10 +2775,22 @@ impl Shared {
             .filter(|id| captured.nodes.contains_key(*id))
             .cloned()
             .collect();
-        let mut capture_source = self.capture_source(app)?;
+        let frozen_metadata_identity = captured.identity()?;
+        let mut capture_source =
+            self.capture_source_with_identity(app, Some(&frozen_metadata_identity));
         let work_id = uuid::Uuid::new_v4().to_string();
         let generation = app.scheduler.dirty_generation;
-        let scope = app.record.autosave_scope(); // Binds provider even for manual work.
+        let scope = destination.autosave_scope(); // Binds the actual destination.
+        let baseline_kind = if destination_baseline.is_none() {
+            "none"
+        } else if destination.baseline_full_scope {
+            "full"
+        } else {
+            "partial"
+        };
+        capture_source["baselineKind"] = json!(baseline_kind);
+        capture_source["lastConfirmedUploadedGeneration"] =
+            json!(destination.last_confirmed_uploaded_generation);
         let source_pins = app
             .record
             .roots
@@ -2682,7 +2800,6 @@ impl Shared {
         for pin in &source_pins {
             pin.check()?;
         }
-        let frozen_metadata_identity = captured.identity()?;
         let full_scope_proof = if full_scope {
             let proof_scope = json!({
                 "version": 1, "workId": work_id, "softwareId": app.record.id,
@@ -2692,15 +2809,11 @@ impl Shared {
                 "rootIds": app.record.roots.iter().map(|root| &root.id).collect::<Vec<_>>(),
                 "expectedNodeIdsHash": bundle::digest(&json!(exact_ids))?,
                 "deletedNodeIdsHash": bundle::digest(&json!(deleted))?,
-                "baselineKind": if app.baseline.is_none() { "none" }
-                    else if app.record.baseline_full_scope { "full" } else { "partial" },
-                "baselineIdentity": app.baseline.as_ref().map(|s| s.identity()).transpose()?,
+                "baselineKind": baseline_kind,
+                "baselineIdentity": destination_baseline.as_ref().map(|s| s.identity()).transpose()?,
                 "snapshotMode": "additive_full_scope", "keepsHistory": true,
             });
-            ensure!(
-                is_current(),
-                "source changed while the upload scope was prepared"
-            );
+            ensure!(is_current(), UploadPreparationFailure::SourceChanged);
             let grant = self
                 .store
                 .issue_grant("tracking_full_capture", &proof_scope)?;
@@ -2719,7 +2832,6 @@ impl Shared {
         } else {
             "selected_nodes"
         });
-        capture_source["snapshotIdentity"] = json!(frozen_metadata_identity);
         capture_source["stage"] = json!(if awaiting_receipt {
             "awaiting_native_capture_receipt"
         } else {
@@ -2749,11 +2861,13 @@ impl Shared {
             }
         });
         model::bounded_serialized(&request, 512 * 1024 * 1024)?;
-        ensure!(
-            is_current(),
-            "source changed while the upload scope was prepared"
-        );
-        let flight = app.scheduler.begin(work_id.clone(), self.now())?;
+        ensure!(is_current(), UploadPreparationFailure::SourceChanged);
+        let flight = if alternate {
+            app.scheduler
+                .begin_destination(work_id.clone(), self.now(), false)?
+        } else {
+            app.scheduler.begin(work_id.clone(), self.now())?
+        };
         app.pending = Some(Pending {
             work_id,
             generation: flight.generation,
@@ -2774,14 +2888,13 @@ impl Shared {
             deleted,
             immutable_prepared_capture: false,
             frozen_authorization: request["authorization"].clone(),
-            frozen_baseline: app.baseline.clone(),
-            frozen_baseline_reference: app.record.baseline.clone(),
-            frozen_baseline_scope: app
-                .record
+            frozen_baseline: destination_baseline,
+            frozen_baseline_reference: destination.baseline.clone(),
+            frozen_baseline_scope: destination
                 .baseline
                 .as_ref()
-                .map(|reference| app.record.baseline_scope(&reference.name, &reference.hash)),
-            frozen_baseline_full_scope: app.record.baseline_full_scope,
+                .map(|reference| destination.baseline_scope(&reference.name, &reference.hash)),
+            frozen_baseline_full_scope: destination.baseline_full_scope,
             unknown_generation: app.record.unknown_generation,
             original_frame: None,
             recovered: false,
@@ -2790,21 +2903,22 @@ impl Shared {
             if let Err(error) = trackingresume::persist_initial(self, app, &request) {
                 app.pending = None;
                 app.scheduler.flight = None;
-                return Err(error).context("persist original native work before source admission");
+                return Err(error).context(UploadPreparationFailure::SaveFrozenWork);
             }
         }
         if let Err(error) = self.persist(app) {
             // No callback may run if the original in-flight plan wasn't durable.
             app.pending = None;
             app.scheduler.flight = None;
-            return Err(error);
+            return Err(error).context(UploadPreparationFailure::SaveFrozenWork);
         }
         if awaiting_receipt {
-            trackingresume::readback_reference(self.store.as_ref(), &app.record)?;
+            trackingresume::readback_reference(self.store.as_ref(), &app.record)
+                .context(UploadPreparationFailure::SaveFrozenWork)?;
             self.frozen_frames
                 .lock()
                 .map_err(|_| anyhow::anyhow!("native frame quota poisoned"))?
-                .install(&app.record.id, app.record.pending_work.as_ref().unwrap())?;
+                .install(&app.record.id, app.record.pending_for(provider_id).unwrap())?;
         }
         Ok(request)
     }
@@ -2821,12 +2935,16 @@ impl Shared {
             "completion generation does not match original upload"
         );
         self.validate_tracking(app)?;
-        if app.pending.as_ref().unwrap().recovered {
+        let pending = app.pending.as_ref().unwrap();
+        if pending.recovered {
             return trackingresume::complete_recovered(self, app, work_id, generation, success);
         }
-        let same_scope = app.pending.as_ref().unwrap().scope == app.record.autosave_scope();
+        let provider = pending.provider().to_owned();
+        let default = app.record.provider_id.as_deref() == Some(&provider);
+        let same_scope = pending.matches_source(&app.record);
         let mut confirmed = false;
-        let receipt_backed = app.pending.as_ref().unwrap().receipt.is_some();
+        let mut fully_confirmed = false;
+        let receipt_backed = pending.receipt.is_some();
         if success && same_scope && !app.scheduler.paused {
             // Real engine capture receipts avoid a second content pass. Legacy
             // callers retain conservative rehashing; metadata alone is never a
@@ -2869,7 +2987,11 @@ impl Shared {
                     .iter()
                     .all(|id| after.nodes.get(id) == pending.captured.nodes.get(id));
                 if epochs_match && selected_stable && self.index_total_after(app, &after).is_ok() {
-                    let mut baseline = app.baseline.as_deref().cloned().unwrap_or_default();
+                    let mut baseline = pending
+                        .frozen_baseline
+                        .as_deref()
+                        .cloned()
+                        .unwrap_or_default();
                     baseline.content_captured = true;
                     if pending.full_scope {
                         baseline = (*pending.captured).clone();
@@ -2884,24 +3006,8 @@ impl Shared {
                             }
                         }
                     }
-                    let baseline_total = self
-                        .baseline_entries
-                        .load(Ordering::Acquire)
-                        .checked_sub(app.baseline.as_ref().map_or(0, |s| s.nodes.len()))
-                        .and_then(|total| total.checked_add(baseline.nodes.len()))
-                        .context("invalid baseline entry accounting")?;
-                    let baseline_paths = self
-                        .baseline_path_bytes
-                        .load(Ordering::Acquire)
-                        .checked_sub(
-                            app.baseline
-                                .as_ref()
-                                .map(|s| s.path_bytes())
-                                .transpose()?
-                                .unwrap_or(0),
-                        )
-                        .and_then(|bytes| bytes.checked_add(baseline.path_bytes().ok()?))
-                        .context("invalid baseline path accounting")?;
+                    let (baseline_total, baseline_paths) =
+                        self.backup_baseline_totals(app, &baseline, default)?;
                     if baseline_total > MAX_FILES
                         || baseline_paths > model::MAX_PATH_BYTES
                         || baseline.identity().is_err()
@@ -2909,23 +3015,49 @@ impl Shared {
                         // The engine may have succeeded, but an unpersistable
                         // tracking baseline must never clear dirtiness or hold
                         // a terminal engine operation in flight forever.
-                        app.scheduler
-                            .complete(work_id, generation, false, false, self.now())?;
+                        app.scheduler.complete_destination(
+                            work_id,
+                            generation,
+                            false,
+                            false,
+                            self.now(),
+                            default,
+                        )?;
                         app.pending = None;
                         app.force_hash = true;
-                        app.record.error = Some("Confirmed tracking metadata exceeds the bounded workspace limit; approve narrower roots.".into());
+                        if default {
+                            app.record.error = Some("Confirmed tracking metadata exceeds the bounded workspace limit; approve narrower roots.".into());
+                        }
                         self.persist(app)?;
                         return Ok(json!({
                             "workId": work_id, "generation": generation, "sourceConfirmed": false,
                             "reconciliationRequired": true, "software": app.record.sanitized()
                         }));
                     }
+                    let mut target = app.record.for_destination(&provider);
+                    target.baseline_full_scope =
+                        pending.full_scope || pending.frozen_baseline_full_scope;
+                    target.baseline = Some(scan::save_baseline(
+                        &baseline,
+                        &target,
+                        self.store.as_ref(),
+                        &self.policy,
+                    )?);
+                    fully_confirmed = target.baseline_full_scope
+                        && baseline == after
+                        && !app
+                            .record
+                            .auto_enrollment
+                            .as_ref()
+                            .is_some_and(bundle::AutoEnrollment::has_failed_roots);
+                    if !default && fully_confirmed {
+                        target.last_confirmed_uploaded_generation =
+                            target.last_confirmed_uploaded_generation.max(generation);
+                        target.last_saved_at = Some(chrono::Utc::now().to_rfc3339());
+                    }
+                    // Publish only this destination, with the shared source index.
                     let mut next = app.record.clone();
-                    next.baseline_full_scope = pending.full_scope || app.record.baseline_full_scope;
-                    let reference =
-                        scan::save_baseline(&baseline, &next, self.store.as_ref(), &self.policy)?;
-                    // Publish the reference durably before trusting it in memory.
-                    next.baseline = Some(reference.clone());
+                    next.update_destination(&target)?;
                     next.bundle_index_source = Some(bundle::write_index(
                         &after,
                         &next,
@@ -2934,31 +3066,25 @@ impl Shared {
                     )?);
                     self.store.save_record(&serde_json::to_value(&next)?)?;
                     app.record = next;
-                    app.baseline = Some(Arc::new(baseline));
-                    self.baseline_entries
-                        .store(baseline_total, Ordering::Release);
-                    self.baseline_path_bytes
-                        .store(baseline_paths, Ordering::Release);
+                    if default {
+                        app.baseline = Some(Arc::new(baseline));
+                        self.baseline_entries
+                            .store(baseline_total, Ordering::Release);
+                        self.baseline_path_bytes
+                            .store(baseline_paths, Ordering::Release);
+                    }
                     self.replace_current(app, Arc::new(after))?;
                     confirmed = true;
                 }
             }
         }
-        let pending = app.pending.as_ref().unwrap();
-        let fully_confirmed = confirmed
-            && !app
-                .record
-                .auto_enrollment
-                .as_ref()
-                .is_some_and(bundle::AutoEnrollment::has_failed_roots)
-            && app.record.baseline_full_scope
-            && app.current.as_deref() == app.baseline.as_deref();
-        app.scheduler.complete(
-            &pending.work_id,
+        app.scheduler.complete_destination(
+            work_id,
             generation,
             confirmed,
             fully_confirmed,
             self.now(),
+            default,
         )?;
         let metadata_only_cancel = !success
             && app.pending.as_ref().is_some_and(|pending| {
@@ -2974,10 +3100,10 @@ impl Shared {
         }
         app.pending = None;
         app.force_hash = !(confirmed && receipt_backed);
-        if confirmed && fully_confirmed {
+        if default && confirmed && fully_confirmed {
             app.record.last_saved_at = Some(chrono::Utc::now().to_rfc3339());
         }
-        if success && !confirmed {
+        if default && success && !confirmed {
             app.record.error = Some(
                 "An immutable version was uploaded, but newer or uncertain local changes remain pending."
                     .into(),

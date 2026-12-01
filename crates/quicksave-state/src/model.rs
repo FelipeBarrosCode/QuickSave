@@ -13,6 +13,8 @@ pub const MAX_ROOTS: usize = 64;
 const MAX_PENDING_WORK_REFERENCE_BYTES: usize = 64 * 1024;
 const MAX_PENDING_WORK_FRAMES: usize = 64;
 const MAX_PENDING_WORK_FRAME_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_BASELINE_REFERENCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CAPTURE_RECEIPT_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -59,6 +61,109 @@ fn is_true(value: &bool) -> bool {
 }
 fn default_software_status() -> String {
     "needs_backup".into()
+}
+
+/// Private upload history for one destination. These values are not authority.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct BackupDestinationState {
+    pub baseline: Option<Value>,
+    pub baseline_full_scope: bool,
+    pub capture_receipt: Option<Value>,
+    pub pending_work: Option<Value>,
+    pub last_confirmed_uploaded_generation: u64,
+    pub last_saved_at: Option<String>,
+}
+
+fn deserialize_backup_destinations<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, BackupDestinationState>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::{value::MapAccessDeserializer, DeserializeSeed, Error, MapAccess, Visitor};
+
+    struct DestinationObject;
+    impl<'de> DeserializeSeed<'de> for DestinationObject {
+        type Value = BackupDestinationState;
+
+        fn deserialize<T: serde::Deserializer<'de>>(
+            self,
+            deserializer: T,
+        ) -> std::result::Result<Self::Value, T::Error> {
+            deserializer.deserialize_map(self)
+        }
+    }
+    impl<'de> Visitor<'de> for DestinationObject {
+        type Value = BackupDestinationState;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a backup destination object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            access: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            BackupDestinationState::deserialize(MapAccessDeserializer::new(access))
+        }
+    }
+
+    struct Destinations;
+    impl<'de> Visitor<'de> for Destinations {
+        type Value = BTreeMap<String, BackupDestinationState>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a bounded map of unique backup destination IDs")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut access: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut destinations = BTreeMap::new();
+            while let Some(id) = access.next_key::<String>()? {
+                if destinations.len() == MAX_PROVIDERS || destinations.contains_key(&id) {
+                    return Err(A::Error::custom(
+                        "too many or duplicate backup destinations",
+                    ));
+                }
+                destinations.insert(id, access.next_value_seed(DestinationObject)?);
+            }
+            Ok(destinations)
+        }
+    }
+    deserializer.deserialize_map(Destinations)
+}
+
+impl BackupDestinationState {
+    fn validate(&self, software: &StateSoftware, provider_id: &str) -> Result<()> {
+        validate_id(provider_id)?;
+        if let Some(reference) = &self.pending_work {
+            validate_pending_work_reference(reference, &software.id)?;
+            ensure!(
+                pending_work_provider_id(reference) == Some(provider_id),
+                "native work reference provider differs from its backup destination"
+            );
+        }
+        for (value, limit) in [
+            (&self.baseline, MAX_BASELINE_REFERENCE_BYTES),
+            (&self.capture_receipt, MAX_CAPTURE_RECEIPT_BYTES),
+        ] {
+            if let Some(value) = value {
+                bounded_json(value, limit)?;
+                reject_secret_keys(value)?;
+            }
+        }
+        if let Some(saved_at) = &self.last_saved_at {
+            validate_text(saved_at, 1024, "saved version metadata")?;
+        }
+        ensure!(
+            self.last_confirmed_uploaded_generation <= software.dirty_generation,
+            "confirmed upload generation is in the future"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -140,9 +245,16 @@ pub struct StateSoftware {
     pub app_running: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_receipt: Option<Value>,
-    /// Private native-frame locator, never a source capability or a UI field.
+    /// Private legacy locator; its signed provider can differ from the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_work: Option<Value>,
+    /// Private persistence only. Legacy scalars still describe the default destination.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "deserialize_backup_destinations"
+    )]
+    pub backup_destinations: BTreeMap<String, BackupDestinationState>,
 }
 
 impl StateSoftware {
@@ -186,6 +298,7 @@ impl StateSoftware {
             app_running: None,
             capture_receipt: None,
             pending_work: None,
+            backup_destinations: BTreeMap::new(),
         }
     }
 
@@ -208,6 +321,13 @@ impl StateSoftware {
         if let Some(reference) = &self.pending_work {
             validate_pending_work_reference(reference, &self.id)?;
         }
+        ensure!(
+            self.backup_destinations.len() <= MAX_PROVIDERS,
+            "too many backup destinations"
+        );
+        for (provider_id, destination) in &self.backup_destinations {
+            destination.validate(self, provider_id)?;
+        }
         if let Some(identity) = &self.source_identity {
             bounded_json(identity, 16 * 1024)?;
             reject_secret_keys(identity)?;
@@ -227,7 +347,7 @@ impl StateSoftware {
             .into_iter()
             .flatten()
         {
-            bounded_json(value, 128 * 1024)?;
+            bounded_json(value, MAX_CAPTURE_RECEIPT_BYTES)?;
             reject_secret_keys(value)?;
         }
         if let Some(revision) = &self.revision_id {
@@ -343,7 +463,7 @@ impl StateSoftware {
             validate_text(value, 1024, "saved version metadata")?;
         }
         if let Some(value) = &self.baseline {
-            bounded_json(value, 2 * 1024 * 1024)?;
+            bounded_json(value, MAX_BASELINE_REFERENCE_BYTES)?;
             reject_secret_keys(value)?;
         }
         if let Some(grant) = &self.autosave_grant {
@@ -515,6 +635,10 @@ fn validate_pending_work_hash(value: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn pending_work_provider_id(reference: &Value) -> Option<&str> {
+    reference["scope"]["providerId"].as_str()
+}
+
 pub(crate) fn validate_pending_work_reference(value: &Value, software_id: &str) -> Result<()> {
     bounded_json(value, MAX_PENDING_WORK_REFERENCE_BYTES)?;
     ensure!(
@@ -601,7 +725,7 @@ pub(crate) fn validate_pending_work_reference(value: &Value, software_id: &str) 
     // Pure deterministic account-name derivation only: no device key, vault
     // access, grant verification/issuance, registry write or nonce rotation.
     ensure!(
-        grant.authority_ref == crate::authority_account(grant.kind, &value["scope"])?,
+        crate::authority_accounts(grant.kind, &value["scope"])?.contains(grant.authority_ref),
         "native work reference has an invalid authority slot"
     );
     Ok(())
@@ -1030,25 +1154,8 @@ impl WorkspaceDocument {
             ensure!(ids.insert(&provider.id), "duplicate provider ID");
         }
         let mut ids = BTreeSet::new();
-        let mut pending_frames = 0_usize;
-        let mut pending_bytes = 0_u64;
         for software in &self.software {
             software.validate()?;
-            if let Some(reference) = &software.pending_work {
-                pending_frames += 1;
-                pending_bytes = pending_bytes
-                    .checked_add(
-                        reference["bytes"]
-                            .as_u64()
-                            .context("invalid native frame size")?,
-                    )
-                    .context("native frame aggregate byte count overflow")?;
-                ensure!(
-                    pending_frames <= MAX_PENDING_WORK_FRAMES
-                        && pending_bytes <= MAX_PENDING_WORK_FRAME_BYTES,
-                    "pending native work exceeds 64 frames / 128 MiB"
-                );
-            }
             ensure!(ids.insert(&software.id), "duplicate software ID");
             if let Some(id) = &software.provider_id {
                 ensure!(
@@ -1057,8 +1164,45 @@ impl WorkspaceDocument {
                 );
             }
         }
-        Ok(())
+        validate_pending_work_quota(&self.software)
     }
+}
+
+/// Call after validating each software record's reference shapes.
+pub(crate) fn validate_pending_work_quota<'a>(
+    software: impl IntoIterator<Item = &'a StateSoftware>,
+) -> Result<()> {
+    let mut names = BTreeSet::new();
+    let mut pending_bytes = 0_u64;
+    for reference in software.into_iter().flat_map(|software| {
+        software.pending_work.iter().chain(
+            software
+                .backup_destinations
+                .values()
+                .filter_map(|destination| destination.pending_work.as_ref()),
+        )
+    }) {
+        // All work files share one private directory, which may be case-insensitive.
+        let name = reference["name"]
+            .as_str()
+            .context("invalid native frame name")?;
+        ensure!(
+            names.insert(name.to_ascii_lowercase()),
+            "duplicate native work reference"
+        );
+        pending_bytes = pending_bytes
+            .checked_add(
+                reference["bytes"]
+                    .as_u64()
+                    .context("invalid native frame size")?,
+            )
+            .context("native frame aggregate byte count overflow")?;
+        ensure!(
+            names.len() <= MAX_PENDING_WORK_FRAMES && pending_bytes <= MAX_PENDING_WORK_FRAME_BYTES,
+            "pending native work exceeds 64 frames / 128 MiB"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn reject_secret_keys(value: &Value) -> Result<()> {

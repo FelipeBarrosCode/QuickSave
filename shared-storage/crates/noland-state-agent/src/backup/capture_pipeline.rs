@@ -143,22 +143,10 @@ impl State {
     ) -> Result<Self> {
         let mut state = Self::new(jobs, snapshot, budget)?;
         state.streaming = true;
-        state.ranges.clear();
-        let mut start = 0;
-        while start < state.jobs.len() {
-            let mut end = start;
-            let mut bytes = 0u64;
-            while end < state.jobs.len() && end - start < BATCH_FILES {
-                let size = state.jobs[end].1.size;
-                if end > start && bytes.saturating_add(size) > 32 * 1024 * 1024 {
-                    break;
-                }
-                bytes = bytes.saturating_add(size);
-                end += 1;
-            }
-            state.ranges.push((start, end));
-            start = end;
-        }
+        state.ranges = noland_storage::streaming_upload::capture_ranges(
+            state.jobs.iter().map(|(_, identity)| identity.size),
+            BATCH_FILES,
+        );
         Ok(state)
     }
 }
