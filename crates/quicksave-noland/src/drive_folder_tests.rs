@@ -1,21 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{authorize_scope, create_missing_root, ProviderRootCreationFailure as Creation};
+use super::{authorize_scope, prepare_setup, ProviderRootCreationFailure as Creation};
 use crate::{
     provider_probe::probe_repository, ProviderProbeClass as Class, ProviderProbeFailure as Probe,
 };
 use noland_crypto::MasterKey;
-use noland_state_core::{Result as StorageResult, StateError};
-use noland_storage::LocalStorage;
+use noland_storage::{DestinationSetupError as Setup, LocalStorage, RemoteErrorClass as Remote};
 use quicksave_state::{MemoryVault, WorkspaceStore};
 use serde_json::json;
 use std::{
-    future::{ready, Future},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    sync::Arc,
+    future::ready,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 #[test]
-fn drive_folder_scope_requires_named_writable_workspace_drive() {
+fn destination_scope_requires_a_native_writable_matching_workspace_profile() {
     let temp = tempfile::tempdir().unwrap();
     let store = WorkspaceStore::open_with_vault(
         &temp.path().canonicalize().unwrap().join("state"),
@@ -24,229 +25,177 @@ fn drive_folder_scope_requires_named_writable_workspace_drive() {
     .unwrap();
     let result = store
         .connect_oauth(&json!({
-            "kind":"google_drive","name":"Fixture","prefix":"synthetic/nested folder",
+            "kind":"google_drive", "name":"Fixture", "prefix":"synthetic/nested folder",
             "fields":{"client_id":"synthetic-client"},
             "credentials":{"type":"o_auth2","value":{"access_token":"synthetic-access",
                 "refresh_token":"synthetic-refresh","expires_at":2_000_000_000}},
         }))
         .unwrap();
-    let provider = result["providers"][0]["id"].as_str().unwrap();
-    let mut access = store
-        .provider_access(provider, "synthetic-creation")
-        .unwrap();
+    let id = result["providers"][0]["id"].as_str().unwrap();
+    let mut access = store.provider_access(id, "synthetic-creation").unwrap();
     assert!(authorize_scope(Some(&store), &access, &|| Ok(())).is_ok());
-    let reject = |workspace: Option<&WorkspaceStore>, access: &quicksave_state::ProviderAccess| {
+    let rejection = |workspace: Option<&WorkspaceStore>,
+                     access: &quicksave_state::ProviderAccess| {
         assert_eq!(
             authorize_scope(workspace, access, &|| Ok(()))
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .downcast_ref(),
-            Some(&Creation::InvalidScope),
+            Some(&Creation::InvalidScope)
         );
     };
-    reject(None, &access);
+    rejection(None, &access);
     access.read_only = true;
-    reject(Some(&store), &access);
+    rejection(Some(&store), &access);
     access.read_only = false;
     let root = access.session["root"].clone();
-    for invalid in ["", "/", " / / "] {
-        access.session["root"] = json!(invalid);
-        reject(Some(&store), &access);
+    for path in ["", "/", " / / "] {
+        access.session["root"] = json!(path);
+        rejection(Some(&store), &access);
     }
     access.session["root"] = root;
     access.session["provider"] = json!("microsoft_onedrive");
-    reject(Some(&store), &access);
+    rejection(Some(&store), &access);
     access.session["provider"] = json!("google_drive");
     let private = "synthetic-private-guard-cause";
-    let denied = authorize_scope(Some(&store), &access, &|| anyhow::bail!(private)).unwrap_err();
+    let denied = authorize_scope(Some(&store), &access, &|| anyhow::bail!(private))
+        .err()
+        .unwrap();
     assert_eq!(denied.downcast_ref(), Some(&Creation::AuthorityChanged));
     assert!(!format!("{denied:#}").contains(private));
-    store.disconnect_provider(provider).unwrap();
-    reject(Some(&store), &access);
+    store.disconnect_provider(id).unwrap();
+    rejection(Some(&store), &access);
 }
 
 #[tokio::test]
-async fn drive_folder_never_writes_when_absence_is_not_authoritative() {
-    for failure in [
-        Probe::RootListing(Class::Authentication),
-        Probe::RootListing(Class::Retryable),
-        Probe::RootListing(Class::Unknown),
-        Probe::CatalogHead(Class::NotFound),
-        Probe::NamespaceInventory(Class::NotFound),
-        Probe::TransportFinalization,
+async fn destination_rejects_ambiguous_scope_and_missing_creation_settings_before_probe() {
+    for (source, probe, creation) in [
+        (
+            Setup::Listing(Remote::Authentication),
+            Some(Probe::RootListing(Class::Authentication)),
+            None,
+        ),
+        (
+            Setup::Listing(Remote::Retryable),
+            Some(Probe::RootListing(Class::Retryable)),
+            None,
+        ),
+        (
+            Setup::Listing(Remote::Permanent),
+            Some(Probe::RootListing(Class::Permanent)),
+            None,
+        ),
+        (Setup::Unverified, Some(Probe::ReportedUnverified), None),
+        (
+            Setup::ProjectNumberRequired,
+            None,
+            Some(Creation::ProjectNumberRequired),
+        ),
+        (Setup::RegionRequired, None, Some(Creation::RegionRequired)),
+        (Setup::Mkdir, None, Some(Creation::Mkdir)),
     ] {
-        let err = create_missing_root(&|| Ok(()), || ready(Err(failure)), forbidden_mkdir)
-            .await
-            .unwrap_err();
-        assert_eq!(err.downcast_ref(), Some(&failure));
-    }
-}
-
-#[tokio::test]
-async fn drive_folder_verifies_an_existing_empty_root_without_writes() {
-    let temp = tempfile::tempdir().unwrap();
-    let storage = LocalStorage::new(temp.path());
-    let master = MasterKey::from_bytes([7; 32]);
-    let report = create_missing_root(
-        &|| Ok(()),
-        || probe_repository(&storage, &master, "fixture"),
-        forbidden_mkdir,
-    )
-    .await
-    .unwrap();
-    assert_eq!(report["providerId"], "fixture");
-    assert_eq!(report["canList"], true);
-    assert_eq!(report["repositoryAccessible"], true);
-    assert_eq!(report["repositoryEmpty"], true);
-    assert_eq!(report["canRead"], false);
-    assert_eq!(report["keyVerified"], false);
-    assert!(report["error"].is_null());
-    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
-}
-
-#[tokio::test]
-async fn drive_folder_returns_the_existing_authenticated_report_unchanged() {
-    let report = json!({
-        "providerId": "fixture",
-        "canList": true,
-        "canRead": true,
-        "repositoryAccessible": true,
-        "repositoryEmpty": false,
-        "keyVerified": true,
-        "observedAt": "2026-01-01T00:00:00Z",
-        "evidence": "authenticated_live_catalog",
-        "error": null,
-    });
-    let probes = AtomicUsize::new(0);
-    let result = create_missing_root(
-        &|| Ok(()),
-        || {
-            assert_eq!(probes.fetch_add(1, Ordering::SeqCst), 0);
-            ready(Ok(report.clone()))
-        },
-        forbidden_mkdir,
-    )
-    .await
-    .unwrap();
-    assert_eq!(result, report);
-}
-
-#[tokio::test]
-async fn drive_folder_rejects_existing_nonempty_unverified_repositories_without_writes() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path();
-    let storage = LocalStorage::new(root);
-    let master = MasterKey::from_bytes([7; 32]);
-    std::fs::create_dir(root.join("packs")).unwrap();
-    std::fs::write(root.join("packs/unexpected"), b"synthetic").unwrap();
-    for failure in [Probe::MissingCatalogHead, Probe::CatalogVerification] {
-        if failure == Probe::CatalogVerification {
-            std::fs::create_dir(root.join("catalog")).unwrap();
-            std::fs::write(
-                root.join(noland_state_core::catalog_latest_key()),
-                b"invalid catalog pointer",
-            )
-            .unwrap();
-        }
-        let err = create_missing_root(
+        let failure = prepare_setup(
             &|| Ok(()),
-            || probe_repository(&storage, &master, "fixture"),
-            forbidden_mkdir,
+            || ready(Err(source)),
+            || async { panic!("unverified destination") },
+            || async { panic!("unverified destination") },
         )
         .await
         .unwrap_err();
-        assert_eq!(err.downcast_ref(), Some(&failure));
+        assert_eq!(failure.downcast_ref(), probe.as_ref());
+        assert_eq!(failure.downcast_ref(), creation.as_ref());
     }
 }
 
-fn forbidden_mkdir() -> impl Future<Output = StorageResult<()>> {
-    async { panic!("probe does not authorize mkdir") }
+#[tokio::test]
+async fn destination_keeps_existing_authenticated_evidence_and_does_not_run_empty_setup() {
+    let report = json!({
+        "providerId":"fixture", "canList":true, "canRead":true, "repositoryAccessible":true,
+        "repositoryEmpty":false, "keyVerified":true, "observedAt":"2026-01-01T00:00:00Z",
+        "evidence":"authenticated_live_catalog", "error":null,
+    });
+    let observed = prepare_setup(
+        &|| Ok(()),
+        || ready(Ok(())),
+        || ready(Ok(report.clone())),
+        || async { panic!("cannot set up a nonempty authenticated repository") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed, report);
+    let mut unverified = report;
+    unverified["keyVerified"] = json!(false);
+    let failure = prepare_setup(
+        &|| Ok(()),
+        || ready(Ok(())),
+        || ready(Ok(unverified.clone())),
+        || async { panic!("cannot set up an unverified repository") },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(failure.downcast_ref(), Some(&Probe::ReportedUnverified));
 }
 
 #[tokio::test]
-async fn drive_folder_mkdir_is_fenced_and_returns_only_fully_verified_repository_evidence() {
-    for unexpected_object in [false, true] {
+async fn destination_needs_fresh_repository_evidence_after_folder_setup() {
+    for orphan in [false, true] {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("configured folder");
-        let storage = LocalStorage::new(&root);
-        let master = MasterKey::from_bytes([8; 32]);
-        let writes = AtomicUsize::new(0);
-        let result = create_missing_root(
+        let storage = LocalStorage::new(temp.path());
+        let master = MasterKey::from_bytes([7; 32]);
+        let probes = AtomicUsize::new(0);
+        let report = prepare_setup(
             &|| Ok(()),
-            || async {
-                if writes.load(Ordering::SeqCst) == 0 {
-                    return Err(Probe::RootListing(Class::NotFound));
-                }
-                probe_repository(&storage, &master, "fixture").await
+            || ready(Ok(())),
+            || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                probe_repository(&storage, &master, "fixture")
             },
             || async {
-                assert_eq!(writes.fetch_add(1, Ordering::SeqCst), 0);
-                std::fs::create_dir(&root)?;
-                // Simulate a concurrent repository writer. An accessible listing
-                // alone cannot authenticate a repository with missing LATEST.
-                if unexpected_object {
-                    std::fs::create_dir(root.join("packs"))?;
-                    std::fs::write(root.join("packs/unexpected"), b"synthetic")?;
+                for folder in ["catalog", "bundles", "packs", "checkpoints", "instances"] {
+                    std::fs::create_dir(temp.path().join(folder)).unwrap();
                 }
-                Ok(())
+                if orphan {
+                    std::fs::write(temp.path().join("packs/orphan"), b"keep").unwrap();
+                }
+                Ok(true)
             },
         )
         .await;
-        assert_eq!(writes.load(Ordering::SeqCst), 1);
-        if unexpected_object {
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+        if orphan {
             assert_eq!(
-                result.unwrap_err().downcast_ref(),
+                report.unwrap_err().downcast_ref(),
                 Some(&Probe::MissingCatalogHead)
             );
         } else {
-            let report = result.unwrap();
+            let report = report.unwrap();
             assert_eq!(report["providerId"], "fixture");
             assert_eq!(report["repositoryEmpty"], true);
+            assert_eq!(report["canRead"], false);
             assert_eq!(report["keyVerified"], false);
-            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         }
     }
 }
 
 #[tokio::test]
-async fn drive_folder_rechecks_revocation_and_withholds_failed_mkdir_details() {
-    let allowed = AtomicBool::new(true);
-    let check = || {
-        anyhow::ensure!(allowed.load(Ordering::SeqCst), "private guard detail");
-        Ok(())
-    };
-    let missing = || ready(Err(Probe::RootListing(Class::NotFound)));
-    let err = create_missing_root(
-        &check,
-        || {
-            allowed.store(false, Ordering::SeqCst);
-            missing()
+async fn revocation_after_read_prevents_setup_and_withholds_guard_detail() {
+    let permitted = AtomicBool::new(true);
+    let report = json!({"canList":true,"canRead":false,"repositoryAccessible":true,
+        "repositoryEmpty":true,"keyVerified":false,"error":null});
+    let failure = prepare_setup(
+        &|| {
+            anyhow::ensure!(permitted.load(Ordering::SeqCst), "private guard detail");
+            Ok(())
         },
-        forbidden_mkdir,
+        || ready(Ok(())),
+        || {
+            permitted.store(false, Ordering::SeqCst);
+            ready(Ok(report.clone()))
+        },
+        || async { panic!("setup approval revoked") },
     )
     .await
     .unwrap_err();
-    assert_eq!(err.downcast_ref(), Some(&Creation::AuthorityChanged));
-
-    allowed.store(true, Ordering::SeqCst);
-    let probes = AtomicUsize::new(0);
-    let probe = || {
-        assert_eq!(probes.fetch_add(1, Ordering::SeqCst), 0);
-        missing()
-    };
-    let err = create_missing_root(&check, probe, || async {
-        allowed.store(false, Ordering::SeqCst);
-        Ok(())
-    })
-    .await
-    .unwrap_err();
-    assert_eq!(err.downcast_ref(), Some(&Creation::AuthorityChanged));
-
-    let private = "synthetic-private-provider-error";
-    let failure = create_missing_root(&|| Ok(()), missing, || {
-        ready(Err(StateError::Storage(private.to_owned())))
-    })
-    .await
-    .unwrap_err();
-    assert_eq!(failure.downcast_ref(), Some(&Creation::Mkdir));
-    assert!(!format!("{failure:#}").contains(private));
+    assert_eq!(failure.downcast_ref(), Some(&Creation::AuthorityChanged));
+    assert!(!format!("{failure:#}").contains("private guard detail"));
 }

@@ -261,6 +261,16 @@ pub trait SoftwareBundleBackend {
     fn platform(&self) -> Platform;
     fn kind(&self) -> BackendKind;
     fn inspect_native(&mut self, path: &Path) -> Result<Option<NativeNode>>;
+    /// Match link text against one pre-reviewed destination; do not follow it.
+    /// The planner still needs a separate native identity for the destination.
+    fn matches_reviewed_linux_link(&mut self, _path: &Path, _expected: &Path) -> Result<bool> {
+        bail!("this backend cannot inspect Linux package links")
+    }
+    /// Observe the link itself at one reviewed Snap installation base. The
+    /// planner must validate the revision and independently open its file.
+    fn read_linux_snap_current(&mut self, _base: &Path) -> Result<quicksave_platform::NativeLinkStamp> {
+        bail!("this backend cannot inspect the Snap revision link")
+    }
     fn list_directory(&mut self, path: &Path, maximum: usize) -> Result<Option<DirectoryEntries>>;
     fn read_metadata(&mut self, path: &Path, maximum: usize) -> Result<Option<MetadataDocument>>;
     /// Candidate hints, never ownership or root authority. None permits only
@@ -406,6 +416,24 @@ impl SoftwareBundleBackend for NativeFilesystemBackend {
                     .context("invalid filename")?,
             ),
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn matches_reviewed_linux_link(&mut self, path: &Path, expected: &Path) -> Result<bool> {
+        validate_path(path)?;
+        let parent =
+            quicksave_platform::SafeRoot::open(path.parent().context("link has no parent")?)?;
+        let leaf = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("invalid link name")?;
+        parent.matches_reviewed_linux_link(leaf, expected)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_snap_current(&mut self, base: &Path) -> Result<quicksave_platform::NativeLinkStamp> {
+        validate_path(base)?;
+        quicksave_platform::SafeRoot::open(base)?.read_link("current")
     }
 
     fn list_directory(&mut self, path: &Path, maximum: usize) -> Result<Option<DirectoryEntries>> {

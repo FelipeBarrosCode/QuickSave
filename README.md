@@ -114,12 +114,11 @@ registry names do not authorize unrelated AppData or save folders. Partial or
 failed scans remain visible with diagnostics rather than appearing as successful
 backup setup.
 
-The default **save/config-only** policy can still produce no bundles: native
-package enumeration and reviewed Win32 save mappings are not implemented. To
-index eligible installation-only applications, explicitly select installation/
-runtime inclusion when approving tracking. This is not a complete-app backup or
-an upload grant. The legacy CLI `discover` remains unsupported on Windows; it
-must not bypass the desktop consent flow.
+New Windows desktop tracking approvals use **save/config-only** coverage. The
+installation/runtime expansion control is inactive; existing approvals are not
+changed. The default policy can still produce no bundles because native package
+enumeration and reviewed Win32 save mappings are not implemented. The legacy CLI
+`discover` remains unsupported on Windows; it must not bypass desktop consent.
 
 Local tracking-index persistence and Shared Storage source-database import are
 separate stages. The Windows bridge imports authenticated frozen metadata in

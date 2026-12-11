@@ -43,17 +43,30 @@ pub fn discover_software_bundles_with_backend(
         "unknown inventory platform"
     );
     let mut planner = Planner::new(backend, scope, limits);
+    let linux = planner.report.platform == Platform::Linux;
+    if linux {
+        // Verify manifest installations before interpreting desktop shortcuts.
+        planner.scan_steam();
+    }
     match planner.report.platform {
         Platform::MacOs => planner.scan_mac(),
         Platform::Linux => planner.scan_desktop(),
         Platform::Windows => planner.scan_windows()?,
         Platform::Unknown => unreachable!(),
     }
-    planner.scan_steam();
-    planner
-        .report
-        .bundle_plans
-        .sort_by(|a, b| a.app_id.cmp(&b.app_id));
+    if !linux {
+        planner.scan_steam();
+    }
+    planner.report.bundle_plans.sort_by(|a, b| {
+        // The small client runtime can be indexed before the much larger game
+        // trees, and verified games need not wait for the desktop inventory.
+        let order = |plan: &SoftwareBundlePlan| match (linux, plan.source, plan.product_id.as_deref()) {
+            (true, _, Some("xdg-desktop:steam.desktop")) => 0,
+            (true, "steam_app_manifest", _) => 1,
+            _ => 2,
+        };
+        order(a).cmp(&order(b)).then_with(|| a.app_id.cmp(&b.app_id))
+    });
     planner
         .report
         .unresolved_applications
@@ -119,19 +132,12 @@ impl BundleInventoryScope {
                     scope
                         .desktop_directories
                         .push(home.join(".local/share/flatpak/exports/share/applications"));
-                    for path in [
-                        ".local/share/Steam",
-                        ".steam/steam",
-                        ".steam/debian-installation",
-                        ".var/app/com.valvesoftware.Steam/data/Steam",
-                    ] {
-                        scope.steam_roots.push(home.join(path));
-                    }
+                    scope.steam_roots.extend(LINUX_STEAM_HOME_BASES.iter().map(|base| home.join(base)));
                 }
                 scope
                     .desktop_directories
                     .push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
-                scope.steam_roots.push(PathBuf::from("/usr/share/steam"));
+                scope.steam_roots.push(PathBuf::from(LINUX_STEAM_SYSTEM_BASE));
             }
             _ => anyhow::bail!(
                 "ambient native software bundle inventory is unsupported on this platform"
@@ -139,6 +145,17 @@ impl BundleInventoryScope {
         }
         Ok(scope)
     }
+}
+
+// Like No Land's app list, don't present Steam's shared tools as games.
+// Require the paired package layout, not a title substring alone.
+fn steam_runtime_tool(metadata: &steam::SteamAppManifest) -> bool {
+    let name = metadata.display_name.to_ascii_lowercase();
+    let install = metadata.install_subdirectory.as_str().to_ascii_lowercase();
+    ((name == "proton" || name.starts_with("proton "))
+        && (install == "proton" || install.starts_with("proton ")))
+        || (name.starts_with("steam linux runtime") && install.starts_with("steamlinuxruntime"))
+        || (name == "steamworks common redistributables" && install == "steamworks shared")
 }
 
 fn validate_scope(scope: &BundleInventoryScope, limits: BundlePlanLimits) -> Result<()> {
@@ -783,7 +800,17 @@ impl<'a> Planner<'a> {
             );
             return None;
         }
+        // Steam has a primary installation directory and a separately pinned
+        // manifest leaf. Verify that leaf against its own metadata handle.
+        let independent_manifest = plan.source == "steam_app_manifest"
+            && expected_kind == NativeNodeKind::RegularFile
+            && evidence.iter().any(|item| {
+                item.kind == "native_mapping_root_handle"
+                    && item.metadata_path.as_deref() == Some(path)
+                    && item.native_identity.as_ref() == Some(&node.identity)
+            });
         if classification == RootClassification::Install
+            && !independent_manifest
             && plan
                 .installation_identity
                 .as_ref()
@@ -1412,7 +1439,515 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Reviewed product layouts only: the exact launcher and a real pinned
+    /// executable must agree. A command, title or executable parent alone
+    /// never confers ownership of a directory.
+    fn reviewed_linux_desktop(
+        &mut self,
+        plan: &mut SoftwareBundlePlan,
+        launcher: &Path,
+        metadata: &desktop::DesktopMetadata,
+    ) -> bool {
+        if metadata.flatpak_id.is_some() {
+            return false;
+        }
+        if self.reviewed_gnome_desktop(plan, launcher, metadata) {
+            return true;
+        }
+        let (executable, installation, children, settings) =
+            match launcher.file_name().and_then(|n| n.to_str()) {
+                Some("dev.zed.Zed.desktop") => {
+                    let Some(home) = &self.scope.home else {
+                        return false;
+                    };
+                    let installation = home.join(".local/zed.app");
+                    let executable = installation.join("bin/zed");
+                    if metadata.absolute_executable.as_ref() != Some(&executable) {
+                        return false;
+                    }
+                    (
+                        executable,
+                        installation,
+                        &["bin", "lib", "libexec", "share"][..],
+                        "zed",
+                    )
+                }
+                Some("libreoffice-startcenter.desktop")
+                    if launcher.parent() == Some(Path::new("/usr/share/applications"))
+                        && metadata.bare_executable.as_deref() == Some("libreoffice") =>
+                {
+                    let installation = PathBuf::from("/usr/lib/libreoffice");
+                    (
+                        installation.join("program/soffice.bin"),
+                        installation,
+                        &["program", "presets"][..],
+                        "libreoffice/4/user",
+                    )
+                }
+                _ => return false,
+            };
+        let Some(node) = self
+            .inspect(&executable)
+            .filter(|node| node.executable && node.identity.kind() == NativeNodeKind::RegularFile)
+        else {
+            return false;
+        };
+        let mut evidence = plan.identity_evidence.clone();
+        evidence.push(IdentityEvidence {
+            kind: "reviewed_exact_product_mapping",
+            identifier: plan.app_id.clone(),
+            metadata_path: Some(executable.clone()),
+            native_identity: Some(node.identity.clone()),
+        });
+        plan.executable_identity = Some(node.identity);
+        if self
+            .candidate(
+                plan,
+                &executable,
+                RootClassification::Runtime,
+                NativeNodeKind::RegularFile,
+                IdentityConfidence::NativeInstallation,
+                evidence.clone(),
+                "reviewed_exact_product_mapping",
+            )
+            .is_none()
+        {
+            return true;
+        }
+        let mut installation_identity = None;
+        for child in children {
+            let path = if child.is_empty() {
+                installation.clone()
+            } else {
+                installation.join(child)
+            };
+            let admitted = self.candidate(
+                plan,
+                &path,
+                RootClassification::Install,
+                NativeNodeKind::Directory,
+                IdentityConfidence::NativeInstallation,
+                evidence.clone(),
+                "reviewed_exact_product_mapping",
+            );
+            installation_identity = installation_identity.or(admitted);
+        }
+        if let Some(config) = &self.scope.xdg_config_home {
+            let path = config.join(settings);
+            self.candidate(
+                plan,
+                &path,
+                RootClassification::Config,
+                NativeNodeKind::Directory,
+                IdentityConfidence::ExactPlatformIdentifier,
+                evidence.clone(),
+                "reviewed_exact_product_mapping",
+            );
+        }
+        self.missing(plan, None, RootClassification::Save, "desktop_save_layout_unproven",
+            "The reviewed installation and settings layout does not establish ownership of external documents or other saves.");
+        if installation == Path::new("/usr/lib/libreoffice") {
+            self.reviewed_libreoffice_links(plan, &installation, &evidence);
+        }
+        plan.installation_identity = installation_identity;
+        true
+    }
+
+    fn reviewed_gnome_desktop(
+        &mut self,
+        plan: &mut SoftwareBundlePlan,
+        launcher: &Path,
+        metadata: &desktop::DesktopMetadata,
+    ) -> bool {
+        use NativeNodeKind::{Directory, RegularFile};
+        use RootClassification::{Config, Install, Runtime, Save};
+
+        type MappedRoot = (&'static str, RootClassification, NativeNodeKind);
+        let (command, install, state): (_, &[MappedRoot], &[MappedRoot]) =
+            match launcher.file_name().and_then(|name| name.to_str()) {
+                Some("org.gnome.TextEditor.desktop") => (
+                    "gnome-text-editor",
+                    &[("/usr/share/gnome-text-editor/styles", Install, Directory)],
+                    &[
+                        ("org.gnome.TextEditor/drafts", Save, Directory),
+                        ("org.gnome.TextEditor/session.gvariant", Save, RegularFile),
+                    ],
+                ),
+                Some("org.gnome.Shotwell.desktop") => (
+                    "shotwell",
+                    &[
+                        (
+                            "/usr/libexec/shotwell/shotwell-authenticator",
+                            Install,
+                            RegularFile,
+                        ),
+                        (
+                            "/usr/libexec/shotwell/shotwell-settings-migrator",
+                            Install,
+                            RegularFile,
+                        ),
+                        (
+                            "/usr/libexec/shotwell/shotwell-video-metadata-handler",
+                            Install,
+                            RegularFile,
+                        ),
+                        (
+                            "/usr/libexec/shotwell/shotwell-video-thumbnailer",
+                            Install,
+                            RegularFile,
+                        ),
+                        #[cfg(target_arch = "x86_64")]
+                        (
+                            "/usr/lib/x86_64-linux-gnu/shotwell/plugins/builtin",
+                            Install,
+                            Directory,
+                        ),
+                    ],
+                    // Keep the database and any sidecars together, without
+                    // including custom plugins, credentials or the photo library.
+                    &[("shotwell/data", Save, Directory)],
+                ),
+                Some("org.gnome.Rhythmbox3.desktop") => (
+                    "rhythmbox",
+                    &[
+                        ("/usr/share/rhythmbox/plugins", Install, Directory),
+                        ("/usr/share/rhythmbox/rhythmbox.gep", Install, RegularFile),
+                        #[cfg(target_arch = "x86_64")]
+                        (
+                            "/usr/lib/x86_64-linux-gnu/rhythmbox/plugins",
+                            Install,
+                            Directory,
+                        ),
+                        ("/usr/bin/rhythmbox-client", Install, RegularFile),
+                    ],
+                    &[
+                        ("rhythmbox/rhythmdb.xml", Save, RegularFile),
+                        ("rhythmbox/playlists.xml", Save, RegularFile),
+                    ],
+                ),
+                _ => return false,
+            };
+        let executable = Path::new("/usr/bin").join(command);
+        if launcher.parent() != Some(Path::new("/usr/share/applications"))
+            || metadata.no_display
+            || (metadata.bare_executable.as_deref() != Some(command)
+                && metadata.absolute_executable.as_ref() != Some(&executable))
+        {
+            self.missing(plan, Some(launcher.to_owned()), Runtime, "reviewed_linux_launcher_mismatch",
+                "The launcher does not match the reviewed Debian/Ubuntu system entry; package and user-state mappings were not used.");
+            // In particular, do not fall back to the broader XDG namespace
+            // heuristic for a shadowed or mismatched Text Editor launcher.
+            return true;
+        }
+        let Some(node) = self
+            .inspect(&executable)
+            .filter(|node| node.executable && node.identity.kind() == RegularFile)
+        else {
+            self.missing(plan, Some(executable), Runtime, "desktop_executable_unverified",
+                "The exact reviewed package executable is absent, linked, or not independently approved; no related roots were admitted.");
+            return true;
+        };
+        let mut evidence = plan.identity_evidence.clone();
+        let ownership = "reviewed_exact_product_mapping";
+        evidence.push(IdentityEvidence {
+            kind: ownership,
+            identifier: plan.app_id.clone(),
+            metadata_path: Some(executable.clone()),
+            native_identity: Some(node.identity.clone()),
+        });
+        plan.executable_identity = Some(node.identity);
+        if self
+            .candidate(
+                plan,
+                &executable,
+                Runtime,
+                RegularFile,
+                IdentityConfidence::NativeInstallation,
+                evidence.clone(),
+                ownership,
+            )
+            .is_none()
+        {
+            return true;
+        }
+        let data_home = self.scope.xdg_data_home.clone();
+        for (path, role, kind) in install
+            .iter()
+            .map(|&(path, role, kind)| (PathBuf::from(path), role, kind))
+            .chain(data_home.iter().flat_map(|base| {
+                state
+                    .iter()
+                    .map(move |&(path, role, kind)| (base.join(path), role, kind))
+            }))
+        {
+            self.candidate(
+                plan,
+                &path,
+                role,
+                kind,
+                IdentityConfidence::ReviewedExactProductMapping,
+                evidence.clone(),
+                ownership,
+            );
+        }
+        self.missing(plan, None, Install, "linux_package_dependencies_partial",
+            "Only reviewed package files are included; shared libraries, system registrations and the complete dependency set are not backed up.");
+        self.missing(plan, None, Config, "linux_shared_settings_omitted",
+            "Shared GNOME settings databases are not backed up; only independently mapped app files are included.");
+        self.missing(plan, None, Save, "desktop_save_layout_unproven",
+            "External documents, photos, music and other files referenced by the app are not included in this bundle.");
+        true
+    }
+
+    fn reviewed_libreoffice_links(
+        &mut self,
+        plan: &mut SoftwareBundlePlan,
+        installation: &Path,
+        product_evidence: &[IdentityEvidence],
+    ) {
+        self.missing(
+            plan,
+            Some(installation.join("share")),
+            RootClassification::Install,
+            "libreoffice_split_installation_partial",
+            "The linked LibreOffice share tree is not captured as a whole. Verified targets are indexed separately; the links themselves are not restored.",
+        );
+        self.reviewed_linux_link_file(
+            plan,
+            &installation.join("share/psprint/psprint.conf"),
+            &Path::new(LIBREOFFICE_SYSTEM_CONFIG).join("psprint.conf"),
+            product_evidence,
+        );
+        let source = Path::new(LIBREOFFICE_THEME_LINKS);
+        let destination = Path::new(LIBREOFFICE_THEME_FILES);
+        for name in self.entries(source) {
+            if !name
+                .strip_prefix("images_")
+                .and_then(|name| name.strip_suffix(".zip"))
+                .is_some_and(|name| {
+                    !name.is_empty()
+                        && name.bytes().all(|c| {
+                            c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'
+                        })
+                })
+            {
+                continue;
+            }
+            if plan.source_roots.len() + plan.unresolved_roots.len()
+                >= self.report.limits.max_roots_per_application
+            {
+                add_reason(plan, "root_limit", "Additional LibreOffice dependency candidates exceeded the root limit.");
+                break;
+            }
+            self.reviewed_linux_link_file(
+                plan,
+                &source.join(&name),
+                &destination.join(&name),
+                product_evidence,
+            );
+        }
+    }
+
+    fn reviewed_linux_link_file(
+        &mut self,
+        plan: &mut SoftwareBundlePlan,
+        link: &Path,
+        expected: &Path,
+        product_evidence: &[IdentityEvidence],
+    ) {
+        // A link may corroborate this mapping, but its text never chooses the
+        // target or grants a parent directory, even inside an approved base.
+        if self.excluded(link)
+            || self.excluded(expected)
+            || !matches!(self.backend.matches_reviewed_linux_link(link, expected), Ok(true))
+        {
+            self.missing(
+                plan,
+                Some(link.to_owned()),
+                RootClassification::Install,
+                "reviewed_linux_link_unverified",
+                "The package link did not match its exact reviewed destination or a required approved base was unavailable.",
+            );
+            return;
+        }
+        let mut evidence = product_evidence.to_vec();
+        evidence.push(IdentityEvidence {
+            kind: LINUX_REVIEWED_LINK_EVIDENCE,
+            identifier: plan.app_id.clone(),
+            metadata_path: Some(link.to_owned()),
+            native_identity: None,
+        });
+        self.candidate(
+            plan,
+            expected,
+            RootClassification::Install,
+            NativeNodeKind::RegularFile,
+            IdentityConfidence::ReviewedExactProductMapping,
+            evidence,
+            "reviewed_exact_product_mapping",
+        );
+    }
+
+    fn reviewed_snap_desktop(
+        &mut self,
+        plan: &mut SoftwareBundlePlan,
+        launcher: &Path,
+        metadata: &desktop::DesktopMetadata,
+    ) {
+        use NativeNodeKind::RegularFile;
+        use RootClassification::{Install, Runtime, Save};
+
+        let (instance, base) = match launcher.file_name().and_then(|name| name.to_str()) {
+            Some("firefox_firefox.desktop") => ("firefox", FIREFOX_SNAP),
+            Some("thunderbird_thunderbird.desktop") => ("thunderbird", THUNDERBIRD_SNAP),
+            _ => {
+                self.missing(plan, Some(launcher.to_owned()), Runtime, "snap_runtime_layout_unreviewed",
+                    "This Snap launcher is detected, but its app-specific runtime layout is not verified.");
+                return;
+            }
+        };
+        let shim = Path::new("/snap/bin").join(instance);
+        if metadata.no_display
+            || metadata.flatpak_id.is_some()
+            || metadata.snap_instance.as_deref() != Some(instance)
+            || metadata.absolute_executable.as_deref() != Some(shim.as_path())
+        {
+            self.missing(plan, Some(launcher.to_owned()), Runtime, "snap_launcher_mismatch",
+                "The Snap launcher does not match its exact installed application mapping.");
+            return;
+        }
+        let base = Path::new(base);
+        let link = match self.backend.read_linux_snap_current(base) {
+            Ok(link)
+                if link.target.parse::<u32>().is_ok_and(|rev| rev != 0 && rev.to_string() == link.target) => link,
+            _ => {
+                self.missing(plan, Some(base.join("current")), Runtime, "snap_revision_unverified",
+                    "The active Snap revision is missing, unapproved or not an exact numeric revision. No launcher or link was followed.");
+                return;
+            }
+        };
+        // The link supplies only a revision number; neither its referent nor
+        // the snapd shim is used as a source. The pinned revision file is opened independently.
+        let executable = base.join(&link.target).join("usr/lib").join(instance).join(instance);
+        let Some(node) = self
+            .inspect(&executable)
+            .filter(|node| node.executable && node.identity.kind() == RegularFile)
+        else {
+            self.missing(plan, Some(executable), Runtime, "snap_executable_unverified",
+                "The reviewed Snap revision does not have an independently verified executable file.");
+            return;
+        };
+        let ownership = "reviewed_exact_product_mapping";
+        let mut evidence = plan.identity_evidence.clone();
+        evidence.push(IdentityEvidence {
+            kind: ownership,
+            identifier: plan.app_id.clone(),
+            metadata_path: Some(executable.clone()),
+            native_identity: Some(node.identity.clone()),
+        });
+        plan.executable_identity = Some(node.identity);
+        let admitted = self.candidate(
+            plan, &executable, Runtime, RegularFile,
+            IdentityConfidence::NativeInstallation, evidence, ownership,
+        );
+        if admitted.is_none() {
+            plan.executable_identity = None;
+            return;
+        }
+        if !self.backend.read_linux_snap_current(base).is_ok_and(|current| current == link) {
+            plan.source_roots.clear();
+            plan.executable_identity = None;
+            self.missing(plan, Some(base.join("current")), Runtime, "snap_revision_changed",
+                "The active Snap revision changed during discovery; no old or replacement runtime was admitted.");
+            return;
+        }
+        plan.installation_identity = admitted;
+        self.missing(plan, None, Install, "snap_installation_partial",
+            "Only the verified Snap runtime executable is included. The complete Snap package and shared dependencies are not captured.");
+        self.missing(plan, None, Save, "snap_profile_unreviewed",
+            "The Snap profile can contain credentials and private account data. It is not included automatically.");
+    }
+
+    fn desktop_document(&mut self, path: &Path) -> (PathBuf, Option<MetadataDocument>) {
+        // The Debian client installs this exact launcher link in the user's
+        // Desktop Entry directory. The link never supplies a destination path.
+        let steam_alias = self.scope.xdg_data_home.as_ref()
+            .is_some_and(|data| path == data.join("applications/steam.desktop"));
+        if steam_alias && !self.excluded(path) {
+            if let Some(expected) = debian_steam_launcher(self.scope) {
+                if !self.excluded(&expected)
+                    && matches!(self.backend.matches_reviewed_linux_link(path, &expected), Ok(true))
+                {
+                    let mut document = self.read(&expected, desktop::MAX_DESKTOP_BYTES);
+                    if !matches!(self.backend.matches_reviewed_linux_link(path, &expected), Ok(true)) {
+                        document = None;
+                    }
+                    return (expected, document);
+                }
+            }
+        }
+        (path.to_owned(), self.read(path, desktop::MAX_DESKTOP_BYTES))
+    }
+
+    fn reviewed_debian_steam_client(
+        &mut self,
+        plan: &mut SoftwareBundlePlan,
+        launcher: &Path,
+        metadata: &desktop::DesktopMetadata,
+    ) -> bool {
+        let Some(debian_desktop) = debian_steam_launcher(self.scope) else { return false; };
+        if launcher != debian_desktop && launcher != Path::new("/usr/share/applications/steam.desktop") {
+            return false;
+        }
+        if metadata.no_display || metadata.flatpak_id.is_some() || metadata.snap_instance.is_some()
+            || metadata.absolute_executable.as_deref() != Some(Path::new("/usr/games/steam"))
+        {
+            return false;
+        }
+        let Some(base) = debian_desktop.parent().and_then(Path::parent) else { return false; };
+        let executable = base.join("ubuntu12_32/steam");
+        let Some(node) = self.inspect(&executable)
+            .filter(|node| node.executable && node.identity.kind() == NativeNodeKind::RegularFile)
+        else {
+            self.missing(plan, Some(executable), RootClassification::Runtime, "steam_client_executable_unverified",
+                "The reviewed Steam client executable is missing, unapproved or not a regular native file.");
+            return true;
+        };
+        let mut evidence = plan.identity_evidence.clone();
+        let ownership = "reviewed_exact_product_mapping";
+        evidence.push(IdentityEvidence {
+            kind: ownership, identifier: plan.app_id.clone(), metadata_path: Some(executable.clone()),
+            native_identity: Some(node.identity.clone()),
+        });
+        plan.display_name = "Steam".into();
+        plan.executable_identity = Some(node.identity);
+        plan.installation_identity = self.candidate(
+            plan, &executable, RootClassification::Runtime, NativeNodeKind::RegularFile,
+            IdentityConfidence::NativeInstallation, evidence, ownership,
+        );
+        self.missing(plan, None, RootClassification::Install, "steam_client_runtime_only",
+            "The verified Steam client executable is included; Steam account data, games and shared runtime tools are not part of the client bundle.");
+        true
+    }
+
     fn scan_desktop(&mut self) {
+        let installed_steam_apps: BTreeSet<_> = self
+            .report
+            .bundle_plans
+            .iter()
+            .filter(|plan| plan.source == "steam_app_manifest")
+            .filter_map(|plan| {
+                let installation = plan.installation_identity.as_ref()?;
+                let app_id = plan.source_identity.as_ref()?.steam_app_id?;
+                plan.source_roots
+                    .iter()
+                    .any(|root| {
+                        root.classification == RootClassification::Install
+                            && root.native_identity.as_ref() == Some(installation)
+                    })
+                    .then_some(app_id)
+            })
+            .collect();
         let mut seen = BTreeSet::new();
         for root in self.scope.desktop_directories.clone() {
             for name in self.entries(&root) {
@@ -1429,7 +1964,7 @@ impl<'a> Planner<'a> {
                     Some(format!("xdg-desktop:{name}")),
                     None,
                 );
-                let document = self.read(&path, desktop::MAX_DESKTOP_BYTES);
+                let (metadata_path, document) = self.desktop_document(&path);
                 let metadata = document
                     .as_ref()
                     .and_then(|document| std::str::from_utf8(&document.bytes).ok())
@@ -1444,14 +1979,53 @@ impl<'a> Planner<'a> {
                     continue;
                 } // XDG override is an explicit mask, not an installed app.
                 plan.app_id = format!("xdg-desktop:{name}");
-                plan.display_name = metadata.display_name.unwrap_or_else(|| name.clone());
+                plan.display_name = metadata
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| name.clone());
                 plan.identity_evidence.push(IdentityEvidence {
                     kind: "xdg_desktop_file_id",
                     identifier: name.clone(),
-                    metadata_path: Some(path.clone()),
+                    metadata_path: Some(metadata_path.clone()),
                     native_identity: document.map(|d| d.native_identity),
                 });
-                if let Some(executable) = metadata.absolute_executable {
+                if root == Path::new(LINUX_SNAP_DESKTOP_DIRECTORY) {
+                    self.reviewed_snap_desktop(&mut plan, &path, &metadata);
+                    self.retain(plan);
+                    continue;
+                }
+                if let Some(app_id) = metadata.steam_shortcut_app_id {
+                    if !installed_steam_apps.contains(&app_id) {
+                        plan.source = "xdg_steam_game_shortcut";
+                        self.missing(&mut plan, None, RootClassification::Install, "steam_shortcut_installation_unverified",
+                            "Steam shortcut detected, but no matching game installation was verified in the approved Steam libraries.");
+                        self.retain(plan);
+                    }
+                    // An exact installed match already has its own manifest plan.
+                    // The shortcut adds no identity, runtime file or source root to it.
+                    continue;
+                }
+                if self.reviewed_debian_steam_client(&mut plan, &metadata_path, &metadata)
+                    || self.reviewed_linux_desktop(&mut plan, &path, &metadata)
+                {
+                    self.retain(plan);
+                    continue;
+                }
+                let system_executable = || {
+                    if metadata.no_display || metadata.flatpak_id.is_some() || metadata.snap_instance.is_some() {
+                        return None;
+                    }
+                    // Deliberately not PATH resolution: only the matching fixed
+                    // bin directory for a system launcher may supply one leaf.
+                    let bin = match root.to_str()? {
+                        "/usr/share/applications" => "/usr/bin",
+                        "/usr/local/share/applications" => "/usr/local/bin",
+                        _ => return None,
+                    };
+                    Some(Path::new(bin).join(metadata.bare_executable.as_deref()?))
+                };
+                let executable = system_executable().or(metadata.absolute_executable);
+                if let Some(executable) = executable {
                     if let Some(node) = self.inspect(&executable).filter(|n| {
                         n.executable && n.identity.kind() == NativeNodeKind::RegularFile
                     }) {
@@ -1469,7 +2043,7 @@ impl<'a> Planner<'a> {
                         );
                     } else {
                         self.missing(&mut plan, Some(executable), RootClassification::Runtime, "desktop_executable_unverified",
-                            "Literal executable metadata did not resolve to a real native executable; no PATH or shell lookup is performed.");
+                            "The exact launcher executable is missing, linked or outside approved native roots. QuickSave does not search PATH or run commands.");
                     }
                 } else {
                     self.missing(&mut plan, None, RootClassification::Runtime, "desktop_runtime_not_proven",
@@ -1644,6 +2218,9 @@ impl<'a> Planner<'a> {
                     self.retain(plan);
                     continue;
                 };
+                if self.report.platform == Platform::Linux && steam_runtime_tool(&metadata) {
+                    continue;
+                }
                 let install = library
                     .join("common")
                     .join(metadata.install_subdirectory.as_str());
@@ -1666,22 +2243,35 @@ impl<'a> Planner<'a> {
                     });
                 plan.installation_identity = node.map(|n| n.identity);
                 plan.display_name = metadata.display_name;
+                let manifest_identity = document.map(|doc| doc.native_identity);
                 let evidence = vec![IdentityEvidence {
                     kind: "exact_steam_appmanifest_id_and_installdir",
                     identifier: filename_id.to_string(),
                     metadata_path: Some(metadata_path.clone()),
-                    native_identity: document.map(|d| d.native_identity),
+                    native_identity: manifest_identity.clone(),
                 }];
                 plan.identity_evidence = evidence.clone();
-                self.candidate(
+                let install_admitted = self.candidate(
                     &mut plan,
                     &install,
                     RootClassification::Install,
                     NativeNodeKind::Directory,
                     IdentityConfidence::NativeInstallation,
-                    evidence,
+                    evidence.clone(),
                     "exact_steam_app_id_and_manifest_install_path",
                 );
+                if self.report.platform == Platform::Linux && install_admitted.is_some() {
+                    if let Some(identity) = manifest_identity {
+                        let mut evidence = evidence;
+                        evidence.push(IdentityEvidence {
+                            kind: "native_mapping_root_handle", identifier: filename_id.to_string(),
+                            metadata_path: Some(metadata_path.clone()), native_identity: Some(identity),
+                        });
+                        self.candidate(&mut plan, &metadata_path, RootClassification::Install,
+                            NativeNodeKind::RegularFile, IdentityConfidence::ExactPlatformIdentifier,
+                            evidence, "exact_steam_app_id_and_manifest_install_path");
+                    }
+                }
                 if self
                     .scope
                     .inventory_approved_steam_app_ids

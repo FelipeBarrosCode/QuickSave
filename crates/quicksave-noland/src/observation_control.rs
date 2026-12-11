@@ -980,14 +980,18 @@ impl ApprovedRecord {
                 "duplicate source root ID"
             );
         }
+        *stage = "source_import_verify_exclusions";
         let mut exclusions = engine.agent.config.capture_exclusions.clone();
         for path in policy["excludedPaths"]
             .as_array()
             .context("native policy exclusions missing")?
         {
-            exclusions.push(absolute(path)?);
+            // Protected names are expected in a denylist. Only actual source
+            // paths must also pass the private-component check.
+            exclusions.push(absolute_path_syntax(path)?);
         }
         ensure!(exclusions.len() <= 256, "native source exclusion limit");
+        *stage = "source_import_verify_native_bindings";
         let native_fingerprint = if let Some(registered) = &registration {
             ensure!(
                 registered.registration.is_none()
@@ -1754,15 +1758,22 @@ fn validate_id(value: &str) -> Result<()> {
     Ok(())
 }
 fn absolute(value: &Value) -> Result<PathBuf> {
+    let path = absolute_path_syntax(value)?;
+    ensure!(
+        !path.components().any(private_component),
+        "protected native source path"
+    );
+    Ok(path)
+}
+fn absolute_path_syntax(value: &Value) -> Result<PathBuf> {
     let path = PathBuf::from(value.as_str().context("native source path missing")?);
     let text = path.to_str().context("native source path is not UTF-8")?;
     ensure!(
         path.is_absolute()
             && text.len() <= 4096
             && !text.contains(['\0', '\\'])
-            && !text.split('/').any(|part| part == "." || part == "..")
-            && !path.components().any(private_component),
-        "invalid/protected native source path"
+            && !text.split('/').any(|part| part == "." || part == ".."),
+        "invalid native path syntax"
     );
     Ok(path)
 }
@@ -1953,6 +1964,10 @@ mod tests {
     }
     impl Fixture {
         async fn new() -> Self {
+            Self::with_dependency(false).await
+        }
+
+        async fn with_dependency(include_dependency: bool) -> Self {
             // Synthetic metadata only. Native host mode explicitly prevents
             // source recover/discovery from bootstrapping Linux process probes.
             let base = fs::canonicalize(std::env::temp_dir()).unwrap();
@@ -1976,29 +1991,49 @@ mod tests {
             });
             let tracker = Tracker::open(adapter, Arc::new(|_| Ok(())), policy).unwrap();
             let app = "steam:480@synthetic-native-install";
-            let policy = json!({"version":1,"policyId":"source-graph-fixture","rolePolicyVersion":1,
+            let mut policy = json!({"version":1,"policyId":"source-graph-fixture","rolePolicyVersion":1,
                 "source":"verified_native_discovery","enabled":true,
                 "baseDirectories":[{"id":"synthetic-base","path":apps,
                     "identity":SafeRoot::open(&apps).unwrap().identity().unwrap(),
                     "allowedRoles":["runtime"],"ownershipRules":["native_executable_handle"]}],
                 "appIdentityPolicy":{"allowedAppIds":[app,"steam:480@second-native-install"],"allowNewVerifiedApps":false,
                     "allowedEvidenceKinds":["native_executable_handle"],"allowNativeInstallationOnly":false},
-                "excludedPaths":[data]});
-            let policy_grant = store.issue_grant("app_tracking_policy", &policy).unwrap();
-            store
-                .set_app_tracking_policy(&json!({"policyScope":policy,"policyGrant":policy_grant}))
-                .unwrap();
+                "excludedPaths":[data, home.join(".local/share/com.noland.connect"), home.join(".ssh")]});
             let identity = SafeRoot::open(&root).unwrap().identity().unwrap();
             let native = json!({"platform":"unix","kind":"directory","device":identity.device,"inode":identity.file_id[0]});
             let evidence =
                 json!([{"kind":"native_executable_handle","identifier":"fixture-runtime"}]);
-            let candidates = json!([{"appId":app,"productId":"steam:480","displayName":"Synthetic",
+            let mut candidates = json!([{"appId":app,"productId":"steam:480","displayName":"Synthetic",
                 "sourceIdentity":{"app_id":"steam:480","display_name":"Synthetic",
                     "canonical_executable":executable,"desktop_entry_id":null,"steam_app_id":480,
                     "launcher":"steam","aliases":[],"identity_confidence":1.0,"icon_path":null},
                 "identityEvidence":evidence,"rootsComplete":false,"unresolvedRoots":[],"unresolvedReasons":[],
                 "sourceRoots":[{"rootId":"fixture-runtime","path":root,"classification":"runtime","roles":["runtime"],
                     "status":"verified_candidate","nativeIdentity":native,"evidence":evidence,"ownership":"exact_native_runtime"}]}]);
+            if include_dependency {
+                let dependency_base = temp.path().join("package-resources");
+                fs::create_dir(&dependency_base).unwrap();
+                let target = dependency_base.join("images_fixture.zip");
+                fs::write(&target, b"synthetic theme").unwrap();
+                fs::write(dependency_base.join("unrelated.zip"), b"must not be indexed").unwrap();
+                let pin = SafeRoot::open(&dependency_base).unwrap();
+                let stamp = pin.file_metadata("images_fixture.zip").unwrap();
+                policy["baseDirectories"].as_array_mut().unwrap().push(json!({
+                    "id":"reviewed-resource-base", "path":dependency_base, "identity":pin.identity().unwrap(),
+                    "allowedRoles":["installation"], "ownershipRules":["reviewed_linux_package_link"],
+                }));
+                candidates[0]["sourceRoots"].as_array_mut().unwrap().push(json!({
+                    "rootId":"reviewed-dependency", "path":target,
+                    "classification":"install", "roles":["install"], "status":"verified_candidate",
+                    "nativeIdentity":{"platform":"unix","device":stamp.device,"inode":stamp.file_id[0],"kind":"regular_file"},
+                    "evidence":[{"kind":"reviewed_linux_package_link","identifier":app}],
+                    "ownership":"reviewed_exact_product_mapping",
+                }));
+            }
+            let policy_grant = store.issue_grant("app_tracking_policy", &policy).unwrap();
+            store
+                .set_app_tracking_policy(&json!({"policyScope":policy,"policyGrant":policy_grant}))
+                .unwrap();
             let discovery = json!({"version":1,"source":"verified_native_discovery",
                 "policyHash":digest(&policy).unwrap(),"candidatesHash":digest(&candidates).unwrap()});
             let discovery_grant = store.issue_grant("bundle_discovery", &discovery).unwrap();
@@ -2039,7 +2074,14 @@ mod tests {
         }
         fn owner(&self) -> Owner {
             let scope = index_scope(&self.record).unwrap();
-            let root = self.record["roots"][0]["id"].as_str().unwrap();
+            let root = self.record["roots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|root| root["path"] == json!(self.root))
+                .unwrap()["id"]
+                .as_str()
+                .unwrap();
             let logical = native_root_token(&AppId("steam:480".into()), root);
             let nodes = ["game.bin", "slot.dat"]
                 .into_iter()
@@ -2100,6 +2142,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn source_only_private_path_checks_do_not_reject_exclusions() {
+        let protected = json!("/synthetic/home/.local/share/com.noland.connect");
+        assert!(absolute(&protected).is_err());
+        assert!(absolute_path_syntax(&protected).is_ok());
+        for malformed in [json!("relative"), json!("/synthetic/../protected"), json!(null)] {
+            assert!(absolute_path_syntax(&malformed).is_err());
+        }
+    }
+
     #[tokio::test]
     async fn source_import_reports_tracking_mac_stage_without_exposing_private_cause() {
         let fixture = Fixture::new().await;
@@ -2112,6 +2164,48 @@ mod tests {
         let failure = error.downcast_ref::<NativeIndexImportFailure>().unwrap();
         assert_eq!(failure.stage(), "source_import_verify_tracking_mac");
         assert!(!failure.to_string().contains("must-not-be-logged"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn approved_package_dependency_imports_only_the_verified_file() {
+        let fixture = Fixture::with_dependency(true).await;
+        let dependency = fixture.record["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|root| root["role"] == "installation")
+            .unwrap();
+        assert_eq!(dependency["allowedFiles"], json!(["images_fixture.zip"]));
+        assert_eq!(fixture.record["fileCount"], 3);
+        assert_eq!(fixture.record["bundleIndexSource"]["coverage"], "partial");
+        assert_eq!(fixture.tracker.performance_counters()["bytesRead"], 0);
+
+        let mut owner = fixture.owner();
+        let root = dependency["id"].as_str().unwrap();
+        let path = dependency["path"].as_str().unwrap();
+        let leaf = "images_fixture.zip";
+        let stamp = SafeRoot::open(Path::new(path))
+            .unwrap()
+            .file_metadata(leaf)
+            .unwrap();
+        let logical = native_root_token(&AppId("steam:480".into()), root);
+        owner.nodes.push(crate::capture_control::FrozenCaptureNode {
+            id: native_file_id(&logical, leaf),
+            root_id: root.into(),
+            logical_root: logical,
+            path: leaf.into(),
+            kind: "file".into(),
+            size: stamp.size,
+            stamp: serde_json::from_value(serde_json::to_value(stamp).unwrap()).unwrap(),
+            link_target_hash: None,
+        });
+        let result = fixture
+            .engine
+            .native_materialize_index(fixture.record.clone(), Arc::new(owner))
+            .unwrap();
+        assert_eq!(result["sourceIndexedNodes"], 3);
+        assert_eq!(result["complete"], false);
     }
 
     #[tokio::test]

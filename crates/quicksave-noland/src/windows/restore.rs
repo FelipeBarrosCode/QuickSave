@@ -73,7 +73,7 @@ fn plan_name(id: Uuid) -> String {
     format!("{id}.restore.json")
 }
 
-fn authority(inner: &Inner) -> Result<Arc<dyn NativeRecoveryAuthority>> {
+pub(super) fn authority(inner: &Inner) -> Result<Arc<dyn NativeRecoveryAuthority>> {
     inner
         .recovery
         .lock()
@@ -82,7 +82,11 @@ fn authority(inner: &Inner) -> Result<Arc<dyn NativeRecoveryAuthority>> {
         .context("native restore requires existing device-vault recovery authority")
 }
 
-fn fingerprint(provider: &str, id: Uuid, preview: &NativeRestorePreview) -> Result<String> {
+pub(super) fn fingerprint(
+    provider: &str,
+    id: Uuid,
+    preview: &NativeRestorePreview,
+) -> Result<String> {
     validate_id(provider)?;
     let mut hash = blake3::Hasher::new();
     hash.update(b"QuickSave frozen native restore ticket v1\0");

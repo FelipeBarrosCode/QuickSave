@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Provider/session wire formats are produced by the active No Land adapter.
 
-use crate::{bounded_json, model::ProviderRecord, validate_text, zeroize_json};
+use crate::{bounded_json, model::ProviderRecord, optional_str, validate_provider_root, validate_text, zeroize_json, ProviderAccess};
 use anyhow::{bail, ensure, Context, Result};
 use noland_rclone_adapter::{
-    session_from_input, AdapterCredential, AdapterInput, ProviderKind, TokenMode,
+    default_storage_root, session_from_input, AdapterCredential, AdapterInput, ProviderKind,
+    RcloneRoot, TokenMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -28,6 +29,138 @@ pub const ALL_PROVIDER_KINDS: [ProviderKind; 14] = [
     ProviderKind::Webdav,
 ];
 
+/// Exact non-secret destination shown in native consent. This is not itself
+/// authority to create anything; the service signs the action and profile too.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSetup {
+    pub kind: String,
+    pub bucket: Option<String>,
+    pub prefix: String,
+}
+
+impl ProviderSetup {
+    pub fn from_connection(input: &Value, oauth: bool) -> Result<Self> {
+        let kind = parse_kind(crate::required_str(input, "kind")?)?;
+        ensure!(kind.is_oauth() == oauth, "Provider kind does not match its connection action");
+        let fields = fields_from_value(input.get("fields"))?;
+        let (bucket, prefix) = connection_root(input, kind, &fields)?;
+        Self::from_root(kind, bucket, prefix, fields)
+    }
+
+    /// Only an original, unverified writable QuickSave connection can be set
+    /// up by a saved check. Explicit reauthorization resets status to connecting
+    /// even for a previously verified account, so it must never re-arm setup.
+    pub fn from_saved_profile(profile: &Value) -> Result<Option<Self>> {
+        if profile["origin"] != "quicksave"
+            || profile["readOnly"] != false
+            || profile["repositoryKeyRef"] != crate::REPOSITORY_KEY_ACCOUNT
+            || !profile["sourceProfileId"].is_null()
+            || (!profile["authorityRevision"].is_null()
+                && profile["authorityRevision"].as_u64() != Some(0))
+            || !matches!(profile["status"].as_str(), Some("error" | "connecting"))
+        {
+            return Ok(None);
+        }
+        let kind = parse_kind(crate::required_str(profile, "kind")?)?;
+        let fields = fields_from_value(profile.get("publicScope"))?;
+        let bucket = optional_str(profile, "bucket")?;
+        if kind.uses_bucket_root()
+            && bucket.is_none()
+            && !["bucket", "space_name", "container"].iter().any(|key| fields.contains_key(*key))
+        {
+            return Ok(None);
+        }
+        let prefix = optional_str(profile, "prefix")?;
+        Ok(Some(Self::from_root(kind, bucket, prefix, fields)?))
+    }
+
+    fn from_root(
+        kind: ProviderKind,
+        bucket: Option<String>,
+        prefix: Option<String>,
+        fields: BTreeMap<String, String>,
+    ) -> Result<Self> {
+        // The adapter's path-only mapping is pure and ignores credentials. In
+        // particular, SFTP preserves a leading slash; other folder remotes don't.
+        let input = GuardedInput(AdapterInput {
+            provider: kind,
+            remote_name: "scope".into(),
+            credentials: AdapterCredential::LocalPath { path: String::new() },
+            fields,
+            bucket,
+            prefix,
+        });
+        let remote = default_storage_root(&input.0)?.remote_path();
+        let root = remote.strip_prefix("scope:").context("Invalid provider root")?;
+        let (bucket, prefix) = if kind.uses_bucket_root() {
+            let (bucket, prefix) = root.split_once('/').unwrap_or((root, ""));
+            (Some(bucket), prefix)
+        } else {
+            (None, root)
+        };
+        validate_provider_root(bucket, Some(prefix))?;
+        ensure!(
+            bucket.is_none_or(|bucket| !bucket.chars().any(char::is_whitespace)),
+            "bucket/container names cannot contain spaces"
+        );
+        Ok(Self {
+            kind: kind.as_str().into(),
+            bucket: bucket.map(str::to_owned),
+            prefix: prefix.to_owned(),
+        })
+    }
+
+    /// Compare the exact routing of the operation-bound native session before
+    /// handing it to transport. Do not parse or project its private config.
+    pub fn matches_access(&self, access: &ProviderAccess) -> bool {
+        let Some(kind) = ProviderKind::parse(&self.kind) else { return false };
+        let Some(root) = access.session["root"].as_str() else { return false };
+        let expected = match self.bucket.as_deref() {
+            None => self.prefix.clone(),
+            Some(bucket) if self.prefix.is_empty() => bucket.to_owned(),
+            Some(bucket) => format!("{bucket}/{}", self.prefix),
+        };
+        !access.read_only
+            && access.session["provider"] == self.kind
+            && access.session["backend_type"] == kind.backend_type()
+            && (RcloneRoot { remote_name: "scope".into(), root: root.to_owned() }).remote_path()
+                == format!("scope:{expected}")
+    }
+}
+
+pub(crate) fn connection_root(
+    input: &Value,
+    kind: ProviderKind,
+    fields: &BTreeMap<String, String>,
+) -> Result<(Option<String>, Option<String>)> {
+    let bucket = optional_str(input, "bucket")?
+        .or_else(|| fields.get("bucket").cloned())
+        .or_else(|| fields.get("space_name").cloned())
+        .or_else(|| fields.get("container").cloned());
+    if kind.uses_bucket_root() {
+        ensure!(
+            bucket.as_ref().is_some_and(|value| !value.trim().is_empty()),
+            "provider bucket/container is required"
+        );
+    }
+    let prefix = optional_str(input, "prefix")?
+        .or_else(|| fields.get("folder").cloned())
+        .or_else(|| fields.get("remote_path").cloned())
+        .or_else(|| (!kind.uses_bucket_root()).then(|| "QuickSave".into()));
+    validate_provider_root(bucket.as_deref(), prefix.as_deref())?;
+    if let Some(bucket) = bucket.as_deref() {
+        ensure!(
+            !bucket.chars().any(char::is_whitespace),
+            "bucket/container names cannot contain spaces"
+        );
+        if kind == ProviderKind::BackblazeB2 {
+            ensure!(valid_b2_bucket(bucket), "invalid Backblaze bucket name");
+        }
+    }
+    Ok((bucket, prefix))
+}
+
 const PUBLIC_SCOPE_FIELDS: &[&str] = &[
     "endpoint",
     "url",
@@ -39,6 +172,7 @@ const PUBLIC_SCOPE_FIELDS: &[&str] = &[
     "drive_id",
     "drive_type",
     "region",
+    "project_number",
     "account_id",
     "bucket",
     "space_name",
@@ -168,6 +302,22 @@ impl SecretProfile {
                     "provider session cannot be constructed from its credential and field schema"
                 )
             })?;
+        // The adapter can encode an explicit slash-only object prefix as
+        // `bucket/`, even though every rclone command addresses `bucket`.
+        // Keep the guarded session root identical to that effective destination.
+        if kind.uses_bucket_root() && session.root.ends_with('/') {
+            session.root.truncate(session.root.trim_end_matches('/').len());
+        }
+        // Like No Land's operation-scoped sessions, use the user's existing
+        // bucket/container without rclone's extra bucket-level check or creation.
+        // Do not accept this as an editable provider field or as write verification.
+        if let Some(option) = match session.backend_type.as_str() {
+            "s3" | "google cloud storage" => Some("no_check_bucket = true\n"),
+            "azureblob" => Some("no_check_container = true\n"),
+            _ => None,
+        } {
+            session.config_ini.push_str(option);
+        }
         if let Some(value) = self.provider_fields.get("upload_concurrency") {
             session.upload_concurrency = Some(
                 value
@@ -314,7 +464,7 @@ pub(crate) fn validate_fields(
             "folder",
         ],
         ProviderKind::Dropbox | ProviderKind::Box => &["client_id", "client_secret", "folder"],
-        ProviderKind::GoogleCloudStorage => &[],
+        ProviderKind::GoogleCloudStorage => &["project_number"],
         ProviderKind::AzureBlob => &[],
         ProviderKind::Sftp => &["host", "port", "host_keys", "remote_path"],
         ProviderKind::Webdav => &["url", "vendor", "remote_path"],
@@ -409,6 +559,18 @@ pub(crate) fn validate_fields(
             );
         }
     }
+    if new_connection && kind == ProviderKind::Webdav {
+        if let Some(vendor) = fields.get("vendor") {
+            ensure!(matches!(vendor.as_str(), "fastmail" | "nextcloud" | "owncloud" | "infinitescale" | "sharepoint" | "sharepoint-ntlm" | "rclone" | "other"),
+                "unrecognized WebDAV vendor");
+        }
+    }
+    if let Some(project) = fields.get("project_number") {
+        ensure!(
+            !project.is_empty() && project.len() <= 32 && project.bytes().all(|byte| byte.is_ascii_digit()),
+            "Google Cloud project number must contain only digits"
+        );
+    }
     if let Some(port) = fields.get("port") {
         let port: u16 = port
             .parse()
@@ -436,8 +598,12 @@ pub(crate) fn validate_fields(
                 && account
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
-            "invalid Cloudflare account ID"
-        );
+        "invalid Cloudflare account ID"
+    );
+    if new_connection {
+        ensure!(account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "Cloudflare account ID must be 32 hexadecimal characters");
+    }
     }
     Ok(())
 }
@@ -543,6 +709,16 @@ pub(crate) fn validate_credentials(kind: ProviderKind, value: &Value) -> Result<
     Ok(())
 }
 
+// Same local name check as No Land's Backblaze setup form; it does not prove
+// that the bucket exists or is accessible with these credentials.
+pub(crate) fn valid_b2_bucket(name: &str) -> bool {
+    (6..=63).contains(&name.len())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+        && !name.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("b2-"))
+        && !name.starts_with('.') && !name.ends_with('.') && !name.contains("..")
+        && !(name.split('.').count() == 4 && name.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.'))
+}
+
 fn field(key: &str, label: &str, kind: &str, required: bool, credential: bool) -> Value {
     json!({"key":key,"label":label,"fieldType":kind,"type":kind,"required":required,"credential":credential})
 }
@@ -556,20 +732,24 @@ pub fn provider_definitions() -> Value {
                 fields.extend([
                     field("access_key_id", "Access key ID", "text", true, true),
                     field("secret_access_key", "Secret access key", "password", true, true),
-                    field("session_token", "Session token", "password", false, true),
-                ]); "s3"
+                ]);
+                if matches!(kind, ProviderKind::AmazonS3 | ProviderKind::CloudflareR2 | ProviderKind::GenericS3) {
+                    fields.push(field("session_token", "Session token", "password", false, true));
+                }
+                "s3"
             }
             ProviderKind::BackblazeB2 => {
                 fields.extend([field("key_id", "Application key ID", "text", true, true),field("application_key", "Application key", "password", true, true)]);
                 "backblaze_b2"
             }
             ProviderKind::GoogleDrive | ProviderKind::MicrosoftOneDrive | ProviderKind::Dropbox | ProviderKind::Box => {
-                fields.extend([
-                    field("client_id", "Registered OAuth client ID", "text", true, false),
-                    field("client_secret", if *kind == ProviderKind::Box {
+                fields.push(field("client_id", "Registered OAuth client ID", "text", true, false));
+                if matches!(kind, ProviderKind::Box | ProviderKind::GoogleDrive) {
+                    fields.push(field("client_secret", if *kind == ProviderKind::Box {
                         "Registered confidential OAuth client secret"
-                    } else { "OAuth client secret (if required)" }, "password", *kind == ProviderKind::Box, false),
-                ]); "o_auth2"
+                    } else { "OAuth client secret (if required)" }, "password", *kind == ProviderKind::Box, false));
+                }
+                "o_auth2"
             }
             ProviderKind::GoogleCloudStorage => {
                 fields.push(field("json", "Service account JSON", "password", true, true)); "service_account"
@@ -584,8 +764,16 @@ pub fn provider_definitions() -> Value {
             }
             ProviderKind::Local => unreachable!("not in production provider list"),
         };
-        if kind.uses_bucket_root() { fields.push(field("bucket", if *kind == ProviderKind::AzureBlob { "Container" } else { "Bucket" }, "text", true, false)); }
-        fields.push(field("prefix", "Folder / prefix", "text", false, false));
+        if kind.uses_bucket_root() {
+            fields.push(field("bucket", match kind {
+                ProviderKind::AzureBlob => "Container",
+                ProviderKind::DigitalOceanSpaces => "Space name",
+                _ => "Bucket",
+            }, "text", true, false));
+        }
+        if *kind != ProviderKind::Sftp {
+            fields.push(field("prefix", "Folder / prefix", "text", false, false));
+        }
         match kind {
             ProviderKind::AmazonS3 | ProviderKind::Wasabi | ProviderKind::DigitalOceanSpaces | ProviderKind::GenericS3 => {
                 fields.push(field("region", "Region", "text", *kind == ProviderKind::DigitalOceanSpaces, false));
@@ -593,15 +781,29 @@ pub fn provider_definitions() -> Value {
                 if *kind == ProviderKind::GenericS3 { fields.push(field("force_path_style", "Force path style", "toggle", false, false)); }
             }
             ProviderKind::CloudflareR2 => fields.push(field("account_id", "Cloudflare account ID", "text", true, false)),
-            // Concrete drive IDs/types are discovered in native Rust following
-            // authorization and selected with a native chooser if necessary.
+            ProviderKind::GoogleCloudStorage => fields.push(field("project_number", "Project number (for bucket creation)", "text", false, false)),
+            // Native OAuth resolves a single drive after sign-in; no raw ID field.
             ProviderKind::MicrosoftOneDrive => {},
             ProviderKind::Sftp => fields.extend([
                 field("host", "Host", "text", true, false), field("port", "Port", "number", false, false),
-                field("host_keys", "Trusted SSH host keys", "text", true, false),
+                field("host_keys", "Trusted SSH host public keys", "text", true, false),
                 field("remote_path", "Remote path", "text", false, false),
             ]),
-            ProviderKind::Webdav => fields.extend([field("url", "WebDAV HTTPS URL", "text", true, false),field("vendor", "Vendor", "text", false, false)]),
+            ProviderKind::Webdav => {
+                fields.push(field("url", "WebDAV HTTPS URL", "text", true, false));
+                let mut vendor = field("vendor", "WebDAV vendor", "select", false, false);
+                vendor["options"] = json!([
+                    {"value":"other","label":"Other / generic"},
+                    {"value":"nextcloud","label":"Nextcloud"},
+                    {"value":"owncloud","label":"ownCloud"},
+                    {"value":"infinitescale","label":"ownCloud Infinite Scale"},
+                    {"value":"fastmail","label":"Fastmail Files"},
+                    {"value":"sharepoint","label":"SharePoint"},
+                    {"value":"sharepoint-ntlm","label":"SharePoint NTLM"},
+                    {"value":"rclone","label":"rclone WebDAV server"},
+                ]);
+                fields.push(vendor);
+            }
             _ => {}
         }
         json!({

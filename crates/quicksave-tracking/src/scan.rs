@@ -34,6 +34,10 @@ pub(crate) struct IoCounters {
     pub files_hashed: AtomicU64,
     pub fs_walks: AtomicU64,
     pub metadata_nodes: AtomicU64,
+    pub watch_walks: AtomicU64,
+    pub watch_directories: AtomicU64,
+    pub watch_fallbacks: AtomicU64,
+    pub sessions: crate::scan_watch::Sessions,
 }
 
 impl IoCounters {
@@ -43,6 +47,9 @@ impl IoCounters {
             "filesHashed": self.files_hashed.load(Ordering::Relaxed),
             "fsWalks": self.fs_walks.load(Ordering::Relaxed),
             "metadataNodes": self.metadata_nodes.load(Ordering::Relaxed),
+            "watchWalks": self.watch_walks.load(Ordering::Relaxed),
+            "watchDirectories": self.watch_directories.load(Ordering::Relaxed),
+            "watchFallbacks": self.watch_fallbacks.load(Ordering::Relaxed),
         })
     }
 }
@@ -154,6 +161,12 @@ mod anchor {
             }
             anchor.check()?;
             Ok(anchor)
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(super) fn directory_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+            use std::os::fd::AsFd;
+            self.0.last().unwrap().fd.as_fd()
         }
 
         pub(super) fn identity(&self) -> RootIdentity {
@@ -421,13 +434,16 @@ impl PinnedRoot {
     }
 }
 
-/// Filesystem qualification is additional to the caller's native watcher/gap
-/// epochs. Unknown or cross-device semantics cannot reuse cached content hashes.
-pub(crate) fn can_reuse_content_cache(roots: &[ApprovedRoot], previous: &Snapshot) -> Result<bool> {
-    if !previous.content_captured {
-        return Ok(false);
-    }
-    qualified_change_stamps(roots, previous)
+/// Native watchers plus ctime are not the Docker launch-lock/write-audit proof.
+/// In particular, repeated writes through an existing writable mapping need not
+/// advance ctime or emit inotify events. Keep index/metadata reuse separate from
+/// content reuse until a native writer-exclusion or complete write-audit proof
+/// can be supplied. Persisted capture receipts alone do not supply that proof.
+pub(crate) fn can_reuse_content_cache(
+    _roots: &[ApprovedRoot],
+    _previous: &Snapshot,
+) -> Result<bool> {
+    Ok(false)
 }
 
 pub(crate) fn qualified_change_stamps(roots: &[ApprovedRoot], previous: &Snapshot) -> Result<bool> {
@@ -1179,6 +1195,33 @@ pub(crate) fn capture_index_mode_with_pin(
     counters: &IoCounters,
     retained: Option<&PinnedRoot>,
 ) -> Result<Snapshot> {
+    capture_index_observed_with_pin(
+        roots,
+        previous,
+        force_hash,
+        mode,
+        policy,
+        stop,
+        counters,
+        retained,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+    .map(|(snapshot, _fence)| snapshot)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn capture_index_observed_with_pin(
+    roots: &[ApprovedRoot],
+    previous: Option<&Snapshot>,
+    force_hash: bool,
+    mode: CaptureMode,
+    policy: &TrackingPolicy,
+    stop: &AtomicBool,
+    counters: &IoCounters,
+    retained: Option<&PinnedRoot>,
+    #[cfg(target_os = "linux")] _budget: Option<&crate::scan_watch::WatchBudget>,
+) -> Result<(Snapshot, crate::scan_watch::ScanFence)> {
     ensure!(
         retained.is_none() || roots.len() == 1,
         "retained pin requires one approved root"
@@ -1194,6 +1237,9 @@ pub(crate) fn capture_index_mode_with_pin(
     let mut path_bytes = 0_usize;
     let mut pinned = Vec::new();
     let mut listings = Vec::new();
+    let mut watches = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut watch_budget = counters.sessions.budget.clone();
     for root in roots {
         stopped(stop)?;
         let owned = RootContext::approved(root, None, "pin_root").run(policy, || {
@@ -1208,40 +1254,51 @@ pub(crate) fn capture_index_mode_with_pin(
         let handle = retained
             .or_else(|| pinned.last()?.as_ref())
             .context("missing approved root pin")?;
-        #[cfg(windows)]
-        if let CaptureMode::Metadata(census) = mode {
-            let count = observe_windows_metadata(
-                &mut snapshot,
-                &mut path_bytes,
+        let watch = counters.sessions.acquire(root).unwrap_or_else(|| {
+            let installed = crate::scan_watch::ScanWatch::begin(
                 root,
-                handle,
-                previous,
-                force_hash,
-                policy,
+                #[cfg(target_os = "linux")]
+                handle.anchor.directory_fd(),
                 stop,
                 counters,
-                census,
-            )?;
-            handle.check()?;
-            listings.push(CaptureListing::WindowsMetadata(count, census));
-            continue;
+                #[cfg(target_os = "linux")]
+                &mut watch_budget,
+            )
+            .ok();
+            crate::scan_watch::Session::new(root, installed)
+        });
+        stopped(stop)?;
+        handle.check()?;
+        watches.push(crate::scan_watch::Lease::begin(watch)?);
+        let mut hash_content = hash_content || !watches.last().unwrap().covered();
+        let mut force_hash = force_hash || !watches.last().unwrap().covered();
+        #[cfg(windows)]
+        if let CaptureMode::Metadata(census) = mode {
+            if watches.last().unwrap().covered() {
+                let count = observe_windows_metadata(
+                    &mut snapshot,
+                    &mut path_bytes,
+                    root,
+                    handle,
+                    previous,
+                    force_hash,
+                    policy,
+                    stop,
+                    counters,
+                    census,
+                )?;
+                handle.check()?;
+                listings.push(CaptureListing::WindowsMetadata(count, census));
+                continue;
+            }
         }
         if let Some(leaves) = &root.allowed_files {
             for leaf in leaves {
                 stopped(stop)?;
-                let observed = if hash_content {
-                    RootContext::approved(root, Some(leaf), "open_payload").run(policy, || {
-                        handle
-                            .safe
-                            .read_file(leaf)
-                            .map(|(file, stamp)| (Some(file), stamp))
-                    })
-                } else {
-                    RootContext::approved(root, Some(leaf), "observe_file_metadata")
-                        .run(policy, || {
-                            handle.safe.file_metadata(leaf).map(|stamp| (None, stamp))
-                        })
-                };
+                let observed = RootContext::approved(root, Some(leaf), "observe_file_metadata")
+                    .run(policy, || {
+                        handle.safe.file_metadata(leaf).map(|stamp| (None, stamp))
+                    });
                 match observed {
                     Ok(opened) => {
                         add_file(
@@ -1277,8 +1334,33 @@ pub(crate) fn capture_index_mode_with_pin(
                     .run(policy, || handle.root_stamp())?,
             );
             counters.fs_walks.fetch_add(1, Ordering::Relaxed);
-            let entries = RootContext::approved(root, None, "enumerate_metadata")
-                .run(policy, || handle.safe.metadata_entries())?;
+            let entries =
+                RootContext::approved(root, None, "enumerate_metadata").run(policy, || {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::fd::AsFd;
+                        handle.safe.metadata_entries_with_directory_visitor(
+                            |relative, directory| {
+                                watches
+                                    .last_mut()
+                                    .expect("current root watch")
+                                    .register_directory(
+                                        relative,
+                                        directory.as_fd(),
+                                        stop,
+                                        counters,
+                                        &mut watch_budget,
+                                    )
+                            },
+                        )
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    handle.safe.metadata_entries()
+                })?;
+            if !watches.last().unwrap().covered() {
+                hash_content = true;
+                force_hash = true;
+            }
             counters
                 .metadata_nodes
                 .fetch_add(entries.len() as u64, Ordering::Relaxed);
@@ -1294,28 +1376,13 @@ pub(crate) fn capture_index_mode_with_pin(
                 );
                 match entry.kind {
                     EntryKind::File => {
-                        let opened = if hash_content {
-                            let (file, stamp) = RootContext::approved(
-                                root,
-                                Some(&entry.relative_path),
-                                "open_payload",
-                            )
-                            .run(policy, || handle.safe.read_file(&entry.relative_path))?;
-                            ensure!(
-                                stamp == entry.stamp,
-                                "file changed after native enumeration"
-                            );
-                            Some(file)
-                        } else {
-                            None
-                        };
                         add_file(
                             &mut snapshot,
                             &mut path_bytes,
                             root,
                             handle,
                             &entry.relative_path,
-                            (opened, entry.stamp.clone()),
+                            (None, entry.stamp.clone()),
                             previous,
                             force_hash,
                             hash_content,
@@ -1380,6 +1447,9 @@ pub(crate) fn capture_index_mode_with_pin(
             }
             listings.push(CaptureListing::Tree(entries));
         }
+        if !watches.last().unwrap().covered() {
+            counters.watch_fallbacks.fetch_add(1, Ordering::Relaxed);
+        }
         handle.check()?;
     }
     drop(capture_timing);
@@ -1390,8 +1460,10 @@ pub(crate) fn capture_index_mode_with_pin(
     );
     // A second exact listing detects deletions/additions/renames during the pass.
     // Manual files never enumerate or read neighboring, unapproved files.
-    for ((root, owned), listing) in roots.iter().zip(&pinned).zip(listings) {
+    for (((root, owned), listing), watch) in roots.iter().zip(&pinned).zip(listings).zip(&watches) {
         stopped(stop)?;
+        let hash_content = hash_content || !watch.covered();
+        let force_hash = force_hash || !watch.covered();
         let handle = retained
             .or(owned.as_ref())
             .context("missing approved root pin")?;
@@ -1446,7 +1518,15 @@ pub(crate) fn capture_index_mode_with_pin(
                     .run(policy, || handle.safe.verify_link(&node.path, link))?;
             } else if !node.directory {
                 let stamp = node.stamp.as_ref().context("file stamp is missing")?;
-                verify_regular(root, handle, &node.path, stamp, hash_content, policy)?;
+                let reads_payload = hash_content
+                    && cached_content_hash(
+                        previous,
+                        &node.id(),
+                        stamp,
+                        force_hash || !reusable_installation_path(root, &node.path),
+                    )
+                    .is_none();
+                verify_regular(root, handle, &node.path, stamp, reads_payload, policy)?;
             }
             let metadata =
                 RootContext::approved(root, Some(&node.path), "verify_required_metadata")
@@ -1470,7 +1550,11 @@ pub(crate) fn capture_index_mode_with_pin(
     // Establish the serialized-metadata bound before any service can enqueue a
     // capture which could never have a durable tracking baseline.
     snapshot.identity()?;
-    Ok(snapshot)
+    // Keep every root watched until all roots and the independent inventory
+    // have been verified. Kernel silence is not a replacement for that pass.
+    let fence = crate::scan_watch::ScanFence::from_watches(watches)?;
+    fence.retain(&counters.sessions);
+    Ok((snapshot, fence))
 }
 
 #[cfg(windows)]
@@ -1736,6 +1820,84 @@ mod isolated_capture_tests {
     use super::*;
 
     #[test]
+    fn installation_hash_cache_is_metadata_first_but_never_native_continuity_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let path = base.join("source");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("asset.bin"), b"installation fixture").unwrap();
+        let root = ApprovedRoot {
+            id: "fixture".into(),
+            identity: pin_identity(&path).unwrap(),
+            path,
+            role: "installation".into(),
+            allowed_files: None,
+            source: None,
+        };
+        let policy = TrackingPolicy::new(base.join("state"));
+        let counters = IoCounters::default();
+        let stop = AtomicBool::new(false);
+        let first = capture_index(
+            std::slice::from_ref(&root),
+            None,
+            true,
+            true,
+            &policy,
+            &stop,
+            &counters,
+        )
+        .unwrap();
+        assert!(
+            !can_reuse_content_cache(std::slice::from_ref(&root), &first).unwrap(),
+            "native event silence/ctime cannot stand in for Docker audit and launch exclusion"
+        );
+        // Exercise the internal cache mechanism with an explicitly supplied
+        // reuse gate; production capture_reconcile cannot grant this today.
+        let before = counters.bytes_read.load(Ordering::Relaxed);
+        policy
+            .faults
+            .deny(&root.path, "open_payload", Some("asset.bin"), 5);
+        let reused = capture_index(
+            std::slice::from_ref(&root),
+            Some(&first),
+            false,
+            true,
+            &policy,
+            &stop,
+            &counters,
+        )
+        .unwrap();
+        assert_eq!(first, reused);
+        assert_eq!(counters.bytes_read.load(Ordering::Relaxed), before);
+        assert!(capture_index(
+            std::slice::from_ref(&root),
+            Some(&first),
+            true,
+            true,
+            &policy,
+            &stop,
+            &counters
+        )
+        .is_err());
+        policy.faults.clear();
+        for relative in [
+            "saves/slot",
+            "Config/settings",
+            "game/SLOT.SAV",
+            "savegames/a",
+            ".config/a",
+        ] {
+            assert!(!reusable_installation_path(&root, relative));
+        }
+        assert!(reusable_installation_path(&root, "assets/texture"));
+        let mut personal = root.clone();
+        for role in ["save", "config", "runtime", "manual", "data", "installer"] {
+            personal.role = role.into();
+            assert!(!reusable_installation_path(&personal, "assets/texture"));
+        }
+    }
+
+    #[test]
     fn stable_capture_keeps_native_walks_and_rejects_authority_and_verification_failures() {
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
@@ -1765,7 +1927,8 @@ mod isolated_capture_tests {
         .unwrap();
         assert_eq!(
             counters.value(),
-            serde_json::json!({"bytesRead":0,"filesHashed":0,"fsWalks":2,"metadataNodes":1})
+            serde_json::json!({"bytesRead":0,"filesHashed":0,"fsWalks":2,"metadataNodes":1,
+                            "watchWalks": 0, "watchDirectories":1, "watchFallbacks":0})
         );
         // Preserve incidental read/access time exactly as normal reconciliation does.
         let second = capture_index(
@@ -1859,9 +2022,25 @@ fn add_file(
         "file exceeds configured streaming bound"
     );
     let id = crate::file_id(&root.id, relative);
+    // Metadata-only receipt verification compares the already captured bytes;
+    // it is not a new capture reusing old payloads. Its caller verifies the
+    // owned publication receipt first. Background scans force cache invalidation.
+    let cached = cached_content_hash(
+        previous,
+        &id,
+        &stamp,
+        force_hash || (hash_content && !reusable_installation_path(root, relative)),
+    );
+    let reads_payload = hash_content && cached.is_none();
+    if reads_payload && file.is_none() {
+        let (opened, current) = RootContext::approved(root, Some(relative), "open_payload")
+            .run(policy, || handle.safe.read_file(relative))?;
+        ensure!(current == stamp, "file changed after native enumeration");
+        file = Some(opened);
+    }
     #[cfg(windows)]
     let verify_payload = |file: Option<&File>| -> Result<()> {
-        if hash_content {
+        if reads_payload {
             RootContext::approved(root, Some(relative), "verify_held_payload").run(
                 policy,
                 || {
@@ -1876,7 +2055,6 @@ fn add_file(
     };
     #[cfg(windows)]
     verify_payload(file.as_ref())?;
-    let cached = cached_content_hash(previous, &id, &stamp, force_hash);
     let hash = if let Some(hash) = cached {
         Some(hash)
     } else if !hash_content {
@@ -1912,7 +2090,7 @@ fn add_file(
         counters.files_hashed.fetch_add(1, Ordering::Relaxed);
         Some(hash.finalize().to_hex().to_string())
     };
-    verify_regular(root, handle, relative, &stamp, hash_content, policy)?;
+    verify_regular(root, handle, relative, &stamp, reads_payload, policy)?;
     #[cfg(windows)]
     verify_payload(file.as_ref())?;
     handle.check()?;
@@ -1935,6 +2113,19 @@ fn add_file(
     };
     snapshot.nodes.insert(id, node);
     Ok(())
+}
+
+// Same exclusions as the pinned Docker reusable_hash path, with native root
+// roles standing in for its installation/required-root classification.
+fn reusable_installation_path(root: &ApprovedRoot, relative: &str) -> bool {
+    root.role == "installation"
+        && !relative.split('/').any(|part| {
+            let lower = part.to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "save" | "saves" | "saved" | "savegames" | "config" | ".config"
+            ) || lower.ends_with(".sav")
+        })
 }
 
 fn cached_content_hash(

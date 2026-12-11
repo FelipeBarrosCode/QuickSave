@@ -25,7 +25,14 @@ impl CaptureController {
             "Source capture requires metadata-only frozen work"
         );
         let work_id = dto::id(work, "workId")?.to_owned();
-        let full_scope = if work["captureSource"]["selectionKind"] == "full_scope" {
+        let app_id = source_app_key(work)?.to_owned();
+        let selection = &work["captureSource"]["selectionKind"];
+        ensure!(
+            !work["sourceIdentity"].is_null()
+                || (selection == "selected_nodes" && work["automatic"] == false),
+            "Unassigned native backups require an explicit selected-node capture"
+        );
+        let full_scope = if selection == "full_scope" {
             let evidence = tracking.call("full_scope_evidence", &json!({"workId":work_id}))?;
             dto::bounded(&evidence, dto::MAX_WORK_BYTES)?;
             Some(Arc::new(FullScopeOwner {
@@ -39,8 +46,8 @@ impl CaptureController {
         Ok(Self {
             tracking,
             full_scope,
-            work_id: dto::id(work, "workId")?.into(),
-            app_id: source_app_key(work)?.into(),
+            work_id,
+            app_id,
             metadata_identity: dto::text(
                 &work["captureSource"]["metadataSelection"],
                 "metadataIdentity",
@@ -52,12 +59,26 @@ impl CaptureController {
 }
 
 pub(super) fn source_app_key(work: &Value) -> Result<&str> {
-    if let Some(identity) = work.get("sourceIdentity").filter(|value| !value.is_null()) {
-        // Registry product keys can contain backslashes. The frozen instance
-        // field is not a fallback when an exact canonical identity exists.
-        return dto::text(identity, "app_id", 512);
+    // Registry product keys can contain backslashes. Use the exact canonical
+    // identity when present; only the reserved manual namespace may lack it.
+    let instance = dto::text(work, "appId", 512)?;
+    let source = work
+        .get("sourceIdentity")
+        .filter(|value| !value.is_null());
+    let key = quicksave_tracking::capture_storage_key(instance, source)?;
+    if source.is_none() {
+        let authorization = &work["authorization"];
+        let scope = &authorization["trackingScope"];
+        ensure!(
+            scope["appId"] == instance
+                && scope["softwareId"] == work["softwareId"]
+                && scope["sourceIdentity"].is_null()
+                && scope["autoEnrollment"].is_null()
+                && authorization["trackingGrant"].is_object(),
+            "manual capture namespace differs from the frozen tracking approval"
+        );
     }
-    dto::id(work, "appId")
+    Ok(key)
 }
 
 struct FullScopeOwner {

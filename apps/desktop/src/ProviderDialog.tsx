@@ -7,6 +7,35 @@ import { Button, Dialog, InlineError } from './ui'
 import { ReauthorizeDialog } from './ReauthorizeDialog'
 import { useProviderAttempt } from './useProviderAttempt'
 
+function objectRootLabel(kind: string): string | undefined {
+  switch (kind) {
+    case 'digitalocean_spaces': return 'space'
+    case 'azure_blob': return 'container'
+    case 'amazon_s3': case 'backblaze_b2': case 'cloudflare_r2': case 'wasabi':
+    case 'generic_s3': case 'google_cloud_storage': return 'bucket'
+  }
+}
+
+const folderProviders = new Set(['google_drive', 'microsoft_onedrive', 'dropbox', 'box', 'sftp', 'webdav'])
+
+function destinationError(kind: string, values: Record<string, string>): string | null {
+  const bucket = values.bucket?.trim() ?? ''
+  if (bucket && (/[/\\:\s\p{Cc}]/u.test(bucket) || bucket === '.' || bucket === '..')) {
+    return 'Enter the destination name, not a URL or path.'
+  }
+  if (kind === 'backblaze_b2' && bucket && (!/^[a-z0-9.-]{6,63}$/i.test(bucket)
+    || /^b2-|^\.|\.$|\.\./i.test(bucket) || /^\d+(\.\d+){3}$/.test(bucket))) {
+    return 'Enter a valid Backblaze bucket name: 6–63 characters using letters, digits, hyphens, or periods.'
+  }
+  if (kind === 'cloudflare_r2' && values.account_id?.trim() && !/^[0-9a-f]{32}$/i.test(values.account_id.trim())) {
+    return 'Enter the 32-character Cloudflare account ID, not a token or endpoint.'
+  }
+  const path = (values.prefix ?? values.remote_path ?? '').trim().replace(/^\/+|\/+$/g, '')
+  if (path && (/[:\\\p{Cc}]/u.test(path) || path.split('/').some((part) => ['', '.', '..'].includes(part)))) {
+    return 'Use a path without empty segments, dot segments, colons, or backslashes.'
+  }
+  return null
+}
 
 export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: () => void }) {
   const [types, setTypes] = useState<ProviderType[]>([])
@@ -24,6 +53,9 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
   const [exported, setExported] = useState(false)
   const importRound = useRef(0)
   const selected = types.find((type) => type.kind === kind)
+  const selectedRoot = objectRootLabel(kind) ?? (selected?.fields.some((field) => field.name === 'bucket') ? 'bucket, space, or container' : undefined)
+  const validationError = destinationError(kind, values)
+  const missingField = selected?.fields.some((field) => field.required && !values[field.name]?.trim())
   const attempt = useProviderAttempt(model, useCallback((action) => {
     if (action !== 'reauthorize_provider') setValues({})
   }, []))
@@ -47,11 +79,12 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
 
   function connect(event: FormEvent) {
     event.preventDefault()
-    if (!selected || disabled) return
+    if (!selected || disabled || missingField || validationError) return
     const fields: Record<string, string> = Object.create(null)
     const credentials: Record<string, string> = Object.create(null)
     for (const field of selected.fields) {
-      const value = values[field.name] ?? ''
+      const raw = values[field.name] ?? ''
+      const value = ['bucket', 'account_id', 'region'].includes(field.name) ? raw.trim() : raw
       if (!value && !field.required) continue
       if (field.credential) credentials[field.name] = value
       else fields[field.name] = value
@@ -112,12 +145,13 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
   }
   function checkConnection(providerId: string) {
     if (disabled || checkingProviderId !== null) return
-    attempt.dismissError()
+    attempt.clearFeedback()
     void model.checkProvider(providerId)
   }
   function reauthorize(provider: Provider) {
     const schema = types.find((type) => type.kind === provider.kind)
     if (disabled || !schema || !['connected', 'error'].includes(provider.status)) return
+    attempt.clearFeedback()
     model.dismissNotice()
     if (schema.auth === 'oauth') void attempt.start('reauthorize_provider', { providerId: provider.id })
     else setReauthorizing({ provider, schema })
@@ -136,9 +170,11 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
   if (reauthorizing) return <ReauthorizeDialog provider={reauthorizing.provider} schema={reauthorizing.schema} model={model}
     onClose={() => setReauthorizing(null)} />
   return <Dialog title="Connect providers" sheet onClose={onClose} busy={busyOutsideConnection || importing}>
-    <p className="dialog-note">Credentials stay in the native vault; connections require native approval.</p>
+    <p className="dialog-note">Credentials stay in the native vault. Review the exact destination in the native confirmation. QuickSave checks access automatically after saving. Connection setup does not upload test data, create a catalog, or modify existing backups.</p>
     {attempt.notice && <InlineError message={attempt.notice} onRetry={attempt.unverified ? model.resumePolling : undefined} />}
-    {attempt.pending === 'reauthorize_provider' && !attempt.unverified && <p role="status">Awaiting native reauthorization…</p>}
+    {attempt.progress && <p role="status">{attempt.progress}</p>}
+    {attempt.success && <p className="runtime-banner" role="status">{attempt.success}</p>}
+    {attempt.pending === 'reauthorize_provider' && !attempt.unverified && !attempt.progress && <p role="status">Awaiting native reauthorization…</p>}
     {exported && <p className="runtime-banner" role="status">Recovery-key file exported with native protection. Keep the external copy private and separate from your backups.</p>}
     {loading && <p className="empty-line" role="status">Loading provider types…</p>}
     {error && <InlineError message={error} onRetry={() => setRound((value) => value + 1)} />}
@@ -149,7 +185,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
           if (event.target.value === kind) return
           setKind(event.target.value)
           setValues({})
-          attempt.dismissError()
+          attempt.clearFeedback()
           model.dismissNotice()
         }}>{types.map((type) => <option key={type.kind} value={type.kind}>{type.name}</option>)}</select>
       </label>
@@ -157,11 +193,18 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
         <input readOnly value={selected?.name ?? ''} />
       </label>
       {selected?.kind === 'google_drive' && <p className="dialog-note">
-        Use a Google Cloud OAuth Desktop app client with the Drive API enabled. With native approval, QuickSave creates
-        the configured folder during connection if it confirms the folder is missing.
-        QuickSave refreshes saved OAuth tokens automatically when it uses the provider. Check connection can also
-        create a missing folder with native approval for an unverified, writable QuickSave Drive profile.
-        All other connection checks are read-only.
+        Use a Google Cloud OAuth Desktop app client with the Drive API enabled. QuickSave refreshes saved OAuth tokens automatically when it uses the provider.
+      </p>}
+      {selectedRoot ? <p className="dialog-note">
+        Enter the exact name of the {selectedRoot}. With native approval, QuickSave may create it only if the provider confirms it is missing and your credentials allow creation. Provider charges may apply. An optional prefix is virtual and appears only when you upload a backup.
+      </p> : selected && <p className="dialog-note">
+        Enter the exact {kind === 'sftp' ? 'remote path' : 'folder path'}, or leave it blank to use the QuickSave folder. With native approval, QuickSave may create that path only if the provider confirms it is missing.
+      </p>}
+      {selected?.kind === 'microsoft_onedrive' && <p className="dialog-note">
+        Sign in with a registered public client. QuickSave can connect when the account returns one supported drive; it won’t choose between multiple drives.
+      </p>}
+      {selected?.kind === 'sftp' && <p className="dialog-note">
+        Use the server’s verified public host key (algorithm and base64 key), not its fingerprint.
       </p>}
       {selected?.fields.map((field) => <label className={`field ${field.type === 'toggle' ? 'field-toggle' : ''}`} key={`${kind}-${field.name}`}>{field.label}{!field.required && ' (optional)'}
         {field.type === 'select'
@@ -178,7 +221,8 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
             data-private={field.secret || field.type === 'password' ? 'true' : undefined}
             onChange={(event) => setValues((previous) => ({ ...previous, [field.name]: event.target.value }))} />}
       </label>)}
-      <Button type="submit" icon={selected?.auth === 'oauth' ? 'external' : 'plus'} disabled={disabled || !selected}>
+      {validationError && <p role="alert" className="dialog-note">{validationError}</p>}
+      <Button type="submit" icon={selected?.auth === 'oauth' ? 'external' : 'plus'} disabled={disabled || !selected || missingField || !!validationError}>
         {attempt.pending === 'connect_oauth' || attempt.pending === 'connect_provider' ? 'Awaiting native connection…'
           : selected?.auth === 'oauth' ? 'Continue with native OAuth' : 'Connect provider'}
       </Button>
@@ -218,18 +262,24 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
       <ul>{model.dashboard?.providers.map((provider) => {
         const needsCheck = provider.status === 'error' || provider.status === 'connecting'
         const needsRecovery = provider.repositoryRecoveryRequired === true
-        const canProvisionFolder = needsCheck && provider.kind === 'google_drive' && provider.origin === 'quicksave' && provider.readOnly === false
+        const rootLabel = objectRootLabel(provider.kind)
+        const canSetUp = needsCheck && !provider.verifyOnUse && provider.origin === 'quicksave' && provider.readOnly === false
+        const checkTitle = canSetUp && rootLabel
+          ? `Check access and, with native approval, create the configured ${rootLabel} if confirmed missing and permitted. Provider charges may apply.`
+          : canSetUp && folderProviders.has(provider.kind)
+            ? 'Check access and, with native approval, create the configured folder if confirmed missing'
+            : 'Check access without writing to the cloud'
         const checking = checkingProviderId === provider.id
         return <li key={provider.id}>
           <div className="provider-copy"><strong className="truncate" title={provider.name}>{provider.name}</strong>
             <span>{needsRecovery ? 'Signed in · Repository recovery required'
               : provider.verifyOnUse ? 'Saved connection · Verifies on use' : provider.status}{provider.readOnly ? ' · Read-only' : ''}</span>
             {provider.error && <span className="error-text">{provider.error}</span>}
+            {needsRecovery && <span className="muted">For a new backup location, connect to a different empty folder or prefix. Existing backup files will be left untouched.</span>}
           </div>
           <div className="row-actions">
             {needsCheck && <Button variant="secondary" icon="refresh"
-              title={canProvisionFolder ? 'Check access and, with native approval, create the configured Drive folder if confirmed missing'
-                : 'Check access without writing to the cloud'}
+              title={checkTitle}
               disabled={disabled || checkingProviderId !== null} aria-busy={checking} onClick={() => checkConnection(provider.id)}>
               {needsRecovery ? (checking ? 'Checking repository…' : 'Recheck repository') : (checking ? 'Checking connection…' : 'Check connection')}
             </Button>}
@@ -239,7 +289,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
             <Button variant="ghost" disabled={disabled}
               onClick={() => { void exportRecoveryKey(provider) }}>Export recovery key</Button>
             <Button variant="ghost" disabled={disabled || checking || provider.status === 'disconnected'}
-              onClick={() => { void model.run('disconnect_provider', { providerId: provider.id }) }}>Disconnect</Button>
+              onClick={() => { attempt.clearFeedback(); void model.run('disconnect_provider', { providerId: provider.id }) }}>Disconnect</Button>
             {provider.readOnly && <Button variant="secondary" disabled={disabled || checking || provider.status !== 'connected'}
               onClick={() => { void model.run('authorize_provider_writes', { providerId: provider.id }) }}>Enable uploads</Button>}
           </div>

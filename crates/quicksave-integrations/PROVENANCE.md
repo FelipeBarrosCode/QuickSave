@@ -55,3 +55,11 @@ roots and IDs without serde grant construction, reads bounded whitelisted
 installation/container metadata relative to those same handles, rejects
 unapproved external Steam libraries, and disables path-only signing probes in
 approved mode. It does not reuse remote lifecycle or source state getters.
+
+Linux Steam coverage was compared with No Land `b08eeba911591aa07c43853d7d4c74c2afd99e4b`,
+particularly `state-agent/crates/noland-discovery/src/{steam,portable}.rs` and
+`state-agent/crates/noland-state-agent/src/reconcile.rs`. QuickSave retains its
+own pinned-root checks and exact manifest/installation proof instead of copying
+No Land’s symlink canonicalization or its remote catalog/learned-app identity
+projection. The reviewed Debian client launcher is a QuickSave-specific native
+mapping.

@@ -7,7 +7,7 @@ use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use noland_crypto::{derive_keys, MasterKey};
 use noland_state_core::{
-    AppId, AppIdentity, BundleManifest, LogicalRoot, PersistenceClass, SemanticRole,
+    AppId, AppIdentity, BundleManifest, LogicalRoot, ManifestApp, PersistenceClass, SemanticRole,
 };
 use quicksave_platform::{FileStamp, NativeLinkStamp, RootIdentity};
 use serde::{Deserialize, Serialize};
@@ -185,7 +185,7 @@ pub(super) enum Work {
         software_instance_id: String,
         app: AppId,
         name: String,
-        source_identity: AppIdentity,
+        source_identity: Option<AppIdentity>,
         roots: Vec<RootSpec>,
         snapshot: String,
         files: Vec<ExpectedFile>,
@@ -199,6 +199,7 @@ pub(super) enum Work {
         capture_origin: Option<CaptureOrigin>,
         #[serde(default)]
         full_snapshot: Option<super::full_scope::FullSnapshot>,
+        // Retained for frozen-plan compatibility; notify epochs are not content proof.
         #[serde(default)]
         reuse_epoch: Option<String>,
         bundle: Uuid,
@@ -277,10 +278,28 @@ impl FrozenPlan {
                 bounded_text(software_instance_id, 512)?;
                 validate_app_id(app.as_str())?;
                 bounded_text(name, 256)?;
-                ensure!(
-                    &source_identity.app_id == app,
-                    "frozen source application identity changed"
-                );
+                if let Some(identity) = source_identity {
+                    ensure!(
+                        &identity.app_id == app,
+                        "frozen source application identity changed"
+                    );
+                    if let Some(steam) = identity.steam_app_id {
+                        ensure!(
+                            *app == AppId::steam(steam),
+                            "frozen Steam application identity mismatch"
+                        );
+                    }
+                } else {
+                    ensure!(
+                        quicksave_tracking::capture_storage_key(software_instance_id, None)?
+                            == app.as_str()
+                            && *coverage == NativeCoverage::SelectedNodes
+                            && capture_origin
+                                .as_ref()
+                                .is_some_and(|origin| !origin.automatic),
+                        "manual storage namespace only authorizes original selected-node work"
+                    );
+                }
                 ensure!(
                     files.len().saturating_add(metadata.len()) <= MAX_FILES,
                     "frozen file/metadata entry bound exceeded"
@@ -289,12 +308,6 @@ impl FrozenPlan {
                     *complete_approved_scope == (*coverage == NativeCoverage::FullApprovedScope),
                     "native complete mode differs from its authenticated coverage"
                 );
-                if let Some(steam) = source_identity.steam_app_id {
-                    ensure!(
-                        *app == AppId::steam(steam),
-                        "frozen Steam application identity mismatch"
-                    );
-                }
                 bounded_text(snapshot, 512)?;
                 ensure!(
                     !bundle.is_nil() && !commit.is_nil(),
@@ -327,11 +340,16 @@ impl FrozenPlan {
                             && origin.authorization["trackingGrant"].is_object(),
                         "native capture completion lost its original generation/authorization"
                     );
+                    let identity_matches = if source_identity.is_some() {
+                        tracking["sourceIdentity"]["app_id"].as_str() == Some(app.as_str())
+                    } else {
+                        tracking["sourceIdentity"].is_null() && tracking["autoEnrollment"].is_null()
+                    };
                     ensure!(
                         tracking["softwareId"] == *software
                             && tracking["appId"] == *software_instance_id
-                            && tracking["sourceIdentity"]["app_id"].as_str() == Some(app.as_str()),
-                        "native capture confused workspace, installation or canonical identity"
+                            && identity_matches,
+                        "native capture confused workspace, installation or source identity"
                     );
                     let approved = tracking["roots"]
                         .as_array()
@@ -649,6 +667,23 @@ impl FrozenPlan {
             .map_err(|_| anyhow::anyhow!("native frozen-plan HMAC failed"))?;
         envelope.plan.validate()?;
         Ok(envelope.plan)
+    }
+}
+
+pub(super) fn manifest_app(app: &AppId, name: &str, identity: Option<&AppIdentity>) -> ManifestApp {
+    match identity {
+        Some(identity) => ManifestApp::from(identity),
+        // The shared manifest needs a catalog key and label, not invented app evidence.
+        None => ManifestApp {
+            app_id: app.clone(),
+            display_name: name.to_owned(),
+            aliases: Vec::new(),
+            desktop_entry_id: None,
+            steam_app_id: None,
+            launcher: None,
+            canonical_executable: None,
+            icon_path: None,
+        },
     }
 }
 
@@ -1148,7 +1183,7 @@ mod tests {
                 software_instance_id: "steam:480@native-fixture".into(),
                 app: app.clone(),
                 name: "Fixture".into(),
-                source_identity: AppIdentity::new(app, "Fixture"),
+                source_identity: Some(AppIdentity::new(app, "Fixture")),
                 roots: vec![RootSpec {
                     id: "actual-native-root".into(),
                     logical: root.clone(),

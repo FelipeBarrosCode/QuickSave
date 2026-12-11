@@ -1,11 +1,16 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::Arc;
 
 use chrono::Utc;
 use noland_discovery::{classify_observed_path, PathDisposition};
+use noland_snapshot::{SourceMetadata, SourcePath};
 use noland_state_core::*;
 use walkdir_lite::Walk;
 
+#[cfg(unix)]
+use crate::native_host::NativeApprovedPin;
 use crate::StateAgent;
 
 #[derive(Debug, Clone)]
@@ -240,7 +245,7 @@ pub fn reconcile_app(agent: &StateAgent, app_id: &AppId) -> Result<usize> {
     reconcile_roots(
         agent,
         app_id,
-        roots,
+        ReconcileInput::Roots(roots),
         Some(6),
         &known_roots,
         &install_roots,
@@ -318,7 +323,7 @@ fn reconcile_full_app(
         return reconcile_roots(
             agent,
             app_id,
-            roots.clone(),
+            ReconcileInput::Roots(roots.clone()),
             None,
             &roots,
             scope.install_roots(),
@@ -345,7 +350,7 @@ fn reconcile_full_app(
     let found = reconcile_roots(
         agent,
         app_id,
-        roots,
+        ReconcileInput::Roots(roots),
         None,
         &known_roots,
         &install_roots,
@@ -381,7 +386,7 @@ pub fn reconcile_native_app(agent: &StateAgent, app_id: &AppId) -> Result<usize>
     reconcile_roots(
         agent,
         app_id,
-        roots.clone(),
+        ReconcileInput::Roots(roots.clone()),
         None,
         &roots,
         &[],
@@ -389,6 +394,61 @@ pub fn reconcile_native_app(agent: &StateAgent, app_id: &AppId) -> Result<usize>
         None,
         generation,
         associations,
+    )
+}
+
+/// Seed the source index for a validated never-prepared retry, not a fresh scan.
+/// The caller supplies the original frozen paths and still validates their capture stamps.
+#[cfg(unix)]
+pub(crate) fn reconcile_native_frozen_paths(
+    agent: &StateAgent,
+    app_id: &AppId,
+    mut paths: Vec<PathBuf>,
+) -> Result<usize> {
+    if !agent.config.native_host {
+        return Err(StateError::Invalid(
+            "frozen path reconciliation requires a native host".into(),
+        ));
+    }
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    if paths.len() > crate::native_capture::MAX_CAPTURE_NODES
+        || paths.iter().fold(0usize, |bytes, path| {
+            bytes.saturating_add(path.as_os_str().len())
+        }) > 128 * 1024 * 1024
+    {
+        return Err(StateError::Invalid(
+            "frozen reconciliation exceeds the bounded native path inventory".into(),
+        ));
+    }
+    for path in &paths {
+        // SourcePath resolves components, so refuse spellings that would be
+        // normalized to a different index key (including trailing separators).
+        if !is_valid_index_path(path)
+            || path.components().count() > 128
+            || path.as_os_str().len() > 32_768
+            || path
+                .to_str()
+                .is_some_and(|text| text.ends_with('/') || text.contains("//"))
+        {
+            return Err(StateError::UnsafePath(path.to_string_lossy().into_owned()));
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    let pins = agent.native_capture_root_pins(app_id)?;
+    reconcile_roots(
+        agent,
+        app_id,
+        ReconcileInput::FrozenPaths { paths, pins },
+        None,
+        &[],
+        &[],
+        false,
+        None,
+        agent.db.capture_generation(app_id)?,
+        agent.db.associations_for_app(app_id)?,
     )
 }
 
@@ -405,7 +465,7 @@ pub(crate) fn reconcile_install_roots(agent: &StateAgent, app_id: &AppId) -> Res
     let found = reconcile_roots(
         agent,
         app_id,
-        install_roots.clone(),
+        ReconcileInput::Roots(install_roots.clone()),
         None,
         &install_roots,
         &install_roots,
@@ -494,10 +554,109 @@ fn is_structural_runtime_install_ancestor(
     Ok(metadata.is_dir() && !metadata.is_symlink())
 }
 
+enum ReconcileInput {
+    Roots(Vec<PathBuf>),
+    #[cfg(unix)]
+    FrozenPaths {
+        paths: Vec<PathBuf>,
+        pins: Vec<Arc<NativeApprovedPin>>,
+    },
+}
+
+struct ReconcileEntry {
+    path: PathBuf,
+    metadata: SourceMetadata,
+    mtime_ns: Option<i64>,
+}
+
+impl From<walkdir_lite::Entry> for ReconcileEntry {
+    fn from(walkdir_lite::Entry { path, metadata }: walkdir_lite::Entry) -> Self {
+        Self {
+            path,
+            mtime_ns: metadata_mtime_ns(&metadata),
+            metadata: SourceMetadata::from(&metadata),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn frozen_entry(
+    agent: &StateAgent,
+    app_id: &AppId,
+    path: PathBuf,
+    pins: &[Arc<NativeApprovedPin>],
+) -> Result<ReconcileEntry> {
+    if !agent.native_permits(app_id, &path) {
+        return Err(StateError::UnsafePath(path.to_string_lossy().into_owned()));
+    }
+    let pin = pins
+        .iter()
+        .find(|pin| {
+            if let Some(leaves) = &pin.allowed_files {
+                path.parent() == Some(pin.path.as_path())
+                    && path
+                        .file_name()
+                        .and_then(|leaf| leaf.to_str())
+                        .is_some_and(|leaf| leaves.contains(leaf))
+            } else if pin.directory {
+                path.starts_with(&pin.path)
+            } else {
+                path == pin.path
+            }
+        })
+        .ok_or_else(|| StateError::UnsafePath(path.to_string_lossy().into_owned()))?;
+    let source = if path == pin.path {
+        SourcePath::new(&path)?
+    } else {
+        SourcePath::new_beneath(&path, &pin.path, pin.identity)?
+    };
+    let metadata = source.metadata()?;
+    if path == pin.path
+        && ((metadata.dev(), metadata.ino()) != pin.identity || metadata.is_dir() != pin.directory)
+    {
+        return Err(StateError::Conflict(
+            "approved native root changed during frozen reconciliation".into(),
+        ));
+    }
+    if metadata.is_symlink() {
+        validate_native_link(agent, app_id, &path, &source, &metadata)?;
+    }
+    Ok(ReconcileEntry {
+        path,
+        mtime_ns: metadata.mtime_ns(),
+        metadata,
+    })
+}
+
+fn validate_native_link(
+    agent: &StateAgent,
+    app_id: &AppId,
+    path: &Path,
+    source: &SourcePath,
+    metadata: &SourceMetadata,
+) -> Result<()> {
+    // Links are metadata, never traversal edges. Only a confined relative
+    // target is admissible on the native path.
+    let logical = agent.native_logical_path(app_id, path)?;
+    let target = source.read_link()?;
+    validate_relative_symlink_target_within_root(
+        &logical.relative_path,
+        target
+            .to_str()
+            .ok_or_else(|| StateError::UnsafePath("native link target is not UTF-8".into()))?,
+    )?;
+    if !noland_snapshot::same_file_identity(metadata, &source.metadata()?) {
+        return Err(StateError::Conflict(
+            "native link changed during metadata reconciliation".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn reconcile_roots(
     agent: &StateAgent,
     app_id: &AppId,
-    roots: Vec<PathBuf>,
+    input: ReconcileInput,
     max_depth: Option<usize>,
     known_roots: &[PathBuf],
     install_roots: &[PathBuf],
@@ -506,7 +665,12 @@ fn reconcile_roots(
     generation: i64,
     associations: Vec<(PathRecord, PathAssociation)>,
 ) -> Result<usize> {
-    let runtime = validated_runtime_binding(agent, app_id)?;
+    let scanning_roots = matches!(&input, ReconcileInput::Roots(_));
+    let runtime = if scanning_roots {
+        validated_runtime_binding(agent, app_id)?
+    } else {
+        None
+    };
     // A fully writable native workspace replaces its original installation
     // tree, but not the exact ELF registration/restore anchor. Keep that file a
     // direct scan root even when the original parent is deliberately pruned.
@@ -520,14 +684,10 @@ fn reconcile_roots(
                 .is_some_and(|source| binding.is_superseded_source(source))
         })
         .map(|binding| binding.source_executable.clone());
-    let roots = roots
-        .into_iter()
-        .chain(source_anchor.iter().cloned())
-        .collect::<Vec<_>>();
     let known_roots = known_roots
         .iter()
         .cloned()
-        .chain(source_anchor)
+        .chain(source_anchor.iter().cloned())
         .collect::<Vec<_>>();
     noland_state_core::metrics::Metrics::inc(&agent.metrics.reconciliations_total);
     let preserve_trusted = !agent
@@ -556,7 +716,8 @@ fn reconcile_roots(
         {
             continue;
         }
-        if private_path(path)
+        if scanning_roots
+            && private_path(path)
             && !durable_owned(path)
             && !runtime
                 .as_ref()
@@ -643,7 +804,6 @@ fn reconcile_roots(
             ScanPolicy::General
         }
     };
-    let roots = minimal_scan_roots(roots, max_depth, &allowed, &policy);
     let logical_roots = agent.roots.lock().clone();
     let reconcile_states = |states: &[FileStateRecord]| -> Result<()> {
         if let Some(binding) = &runtime {
@@ -667,26 +827,35 @@ fn reconcile_roots(
     let mut found = 0;
     let now = Utc::now();
     let result = (|| -> Result<usize> {
-        let mut walk = Walk::new(roots, max_depth, allowed);
-        while let Some(entry) = walk.next() {
-            let walkdir_lite::Entry { path, metadata } = entry?;
-            if agent.config.native_host && metadata.file_type().is_symlink() {
-                // Links are metadata, never traversal edges. Only a confined
-                // relative target is admissible on the native path.
-                let source = noland_snapshot::SourcePath::new(&path)?;
-                let logical = agent.native_logical_path(app_id, &path)?;
-                let target = source.read_link()?;
-                validate_relative_symlink_target_within_root(
-                    &logical.relative_path,
-                    target.to_str().ok_or_else(|| {
-                        StateError::UnsafePath("native link target is not UTF-8".into())
-                    })?,
-                )?;
-                if !noland_snapshot::same_file_identity(&metadata, &source.metadata()?) {
-                    return Err(StateError::Conflict(
-                        "native link changed during metadata reconciliation".into(),
-                    ));
-                }
+        let mut walk = None;
+        let mut walk_entries;
+        #[cfg(unix)]
+        let mut frozen_entries;
+        let input_entries: &mut dyn Iterator<Item = Result<ReconcileEntry>> = match input {
+            ReconcileInput::Roots(roots) => {
+                let roots = roots.into_iter().chain(source_anchor).collect();
+                let roots = minimal_scan_roots(roots, max_depth, &allowed, &policy);
+                walk_entries = walk
+                    .insert(Walk::new(roots, max_depth, allowed))
+                    .map(|entry| entry.map(ReconcileEntry::from));
+                &mut walk_entries
+            }
+            #[cfg(unix)]
+            ReconcileInput::FrozenPaths { paths, pins } => {
+                frozen_entries = paths
+                    .into_iter()
+                    .map(move |path| frozen_entry(agent, app_id, path, &pins));
+                &mut frozen_entries
+            }
+        };
+        for entry in input_entries {
+            let ReconcileEntry {
+                path,
+                metadata,
+                mtime_ns,
+            } = entry?;
+            if scanning_roots && agent.config.native_host && metadata.is_symlink() {
+                validate_native_link(agent, app_id, &path, &SourcePath::new(&path)?, &metadata)?;
             }
             if let Some(binding) = &runtime {
                 if binding.contains(&path) && !binding.permits(&path) {
@@ -696,9 +865,10 @@ fn reconcile_roots(
                     ));
                 }
             }
-            let in_known_app_root = path
-                .ancestors()
-                .any(|ancestor| known_roots.contains(ancestor));
+            let in_known_app_root = !scanning_roots
+                || path
+                    .ancestors()
+                    .any(|ancestor| known_roots.contains(ancestor));
             if !agent.config.native_host
                 && (is_tracking_excluded(&path, in_known_app_root, Some(&agent.config.home))
                     || (looks_like_cache(&path) && !in_known_app_root)
@@ -709,7 +879,7 @@ fn reconcile_roots(
             }
             let canonical = path
                 .to_str()
-                .expect("walker validates index keys")
+                .expect("reconciliation input validates index keys")
                 .to_owned();
             let previous = existing.get(&canonical);
             let path_id = previous.map_or(0, |association| association.path_id);
@@ -724,7 +894,7 @@ fn reconcile_roots(
             };
             let file_type = if metadata.is_dir() {
                 FileType::Directory
-            } else if metadata.file_type().is_symlink() {
+            } else if metadata.is_symlink() {
                 FileType::Symlink
             } else if metadata.is_file() {
                 FileType::File
@@ -736,8 +906,6 @@ fn reconcile_roots(
                 }
                 continue;
             };
-            #[cfg(unix)]
-            use std::os::unix::fs::MetadataExt;
             let record = PathRecord {
                 path_id,
                 canonical_path: canonical,
@@ -753,7 +921,7 @@ fn reconcile_roots(
                 #[cfg(not(unix))]
                 mount_id: None,
                 size: Some(metadata.len() as i64),
-                mtime_ns: metadata_mtime_ns(&metadata),
+                mtime_ns,
                 #[cfg(unix)]
                 mode: Some(metadata.mode() as i64),
                 #[cfg(not(unix))]
@@ -841,10 +1009,12 @@ fn reconcile_roots(
         }
         agent.db.upsert_scanned_paths(&entries)?;
         reconcile_states(&file_states)?;
-        if walk.truncated {
-            agent.db.mark_dirty(app_id, None, true)?;
-        } else if clear_dirty_evidence {
-            agent.db.finish_reconciliation(app_id, generation, None)?;
+        if let Some(walk) = walk {
+            if walk.truncated {
+                agent.db.mark_dirty(app_id, None, true)?;
+            } else if clear_dirty_evidence {
+                agent.db.finish_reconciliation(app_id, generation, None)?;
+            }
         }
         Ok(found)
     })();
@@ -983,6 +1153,130 @@ mod tests {
             content_hash: None,
             last_scanned_at: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_frozen_reconciliation_indexes_only_supplied_paths() {
+        use crate::native_host::{ApprovedNativeRoot, NativeRootRole};
+        use std::os::unix::fs::{symlink, DirBuilderExt, MetadataExt};
+
+        let temp = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("reconcile-frozen-{}", Uuid::new_v4()));
+        let root = temp.join("approved");
+        let directory = root.join("directory");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = root.join("save.bin");
+        let link = root.join("link");
+        let escaping = root.join("escaping-link");
+        let outside = temp.join("outside");
+        std::fs::write(&file, b"save").unwrap();
+        std::fs::write(&outside, b"unapproved").unwrap();
+        std::fs::write(directory.join("unlisted"), b"unlisted").unwrap();
+        symlink("directory", &link).unwrap();
+        symlink("../outside", &escaping).unwrap();
+        let special = root.join("fifo");
+        let fifo = std::ffi::CString::new(special.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let mut config = AgentConfig::isolated(temp.join("agent"));
+        config.native_host = true;
+        for path in [&config.paths.state_root, &config.paths.run_root] {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .unwrap();
+        }
+        let agent = StateAgent::boot(config).unwrap();
+        let app = AppId("quicksave.synthetic.frozen".into());
+        let metadata = root.metadata().unwrap();
+        agent
+            .native_register(
+                AppIdentity::new(app.clone(), "Frozen reconciliation"),
+                vec![ApprovedNativeRoot {
+                    id: "saves".into(),
+                    path: root.clone(),
+                    allowed_files: None,
+                    expected_identity: Some((metadata.dev(), metadata.ino())),
+                    role: NativeRootRole::Save,
+                }],
+            )
+            .unwrap();
+        agent
+            .db
+            .mark_dirty_root(&app, root.to_str().unwrap(), None, true)
+            .unwrap();
+        let generation = agent.db.capture_generation(&app).unwrap();
+        assert_eq!(
+            reconcile_native_frozen_paths(&agent, &app, vec![]).unwrap(),
+            0
+        );
+        assert!(agent.db.associations_for_app(&app).unwrap().is_empty());
+
+        assert_eq!(
+            reconcile_native_frozen_paths(
+                &agent,
+                &app,
+                vec![
+                    root.clone(),
+                    directory.clone(),
+                    file.clone(),
+                    link.clone(),
+                    file.clone()
+                ],
+            )
+            .unwrap(),
+            4
+        );
+        let rows = agent.db.associations_for_app(&app).unwrap();
+        assert_eq!(rows.len(), 4);
+        for (path, kind) in [
+            (&root, "directory"),
+            (&directory, "directory"),
+            (&file, "file"),
+            (&link, "symlink"),
+        ] {
+            let (record, association) = rows
+                .iter()
+                .find(|(record, _)| Path::new(&record.canonical_path) == path.as_path())
+                .unwrap();
+            assert_eq!(record.file_type.as_deref(), Some(kind));
+            assert!(association
+                .evidence
+                .iter()
+                .any(|e| e.kind == EvidenceKind::KnownAppRoot));
+        }
+        let states = agent.db.list_file_states(&app, None).unwrap();
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].relative_path, "link");
+        assert_eq!(states[0].file_type, FileType::Symlink);
+        assert_eq!(states[1].relative_path, "save.bin");
+        assert_eq!(states[1].file_type, FileType::File);
+        assert_eq!(agent.db.capture_generation(&app).unwrap(), generation);
+        assert!(agent
+            .db
+            .list_dirty_apps()
+            .unwrap()
+            .iter()
+            .any(|dirty| { dirty.app_id == app && dirty.requires_reconciliation }));
+        assert!(agent.db.list_dirty_roots(Some(&app)).unwrap()[0].requires_reconciliation);
+
+        for rejected in [
+            PathBuf::from("relative"),
+            root.join("missing"),
+            outside,
+            special,
+            escaping,
+            link.join("unlisted"),
+        ] {
+            assert!(reconcile_native_frozen_paths(&agent, &app, vec![rejected]).is_err());
+        }
+        assert_eq!(agent.db.associations_for_app(&app).unwrap().len(), 4);
+        drop(agent);
+        std::fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

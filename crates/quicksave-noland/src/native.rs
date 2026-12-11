@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{provider_probe::probe_repository, ProviderProbeFailure};
+use crate::{provider_probe::probe_repository, NativeUploadFailure, ProviderProbeFailure};
 use anyhow::{bail, ensure, Context, Result};
 use noland_crypto::MasterKey;
 use noland_rclone_adapter::EphemeralRcloneSession;
@@ -37,6 +37,8 @@ pub(crate) mod batch_control;
 pub mod observation_control;
 #[path = "restore_control.rs"]
 pub(crate) mod restore_control;
+#[path = "retry_control.rs"]
+pub mod retry_control;
 
 const MAX_SESSION: usize = 2 * 1024 * 1024;
 const MAX_PRIVATE_ACCESS: usize = 64;
@@ -52,6 +54,35 @@ pub struct SourceRuntime {
 
 impl SourceRuntime {
     pub async fn discover() -> Result<Self> {
+        let package_pin = option_env!("QUICKSAVE_UNIX_RCLONE_SHA256");
+        let executable = if package_pin.is_some() {
+            packaged_rclone_path()?
+        } else {
+            Self::installed_rclone()?
+        };
+        let mut held = SourcePath::new(&executable)?.open_regular()?;
+        let before = held.metadata()?;
+        ensure!(
+            before.mode() & 0o022 == 0
+                && before.mode() & 0o111 != 0
+                && (before.uid() == 0 || before.uid() == unsafe { libc::geteuid() }),
+            "rclone executable is not trusted"
+        );
+        if let Some(expected) = package_pin {
+            verify_rclone_digest(&mut held, expected)?;
+            ensure!(
+                noland_snapshot::same_file_identity(&before, &held.metadata()?)
+                    && noland_snapshot::same_file_identity(
+                        &before,
+                        &SourcePath::new(&executable)?.open_regular()?.metadata()?
+                    ),
+                "bundled rclone changed during verification"
+            );
+        }
+        Self::preflight_executable(executable, held, before).await
+    }
+
+    fn installed_rclone() -> Result<PathBuf> {
         // Do not search or mutate PATH, accept an environment override, invoke a
         // shell, download a tool, or execute source provisioning installers.
         let candidates = [
@@ -70,15 +101,14 @@ impl SourceRuntime {
                 break;
             }
         }
-        let executable = found.context("rclone is not installed in a supported native tool location; install rclone >=1.76 separately")?;
-        let held = SourcePath::new(&executable)?.open_regular()?;
-        let before = held.metadata()?;
-        ensure!(
-            before.mode() & 0o022 == 0
-                && before.mode() & 0o111 != 0
-                && (before.uid() == 0 || before.uid() == unsafe { libc::geteuid() }),
-            "installed rclone executable is not trusted"
-        );
+        found.context("rclone is not installed in a supported native tool location; install rclone >=1.76 separately")
+    }
+
+    async fn preflight_executable(
+        executable: PathBuf,
+        held: File,
+        before: std::fs::Metadata,
+    ) -> Result<Self> {
         let version_output = tool_output(&executable, &["version"], 64 * 1024).await?;
         let version = parse_rclone_version(&version_output)?;
         let flags = tool_output(&executable, &["help", "flags"], 2 * 1024 * 1024).await?;
@@ -131,6 +161,41 @@ impl SourceRuntime {
             "nativeRestoreAutoRollback":false,"nativeRestoreRetry":false,
             "nativeRestoreRecovery":"retained_artifacts_no_automatic_path_replay"})
     }
+}
+
+fn packaged_rclone_path() -> Result<PathBuf> {
+    let executable = std::env::current_exe()?;
+    let directory = executable
+        .parent()
+        .context("QuickSave executable has no parent")?;
+    let bundle_resources = if cfg!(target_os = "macos") {
+        "../Resources"
+    } else {
+        "../lib/QuickSave"
+    };
+    for root in [directory.to_owned(), directory.join(bundle_resources)] {
+        if let Ok(root) = root.canonicalize() {
+            let helper = root.join("resources/rclone");
+            match helper.symlink_metadata() {
+                Ok(_) => return Ok(helper),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    bail!("bundled rclone executable is missing")
+}
+
+fn verify_rclone_digest(file: &mut File, expected: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    const MAX_BYTES: u64 = 128 * 1024 * 1024;
+    let mut hash = Sha256::new();
+    let size = std::io::copy(&mut file.take(MAX_BYTES + 1), &mut hash)?;
+    ensure!(
+        size > 0 && size <= MAX_BYTES && format!("{:x}", hash.finalize()) == expected,
+        "bundled rclone failed its build-time SHA-256 verification"
+    );
+    Ok(())
 }
 
 fn parse_rclone_version(output: &str) -> Result<String> {
@@ -291,6 +356,7 @@ pub struct NativeEngine {
     restore: Mutex<restore_control::EngineRestoreState>,
     batch: Mutex<batch_control::EngineBatchState>,
     observation: Mutex<observation_control::EngineObservationState>,
+    retry_storage: Mutex<retry_control::EngineRetryState>,
     _lock: File,
     _data: SafeRoot,
     _home: SafeRoot,
@@ -350,6 +416,9 @@ impl NativeEngine {
         ] {
             ensure_private_directory(dir)?;
         }
+        // Both legacy and device-bound preparation share this directory. Create
+        // it privately before either writer can inherit the process umask.
+        SafeRoot::open(&paths.packs)?.create_dir("resume")?;
         let data_identity = data.identity()?;
         let private_identity = private_root.identity()?;
         let state_root = SafeRoot::open(&paths.state_root)?;
@@ -391,6 +460,7 @@ impl NativeEngine {
             restore: Mutex::new(restore_control::EngineRestoreState::default()),
             batch: Mutex::new(batch_control::EngineBatchState::default()),
             observation: Mutex::new(observation_control::EngineObservationState::default()),
+            retry_storage: Mutex::new(retry_control::EngineRetryState::default()),
             _lock: lock,
             _data: data,
             _home: home_handle,
@@ -408,6 +478,7 @@ impl NativeEngine {
         self.install_restore_authority(Arc::new(move |bytes| {
             recovery_store.recovery_mac_existing(bytes)
         }))?;
+        self.bind_retry_workspace(store.clone())?;
         self.workspace = Some(store);
         Ok(self)
     }
@@ -473,6 +544,10 @@ impl NativeEngine {
                 "Native storage workers have not drained; keep QuickSave open"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let retry_operations = self.retry_storage_operations()?;
+        for operation in retry_operations {
+            self.clear_native_retry(operation)?;
         }
         let access = std::mem::take(
             &mut *self
@@ -690,9 +765,7 @@ impl NativeEngine {
     pub async fn probe(&self, access: &ProviderAccess) -> Result<Value> {
         use ProviderProbeFailure as Failure;
 
-        self.preflight()
-            .await
-            .map_err(|_| Failure::TransportSetup)?;
+        self.preflight().await?;
         let _slot = self
             .reads
             .try_acquire()
@@ -711,7 +784,7 @@ impl NativeEngine {
         Ok(result?)
     }
 
-    pub async fn create_drive_folder(
+    pub async fn prepare_provider_destination(
         &self,
         access: &ProviderAccess,
         guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
@@ -719,7 +792,7 @@ impl NativeEngine {
         use crate::{drive_folder, ProviderRootCreationFailure as Creation};
         use ProviderProbeFailure as Failure;
 
-        drive_folder::authorize_scope(self.workspace.as_ref(), access, guard.as_ref())?;
+        let fields = drive_folder::authorize_scope(self.workspace.as_ref(), access, guard.as_ref())?;
         ensure!(
             serde_json::to_vec(&access.session)
                 .map_err(|_| Creation::InvalidScope)?
@@ -752,10 +825,11 @@ impl NativeEngine {
         let result = match RcloneStorage::try_from_session(&private.session, &config) {
             Ok(provider) => {
                 let authorized = || guard().is_ok();
-                drive_folder::create_missing_root(
+                drive_folder::prepare_setup(
                     guard.as_ref(),
+                    || provider.ensure_approved_destination(fields.options(), &authorized),
                     || probe_repository(&provider, &private.master, &private.provider_id),
-                    || provider.create_configured_root(&authorized),
+                    || provider.prepare_verified_empty_destination(&authorized),
                 )
                 .await
             }
@@ -768,6 +842,19 @@ impl NativeEngine {
         }
         drive_folder::check_authority(guard.as_ref())?;
         result
+    }
+
+    /// Legacy Drive-only alias for native callers migrating to provider setup.
+    pub async fn create_drive_folder(
+        &self,
+        access: &ProviderAccess,
+        guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<Value> {
+        ensure!(
+            access.session["provider"] == "google_drive",
+            crate::ProviderRootCreationFailure::InvalidScope
+        );
+        self.prepare_provider_destination(access, guard).await
     }
 
     pub async fn health(&self, access: &ProviderAccess) -> Result<Value> {
@@ -882,6 +969,8 @@ impl NativeEngine {
             coverage,
             software_instance_id: Some(self.software_instance(&selection)?),
         };
+        guard()?;
+        self.install_native_retry(id, &app, &native, &private, true)?;
         let lifecycle = private.lifecycle.clone();
         self.agent
             .native_set_publication_guard(
@@ -991,6 +1080,10 @@ impl NativeEngine {
             coverage,
             software_instance_id: Some(self.software_instance(&selection)?),
         };
+        guard()?;
+        self.install_native_retry(id, &app, &native, &private, true)
+            .map_err(|error| crate::NativeUploadFailure::RetryStorageUnavailable.at_admission(&error))?;
+        self.remember_retry_capture(id, &native, &controller)?;
         let lifecycle = private.lifecycle.clone();
         self.agent
             .native_set_publication_guard(
@@ -1278,13 +1371,14 @@ impl NativeEngine {
         if activity["kind"] == "download" {
             activity["canRecover"] = json!(self.restore_recovery_available(id).unwrap_or(false));
         }
-        if matches!(
-            activity["state"].as_str(),
-            Some("completed" | "failed" | "cancelled" | "interrupted")
-        ) {
-            // Receipt objects own independent native pins until tracker
-            // finalization. The coordinator's per-attempt pages can be released.
-            let _ = noland_state_agent::native_capture::remove(&self.agent, id);
+        if matches!(activity["state"].as_str(), Some("completed" | "failed" | "cancelled" | "interrupted")) {
+            // A historical status poll must not detach the exact original
+            // coordinator while restart is staging it before RetryOperation.
+            if let Ok(_submission) = self.submission.try_lock() {
+                if activity["state"] == "completed" || !self.has_staged_accepted_capture(id) {
+                    let _ = noland_state_agent::native_capture::remove(&self.agent, id);
+                }
+            }
         }
         Ok(activity)
     }
@@ -1312,6 +1406,7 @@ impl NativeEngine {
 
     pub async fn cancel(&self, id: &str) -> Result<Value> {
         let operation = Uuid::parse_str(id).context("invalid operation ID")?;
+        self.revoke_native_retry(operation)?;
         self.rpc("CancelOperation", json!({"operation_id":operation}))
             .await?;
         self.status(id).await
@@ -1378,14 +1473,32 @@ impl NativeEngine {
             .get_operation(operation)
             .map_err(public_source_error)?
             .context("Native retry operation is missing")?;
-        ensure!(record.detail_json.pointer("/native_selection/capture_scope").is_none_or(Value::is_null),
-            "Receipt-backed retry requires reattachment of the original frozen native work; a new capture cannot replace it");
-        let lifecycle = self
+        if record.detail_json.pointer("/native_selection/capture_scope").is_some_and(|scope| !scope.is_null()) {
+            if let Some(result) = self.retry_retained_capture_guarded(operation, guard.clone(), false).await? {
+                return Ok(result);
+            }
+            return self.retry_original_capture_guarded(id, guard).await;
+        }
+        guard()?;
+        let private = self
             .access
             .lock()
             .map_err(|_| anyhow::anyhow!("native access lock poisoned"))?
             .get(&operation)
-            .and_then(|private| private.lifecycle.clone());
+            .cloned()
+            .context("Native retry requires original provider reattachment")?;
+        if record.kind == "backup" {
+            let native = NativeSelection::parse(&record.detail_json["native_selection"])
+                .map_err(public_source_error)?;
+            self.install_native_retry(
+                operation,
+                record.app_id.as_ref().context("Original retry application missing")?,
+                &native,
+                &private,
+                false,
+            )?;
+        }
+        let lifecycle = private.lifecycle.clone();
         self.agent
             .native_set_publication_guard(
                 operation,
@@ -1636,6 +1749,7 @@ impl NativeEngine {
                 }
             }
             for existing in disposable {
+                self.clear_native_retry(existing)?;
                 access.remove(&existing);
             }
         }
@@ -1699,6 +1813,13 @@ impl NativeEngine {
             .find(|(_, binding)| raw["app_id"].as_str() == Some(binding.app.as_str()));
         let progress = &raw["progress"];
         let detail = &progress["detail_json"];
+        let error = (state == "failed").then(|| {
+            if kind == "upload" {
+                NativeUploadFailure::from_journal_error(raw["last_error"].as_str()).message()
+            } else {
+                "Storage operation failed; verify provider access, source stability and available space before retrying."
+            }
+        });
         let mut value = json!({"id":id,"kind":kind,
             "name":software.map(|(_,binding)| binding.name.as_str()).unwrap_or(match kind { "upload"=>"Upload","download"=>"Download",_=>"Cloud deletion" }),
             "softwareId":software.map(|(id,_)| id.as_str()),"providerId":private.as_ref().map(|a| a.provider_id.as_str()),
@@ -1706,11 +1827,13 @@ impl NativeEngine {
             "canRetry":!running && kind != "download" && matches!(state,"failed"|"cancelled"|"interrupted") && private.is_some(),
             "startedAt":raw["created_at"].as_str(),
             "finishedAt":if matches!(state,"completed"|"failed"|"cancelled"|"interrupted") {raw["updated_at"].as_str()} else {None},
-            // Raw provider errors/private paths/operation detail never cross UI.
-            "error":if state == "failed" {Some("Storage operation failed; verify provider access, source stability and available space before retrying.")} else {None},
+            "error":error,
         });
         if kind == "download" && matches!(state, "failed" | "cancelled" | "interrupted") {
             value["error"] = json!("Restore stopped. Any new outputs, partials and recovery artifacts are retained; automatic rollback and retry are disabled. A new restore requires a newly confirmed empty destination.");
+        }
+        if let Some(diagnostics) = crate::operation_control::operation_diagnostics(detail) {
+            value["diagnostics"] = serde_json::to_value(diagnostics)?;
         }
         if let Some(phase) = progress["phase"].as_str() {
             value["phase"] = json!(safe_phase(phase));
@@ -1774,6 +1897,11 @@ fn public_source_error(error: StateError) -> anyhow::Error {
         }
         StateError::NotFound(_) => "shared-storage item or operation was not found",
         StateError::Database(_) => "native shared-storage database failed",
+        StateError::Io(ref io)
+            if matches!(io.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) =>
+        {
+            return crate::NativeUploadFailure::LocalStorageFull.into();
+        }
         StateError::Io(_) => "native shared-storage filesystem or installed-tool operation failed",
         StateError::Invalid(_) => "shared-storage request or frozen selection is no longer valid",
         _ => "shared-storage operation failed; private provider details withheld",

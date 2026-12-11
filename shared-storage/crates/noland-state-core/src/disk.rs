@@ -533,6 +533,36 @@ pub fn check_admission(requests: &[(PathBuf, u64)]) -> Result<()> {
     check_admission_using(&registry(), requests, safety_margin(), available)
 }
 
+/// Decode the local capacity failure persisted by older operation journals.
+/// This identifies a diagnostic, not the authenticity or state of the operation.
+#[cfg(unix)]
+pub fn insufficient_storage_path(error: &str) -> Option<&Path> {
+    fn bytes(value: &str) -> Option<u64> {
+        if value.is_empty()
+            || (value.len() > 1 && value.starts_with('0'))
+            || !value.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        value.parse().ok()
+    }
+
+    let (path, capacity) = error
+        .strip_prefix("storage: insufficient storage at ")?
+        .rsplit_once(": ")?;
+    let (free, rest) = capacity.split_once(" bytes available, ")?;
+    let (required, margin) = rest
+        .strip_suffix(" safety margin")?
+        .split_once(" required plus ")?;
+    let (free, required, margin) = (bytes(free)?, bytes(required)?, bytes(margin)?);
+    let path = Path::new(path);
+    (path.is_absolute()
+        && required
+            .checked_add(margin)
+            .is_none_or(|total| free < total))
+    .then_some(path)
+}
+
 fn require(free: u64, required: u64, margin: u64, path: &Path) -> Result<()> {
     if required
         .checked_add(margin)
@@ -700,6 +730,28 @@ mod tests {
                 |_| Ok((1, free)),
             )?,
         })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recognizes_only_the_persisted_disk_admission_diagnostic() {
+        let path = Path::new("/synthetic: workspace/snapshots");
+        for (free, required, margin) in [(99, 80, 20), (u64::MAX, u64::MAX, 1)] {
+            let stored = require(free, required, margin, path)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(insufficient_storage_path(&stored), Some(path));
+        }
+        for invalid in [
+            "storage: insufficient storage at relative: 99 bytes available, 80 required plus 20 safety margin",
+            "storage: insufficient storage at /synthetic: 100 bytes available, 80 required plus 20 safety margin",
+            "storage: insufficient storage at /synthetic: +99 bytes available, 80 required plus 20 safety margin",
+            "storage: insufficient storage at /synthetic: 0 bytes available, 18446744073709551616 required plus 20 safety margin",
+            "storage: insufficient storage at /synthetic: 99 bytes available, 80 required plus 20 safety margin (provider note)",
+            "storage: provider declined: insufficient storage at /synthetic: 99 bytes available, 80 required plus 20 safety margin",
+        ] {
+            assert!(insufficient_storage_path(invalid).is_none(), "{invalid}");
+        }
     }
 
     #[test]

@@ -35,6 +35,16 @@ pub struct UploadTransferDiagnostics {
     pub completed_objects: usize,
     pub packs_verified_after_timeout: usize,
     pub last_failure_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rclone_exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_detail: Option<String>,
     pub phase: String,
 }
 
@@ -244,6 +254,204 @@ impl UploadErrors {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct ProviderRejection {
+    http_status: Option<u16>,
+    code: Option<&'static str>,
+    local: Option<&'static str>,
+    transport: Option<&'static str>,
+    transfer_integrity: Option<&'static str>,
+    helper_setup: Option<&'static str>,
+}
+
+impl ProviderRejection {
+    fn observe(&mut self, provider: ProviderKind, record: Option<&serde_json::Value>, line: &str) {
+        if let Some(record) = record {
+            if matches!(
+                record["level"].as_str(),
+                Some("error" | "warning" | "notice" | "critical" | "alert" | "emergency" | "fatal")
+            ) {
+                if let Some(message) = record["msg"].as_str() {
+                    self.observe_message(provider, message);
+                }
+            }
+            if let Some(last_error) = record["stats"]["lastError"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            {
+                self.observe_message(provider, last_error);
+            }
+        } else if line.starts_with("Error: ") || line.starts_with("Fatal error: ") {
+            self.observe_message(provider, line);
+        }
+    }
+
+    fn observe_message(&mut self, provider: ProviderKind, message: &str) {
+        // These fixed labels are evidence from helper diagnostics, not retry signals.
+        let message_lower = message.to_ascii_lowercase();
+        let lower = message_lower.as_str();
+        if lower.contains("source file is being updated")
+            || lower.contains("source file has changed")
+        {
+            self.local = Some("source_changed");
+        } else if lower.contains("failed to open source")
+            || lower.contains("failed to read source")
+            || lower.starts_with("failed to read directory")
+            || lower.contains("failed to open local file")
+        {
+            self.local = Some(if lower.ends_with("no such file or directory") {
+                "source_missing"
+            } else if lower.ends_with("permission denied") || lower.ends_with("access is denied.") {
+                "source_access_denied"
+            } else {
+                "source_read_failed"
+            });
+        }
+        if lower.contains("unknown flag:")
+            || lower.contains("unknown command ")
+            || lower.contains("non flag arguments:")
+        {
+            self.helper_setup = Some("invalid_arguments");
+        } else if lower.starts_with("failed to create file system for ")
+            || lower.contains("didn't find section in config file")
+        {
+            self.helper_setup = Some("filesystem_setup_failed");
+        }
+        if lower.contains("corrupted on transfer:")
+            || lower.contains("hashes differ")
+            || lower.contains("hash differ")
+        {
+            self.transfer_integrity = Some("transfer_integrity_check_failed");
+        }
+        if lower.contains("no such host") || lower.contains("temporary failure in name resolution")
+        {
+            self.transport = Some("dns_lookup_failed");
+        } else if lower.contains("tls handshake") || lower.contains("x509:") {
+            self.transport = Some("tls_failed");
+        } else if lower.contains("connection reset by peer")
+            || lower.contains("connection refused")
+            || lower.contains("broken pipe")
+        {
+            self.transport = Some("connection_failed");
+        } else if lower.contains("i/o timeout")
+            || lower.contains("client.timeout exceeded")
+            || lower.contains("context deadline exceeded")
+        {
+            self.transport = Some("request_timed_out");
+        }
+        if provider == ProviderKind::BackblazeB2 {
+            // rclone v1.76.0 backend/b2/api.Error renders: message (status code).
+            if let Some((status, code)) = message
+                .rsplit_once(" (")
+                .and_then(|(_, suffix)| suffix.strip_suffix(')'))
+                .and_then(|suffix| suffix.split_once(' '))
+                .filter(|(_, code)| {
+                    !code.is_empty()
+                        && code
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                })
+            {
+                if let Some(http_status) = error_http_status(status) {
+                    let code = [
+                        "access_denied",
+                        "bad_auth_token",
+                        "bad_bucket_id",
+                        "bad_digest",
+                        "bad_request",
+                        "bad_upload_url",
+                        "bucket_not_found",
+                        "cap_exceeded",
+                        "expired_auth_token",
+                        "file_not_present",
+                        "internal_error",
+                        "request_timeout",
+                        "service_unavailable",
+                        "sha1_mismatch",
+                        "storage_cap_exceeded",
+                        "too_many_requests",
+                        "transaction_cap_exceeded",
+                        "unauthorized",
+                    ]
+                    .into_iter()
+                    .find(|allowed| *allowed == code);
+                    // Summary errors can repeat a status without its code. Keep
+                    // an identified response together, never splice two lines.
+                    if self.code.is_none() || code.is_some() {
+                        self.http_status = Some(http_status);
+                        self.code = code;
+                    }
+                    return;
+                }
+            }
+        }
+        if self.http_status.is_none() {
+            self.http_status = [
+                "HTTP error ",
+                "HTTP Error ",
+                "HTTP status ",
+                "status code: ",
+                "StatusCode: ",
+            ]
+            .into_iter()
+            .find_map(|marker| {
+                let (_, suffix) = message.rsplit_once(marker)?;
+                let status = suffix
+                    .split(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | ',' | ')'))
+                    .next()?;
+                error_http_status(status)
+            });
+        }
+    }
+
+    fn failure_origin(self, watchdog: Option<&'static str>) -> (&'static str, &'static str) {
+        let evidence = [
+            self.local.map(|detail| ("local_source", detail)),
+            self.transport.map(|detail| ("transport", detail)),
+            self.transfer_integrity.map(|detail| ("integrity", detail)),
+            self.helper_setup.map(|detail| ("helper_setup", detail)),
+            self.http_status
+                .map(|_| ("provider_response", self.code.unwrap_or("http_error"))),
+        ];
+        let mut observed = evidence.into_iter().flatten();
+        match (observed.next(), observed.next()) {
+            (Some(first), None) => first,
+            (Some(_), Some(_)) => ("mixed", "multiple_error_signals"),
+            _ => watchdog.map_or(("unknown", "no_recognized_error_signal"), |reason| {
+                ("watchdog", reason)
+            }),
+        }
+    }
+
+    fn report_pack_failure(
+        self,
+        mut output: impl std::io::Write,
+        operation: uuid::Uuid,
+        provider: ProviderKind,
+        exit_code: Option<i32>,
+        watchdog: Option<&'static str>,
+    ) {
+        let (origin, detail) = self.failure_origin(watchdog);
+        // Only fixed vocabulary and numeric/UUID values cross this boundary.
+        let exit_code = exit_code.map_or_else(|| "unavailable".into(), |code| code.to_string());
+        let http_status = self
+            .http_status
+            .map_or_else(|| "unavailable".into(), |status| status.to_string());
+        let _ = writeln!(output,
+            "[QuickSave rclone pack failure] operation={operation} provider={} origin={origin} detail={detail} exit_code={exit_code} http_status={http_status} provider_code={}",
+            provider.as_str(), self.code.unwrap_or("unavailable"));
+    }
+}
+
+fn error_http_status(s: &str) -> Option<u16> {
+    if s.len() != 3 || !s.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u16>()
+        .ok()
+        .filter(|status| (400..=599).contains(status))
+}
+
 fn failure_kind(class: RemoteErrorClass) -> &'static str {
     match class {
         RemoteErrorClass::Authentication => "authentication",
@@ -259,7 +467,7 @@ const FINALIZATION_TIMEOUT: &str = "provider_finalization_timeout";
 const BYTE_PROGRESS_TIMEOUT: &str = "byte_progress_timeout";
 pub(super) const DRIVE_PACK_INITIAL_MIB: u64 = 8;
 
-fn is_canonical_pack_key(key: &str) -> bool {
+pub(super) fn is_canonical_pack_key(key: &str) -> bool {
     key.starts_with("packs/")
         && key
             .rsplit('/')
@@ -349,6 +557,12 @@ impl RcloneStorage {
                 "invalid provider option {arg}"
             )));
         }
+        let native_pack_operation = self.native_operation.filter(|_| {
+            !objects.is_empty()
+                && objects
+                    .iter()
+                    .all(|object| is_canonical_pack_key(object.key.as_str()))
+        });
         let drive_chunks = DrivePackChunks::for_upload(self.provider_kind, &args, objects);
         args.extend([
             "--retries".into(),
@@ -366,7 +580,12 @@ impl RcloneStorage {
             .map(|upload| {
                 Ok((
                     upload.key.as_str().to_owned(),
-                    std::fs::metadata(&upload.local)?.len(),
+                    self.log_pack_stage(
+                        native_pack_operation,
+                        "inspect_staged_pack",
+                        std::fs::metadata(&upload.local).map_err(StateError::from),
+                    )?
+                    .len(),
                 ))
             })
             .collect::<Result<HashMap<_, _>>>()?;
@@ -404,6 +623,11 @@ impl RcloneStorage {
             diagnostics.retry_wait_us += stream::micros(wait.elapsed());
             diagnostics.attempt = attempt;
             diagnostics.attempt_bytes = 0;
+            diagnostics.rclone_exit_code = None;
+            diagnostics.provider_http_status = None;
+            diagnostics.provider_error_code = None;
+            diagnostics.failure_origin = None;
+            diagnostics.failure_detail = None;
             diagnostics.drive_chunk_mib = drive_chunks
                 .as_ref()
                 .map(|chunks| chunks.apply(&mut args, &self.drive_pack_chunk_mib));
@@ -432,10 +656,18 @@ impl RcloneStorage {
                 command.arg(script);
                 command
             } else {
-                crate::native_runtime::command()?
+                self.log_pack_stage(
+                    native_pack_operation,
+                    "verify_helper",
+                    crate::native_runtime::command().map_err(StateError::from),
+                )?
             };
             #[cfg(not(test))]
-            let mut command = crate::native_runtime::command()?;
+            let mut command = self.log_pack_stage(
+                native_pack_operation,
+                "verify_helper",
+                crate::native_runtime::command().map_err(StateError::from),
+            )?;
             command
                 .args(&self.extra_args)
                 .args(&args)
@@ -443,7 +675,11 @@ impl RcloneStorage {
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             let mut child = ReapedChild(
-                command.spawn()?,
+                self.log_pack_stage(
+                    native_pack_operation,
+                    "spawn_helper",
+                    command.spawn().map_err(StateError::from),
+                )?,
                 credential_attempt
                     .as_ref()
                     .map(|attempt| attempt.config_handoff()),
@@ -463,6 +699,7 @@ impl RcloneStorage {
             let mut status = None;
             let mut eof = false;
             let mut errors = UploadErrors::default();
+            let mut provider_rejection = ProviderRejection::default();
             let mut attempt_copied = 0u64;
             let mut tick = tokio::time::interval(policy.tick);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -476,6 +713,7 @@ impl RcloneStorage {
                                 Some(line) => {
                                     if line.len() > 256 * 1024 { return Err(StateError::Storage("oversized rclone progress record".into())); }
                                     let value = serde_json::from_str::<serde_json::Value>(&line).ok();
+                                    provider_rejection.observe(self.provider_kind, value.as_ref(), &line);
                                     if let Some((stats, bytes)) = value.as_ref().and_then(|v| v.get("stats")).and_then(|s| Some((s, s.get("bytes")?.as_u64()?))) {
                                         let now = Instant::now();
                                         let delta = bytes.saturating_sub(diagnostics.attempt_bytes);
@@ -595,6 +833,12 @@ impl RcloneStorage {
                 Err(error) => return Err(error),
             };
             if let Some(failure) = failure {
+                diagnostics.rclone_exit_code = status.and_then(|exit| exit.code());
+                diagnostics.provider_http_status = provider_rejection.http_status;
+                diagnostics.provider_error_code = provider_rejection.code.map(str::to_owned);
+                let (origin, detail) = provider_rejection.failure_origin(watchdog);
+                diagnostics.failure_origin = Some(origin.into());
+                diagnostics.failure_detail = Some(detail.into());
                 diagnostics.last_failure_kind = Some(
                     watchdog
                         .unwrap_or_else(|| failure_kind(failure.class))
@@ -669,6 +913,15 @@ impl RcloneStorage {
                     self.record_remote_error(failure.class);
                 }
                 if !retry {
+                    if let Some(operation) = native_pack_operation {
+                        provider_rejection.report_pack_failure(
+                            std::io::stderr().lock(),
+                            operation,
+                            self.provider_kind,
+                            diagnostics.rclone_exit_code,
+                            watchdog,
+                        );
+                    }
                     return Err(failure.into_state_error());
                 }
                 DrivePackChunks::on_retry(&self.drive_pack_chunk_mib, &diagnostics, watchdog);
@@ -1146,6 +1399,132 @@ mod tests {
         )
         .await
         .expect("bounded upload")
+    }
+
+    #[tokio::test]
+    async fn terminal_pack_failure_exposes_only_safe_exit_status_and_b2_code() {
+        let (root, mut storage, mut objects) = fixture(
+            r#"
+printf '%s\n' '{"level":"error","object":"private-bucket/file","msg":"upload rejected at https://signed.example/private?token=PRIVATE (403 cap_exceeded)"}' >&2
+printf '%s\n' '{"level":"error","msg":"summary: HTTP error 400"}' >&2
+exit 7
+"#,
+            3,
+        );
+        storage.provider_kind = ProviderKind::BackblazeB2;
+        storage.native_operation = Some(uuid::Uuid::new_v4());
+        objects[0].key = RemoteKey::new(noland_state_core::pack_key(
+            &uuid::Uuid::new_v4().to_string(),
+        ));
+        let observer = Observer::default();
+        let result = run(&storage, &objects, &observer, policy()).await;
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(result.is_err());
+        assert!(observer.completed.lock().unwrap().is_empty());
+        let snapshots = observer.snapshots.lock().unwrap();
+        let terminal = snapshots.last().unwrap();
+        assert_eq!(terminal.phase, "failed");
+        assert_eq!(terminal.attempt, 1);
+        assert_eq!(terminal.rclone_exit_code, Some(7));
+        assert_eq!(terminal.provider_http_status, Some(403));
+        assert_eq!(
+            terminal.failure_origin.as_deref(),
+            Some("provider_response")
+        );
+        assert_eq!(
+            terminal.provider_error_code.as_deref(),
+            Some("cap_exceeded")
+        );
+        let json = serde_json::to_string(terminal).unwrap();
+        assert!(
+            !json.contains("private-bucket")
+                && !json.contains("signed.example")
+                && !json.contains("PRIVATE")
+        );
+    }
+
+    #[test]
+    fn pack_failure_projection_does_not_echo_unknown_provider_codes() {
+        let mut rejection = ProviderRejection::default();
+        rejection.observe(
+            ProviderKind::BackblazeB2,
+            Some(&serde_json::json!({
+                "level": "error", "msg": "private rejection (400 private_code)"
+            })),
+            "",
+        );
+        let mut out = Vec::new();
+        rejection.report_pack_failure(
+            &mut out,
+            uuid::Uuid::nil(),
+            ProviderKind::BackblazeB2,
+            Some(2),
+            None,
+        );
+        let line = String::from_utf8(out).unwrap();
+        assert!(line.ends_with("exit_code=2 http_status=400 provider_code=unavailable\n"));
+        assert!(!line.contains("private"));
+    }
+
+    #[test]
+    fn local_staging_failure_logs_a_reason_without_the_error_payload() {
+        let mut log = Vec::new();
+        let error = StateError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "private/path?token=unsafe",
+        ));
+        write_pack_stage_failure(
+            &mut log,
+            uuid::Uuid::nil(),
+            ProviderKind::BackblazeB2,
+            "stage_pack",
+            &error,
+        )
+        .unwrap();
+        let log = String::from_utf8(log).unwrap();
+        assert!(log.ends_with("stage=stage_pack reason=local_access_denied\n"));
+        assert!(!log.contains("private") && !log.contains("token"));
+    }
+
+    #[test]
+    fn helper_failure_origin_distinguishes_local_transport_setup_and_unknown() {
+        let inspect = |record: serde_json::Value, text: &str| {
+            let mut evidence = ProviderRejection::default();
+            evidence.observe(
+                ProviderKind::BackblazeB2,
+                (!record.is_null()).then_some(&record),
+                text,
+            );
+            evidence.failure_origin(None)
+        };
+        assert_eq!(
+            inspect(
+                serde_json::json!({"level":"notice","msg":"Failed to copy: failed to open source object: open /private/pack: no such file or directory"}),
+                ""
+            ),
+            ("local_source", "source_missing")
+        );
+        assert_eq!(
+            inspect(
+                serde_json::json!({"level":"info","stats":{"lastError":"Post https://secret.example: dial tcp: connection reset by peer"}}),
+                ""
+            ),
+            ("transport", "connection_failed")
+        );
+        assert_eq!(
+            inspect(
+                serde_json::Value::Null,
+                "Error: unknown flag: --private-synthetic"
+            ),
+            ("helper_setup", "invalid_arguments")
+        );
+        assert_eq!(
+            inspect(
+                serde_json::json!({"level":"error","object":"private source file is being updated","msg":"Failed to copy"}),
+                ""
+            ),
+            ("unknown", "no_recognized_error_signal")
+        );
     }
 
     #[tokio::test]

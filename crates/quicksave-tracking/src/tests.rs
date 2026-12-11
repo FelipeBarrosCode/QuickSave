@@ -39,6 +39,8 @@ struct FakeVaultStore {
     projection_changed: AtomicBool,
     failing_verification: Mutex<Option<(String, String)>>,
     deferred_tracking: Mutex<BTreeSet<String>>,
+    on_bundle_index_grant: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    after_save: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl FakeVaultStore {
@@ -78,6 +80,7 @@ impl TrackingStore for FakeVaultStore {
             .lock()
             .unwrap()
             .insert(record["id"].as_str().unwrap().to_owned(), record.clone());
+        if let Some(hook) = self.after_save.lock().unwrap().take() { hook(); }
         Ok(())
     }
     fn supports_guarded_reconcile(&self) -> bool {
@@ -114,6 +117,9 @@ impl TrackingStore for FakeVaultStore {
     }
     fn issue_grant(&self, kind: &str, scope: &Value) -> Result<Value> {
         self.issued_grants.fetch_add(1, Ordering::AcqRel);
+        if kind == "bundle_index" {
+            if let Some(hook) = self.on_bundle_index_grant.lock().unwrap().take() { hook(); }
+        }
         if kind == "tracking" {
             if let Some(id) = scope["softwareId"].as_str() {
                 self.deferred_tracking.lock().unwrap().remove(id);
@@ -524,6 +530,225 @@ fn idle_native_ticks_skip_authority_io_but_source_events_still_check_denial() {
         native::tick(&h.tracker.shared, BTreeSet::new(), false);
     }
     assert_eq!(h.store.verification_calls.load(Ordering::Relaxed), after);
+}
+
+#[derive(Debug, Default)]
+struct DeferredClock(AtomicU64);
+impl TrackingClock for DeferredClock {
+    fn now_millis(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+fn reopen_with_deferred_tracking(h: &Harness) -> (Tracker, Arc<DeferredClock>) {
+    let clock = Arc::new(DeferredClock::default());
+    let mut policy = h.tracker.shared.policy.clone().with_clock(clock.clone());
+    policy.defer_idle_rescans = true;
+    let tracker = Tracker::open_impl(
+        h.store.clone(),
+        Arc::new(|_| panic!("fixture must not enqueue real work")),
+        policy,
+        false,
+    )
+    .unwrap();
+    (tracker, clock)
+}
+
+fn software_row(tracker: &Tracker, id: &str) -> Value {
+    tracker
+        .software()
+        .unwrap()
+        .into_iter()
+        .find(|row| row["id"] == id)
+        .unwrap()
+}
+
+#[test]
+fn deferred_restart_poll_and_idle_keep_indices_until_exact_upload_or_explicit_refresh() {
+    let h = Harness::new();
+    let a = h.root("deferred-a");
+    let b = h.root("deferred-b");
+    let nested = b.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(a.join("old"), b"old a").unwrap();
+    fs::write(nested.join("old"), b"old b").unwrap();
+    let a_id = h.approve(&a);
+    let b_id = h.approve(&b);
+    h.scan(&a_id);
+    h.scan(&b_id);
+    let (tracker, clock) = reopen_with_deferred_tracking(&h);
+    let registered = native::test_watch_registration(&tracker.shared);
+    assert_eq!(registered.len(), 2);
+    #[cfg(target_os = "linux")]
+    assert!(registered
+        .values()
+        .all(|mode| *mode == notify::RecursiveMode::NonRecursive));
+    clock.0.store(10_000, Ordering::Release);
+    let idle = tracker.performance_counters();
+    for field in ["fsWalks", "watchWalks", "bytesRead", "filesHashed"] {
+        assert_eq!(idle[field], 0, "{field}");
+    }
+    for _ in 0..4 {
+        assert!(native::tick(&tracker.shared, BTreeSet::new(), false).is_empty());
+        for id in [&a_id, &b_id] {
+            let row = software_row(&tracker, id);
+            assert_eq!(row["localIndexReady"], true);
+            assert_eq!(row["manualUploadReady"], true);
+            assert_eq!(row["fileCount"], 1);
+            assert_eq!(row["dirty"], true);
+            assert_eq!(row["refreshRecommended"], true);
+            assert_ne!(row["status"], "checking");
+        }
+    }
+    assert_eq!(tracker.performance_counters(), idle);
+
+    // Deliberately do not deliver watcher hints for these writes. The signed
+    // index is a cached view and must not be used as a live upload census.
+    fs::write(a.join("new"), b"new a").unwrap();
+    fs::write(nested.join("new"), b"new b").unwrap();
+    let b_before = software_row(&tracker, &b_id);
+    let work = tracker
+        .prepare_upload_scope(&a_id, "provider-a", None)
+        .unwrap();
+    assert_eq!(work["softwareId"], a_id);
+    assert_eq!(work["captureSource"]["metadataSelection"]["nodeCount"], 2);
+    assert_eq!(work["roots"].as_array().unwrap().len(), 1);
+    assert_eq!(software_row(&tracker, &b_id), b_before);
+    let uploaded = tracker.performance_counters();
+    assert_eq!(uploaded["fsWalks"], 2); // One root, inventory plus independent check.
+    if uploaded["watchFallbacks"] == 0 {
+        assert_eq!(uploaded["bytesRead"], 0);
+        assert_eq!(uploaded["filesHashed"], 0);
+    } else {
+        // A bounded host can reject inotify registration. The conservative
+        // fallback must reread both files of A, not reuse A or scan B.
+        assert_eq!(uploaded["watchFallbacks"], 1);
+        assert_eq!(uploaded["bytesRead"], 10);
+        assert_eq!(uploaded["filesHashed"], 2);
+    }
+
+    let refreshed = tracker.scan_metadata(&b_id).unwrap();
+    assert_eq!(refreshed["software"]["fileCount"], 2);
+    assert!(software_row(&tracker, &b_id)["refreshRecommended"].is_null());
+    let refresh_io = tracker.performance_counters();
+    assert_eq!(refresh_io["fsWalks"], 4);
+    assert_eq!(refresh_io["watchWalks"], 0);
+
+    let before_event = software_row(&tracker, &b_id)["dirtyGeneration"]
+        .as_u64()
+        .unwrap();
+    assert!(native::tick(&tracker.shared, BTreeSet::new(), true).is_empty());
+    let gap = software_row(&tracker, &b_id);
+    assert_eq!(gap["dirty"], true);
+    assert_eq!(gap["refreshRecommended"], true);
+    assert_eq!(gap["dirtyGeneration"], before_event);
+    assert_eq!(tracker.performance_counters(), refresh_io);
+    let b_event = native::route_test_event(
+        &tracker.shared,
+        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(nested.join("new")),
+    );
+    assert_eq!(b_event, BTreeSet::from([b_id.clone()]));
+    assert!(native::tick(&tracker.shared, b_event, false).is_empty());
+    clock.0.store(30_000, Ordering::Release);
+    assert!(native::tick(&tracker.shared, BTreeSet::new(), false).is_empty());
+    let row = software_row(&tracker, &b_id);
+    assert_eq!(row["dirty"], true);
+    assert_eq!(row["refreshRecommended"], true);
+    assert_eq!(row["dirtyGeneration"], before_event + 1);
+    assert_eq!(tracker.performance_counters(), refresh_io);
+}
+
+#[test]
+fn deferred_explicit_content_scan_rereads_a_startup_cached_installation_file() {
+    let h = Harness::new();
+    let root = h.root("deferred-content");
+    let file = root.join("payload.bin");
+    fs::write(&file, b"original").unwrap();
+    let record = h.tracker.approve_software(&json!({
+        "appId": "com.example.cached", "name": "Cached software",
+        "providerId": "provider-a", "roots": [{"path": root, "role": "installation"}]
+    })).unwrap();
+    let id = record["id"].as_str().unwrap();
+    h.scan(id);
+    let (tracker, _) = reopen_with_deferred_tracking(&h);
+    assert_eq!(tracker.performance_counters()["bytesRead"], 0);
+    let current_hash = || {
+        tracker.shared.apps().unwrap()[id].current.as_ref().unwrap()
+            .nodes.values().next().unwrap().hash.clone().unwrap()
+    };
+    assert_eq!(current_hash(), blake3::hash(b"original").to_hex().as_str());
+
+    // Even an unchanged installation file has no portable write proof after
+    // restart. Explicit content reconciliation must read it, not copy its hash.
+    tracker.scan(id).unwrap();
+    assert_eq!(tracker.performance_counters()["fsWalks"], 2);
+    assert_eq!(tracker.performance_counters()["bytesRead"], 8);
+    assert_eq!(tracker.performance_counters()["filesHashed"], 1);
+}
+
+#[test]
+fn deferred_autosave_requires_a_routed_event_and_native_grant() {
+    let h = Harness::new();
+    let root = h.root("deferred-autosave");
+    let file = root.join("save");
+    fs::write(&file, b"original").unwrap();
+    let id = h.approve(&root);
+    h.scan(&id);
+    h.tracker
+        .configure_autosave(&id, "provider-a", true)
+        .unwrap();
+    let (tracker, clock) = reopen_with_deferred_tracking(&h);
+    native::test_watch_registration(&tracker.shared);
+    let initial = tracker.performance_counters();
+    clock.0.store(10_000, Ordering::Release);
+    assert!(native::tick(&tracker.shared, BTreeSet::new(), false).is_empty());
+    let route_change = || {
+        let hints = native::route_test_event(
+            &tracker.shared,
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(file.clone()),
+        );
+        assert_eq!(hints, BTreeSet::from([id.clone()]));
+        hints
+    };
+    // A queued hint from before an unknown-state transition cannot authorize
+    // work for the synthetic epoch. The next routed event can re-admit it.
+    let pre_unknown = route_change();
+    tracker.mark_unknown_dirty(&id).unwrap();
+    assert!(native::tick(&tracker.shared, pre_unknown, false).is_empty());
+    clock.0.store(20_000, Ordering::Release);
+    assert!(native::tick(&tracker.shared, BTreeSet::new(), false).is_empty());
+    assert_eq!(tracker.performance_counters(), initial);
+    assert_eq!(software_row(&tracker, &id)["refreshRecommended"], true);
+
+    assert!(native::tick(&tracker.shared, route_change(), false).is_empty());
+    let pre_gap = route_change(); // Queued when coverage was lost.
+    tracker.shared.uncertain(true);
+    native::test_watch_registration(&tracker.shared);
+    assert!(native::tick(&tracker.shared, pre_gap, false).is_empty());
+    clock.0.store(30_000, Ordering::Release);
+    assert!(native::tick(&tracker.shared, BTreeSet::new(), false).is_empty());
+    assert_eq!(tracker.performance_counters()["fsWalks"], 0);
+    assert_eq!(software_row(&tracker, &id)["refreshRecommended"], true);
+
+    fs::write(&file, b"authorized file change").unwrap();
+    assert!(native::tick(&tracker.shared, route_change(), false).is_empty());
+    clock.0.store(40_000, Ordering::Release);
+    let requests = native::tick(&tracker.shared, BTreeSet::new(), false);
+    assert_eq!(
+        requests.len(),
+        1,
+        "row: {}; I/O: {}",
+        software_row(&tracker, &id),
+        tracker.performance_counters()
+    );
+    assert_eq!(requests[0]["softwareId"], id);
+    assert_eq!(requests[0]["automatic"], true);
+    assert_eq!(tracker.performance_counters()["fsWalks"], 2);
+
+    // A queued event/flight is not authorization to execute an upload.
+    let scope = tracker.shared.apps().unwrap()[&id].record.autosave_scope();
+    h.store.revoke_grant("autosave", &scope).unwrap();
+    assert!(tracker.verify_autosave_work(&requests[0]).is_err());
 }
 
 #[test]

@@ -7,12 +7,12 @@
 
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use noland_state_agent::{
     native_capture::{
         self, NativeCaptureNode, NativeCaptureReceipt, NativeCaptureScope, NativeCaptureSink,
     },
-    native_host::NativeFileKey,
+    native_host::{NativeCoverage, NativeFileKey, NativeSelection},
     StateAgent,
 };
 use noland_state_core::{AppId, StateError};
@@ -69,6 +69,11 @@ pub trait NativeCaptureController: Send + Sync + 'static {
     ) -> Result<Option<Arc<dyn NativeFullScopeAuthority>>> {
         Ok(None)
     }
+    /// Only an authenticated original Tracker owner may stage a pre-receipt
+    /// restart. Ordinary/incoming controllers cannot assert recovery authority.
+    fn revalidate_pending(&self) -> Result<()> {
+        anyhow::bail!("Controller has no original pending restart authority")
+    }
     fn accept(&self, receipt: Arc<PreparedCaptureReceipt>) -> Result<()>;
     /// Mandatory post-acceptance publication authority. The service implements
     /// this with Tracker::verify_capture_receipt. Call only at actual source
@@ -103,8 +108,8 @@ impl PreparedCaptureReceipt {
     }
 }
 
-struct Sink {
-    controller: Arc<dyn NativeCaptureController>,
+pub(super) struct Sink {
+    pub(super) controller: Arc<dyn NativeCaptureController>,
 }
 
 struct SourceFullScopeAuthority {
@@ -184,4 +189,185 @@ pub fn install(
 ) -> Result<Vec<NativeFileKey>> {
     native_capture::install(agent, operation, app, scope, Arc::new(Sink { controller }))
         .context("install exact native source capture coordinator")
+}
+
+/// Use only after the source has verified absence of any prepared boundary.
+/// Installation consumes original Tracker pages and checks live metadata against
+/// them; it never derives new keys or scope from discovery or reconciliation.
+pub(super) fn install_pending_never_prepared(
+    agent: &StateAgent,
+    operation: Uuid,
+    app: &AppId,
+    selection: &NativeSelection,
+    controller: Arc<dyn NativeCaptureController>,
+) -> Result<()> {
+    let scope = selection
+        .capture_scope
+        .as_ref()
+        .context("Original pending capture scope is missing")?;
+    let keys = selection
+        .file_keys
+        .as_deref()
+        .context("Original pending capture keys are missing")?;
+    ensure!(
+        selection.destination.is_none()
+            && selection.destination_identity.is_none()
+            && selection.expected_files.is_none()
+            && selection.software_instance_id.is_some()
+            && selection.snapshot_identity.as_deref() == Some(scope.metadata_identity.as_str())
+            && selection.coverage
+                == if scope.full_scope.is_some() {
+                    NativeCoverage::FullApprovedScope
+                } else {
+                    NativeCoverage::SelectedNodes
+                },
+        "Original pending selection is not an exact native capture"
+    );
+    ensure!(
+        agent.native_binding_fingerprint(app)? == selection.roots_fingerprint,
+        "Original pending capture roots changed"
+    );
+    install(agent, operation, app, scope.clone(), controller)?;
+    // Validate against the installed coordinator, not just the page count. This
+    // compares every sorted key and binds the original installation identity.
+    if let Err(error) = native_capture::validate_selection(
+        agent,
+        operation,
+        scope,
+        keys,
+        &selection.roots_fingerprint,
+        selection.coverage,
+        selection.software_instance_id.as_deref(),
+    ) {
+        native_capture::remove(agent, operation).context("discard mismatched retry coordinator")?;
+        return Err(error).context("verify original pending capture selection");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noland_state_agent::{
+        native_host::{native_file_id, native_root_token, ApprovedNativeRoot, NativeRootRole},
+        AgentConfig,
+    };
+    use noland_state_core::AppIdentity;
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    struct FrozenPage(CaptureScope, FrozenCaptureNode, AtomicUsize);
+
+    impl NativeCaptureController for FrozenPage {
+        fn node_page(
+            &self,
+            scope: &CaptureScope,
+            offset: usize,
+            limit: usize,
+        ) -> Result<Vec<FrozenCaptureNode>> {
+            assert!(scope == &self.0);
+            assert_eq!((offset, limit), (0, 1));
+            self.2.fetch_add(1, Ordering::Relaxed);
+            Ok(vec![self.1.clone()])
+        }
+
+        fn accept(&self, _: Arc<PreparedCaptureReceipt>) -> Result<()> {
+            panic!("staging must not accept a receipt")
+        }
+
+        fn verify_publication(&self) -> Result<()> {
+            panic!("staging must not publish")
+        }
+    }
+
+    #[test]
+    fn never_prepared_staging_rejects_changed_roots_and_same_count_different_keys() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("source");
+        fs::create_dir(&root)?;
+        fs::write(root.join("original"), b"frozen")?;
+        let mut config = AgentConfig::isolated(base.join("agent"));
+        config.native_host = true;
+        config.converge_complete_backups = false;
+        config.paths.ensure_dirs()?;
+        for path in [&config.paths.state_root, &config.paths.packs] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        }
+        let agent = StateAgent::boot(config)?;
+        let app = AppId("quicksave:never-prepared-fixture".into());
+        let root_metadata = fs::metadata(&root)?;
+        let metadata = fs::metadata(root.join("original"))?;
+        agent.native_register(
+            AppIdentity::new(app.clone(), "Never prepared fixture"),
+            vec![ApprovedNativeRoot {
+                id: "data".into(),
+                path: root,
+                allowed_files: None,
+                expected_identity: Some((root_metadata.dev(), root_metadata.ino())),
+                role: NativeRootRole::Data,
+            }],
+        )?;
+        let operation = Uuid::new_v4();
+        let logical_root = native_root_token(&app, "data");
+        let scope = CaptureScope {
+            version: 1,
+            work_id: Uuid::new_v4().to_string(),
+            metadata_identity: "3".repeat(64),
+            node_count: 1,
+            full_scope: None,
+        };
+        let controller = Arc::new(FrozenPage(
+            scope.clone(),
+            FrozenCaptureNode {
+                id: native_file_id(&logical_root, "original"),
+                root_id: "data".into(),
+                logical_root: logical_root.clone(),
+                path: "original".into(),
+                kind: "file".into(),
+                size: metadata.len(),
+                stamp: CaptureStamp::from_metadata(&metadata)?,
+                link_target_hash: None,
+            },
+            AtomicUsize::new(0),
+        ));
+        let exact = NativeSelection {
+            version: 1,
+            file_keys: Some(vec![NativeFileKey {
+                logical_root: logical_root.clone(),
+                relative_path: "original".into(),
+            }]),
+            roots_fingerprint: agent.native_binding_fingerprint(&app)?,
+            destination: None,
+            destination_identity: None,
+            snapshot_identity: Some(scope.metadata_identity.clone()),
+            expected_files: None,
+            capture_scope: Some(scope),
+            coverage: NativeCoverage::SelectedNodes,
+            software_instance_id: Some("fixture-instance".into()),
+        };
+        let install = |selection| {
+            install_pending_never_prepared(&agent, operation, &app, selection, controller.clone())
+        };
+        let mut changed_roots = exact.clone();
+        changed_roots.roots_fingerprint = "0".repeat(64);
+        assert!(install(&changed_roots).is_err());
+        assert_eq!(controller.2.load(Ordering::Relaxed), 0);
+        let mut changed_keys = exact.clone();
+        changed_keys.file_keys = Some(vec![NativeFileKey {
+            logical_root,
+            relative_path: "replacement".into(),
+        }]);
+        assert!(install(&changed_keys).is_err());
+        assert_eq!(controller.2.load(Ordering::Relaxed), 1);
+        assert!(!native_capture::is_installed(&agent, operation));
+        install(&exact)?;
+        assert!(native_capture::is_installed(&agent, operation));
+        assert!(!agent.operations.is_running(operation));
+        assert!(agent.db.get_operation(operation)?.is_none());
+        Ok(())
+    }
 }

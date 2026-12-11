@@ -331,6 +331,29 @@ impl SafeRoot {
         bail!("native no-follow metadata enumeration is unsupported on this platform")
     }
 
+    /// The same bounded no-follow inventory as `metadata_entries`, with a
+    /// callback on each opened directory BEFORE listing its child names. The
+    /// root is visited with an empty relative path. The borrowed native handle
+    /// identifies the actual directory being enumerated, not a reopened name.
+    ///
+    /// Use this to install observation while walking; no second traversal is
+    /// performed. Callback errors abort the inventory. Callbacks must not mutate
+    /// the source or consume the directory stream. Results remain provisional
+    /// until the full walk and its namespace/stamp checks succeed. This is not
+    /// an application lock or a guarantee of complete OS event delivery.
+    pub fn metadata_entries_with_directory_visitor(
+        &self,
+        mut before_enumeration: impl FnMut(&str, &File) -> Result<()>,
+    ) -> Result<Vec<MetadataEntry>> {
+        #[cfg(any(unix, windows))]
+        return self.inner.metadata_entries_with_directory_visitor(&mut before_enumeration);
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = &mut before_enumeration;
+            bail!("native no-follow metadata enumeration is unsupported on this platform")
+        }
+    }
+
     /// Visits a bounded, no-follow Windows metadata census under the expected
     /// pinned identity; returns the root's own observation. Each call starts
     /// a fresh walk. Results are provisional until the call succeeds.
@@ -423,6 +446,20 @@ impl SafeRoot {
             "symbolic link changed: {relative}"
         );
         Ok(())
+    }
+
+    /// Compare one Linux symlink's literal text with a reviewed, bounded UTF-8
+    /// absolute Unix path or its canonical relative spelling from the pinned
+    /// link parent. `expected` must have no control characters, redundant
+    /// separators, trailing slash (except `/`), or dot components.
+    ///
+    /// Does not open or resolve the referent. A match is not evidence of the
+    /// referent's existence, identity, or approval. Different link text returns
+    /// `Ok(false)`; invalid paths, a missing or non-symlink leaf, and failed
+    /// native rechecks return errors.
+    #[cfg(target_os = "linux")]
+    pub fn matches_reviewed_linux_link(&self, relative: &str, expected: &Path) -> Result<bool> {
+        self.inner.matches_reviewed_linux_link(relative, expected)
     }
 
     /// Creates exactly one link, without replacing any entry or resolving its
@@ -640,13 +677,13 @@ impl SafeRoot {
         }
     }
 
-    /// Approval-only overlap check. On certified macOS boot APFS Data layouts,
-    /// use native capability/topology and pinned physical ancestry without
-    /// enumerating either tree. Unknown layouts use the complete directory-ID
-    /// census; no missing proof or access denial becomes a negative result.
+    /// Approval-only overlap check. On a verified Linux ext4 mount or macOS
+    /// boot APFS Data layout, use native topology and pinned physical ancestry
+    /// without enumerating either tree. Unsupported or ambiguous layouts fall
+    /// back to the directory-ID census; a missing proof is not disjointness.
     /// This does not grant payload readability, capture consistency, or Saved.
     pub fn overlaps_for_approval(&self, protected: &SafeRoot) -> Result<bool> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use DirectoryIdentityInspectionSide::{Protected, Selected};
             use DirectoryIdentityInspectionStage::{
@@ -662,8 +699,12 @@ impl SafeRoot {
                 Protected,
                 ValidatePinnedRoot,
             )?;
+            #[cfg(target_os = "linux")]
+            let native_proof = self.inner.ext4_overlap_proof(&protected.inner);
+            #[cfg(target_os = "macos")]
+            let native_proof = self.inner.apfs_data_overlap_proof(&protected.inner);
             let proof = DirectoryIdentityInspectionFailure::attach(
-                self.inner.apfs_data_overlap_proof(&protected.inner),
+                native_proof,
                 Protected,
                 NativeNamespaceProof,
             );

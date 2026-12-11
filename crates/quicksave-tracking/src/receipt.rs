@@ -650,6 +650,8 @@ impl Tracker {
         } else {
             captured.validate(&app.record.roots)?;
         }
+
+
         ensure!(
             app.event_epoch.load(Ordering::Acquire) == pending.event_epoch
                 && app.record.unknown_generation == pending.unknown_generation
@@ -832,21 +834,19 @@ impl Tracker {
             "accepted source envelope/completion binding differs from its authenticated receipt"
         );
         verify_receipt_sidecar_reference(&self.shared, &app.record, sealed)?;
-        let canonical = app
-            .record
-            .source_identity
-            .as_ref()
-            .and_then(|identity| identity["app_id"].as_str())
-            .context("canonical source app identity is required for capture completion")?;
         let instance = app
             .record
             .app_id
             .as_deref()
             .context("source software instance ID is missing")?;
-        model::validate_id(canonical)?;
-        model::validate_id(instance)?;
+        let source_identity = app.record.source_identity.as_ref();
+        ensure!(
+            source_identity.is_some() || (app.record.is_unassigned_source() && !pending.full_scope),
+            "capture completion requires canonical app evidence or an approved exact manual selection"
+        );
+        let storage_key = model::capture_storage_key(instance, source_identity)?;
         let binding = json!({
-            "softwareId":app.record.id,"appId":canonical,"softwareInstanceId":instance,
+            "softwareId":app.record.id,"appId":storage_key,"softwareInstanceId":instance,
             "providerId":provider,"workId":pending.work_id,"generation":pending.generation,
             "metadataIdentity":pending.frozen_metadata_identity,
             "captureReceipt":{"scope":sealed["scope"],"grant":sealed["grant"]},

@@ -16,6 +16,8 @@ pub mod operation_control;
 pub mod provider_lifecycle;
 mod provider_probe;
 pub use provider_probe::{ProviderProbeClass, ProviderProbeFailure};
+mod upload_failure;
+pub use upload_failure::NativeUploadFailure;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -38,7 +40,7 @@ pub fn native_capture_root_token(app: &str, root: &str) -> anyhow::Result<String
     ))
 }
 #[cfg(unix)]
-pub use native::observation_control;
+pub use native::{observation_control, retry_control};
 #[cfg(unix)]
 pub use native::{NativeEngine, SourceRuntime};
 

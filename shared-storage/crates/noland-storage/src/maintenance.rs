@@ -270,6 +270,11 @@ impl<'a> RepositoryGuard<'a> {
         })
     }
 
+    /// The exact authenticated claim held by this guard, not an operation ID.
+    pub fn claim_key(&self) -> RemoteKey {
+        key(self.activity.claim_id)
+    }
+
     pub async fn release(self) -> Result<()> {
         clear_repository_activity(self.provider, self.master, &self.activity).await
     }

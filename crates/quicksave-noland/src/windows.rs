@@ -82,6 +82,7 @@ enum UploadPhase {
     WorkerAdmission,
     ProviderSetup,
     LocalAdmission,
+    VerifyDestination,
     RecoverRepositoryClaims,
     ReserveRepository,
     LocalStaging,
@@ -246,7 +247,7 @@ struct SoftwareBinding {
     app: AppId,
     instance: String,
     name: String,
-    identity: AppIdentity,
+    identity: Option<AppIdentity>,
     identity_fingerprint: String,
     roots: Vec<Arc<BoundRoot>>,
     // Metadata browse projection only. Never execution/root authority.
@@ -302,6 +303,8 @@ struct Inner {
     software: Mutex<BTreeMap<String, Arc<SoftwareBinding>>>,
     metadata_indices: Mutex<metadata_index::IndexState>,
     reattached: Mutex<HashMap<Uuid, Reattachment>>,
+    // Only the exact authenticated restart entry point installs these entries.
+    original_capture_retries: Mutex<BTreeMap<Uuid, Option<Value>>>,
     previews: Mutex<HashMap<Uuid, Preview>>,
     active: Mutex<HashMap<Uuid, Arc<AtomicBool>>>,
     proofs: Mutex<HashMap<Uuid, PublicationProof>>,
@@ -407,6 +410,7 @@ impl NativeEngine {
             software: Mutex::new(BTreeMap::new()),
             metadata_indices: Mutex::new(metadata_index::IndexState::default()),
             reattached: Mutex::new(HashMap::new()),
+            original_capture_retries: Mutex::new(BTreeMap::new()),
             previews: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
             proofs: Mutex::new(HashMap::new()),
@@ -590,38 +594,50 @@ impl NativeEngine {
             software["name"].as_str().context("software name missing")?,
             256,
         )?;
-        let mut source_identity = match software.get("sourceIdentity") {
-            Some(value) if !value.is_null() => serde_json::from_value::<AppIdentity>(value.clone())
-                .context("verified source application identity is invalid")?,
-            _ => AppIdentity::new(AppId(instance.clone()), &name),
-        };
-        let app = source_identity.app_id.0.clone();
+        let source = software
+            .get("sourceIdentity")
+            .filter(|value| !value.is_null());
+        let app = quicksave_tracking::capture_storage_key(&instance, source)?.to_owned();
         validate_app_id(&app)?;
-        if let Some(steam) = app.strip_prefix("steam:") {
-            ensure!(steam.parse::<u32>().ok().is_some_and(|steam| app == AppId::steam(steam).0),
-                "Steam source identity must retain its original canonical product ID, not an installation instance");
+        let mut source_identity = source
+            .map(|value| serde_json::from_value::<AppIdentity>(value.clone()))
+            .transpose()
+            .context("verified source application identity is invalid")?;
+        if let Some(identity) = &mut source_identity {
+            if let Some(steam) = app.strip_prefix("steam:") {
+                ensure!(steam.parse::<u32>().ok().is_some_and(|steam| app == AppId::steam(steam).0),
+                    "Steam source identity must retain its original canonical product ID, not an installation instance");
+            }
+            if let Some(steam) = identity.steam_app_id {
+                ensure!(
+                    identity.app_id == AppId::steam(steam),
+                    "Steam identity differs from its exact application ID"
+                );
+            }
+            if let Some(executable) = &identity.canonical_executable {
+                ensure!(
+                    executable.is_absolute(),
+                    "source application executable must be absolute"
+                );
+                let parent = executable
+                    .parent()
+                    .context("native application executable parent missing")?;
+                let leaf = executable
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .context("native executable filename is not Unicode")?;
+                SafeRoot::open(parent)?.read_file(leaf)?;
+            }
+            identity.display_name = name.clone();
+        } else {
+            completion::verify_manual_registration(
+                self.workspace
+                    .as_ref()
+                    .context("manual source registration requires its native workspace")?,
+                software,
+                &id,
+            )?;
         }
-        if let Some(steam) = source_identity.steam_app_id {
-            ensure!(
-                source_identity.app_id == AppId::steam(steam),
-                "Steam identity differs from its exact application ID"
-            );
-        }
-        if let Some(executable) = &source_identity.canonical_executable {
-            ensure!(
-                executable.is_absolute(),
-                "source application executable must be absolute"
-            );
-            let parent = executable
-                .parent()
-                .context("native application executable parent missing")?;
-            let leaf = executable
-                .file_name()
-                .and_then(|name| name.to_str())
-                .context("native executable filename is not Unicode")?;
-            SafeRoot::open(parent)?.read_file(leaf)?;
-        }
-        source_identity.display_name = name.clone();
         ensure!(
             serde_json::to_vec(&source_identity)?.len() <= 1024 * 1024,
             "native source application identity exceeds its document bound"
@@ -632,6 +648,10 @@ impl NativeEngine {
             .as_str()
             .map(|revision| bounded_text(revision, 512))
             .transpose()?;
+        ensure!(
+            source_identity.is_some() || source_revision.is_none(),
+            "manual source registration is not a native app index acknowledgement"
+        );
         let roots = software["roots"]
             .as_array()
             .context("approved native software roots missing")?;
@@ -796,10 +816,9 @@ impl NativeEngine {
         index.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
         let index_revision = noland_storage::compact_json_hash(&index).map_err(source_error)?;
         let app = AppId(app);
-        self.inner
-            .db
-            .upsert_app(&source_identity)
-            .map_err(source_error)?;
+        if let Some(identity) = &source_identity {
+            self.inner.db.upsert_app(identity).map_err(source_error)?;
+        }
         self.inner.software.lock().map_err(poison)?.insert(
             id.clone(),
             Arc::new(SoftwareBinding {
@@ -849,7 +868,7 @@ impl NativeEngine {
         Ok(result?)
     }
 
-    pub async fn create_drive_folder(
+    pub async fn prepare_provider_destination(
         &self,
         access: &ProviderAccess,
         guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
@@ -857,7 +876,7 @@ impl NativeEngine {
         use crate::drive_folder;
         use ProviderProbeFailure as Failure;
 
-        drive_folder::authorize_scope(self.workspace.as_ref(), access, guard.as_ref())?;
+        let fields = drive_folder::authorize_scope(self.workspace.as_ref(), access, guard.as_ref())?;
         self.preflight().await.map_err(probe_preflight_failure)?;
         let _slot = self
             .inner
@@ -869,7 +888,7 @@ impl NativeEngine {
             .private_access(access, None)
             .map_err(probe_preflight_failure)?;
         // Use the existing owner/stop/authority fence, but do not acquire general
-        // write authority. The exact caller guard authorizes only the mkdir below.
+        // write authority. The exact caller guard authorizes only destination setup.
         let mut session = self
             .session(
                 &private,
@@ -882,10 +901,16 @@ impl NativeEngine {
         let fence = session.provider.check.clone();
         let check = || fence().map_err(anyhow::Error::from);
         let authorized = || check().is_ok();
-        let result = drive_folder::create_missing_root(
+        let result = drive_folder::prepare_setup(
             &check,
+            || {
+                session
+                    .provider
+                    .inner
+                    .ensure_approved_destination(fields.options(), &authorized)
+            },
             || probe_repository(&session.provider, &private.master, &private.provider),
-            || session.provider.inner.create_configured_root(&authorized),
+            || session.provider.inner.prepare_verified_empty_destination(&authorized),
         )
         .await;
         session
@@ -893,6 +918,19 @@ impl NativeEngine {
             .map_err(|_| Failure::TransportFinalization)?;
         drive_folder::check_authority(&check)?;
         result
+    }
+
+    /// Legacy Drive-only alias for native callers migrating to provider setup.
+    pub async fn create_drive_folder(
+        &self,
+        access: &ProviderAccess,
+        guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<Value> {
+        ensure!(
+            access.session["provider"] == "google_drive",
+            crate::ProviderRootCreationFailure::InvalidScope
+        );
+        self.prepare_provider_destination(access, guard).await
     }
 
     pub async fn health(&self, access: &ProviderAccess) -> Result<Value> {
@@ -950,6 +988,10 @@ impl NativeEngine {
         let id = operation_id(&selection)?;
         let private = self.private_access(&access, Some(id))?;
         let binding = self.binding(&selection)?;
+        ensure!(
+            binding.identity.is_some(),
+            "manual sources require native selected-node capture and an authenticated receipt"
+        );
         let files = freeze_files(&binding, &selection)?;
         let coverage = capture_coverage(&selection)?;
         ensure!(coverage != NativeCoverage::FullApprovedScope,
@@ -1018,6 +1060,14 @@ impl NativeEngine {
         let binding = self.binding(&selection)?;
         let metadata = &selection["captureSource"]["metadataSelection"];
         let coverage = capture_coverage(&selection)?;
+        if binding.identity.is_none() {
+            ensure!(
+                coverage == NativeCoverage::SelectedNodes
+                    && selection["appId"] == binding.instance
+                    && selection["sourceIdentity"].is_null(),
+                "manual source capture requires its exact selected-node namespace"
+            );
+        }
         let mut scope = CaptureScope {
             version: 1,
             work_id: identifier(&selection, "workId")?,
@@ -1334,6 +1384,9 @@ impl NativeEngine {
             } else {None},
         });
         if let Some(progress) = snapshot.progress {
+            if let Some(diagnostics) = crate::operation_control::operation_diagnostics(&progress.detail_json) {
+                value["diagnostics"] = serde_json::to_value(diagnostics)?;
+            }
             value["providerId"] = progress.detail_json["native_provider_id"].clone();
             value["phase"] = json!(safe_phase(&progress.phase));
             if progress.unit.as_deref() == Some("files") {
@@ -1448,6 +1501,228 @@ impl NativeEngine {
             },
         );
         Ok(())
+    }
+
+    /// An exact local availability check, not proof of an authentic plan or
+    /// authority to start a transfer. No repository/vault access here.
+    pub fn original_capture_retryable(&self, operation: Uuid) -> Result<bool> {
+        Ok(!self.inner.stopping.load(Ordering::Acquire)
+            && !self.inner.finalization_failed.load(Ordering::Acquire)
+            && !self
+                .inner
+                .active
+                .lock()
+                .map_err(poison)?
+                .contains_key(&operation)
+            && self
+                .inner
+                .db
+                .get_operation(operation)
+                .map_err(source_error)?
+                .is_some_and(|row| {
+                    row.kind == "backup"
+                        && matches!(row.state.as_str(), "FAILED" | "CANCELLED" | "INTERRUPTED")
+                }))
+    }
+
+    /// Credential-free availability hint only. A completed DB row cannot
+    /// replace the independently authenticated completion/drain receipts.
+    pub fn original_windows_completion_ready(&self, operation: Uuid) -> Result<bool> {
+        Ok(!self.inner.stopping.load(Ordering::Acquire)
+            && !self.inner.finalization_failed.load(Ordering::Acquire)
+            && !self
+                .inner
+                .active
+                .lock()
+                .map_err(poison)?
+                .contains_key(&operation)
+            && self
+                .inner
+                .db
+                .get_operation(operation)
+                .map_err(source_error)?
+                .is_some_and(|row| row.kind == "backup" && row.state == "COMPLETED"))
+    }
+
+    /// Recover an already-published capture, with no worker admission, pack
+    /// transfers, repository claim, catalog update or source inventory.
+    pub async fn recover_completed_capture_guarded(
+        &self,
+        access: ProviderAccess,
+        operation: Uuid,
+        original: Arc<quicksave_tracking::NativeFrozenWork>,
+        guard: PublishGuard,
+    ) -> Result<Arc<dyn quicksave_tracking::NativeCaptureReceipt>> {
+        guard()?;
+        self.preflight().await?;
+        ensure!(
+            self.original_windows_completion_ready(operation)?,
+            "Original Windows capture is not stopped and completed"
+        );
+        original.revalidate()?;
+        let seal = original
+            .accepted_receipt()?
+            .context("Completed Windows capture has no accepted original Tracker receipt")?;
+        let mut private = self.private_access(&access, Some(operation))?;
+        let plan = Arc::new(self.inner.read_plan(operation, &private.master)?);
+        check_access(&plan, &private, self.inner.instance)?;
+        verify_original_tracker_plan(&plan, &original.work()?)?;
+        let Work::Upload {
+            software,
+            software_instance_id,
+            app,
+            roots,
+            capture_scope: Some(scope),
+            capture_origin: Some(origin),
+            ..
+        } = &plan.work
+        else {
+            unreachable!()
+        };
+        check_roots(roots)?;
+        let evidence = read_accepted_capture_evidence(&self.inner, &plan, &seal)?;
+        let source_auth = &evidence["sourceExpectedManifestAuth"];
+        let stop = Arc::new(AtomicBool::new(false));
+        let read = self.inner.reads.acquire().await?;
+        let mut session = self
+            .inner
+            .session(&private, Some(guard.clone()), stop.clone(), false)?;
+        // The saved write-capable profile remains a prerequisite for Tracker
+        // authority; this session itself cannot issue any provider mutation.
+        session.provider.read_only = true;
+        let fetched =
+            verify_completed_remote_capture(&plan, &private.master, source_auth, &session.provider)
+                .await;
+        let fetched = session.finish(fetched);
+        let invalidated = (|| {
+            if let Some(lifecycle) = private.lifecycle.take() {
+                lifecycle.invalidate()?;
+            }
+            if let Some(sink) = private._sink.take() {
+                sink.invalidate().map_err(source_error)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        if invalidated.is_err() {
+            self.inner
+                .finalization_failed
+                .store(true, Ordering::Release);
+        }
+        drop(read);
+        fetched?;
+        invalidated?;
+        guard()?;
+        original.revalidate()?;
+        ensure!(
+            self.original_windows_completion_ready(operation)?,
+            "Original Windows capture no longer proves native drain"
+        );
+        let provider = private.provider.clone();
+        let revision = private
+            .authority_revision
+            .context("Original Windows provider authority revision is missing")?;
+        // Reuse the real local completion verifier with a bounded crypto-only
+        // view, never retaining a usable transport/session for this recovery.
+        private.session.config_ini = String::new();
+        let binding = json!({"softwareId":software,"appId":app,"softwareInstanceId":software_instance_id,
+            "providerId":provider,"workId":scope.work_id,"generation":origin.generation,
+            "metadataIdentity":scope.metadata_identity,
+            "captureReceipt":{"scope":seal["scope"],"grant":seal["grant"]},
+            "sourceExpectedManifestAuth":source_auth});
+        let roots = roots.clone();
+        let completed = Job {
+            plan,
+            access: Arc::new(private),
+            guard: None,
+            stop,
+            controller: None,
+            restore: None,
+        };
+        completion::retain(&self.inner, &completed)?;
+        self.verify_capture_completion(&operation.to_string(), binding)
+            .await?;
+        guard()?;
+        let weak = Arc::downgrade(&self.inner);
+        let store = self
+            .workspace
+            .clone()
+            .context("Original Windows workspace unavailable")?;
+        let revalidate: PublishGuard = Arc::new(move || {
+            let inner = weak
+                .upgrade()
+                .context("Original Windows engine owner unavailable")?;
+            ensure!(
+                !inner.stopping.load(Ordering::Acquire)
+                    && !inner.finalization_failed.load(Ordering::Acquire),
+                "Original Windows completion owner stopped"
+            );
+            inner._owner.check()?;
+            check_roots(&roots)?; // Historical acknowledgement never compares today's file/stamp contents.
+            let document = store.document()?;
+            ensure!(
+                document.providers.iter().any(|p| p.id == provider
+                    && p.status == "connected"
+                    && p.authority_revision == revision)
+                    && store.provider_writable(&provider)?,
+                "Original Windows provider authority changed before acknowledgement"
+            );
+            Ok(())
+        });
+        revalidate()?;
+        Ok(Arc::new(VerifiedCompletedCapture {
+            evidence,
+            revalidate,
+        }))
+    }
+
+    /// Resume the device-signed, repository-encrypted plan by exact operation
+    /// ID. The service supplies a typed, authenticated original Tracker owner;
+    /// a new selection, relative path, or reconstructed plan cannot enter here.
+    pub async fn retry_original_capture_guarded(
+        &self,
+        access: ProviderAccess,
+        operation: Uuid,
+        original: Arc<quicksave_tracking::NativeFrozenWork>,
+        guard: PublishGuard,
+        controller: Arc<dyn capture::NativeCaptureController>,
+    ) -> Result<Value> {
+        guard()?;
+        self.preflight().await?;
+        let _submission = self.inner.submission.lock().await;
+        ensure!(
+            self.original_capture_retryable(operation)?,
+            "Original Windows native capture is not drained and retryable"
+        );
+        original.revalidate()?;
+        let work = original.work()?;
+        let private = self.private_access(&access, Some(operation))?;
+        let plan = self.inner.read_plan(operation, &private.master)?;
+        check_access(&plan, &private, self.inner.instance)?;
+        verify_original_tracker_plan(&plan, &work)?;
+        let Work::Upload { roots, .. } = &plan.work else {
+            unreachable!()
+        };
+        check_roots(roots)?;
+        let accepted = original.accepted_receipt()?;
+        guard()?;
+        let mut retries = self.inner.original_capture_retries.lock().map_err(poison)?;
+        ensure!(
+            retries.len() < MAX_QUEUE + MAX_ACTIVE && !retries.contains_key(&operation),
+            "Original Windows retry registration is already owned or at capacity"
+        );
+        retries.insert(operation, accepted);
+        let result = self.enqueue(
+            Arc::new(plan),
+            private,
+            Some(guard),
+            true,
+            Some(controller),
+            None,
+        );
+        if result.is_err() {
+            retries.remove(&operation);
+        }
+        result
     }
 
     pub async fn retry(&self, id: &str) -> Result<Value> {
@@ -1858,6 +2133,8 @@ impl Inner {
         let Work::Upload {
             software,
             software_instance_id,
+            app,
+            name,
             source_identity,
             roots,
             ..
@@ -1867,6 +2144,8 @@ impl Inner {
         };
         let software = software.clone();
         let software_instance_id = software_instance_id.clone();
+        let app = app.clone();
+        let name = name.clone();
         let fingerprint =
             noland_storage::compact_json_hash(source_identity).map_err(source_error)?;
         let roots = roots.clone();
@@ -1885,6 +2164,8 @@ impl Inner {
                 .context("native approved software binding was removed")?;
             ensure!(
                 registered.instance == software_instance_id
+                    && registered.app == app
+                    && registered.name == name
                     && registered.identity_fingerprint == fingerprint
                     && registered
                         .roots
@@ -2255,6 +2536,9 @@ async fn run_owned(inner: Arc<Inner>, job: Job) {
         inner.finalization_failed.store(true, Ordering::Release);
     }
     drop(job);
+    if let Ok(mut retries) = inner.original_capture_retries.lock() {
+        retries.remove(&id);
+    }
     if recorded.is_ok() {
         if let Ok(mut active) = inner.active.lock() {
             active.remove(&id);
@@ -2265,6 +2549,271 @@ async fn run_owned(inner: Arc<Inner>, job: Job) {
     }
 }
 
+struct VerifiedCompletedCapture {
+    evidence: Value,
+    revalidate: PublishGuard,
+}
+impl quicksave_tracking::NativeCaptureReceipt for VerifiedCompletedCapture {
+    fn evidence(&self) -> Result<Value> {
+        Ok(self.evidence.clone())
+    }
+    fn revalidate(&self) -> Result<()> {
+        (self.revalidate)()
+    }
+    fn immutable_prepared_capture(&self) -> bool {
+        true
+    }
+    fn verify_committed(&self) -> Result<()> {
+        (self.revalidate)()
+    }
+}
+
+async fn verify_completed_remote_capture(
+    plan: &FrozenPlan,
+    master: &MasterKey,
+    source_auth: &Value,
+    provider: &dyn SharedStorageProvider,
+) -> Result<()> {
+    let Work::Upload {
+        app,
+        bundle,
+        commit,
+        ..
+    } = &plan.work
+    else {
+        bail!("Not a completed Windows capture")
+    };
+    let (catalog, catalog_evidence) = noland_storage::load_catalog_with_evidence(provider, master)
+        .await
+        .map_err(source_error)?
+        .context("No authenticated Windows catalog was published")?;
+    ensure!(
+        catalog_evidence == noland_storage::CatalogEvidence::Published
+            && catalog
+                .apps
+                .iter()
+                .filter(|entry| &entry.app_id == app)
+                .flat_map(|entry| &entry.bundles)
+                .any(|entry| entry.bundle_id == *bundle && entry.commit_id == *commit),
+        "The exact Windows revision is not in the authenticated published catalog"
+    );
+    let manifest =
+        noland_storage::read_committed_manifest_exact(provider, master, app, *bundle, *commit)
+            .await
+            .map_err(source_error)?;
+    pipeline::validate_captured_manifest(&manifest, plan)?;
+    capture::verify_source_auth(source_auth, master, plan, &manifest)
+}
+
+fn verify_original_tracker_plan(plan: &FrozenPlan, work: &Value) -> Result<()> {
+    let Work::Upload {
+        software,
+        software_instance_id,
+        app,
+        files,
+        metadata: frozen_metadata,
+        capture_scope: Some(scope),
+        capture_origin: Some(origin),
+        coverage,
+        ..
+    } = &plan.work
+    else {
+        bail!("Original Windows plan lacks authenticated capture scope");
+    };
+    let metadata = &work["captureSource"]["metadataSelection"];
+    ensure!(
+        work["softwareId"] == *software
+            && work["appId"] == *software_instance_id
+            && quicksave_tracking::capture_storage_key(
+                software_instance_id,
+                work.get("sourceIdentity")
+                    .filter(|identity| !identity.is_null())
+            )? == app.as_str()
+            && work["providerId"] == plan.provider
+            && work["captureSource"]["stage"] == "awaiting_native_capture_receipt"
+            && work["workId"] == scope.work_id
+            && metadata["workId"] == scope.work_id
+            && metadata["metadataIdentity"] == scope.metadata_identity
+            && metadata["nodeCount"].as_u64() == Some(scope.node_count as u64)
+            && work["generation"].as_u64() == Some(origin.generation)
+            && work["automatic"].as_bool() == Some(origin.automatic)
+            && work["authorization"] == origin.authorization
+            && capture_coverage(work)? == *coverage,
+        "Original Windows plan and Tracker work/revision do not match"
+    );
+    let ids = work["fileIds"]
+        .as_array()
+        .context("Original Tracker selection is missing")?;
+    ensure!(
+        ids.len() == scope.node_count,
+        "Original Tracker node count changed"
+    );
+    let ids = ids
+        .iter()
+        .map(|id| id.as_str().context("Malformed original Tracker node ID"))
+        .collect::<Result<BTreeSet<_>>>()?;
+    ensure!(
+        ids.len() == scope.node_count
+            && files.iter().all(|file| ids.contains(file.id.as_str()))
+            && frozen_metadata
+                .iter()
+                .all(|entry| ids.contains(file_id(&entry.root, &entry.relative).as_str())),
+        "Original Windows plan node IDs differ from the authenticated Tracker selection"
+    );
+    Ok(())
+}
+
+/// Keep the original randomized source envelope from the signed Tracker sidecar.
+fn read_accepted_capture_evidence(inner: &Inner, plan: &FrozenPlan, seal: &Value) -> Result<Value> {
+    let Work::Upload {
+        software,
+        capture_scope: Some(scope),
+        capture_origin: Some(origin),
+        bundle,
+        ..
+    } = &plan.work
+    else {
+        bail!("Original accepted Windows capture scope is missing");
+    };
+    let reference = &seal["reference"];
+    let name = reference["name"]
+        .as_str()
+        .context("Original Tracker receipt sidecar is missing")?;
+    let suffix = name
+        .strip_prefix("receipt-")
+        .and_then(|name| name.strip_suffix(".json"))
+        .context("Original Tracker receipt sidecar has an invalid name")?;
+    ensure!(
+        Uuid::parse_str(suffix)?.to_string() == suffix,
+        "Original receipt sidecar is not canonical"
+    );
+    let tracking = &origin.authorization["trackingScope"];
+    let receipt_scope = &seal["scope"];
+    ensure!(
+        receipt_scope["softwareId"] == *software
+            && receipt_scope["providerId"] == plan.provider
+            && receipt_scope["workId"] == scope.work_id
+            && receipt_scope["generation"].as_u64() == Some(origin.generation)
+            && receipt_scope["sourceSnapshotId"] == bundle.to_string()
+            && receipt_scope["immutablePreparedCapture"] == true
+            && reference["scope"]
+                == json!({"version":1,"tracking":tracking,"captureScope":receipt_scope,
+            "name":name,"hash":reference["hash"]}),
+        "Original Windows Tracker receipt does not match its signed plan and sidecar"
+    );
+    let relative = format!("tracking-bundles/{name}");
+    let (mut file, stamp) = inner._data.read_file(&relative)?;
+    verify_private_file(&file)?;
+    ensure!(
+        stamp.size <= MAX_PLAN_BYTES as u64,
+        "Original Windows receipt evidence exceeds its native bound"
+    );
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_PLAN_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    verify_private_file(&file)?;
+    inner._data.verify_file(&relative, &stamp)?;
+    ensure!(
+        bytes.len() as u64 == stamp.size
+            && reference["hash"] == blake3::hash(&bytes).to_hex().to_string(),
+        "Original Windows Tracker receipt sidecar changed"
+    );
+    let evidence: Value = serde_json::from_slice(&bytes)?;
+    drop(bytes);
+    let source_auth = &evidence["sourceExpectedManifestAuth"];
+    ensure!(
+        receipt_scope["sourceExpectedManifestAuthHash"]
+            == full_scope::metadata_digest(source_auth)?,
+        "Original Windows Tracker receipt source envelope changed"
+    );
+
+    Ok(evidence)
+}
+
+fn recover_accepted_capture(
+    inner: &Arc<Inner>,
+    job: &Job,
+    seal: &Value,
+) -> Result<Arc<capture::PreparedCaptureReceipt>> {
+    let evidence = read_accepted_capture_evidence(inner, &job.plan, seal)?;
+    let source_auth = &evidence["sourceExpectedManifestAuth"];
+    let Work::Upload { roots, .. } = &job.plan.work else {
+        unreachable!()
+    };
+    #[derive(serde::Deserialize)]
+    struct PreparedManifest {
+        operation: Uuid,
+        manifest: BundleManifest,
+    }
+    let directory = pipeline::ReceiptDirectory::open(
+        inner,
+        &inner
+            .paths
+            .packs
+            .join(format!("native-upload-{}", job.plan.operation)),
+    )?;
+    let prepared = pipeline::read_document::<PreparedManifest>(
+        &directory,
+        "prepared.enc",
+        &job.access.master,
+        job.plan.operation,
+    )?
+    .context("Original accepted Windows capture lost its native prepared receipt")?;
+    ensure!(
+        prepared.operation == job.plan.operation,
+        "Original Windows prepared operation changed"
+    );
+    pipeline::validate_captured_manifest(&prepared.manifest, &job.plan)?;
+    capture::verify_source_auth(
+        source_auth,
+        &job.access.master,
+        &job.plan,
+        &prepared.manifest,
+    )?;
+    let manifest_hash = full_scope::metadata_digest(&prepared.manifest)?;
+    let weak = Arc::downgrade(inner);
+    let stop = job.stop.clone();
+    let roots = roots.clone();
+    let original_plan = job.plan.clone();
+    let receipt = Arc::new(capture::PreparedCaptureReceipt::new(
+        evidence,
+        Arc::new(move || {
+            let inner = weak
+                .upgrade()
+                .context("Original Windows source owner is unavailable")?;
+            ensure!(
+                !inner.stopping.load(Ordering::Acquire) && !stop.load(Ordering::Acquire),
+                "Original Windows capture was cancelled or is stopping"
+            );
+            inner._owner.check()?;
+            if let Work::Upload {
+                full_snapshot: Some(full),
+                ..
+            } = &original_plan.work
+            {
+                full.revalidate_roots(&roots)?;
+            }
+            check_roots(&roots)
+        }),
+    ));
+    // Tracker authenticates the prior capture and sidecar grants, the exact
+    // prepared evidence, and the still-current signed original owner here.
+    job.controller
+        .as_ref()
+        .context("Original Windows receipt controller is missing")?
+        .accept(receipt.clone())?;
+    let mut captures = inner.captures.lock().map_err(poison)?;
+    if captures.len() >= 128 && !captures.contains_key(&job.plan.operation) {
+        captures.pop_first();
+    }
+    captures.insert(
+        job.plan.operation,
+        (manifest_hash, Arc::downgrade(&receipt)),
+    );
+    Ok(receipt)
+}
+
 async fn execute(inner: &Arc<Inner>, job: &Job, upload: UploadLog) -> Result<()> {
     upload.event(UploadPhase::WorkerAdmission, UploadReason::Started);
     deletion::check_guard(&job.plan, job.guard.as_ref())
@@ -2272,7 +2821,27 @@ async fn execute(inner: &Arc<Inner>, job: &Job, upload: UploadLog) -> Result<()>
     check_access(&job.plan, &job.access, inner.instance)
         .inspect_err(upload.on_failure(UploadPhase::WorkerAdmission))?;
     let write = !matches!(job.plan.work, Work::Download { .. });
+    let original_retry = inner
+        .original_capture_retries
+        .lock()
+        .map_err(poison)?
+        .get(&job.plan.operation)
+        .cloned();
     let publication_guard = match &job.guard {
+        Some(guard) if original_retry.is_some() => {
+            // The service owns the current approved root handles and grants;
+            // this attempt only reopens identities from the signed plan. Do not
+            // populate a new registration/index by scanning today's source.
+            let Work::Upload { roots, .. } = &job.plan.work else {
+                bail!("Original retry is not a Windows capture");
+            };
+            let roots = roots.clone();
+            let guard = guard.clone();
+            Some(Arc::new(move || {
+                guard()?;
+                check_roots(&roots)
+            }) as PublishGuard)
+        }
         Some(guard) => Some(
             inner
                 .bound_upload_guard(&job.plan, Arc::clone(guard))
@@ -2280,6 +2849,10 @@ async fn execute(inner: &Arc<Inner>, job: &Job, upload: UploadLog) -> Result<()>
         ),
         None => None,
     };
+    let _original_receipt = original_retry
+        .flatten()
+        .map(|seal| recover_accepted_capture(inner, job, &seal))
+        .transpose()?;
     let mut session = inner.session_observed(
         &job.access,
         publication_guard.clone(),
@@ -2304,6 +2877,15 @@ async fn execute(inner: &Arc<Inner>, job: &Job, upload: UploadLog) -> Result<()>
             .state
             .lock("repository-admission.lock")
             .inspect_err(upload.on_failure(UploadPhase::LocalAdmission))?;
+        if matches!(&job.plan.work, Work::Upload { .. }) {
+            upload.event(UploadPhase::VerifyDestination, UploadReason::Started);
+            session
+                .provider
+                .ensure_root()
+                .await
+                .inspect_err(upload.on_failure(UploadPhase::VerifyDestination))
+                .map_err(source_error)?;
+        }
         let owner = owner(&job.access.master, inner.instance);
         upload.event(UploadPhase::RecoverRepositoryClaims, UploadReason::Started);
         recover_own_claims(

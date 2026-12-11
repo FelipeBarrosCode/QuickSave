@@ -6,10 +6,10 @@ use quicksave_integrations::{
     bundles::{
         discover_software_bundles_with_backend, ApprovedDiscoveryBase, BackendKind,
         BundleInventoryScope, BundlePlanLimits, DirectoryEntries, MetadataDocument,
-        NativeApprovedBundleBackend, NativeNode, SoftwareBundleBackend, WindowsInstallation,
-        WindowsKnownFolder, WindowsProductIdentity,
+        NativeApprovedBundleBackend, NativeNode, RootClassification, SoftwareBundleBackend,
+        WindowsInstallation, WindowsKnownFolder, WindowsProductIdentity, WindowsReviewedMapping,
     },
-    profiles::Platform,
+    profiles::{Platform, ProfilePath},
 };
 use quicksave_platform::SafeRoot;
 use std::path::PathBuf;
@@ -265,5 +265,177 @@ fn windows_planner_to_tracker_persists_nonempty_installation_index() -> Result<(
         "reopened persisted index contains no files"
     );
     reopened.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn windows_package_family_enrolls_exact_state_and_attributes_only_indexed_files() -> Result<()> {
+    const FAMILY: &str = "Fixture.StoreGame_abc123def4567";
+    const TITLE: &str = "Synthetic Store Game";
+    const SAVE: &str = "slot.sav";
+    let canonical_id = format!("windows-package:{FAMILY}");
+    let temporary = tempfile::tempdir()?;
+    let local = temporary.path().join("LocalData");
+    let data = temporary.path().join("PrivateWorkspace");
+    let package = local.join("Packages").join(FAMILY);
+    let expected = [
+        ("LocalState", "data", "save", SAVE),
+        ("Settings", "config", "config", "settings.dat"),
+        ("RoamingState", "save", "save", "roaming.sav"),
+    ]
+    .map(|(dir, classification, role, leaf)| (package.join(dir), classification, role, leaf));
+    let cache = package.join("LocalCache");
+    let same_title = local.join(TITLE);
+    for (dir, leaf) in expected
+        .iter()
+        .map(|(dir, _, _, leaf)| (dir, *leaf))
+        .chain([(&cache, SAVE), (&same_title, SAVE)])
+    {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(dir.join(leaf), b"synthetic package state")?;
+    }
+
+    let scope = BundleInventoryScope {
+        windows_known_folders: [(WindowsKnownFolder::LocalAppData, local.clone())].into(),
+        protected_roots: vec![data.clone()],
+        ..Default::default()
+    };
+    let pinned = Arc::new(SafeRoot::open(&local)?);
+    let identity = pinned.identity()?;
+    let base = ApprovedDiscoveryBase::from_pinned(local.clone(), pinned, identity.clone())?;
+    let mut backend = InjectedRegistry {
+        native: NativeApprovedBundleBackend::new(&scope, &[base])?,
+        installations: vec![WindowsInstallation {
+            identity: WindowsProductIdentity::PackageFamily {
+                family_name: FAMILY.into(),
+            },
+            display_name: TITLE.into(),
+            installation_path: None,
+            executable_path: None,
+            reviewed_mappings: vec![WindowsReviewedMapping {
+                exact_owner_id: TITLE.into(),
+                known_folder: WindowsKnownFolder::LocalAppData,
+                relative_path: ProfilePath::new(TITLE)?,
+                classification: RootClassification::Save,
+                profile_id: "fixture-title-decoy".into(),
+            }],
+        }],
+        inventory_calls: 0,
+    };
+    let report =
+        discover_software_bundles_with_backend(&mut backend, &scope, BundlePlanLimits::default())
+            .context("plan the injected Windows package family")?;
+    assert_eq!(backend.inventory_calls, 1);
+    let plans = report["bundlePlans"].as_array().context("missing plans")?;
+    assert_eq!(plans.len(), 1, "{report}");
+    let plan = &plans[0];
+    assert_eq!(plan["productId"], canonical_id.as_str());
+    let planned_roots = plan["sourceRoots"]
+        .as_array()
+        .context("missing package roots")?;
+    assert_eq!(planned_roots.len(), expected.len(), "{plan}");
+    assert!(
+        plan["unresolvedReasons"]
+            .as_array()
+            .context("missing package diagnostics")?
+            .iter()
+            .any(|reason| reason["code"] == "reviewed_mapping_owner_mismatch"),
+        "title-only mapping was not refused: {plan}"
+    );
+
+    let store =
+        WorkspaceStore::open_with_vault(&data, Arc::new(quicksave_state::MemoryVault::default()))?;
+    // Keep the background watcher from racing the explicit metadata observations.
+    let (tracker, _startup) = Tracker::open_suspended_with_verification_progress(
+        Arc::new(StoreAdapter(store.clone(), None)),
+        Arc::new(|_| bail!("synthetic enrollment never authorizes autosave")),
+        TrackingPolicy::new(&data),
+        &|_, _| {},
+        &mut |_, _, _| {},
+    )?;
+    let result = crate::enrollment::materialize(
+        &store,
+        &tracker,
+        &json!({
+            "report":report,"replacePolicy":true,"roles":["save","config"],
+            "nativeScope":{"baseDirectories":[local],"installationDirectories":[],"excludedPaths":[data]},
+            "_approvedPaths":[{"path":local,"kind":"directory","identity":identity}],
+        }),
+    )
+    .context("materialize the approved Windows package state")?;
+    let bundles = result["bundles"].as_array().context("missing bundles")?;
+    assert_eq!(bundles.len(), 1, "{result}");
+    assert_eq!(store.document()?.software.len(), 1);
+    let id = bundles[0]["id"].as_str().context("missing bundle ID")?;
+    let record = store.software_record(id)?;
+    assert_eq!(record["appId"], canonical_id.as_str());
+    assert_eq!(record["sourceIdentity"]["app_id"], canonical_id.as_str());
+    assert_eq!(record["sourceIdentity"]["display_name"], TITLE);
+    assert!(record["sourceIdentity"]["canonical_executable"].is_null());
+    assert_eq!(record["bundleIndexSource"]["coverage"], "partial");
+    assert_eq!(record["fileCount"], json!(expected.len()));
+    assert!(
+        store.verify_tracking_grant(id)?,
+        "invalid package tracking grant"
+    );
+
+    let roots = record["roots"]
+        .as_array()
+        .context("missing approved roots")?;
+    assert_eq!(roots.len(), expected.len(), "{record}");
+    let page = tracker.file_listing(id, None, 20)?;
+    let files = page["files"].as_array().context("missing indexed files")?;
+    assert_eq!(files.len(), expected.len(), "{page}");
+    assert!(page["nextCursor"].is_null(), "{page}");
+    for (dir, classification, role, leaf) in &expected {
+        let root = roots
+            .iter()
+            .find(|root| root["path"] == json!(dir))
+            .with_context(|| format!("missing approved root {}", dir.display()))?;
+        assert_eq!(root["role"], *role);
+        assert_eq!(root["source"]["classification"], *classification);
+        assert_eq!(root["source"]["ownership"], "exact_windows_package_family");
+        let file = files
+            .iter()
+            .find(|file| file["rootId"] == root["id"] && file["path"] == *leaf)
+            .with_context(|| {
+                format!(
+                    "missing indexed file {leaf} under {}: {page}",
+                    dir.display()
+                )
+            })?;
+        assert_eq!(file["kind"], "file");
+    }
+
+    // The same filename, bytes and even display title don't confer package ownership.
+    let local_state = package.join("LocalState");
+    let picked = tracker.add_files(&json!({
+        "name":TITLE,
+        "paths":[local_state.join(SAVE),cache.join(SAVE),same_title.join(SAVE)],
+    }))?;
+    let picked_id = picked["id"].as_str().context("missing manual source ID")?;
+    let indexed = tracker.scan_metadata(picked_id)?;
+    let roots = indexed["software"]["roots"]
+        .as_array()
+        .context("missing selected roots")?;
+    let page = tracker.file_listing(picked_id, None, 20)?;
+    let files = page["files"].as_array().context("missing selected files")?;
+    assert_eq!(files.len(), 3, "{page}");
+    for (dir, owner) in [
+        (&local_state, json!({"id":canonical_id,"name":TITLE})),
+        (&cache, Value::Null),
+        (&same_title, Value::Null),
+    ] {
+        let root = roots
+            .iter()
+            .find(|root| root["path"] == json!(dir))
+            .with_context(|| format!("missing picked root {}", dir.display()))?;
+        let file = files
+            .iter()
+            .find(|file| file["rootId"] == root["id"] && file["path"] == SAVE)
+            .with_context(|| format!("missing picked file under {}", dir.display()))?;
+        assert_eq!(file.get("softwareOwner"), Some(&owner), "{dir:?}: {file}");
+    }
+    tracker.shutdown()?;
     Ok(())
 }

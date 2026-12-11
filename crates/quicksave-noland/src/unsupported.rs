@@ -27,12 +27,19 @@ impl NativeEngine {
     pub async fn probe(&self, _: &ProviderAccess) -> Result<Value> {
         unsupported()
     }
-    pub async fn create_drive_folder(
+    pub async fn prepare_provider_destination(
         &self,
         _: &ProviderAccess,
         _: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     ) -> Result<Value> {
         Err(crate::ProviderRootCreationFailure::UnsupportedPlatform.into())
+    }
+    pub async fn create_drive_folder(
+        &self,
+        access: &ProviderAccess,
+        guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<Value> {
+        self.prepare_provider_destination(access, guard).await
     }
     pub async fn health(&self, _: &ProviderAccess) -> Result<Value> {
         unsupported()

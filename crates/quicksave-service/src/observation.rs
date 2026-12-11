@@ -28,8 +28,6 @@ use std::{
         Arc, Mutex,
     },
 };
-#[cfg(windows)]
-use std::{sync::atomic::AtomicU64, time::Duration};
 
 const MAX_APPS: usize = 4096;
 const MAX_ROOTS: usize = 4096;
@@ -1405,7 +1403,6 @@ pub(super) fn materialize_source_indices(
             store,
             engine,
             protected_native_files,
-            None,
             #[cfg(test)]
             None,
         )
@@ -1639,8 +1636,6 @@ pub(super) type FreshSourceCensus = (
 #[cfg(windows)]
 type SourceJob = (usize, String, Value, Option<FreshSourceCensus>);
 #[cfg(windows)]
-type SourceProgress = Arc<dyn Fn(Value) + Send + Sync>;
-#[cfg(windows)]
 pub(super) type SourceAcknowledgement = Arc<dyn Fn(&AcknowledgedSource, bool) + Send + Sync>;
 
 #[cfg(windows)]
@@ -1653,76 +1648,7 @@ pub(super) struct AcknowledgedSource {
 #[cfg(all(test, windows))]
 pub(super) type WindowsSourcePrepareHook = Arc<dyn Fn(&str) + Send + Sync>;
 
-/// Shared only by the saved-index startup pass; workers record numbers, never log.
-#[cfg(windows)]
-#[derive(Default)]
-pub(super) struct WindowsStartupSourceTimings {
-    prepare_attempts: AtomicU64,
-    prepare_us: AtomicU64,
-    commit_batch_us: AtomicU64,
-    db_transactions: AtomicU64,
-    db_reused_apps: AtomicU64,
-    db_writer_acquire_us: AtomicU64,
-    sql_us: AtomicU64,
-}
-
-#[cfg(windows)]
-impl WindowsStartupSourceTimings {
-    pub(super) fn log(&self, wall: Duration, policy_preflight: Duration) {
-        let _ = self.write_summary(std::io::stderr().lock(), wall, policy_preflight);
-    }
-
-    fn write_summary(
-        &self,
-        mut output: impl std::io::Write,
-        wall: Duration,
-        policy_preflight: Duration,
-    ) -> std::io::Result<()> {
-        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        writeln!(
-            output,
-            "[QuickSave startup indexing] phase=resume startup_wall_us={} policy_preflight_us={} source_prepare_attempts={} source_prepare_us={} source_commit_batch_us={} db_transactions={} db_reused_apps={} db_writer_acquire_us={} sql_us={}",
-            wall.as_micros(),
-            policy_preflight.as_micros(),
-            read(&self.prepare_attempts),
-            read(&self.prepare_us),
-            read(&self.commit_batch_us),
-            read(&self.db_transactions),
-            read(&self.db_reused_apps),
-            read(&self.db_writer_acquire_us),
-            read(&self.sql_us),
-        )
-    }
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn windows_startup_source_summary_has_only_fixed_numeric_fields() -> Result<()> {
-    let timings = WindowsStartupSourceTimings::default();
-    timings.prepare_attempts.store(2, Ordering::Relaxed);
-    timings.prepare_us.store(600, Ordering::Relaxed);
-    timings.commit_batch_us.store(170, Ordering::Relaxed);
-    timings.db_transactions.store(1, Ordering::Relaxed);
-    timings.db_reused_apps.store(3, Ordering::Relaxed);
-    timings.db_writer_acquire_us.store(10, Ordering::Relaxed);
-    timings.sql_us.store(120, Ordering::Relaxed);
-    let mut output = Vec::new();
-    timings.write_summary(&mut output, Duration::from_micros(500), Duration::ZERO)?;
-    assert_eq!(
-        String::from_utf8(output)?,
-        "[QuickSave startup indexing] phase=resume startup_wall_us=500 policy_preflight_us=0 \
-         source_prepare_attempts=2 source_prepare_us=600 source_commit_batch_us=170 \
-         db_transactions=1 db_reused_apps=3 db_writer_acquire_us=10 sql_us=120\n"
-    );
-    Ok(())
-}
-
-#[cfg(windows)]
-fn timing_micros(elapsed: Duration) -> u64 {
-    u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
-}
-
-/// Owns one pipeline for a verification/materialization pass. Handoffs carry
+/// Owns the source import pipeline for explicit index materialization. Handoffs carry
 /// bounded IDs, plus optional reference-counted, Tracker-budgeted fresh evidence.
 /// No guard or node list crosses the queue.
 #[cfg(windows)]
@@ -1730,10 +1656,8 @@ pub(super) struct WindowsSourceHandoff {
     store: WorkspaceStore,
     engine: Arc<quicksave_noland::NativeEngine>,
     protected: Vec<NativeFileIdentity>,
-    progress: Option<SourceProgress>,
     acknowledgement: Option<SourceAcknowledgement>,
     verified_policy: Option<Value>,
-    startup_timings: Option<Arc<WindowsStartupSourceTimings>>,
     #[cfg(test)]
     prepare_hook: Option<WindowsSourcePrepareHook>,
     submitted: BTreeMap<String, Value>,
@@ -1748,17 +1672,14 @@ impl WindowsSourceHandoff {
         store: WorkspaceStore,
         engine: Arc<quicksave_noland::NativeEngine>,
         protected: Vec<NativeFileIdentity>,
-        progress: Option<SourceProgress>,
         #[cfg(test)] prepare_hook: Option<WindowsSourcePrepareHook>,
     ) -> Self {
         Self {
             store,
             engine,
             protected,
-            progress,
             acknowledgement: None,
             verified_policy: None,
-            startup_timings: None,
             #[cfg(test)]
             prepare_hook,
             submitted: BTreeMap::new(),
@@ -1770,14 +1691,6 @@ impl WindowsSourceHandoff {
 
     pub(super) fn with_acknowledgements(mut self, publish: SourceAcknowledgement) -> Self {
         self.acknowledgement = Some(publish);
-        self
-    }
-
-    pub(super) fn with_startup_timings(
-        mut self,
-        timings: Arc<WindowsStartupSourceTimings>,
-    ) -> Self {
-        self.startup_timings = Some(timings);
         self
     }
 
@@ -1829,10 +1742,8 @@ impl WindowsSourceHandoff {
             let engine = self.engine.clone();
             let tracker = tracker.clone();
             let protected = std::mem::take(&mut self.protected);
-            let progress = self.progress.clone();
             let acknowledgement = self.acknowledgement.clone();
             let verified_policy = self.verified_policy.take();
-            let startup_timings = self.startup_timings.clone();
             #[cfg(test)]
             let prepare_hook = self.prepare_hook.clone();
             self.writer = Some(
@@ -1846,10 +1757,8 @@ impl WindowsSourceHandoff {
                             protected,
                             jobs,
                             candidates.clamp(1, MAX_APPS),
-                            progress,
                             acknowledgement,
                             verified_policy,
-                            startup_timings.as_deref(),
                             #[cfg(test)]
                             prepare_hook,
                         )
@@ -1896,7 +1805,7 @@ impl WindowsSourceHandoff {
         self.finish_submitted()
     }
 
-    /// Startup emits every verified record. Do not list and reverify it again.
+    /// Drain the exact handoffs from explicit materialization.
     pub(super) fn finish_submitted(mut self) -> Result<Value> {
         let mut registration = self.join().transpose()?.unwrap_or_default();
         if let Some(error) = self.failure.take() {
@@ -1993,10 +1902,8 @@ fn run_windows_source_registration(
     protected: Vec<NativeFileIdentity>,
     jobs: std::sync::mpsc::Receiver<SourceJob>,
     candidates: usize,
-    progress: Option<SourceProgress>,
     acknowledgement: Option<SourceAcknowledgement>,
     verified_policy: Option<Value>,
-    startup_timings: Option<&WindowsStartupSourceTimings>,
     #[cfg(test)] prepare_hook: Option<WindowsSourcePrepareHook>,
 ) -> Result<SourceIndexRegistration> {
     // First job is emitted only after Tracker verification; in fresh
@@ -2025,7 +1932,7 @@ fn run_windows_source_registration(
                 .ok()
         },
         |(ordinal, software, name, census)| {
-            let started = (log_timing || startup_timings.is_some()).then(std::time::Instant::now);
+            let started = log_timing.then(std::time::Instant::now);
             if log_timing {
                 eprintln!("[QuickSave source-index] prepare_start candidate={ordinal}");
             }
@@ -2042,13 +1949,7 @@ fn run_windows_source_registration(
                 &software,
                 census.as_ref(),
             );
-            if let (Some(timings), Some(started)) = (startup_timings, started) {
-                timings.prepare_attempts.fetch_add(1, Ordering::Relaxed);
-                timings
-                    .prepare_us
-                    .fetch_add(timing_micros(started.elapsed()), Ordering::Relaxed);
-            }
-            if let Some(started) = started.filter(|_| log_timing) {
+            if let Some(started) = started {
                 let input = match &outcome {
                     Ok((index, _)) if index.uses_fresh_windows_observation() => "fresh_census",
                     Ok(_) => "targeted",
@@ -2065,11 +1966,7 @@ fn run_windows_source_registration(
                 &engine,
                 |deadline| next_source_result(&receiver, deadline),
                 &mut registration,
-                progress
-                    .as_deref()
-                    .map(|progress| progress as &dyn Fn(Value)),
                 acknowledgement.as_ref(),
-                startup_timings,
             )
         },
     )?;
@@ -2182,9 +2079,7 @@ fn collect_windows_ready(
     engine: &quicksave_noland::NativeEngine,
     mut next: impl FnMut(Option<std::time::Instant>) -> SourceReady<SourcePreparation>,
     registration: &mut SourceIndexRegistration,
-    progress: Option<&dyn Fn(Value)>,
     acknowledgement: Option<&SourceAcknowledgement>,
-    startup_timings: Option<&WindowsStartupSourceTimings>,
 ) -> Result<()> {
     use std::time::{Duration, Instant};
     const READY_WINDOW: Duration = Duration::from_millis(350);
@@ -2211,9 +2106,7 @@ fn collect_windows_ready(
                                 engine,
                                 std::mem::take(&mut pending),
                                 registration,
-                                progress,
                                 acknowledgement,
-                                startup_timings,
                             )?;
                             pending_bytes = 0;
                             deadline = None;
@@ -2231,9 +2124,7 @@ fn collect_windows_ready(
                                 engine,
                                 std::mem::take(&mut pending),
                                 registration,
-                                progress,
                                 acknowledgement,
-                                startup_timings,
                             )?;
                             pending_bytes = 0;
                             deadline = None;
@@ -2243,9 +2134,6 @@ fn collect_windows_ready(
                     }
                     Err(error) => {
                         registration.failure(&software, &name, stage, &error);
-                        if let Some(progress) = progress {
-                            progress(registration.report());
-                        }
                     }
                 }
             }
@@ -2255,9 +2143,7 @@ fn collect_windows_ready(
                     engine,
                     std::mem::take(&mut pending),
                     registration,
-                    progress,
                     acknowledgement,
-                    startup_timings,
                 )?;
                 pending_bytes = 0;
                 deadline = None;
@@ -2268,9 +2154,7 @@ fn collect_windows_ready(
                     engine,
                     pending,
                     registration,
-                    progress,
                     acknowledgement,
-                    startup_timings,
                 );
             }
         }
@@ -2283,14 +2167,11 @@ fn commit_windows_source_chunk(
     engine: &quicksave_noland::NativeEngine,
     pending: Vec<ReadySourceIndex>,
     registration: &mut SourceIndexRegistration,
-    progress: Option<&dyn Fn(Value)>,
     acknowledgement: Option<&SourceAcknowledgement>,
-    startup_timings: Option<&WindowsStartupSourceTimings>,
 ) -> Result<()> {
     if pending.is_empty() {
         return Ok(());
     }
-    let startup_started = startup_timings.map(|_| std::time::Instant::now());
     let timing = source_index_diagnostics_enabled().then(std::time::Instant::now);
     let db_before = timing.map(|_| engine.native_index_database_timings());
     let candidate_count = pending.len();
@@ -2352,58 +2233,9 @@ fn commit_windows_source_chunk(
             store.with_metadata_admission(|workspace| {
                 workspace_admission_us = workspace_started.map(|start| start.elapsed().as_micros());
                 let indices = prepared.take().unwrap().into_values().collect();
-                let before = startup_timings.map(|_| engine.native_index_database_timings());
-                let reused_before =
-                    startup_timings.and_then(|_| engine.native_index_durable_reuses().ok());
-                let committed =
-                    engine.commit_prepared_native_indices(indices, &authorities, workspace, views);
-                if let (Some(timings), Some(before)) = (startup_timings, before) {
-                    if let Some((before, after)) =
-                        reused_before.zip(engine.native_index_durable_reuses().ok())
-                    {
-                        timings
-                            .db_reused_apps
-                            .fetch_add(after.saturating_sub(before), Ordering::Relaxed);
-                    }
-                    // These phases are recorded only after a successful SQLite commit.
-                    // Sample close to the call; the counters are shared by this DB handle.
-                    let after = engine.native_index_database_timings();
-                    let sql_us = [
-                        after.native_stage_us.saturating_sub(before.native_stage_us),
-                        after
-                            .native_invalidation_us
-                            .saturating_sub(before.native_invalidation_us),
-                        after
-                            .native_upsert_us
-                            .saturating_sub(before.native_upsert_us),
-                        after
-                            .native_commit_us
-                            .saturating_sub(before.native_commit_us),
-                    ]
-                    .into_iter()
-                    .fold(0, u64::saturating_add);
-                    timings.sql_us.fetch_add(sql_us, Ordering::Relaxed);
-                    timings.db_transactions.fetch_add(
-                        after
-                            .native_import_transactions
-                            .saturating_sub(before.native_import_transactions),
-                        Ordering::Relaxed,
-                    );
-                    timings.db_writer_acquire_us.fetch_add(
-                        after
-                            .native_writer_acquire_us
-                            .saturating_sub(before.native_writer_acquire_us),
-                        Ordering::Relaxed,
-                    );
-                }
-                committed
+                engine.commit_prepared_native_indices(indices, &authorities, workspace, views)
             })
         });
-    if let (Some(timings), Some(started)) = (startup_timings, startup_started) {
-        timings
-            .commit_batch_us
-            .fetch_add(timing_micros(started.elapsed()), Ordering::Relaxed);
-    }
     if let (Some(timing), Some(before)) = (timing, db_before) {
         let after = engine.native_index_database_timings();
         let delta = u64::saturating_sub;
@@ -2492,9 +2324,7 @@ fn commit_windows_source_chunk(
                             engine,
                             vec![(index, owner, name)],
                             registration,
-                            progress,
                             acknowledgement,
-                            startup_timings,
                         )?;
                     }
                     return Ok(());
@@ -2504,10 +2334,6 @@ fn commit_windows_source_chunk(
                 registration.failure(&software, &name, "source_import_batch_commit", &error);
             }
         }
-    }
-    // Publish only after the checked commit and both admission guards return.
-    if let Some(progress) = progress {
-        progress(registration.report());
     }
     Ok(())
 }
@@ -2764,14 +2590,14 @@ mod tests {
     #[test]
     fn metadata_revision_retry_is_once_only_and_never_retries_other_failures() {
         let mut calls = 0;
-        let result = retry_metadata_revision(|| {
+        let result = retry_metadata_revision::<()>(|| {
             calls += 1;
             Err(quicksave_tracking::MetadataIndexRevisionChanged.into())
         });
         assert!(result.is_err());
         assert_eq!(calls, 2);
         let mut calls = 0;
-        let result = retry_metadata_revision(|| {
+        let result = retry_metadata_revision::<()>(|| {
             calls += 1;
             anyhow::bail!("revoked authority or unsupported scope")
         });

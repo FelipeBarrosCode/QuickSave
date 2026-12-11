@@ -298,14 +298,15 @@ fn materialize_inner(
     let diagnostics = output["diagnostics"]
         .as_array_mut()
         .context("Materialization diagnostics are unavailable")?;
+    // Keep named apps that could not produce a bundle ahead of general probe notices.
     for diagnostic in report
-        .get("diagnostics")
+        .get("unresolvedApplications")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .chain(
             report
-                .get("unresolvedApplications")
+                .get("diagnostics")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten(),
@@ -334,11 +335,40 @@ fn materialize_inner(
     Ok(output)
 }
 
+fn reviewed_link_base(path: &Path) -> bool {
+    cfg!(target_os = "linux")
+        && quicksave_integrations::bundles::LINUX_REVIEWED_LINK_BASES
+            .iter()
+            .any(|base| path == Path::new(base))
+}
+
+fn reviewed_resource_base(path: &Path) -> bool {
+    cfg!(target_os = "linux")
+        && quicksave_integrations::bundles::LINUX_REVIEWED_RESOURCE_BASES
+            .iter()
+            .any(|base| path == Path::new(base))
+}
+
+fn reviewed_snap_runtime_base(path: &Path) -> bool {
+    cfg!(target_os = "linux")
+        && quicksave_integrations::bundles::LINUX_REVIEWED_SNAP_RUNTIME_BASES
+            .iter()
+            .any(|base| path == Path::new(base))
+}
+
 fn roles_for_base(
     native: &Value,
     path: &Path,
     requested: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
+    if reviewed_link_base(path) || reviewed_resource_base(path) || reviewed_snap_runtime_base(path) {
+        let exact_role = if reviewed_snap_runtime_base(path) { "runtime" } else { "installation" };
+        return Ok(requested
+            .iter()
+            .filter(|role| role.as_str() == exact_role)
+            .cloned()
+            .collect());
+    }
     let installations = native
         .get("installationDirectories")
         .and_then(Value::as_array);
@@ -374,6 +404,24 @@ fn resolve_policy_provider(input: &Value, verified_policy: Option<&Value>) -> Va
     })
 }
 
+pub(super) fn requested_tracking_roles(input: &Value) -> Result<BTreeSet<String>> {
+    let defaults = ["installation", "save", "config", "runtime"];
+    let Some(requested) = input.get("roles") else {
+        return Ok(defaults.into_iter().map(str::to_owned).collect());
+    };
+    let requested = requested.as_array().context("Invalid native role policy")?;
+    let mut roles = BTreeSet::new();
+    for value in requested {
+        let role = value.as_str().context("Invalid native root role")?;
+        ensure!(
+            defaults.contains(&role) && roles.insert(role.to_owned()),
+            "Invalid native role policy"
+        );
+    }
+    ensure!(!roles.is_empty(), "Invalid native role policy");
+    Ok(roles)
+}
+
 /// Create/verify the real persistent policy before any inventory metadata read,
 /// not merely after discovery when materialization happens.
 pub(super) fn enrollment_policy(store: &WorkspaceStore, input: &Value) -> Result<Value> {
@@ -396,29 +444,7 @@ pub(super) fn enrollment_policy(store: &WorkspaceStore, input: &Value) -> Result
             !paths.is_empty() && paths.len() <= 32,
             "Native tracking base count is invalid"
         );
-        let requested = input.get("roles").and_then(Value::as_array);
-        let mut roles: BTreeSet<String> = match requested {
-            Some(roles) => roles
-                .iter()
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .context("Invalid native root role")
-                })
-                .collect::<Result<_>>()?,
-            None => ["installation", "save", "config", "runtime"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        };
-        ensure!(
-            !roles.is_empty()
-                && roles
-                    .iter()
-                    .all(|role| ["installation", "save", "config", "runtime"]
-                        .contains(&role.as_str())),
-            "Invalid native role policy"
-        );
+        let mut roles = requested_tracking_roles(input)?;
         // Exact app-owned container/data mappings belong to save/config coverage,
         // not arbitrary permission to read all of AppData/Application Support.
         if roles.contains("save") || roles.contains("config") {
@@ -469,8 +495,15 @@ pub(super) fn enrollment_policy(store: &WorkspaceStore, input: &Value) -> Result
                 )
                 .to_hex()
             );
+            let ownership = if reviewed_link_base(path) {
+                &[quicksave_integrations::bundles::LINUX_REVIEWED_LINK_EVIDENCE][..]
+            } else if reviewed_resource_base(path) || reviewed_snap_runtime_base(path) {
+                &["reviewed_exact_product_mapping"][..]
+            } else {
+                OWNERSHIP
+            };
             bases.push(json!({"id":id,"path":path,"identity":identity,
-                "allowedRoles":base_roles,"ownershipRules":OWNERSHIP}));
+                "allowedRoles":base_roles,"ownershipRules":ownership}));
         }
         ensure!(
             !bases.is_empty(),
@@ -794,9 +827,69 @@ fn apply_scan_progress(
     status["phase"] = json!(progress.phase);
 }
 
+const MAX_DETECTED_APP_ROWS: usize = 256;
+
+fn detection_id(app: &Value) -> Option<String> {
+    // Native inventory IDs may contain filesystem or registry paths. Both
+    // phases hash the private key rather than interpreting it as an action ID.
+    let app_id = super::boundary::text(app, "appId", 32_768).ok()?;
+    Some(format!("detected-{}", blake3::hash(app_id.as_bytes()).to_hex()))
+}
+
+fn project_detected_apps(status: &mut Value, report: &Value) {
+    let mut rows = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (field, checked) in [("bundlePlans", true), ("unresolvedApplications", false)] {
+        for app in report[field].as_array().into_iter().flatten().take(4096) {
+            let (Some(id), Ok(name)) = (
+                detection_id(app),
+                super::boundary::text(app, "displayName", 512),
+            ) else {
+                continue;
+            };
+            if !seen.insert(id.clone()) || rows.len() == MAX_DETECTED_APP_ROWS {
+                continue;
+            }
+            let mut row = json!({"id":id,"name":name,"status":if checked { "checking" } else { "unavailable" }});
+            if !checked {
+                row["reason"] = json!(if app["source"] == "xdg_steam_game_shortcut" {
+                    "Steam shortcut detected, but no matching game installation was verified in the approved Steam libraries."
+                } else {
+                    "Detected by native inventory, but no app-owned root was verified. Review discovery diagnostics or track approved files separately."
+                });
+            }
+            rows.push(row);
+        }
+    }
+    let count = report["discoveredApplications"].as_u64().unwrap_or(seen.len() as u64).min(4096);
+    status["omittedDetectedApps"] = json!(count.saturating_sub(rows.len() as u64));
+    status["detectedApps"] = json!(rows);
+}
+
+fn finish_detected_apps(status: &mut Value, result: Option<&Value>) {
+    let indexed: BTreeSet<_> = result
+        .into_iter()
+        .filter_map(|result| result["bundles"].as_array())
+        .flatten()
+        .filter_map(detection_id)
+        .collect();
+    if let Some(rows) = status["detectedApps"].as_array_mut() {
+        for row in rows {
+            if row["status"] != "checking" { continue; }
+            if row["id"].as_str().is_some_and(|id| indexed.contains(id)) {
+                row["status"] = json!("indexed");
+            } else {
+                row["status"] = json!("unavailable");
+                row["reason"] = json!("No file index was verified for this app in this scan. Existing approvals and backups are retained.");
+            }
+        }
+    }
+}
+
 fn finish_scan(mut status: Value, result: Result<Value>, stage: ScanStage, enabled: bool) -> Value {
     match result {
         Ok(result) => {
+            finish_detected_apps(&mut status, Some(&result));
             // Legacy injected trackers have no callbacks; success still means all
             // candidates were checked, not that every candidate produced an index.
             status["completedApplications"] = status["totalApplications"].clone();
@@ -814,21 +907,22 @@ fn finish_scan(mut status: Value, result: Result<Value>, stage: ScanStage, enabl
                         )
                     })
                 });
-            status["state"] = json!(if all_rejected { "error" } else { "ready" });
-            status["phase"] = json!(if all_rejected {
-                "reconciliation_required"
-            } else {
-                "indexed"
-            });
+            let failed = all_rejected || !enabled;
+            status["state"] = json!(if failed { "error" } else { "ready" });
+            status["phase"] = json!(if failed { "reconciliation_required" } else { "indexed" });
             if all_rejected {
                 status["error"] = json!("No application indexes could be verified. Review the discovery diagnostics before refreshing.");
+            } else if !enabled {
+                status["error"] = json!("The app tracking policy could not be verified at the end of the refresh.");
             }
             status["currentApp"] = Value::Null;
             for field in ["incomplete", "diagnostics", "observation"] {
                 status[field] = result[field].clone();
             }
+            status["refreshRecommended"] = json!(!failed && result["incomplete"] == true);
         }
         Err(_) => {
+            finish_detected_apps(&mut status, None);
             for (key, value) in scan_failure(stage, enabled).as_object().unwrap() {
                 status[key] = value.clone();
             }
@@ -854,37 +948,16 @@ impl super::WorkspaceService {
             .max(completed);
         status["completedApps"] = json!(completed);
         status["totalApps"] = json!(total);
+        status["platform"] = json!(std::env::consts::OS);
+        status["refreshRecommended"] = json!(status["state"] == "ready"
+            && status["scanning"] == false
+            && status["canRefresh"] == true
+            && status["refreshRecommended"] == true);
         if let Some(revision) = self.tracking.manual_upload_progress() {
             status["manualUploadRevision"] = json!(revision);
         }
         let mut diagnostics = project_diagnostics(&status["diagnostics"]);
-        #[cfg(windows)]
-        if matches!(
-            status["phase"].as_str(),
-            Some(
-                "verifying_saved_indices"
-                    | "registering_saved_indices"
-                    | "saved_index_check_complete"
-                    | "reconciliation_required"
-            )
-        ) {
-            // These are native importer diagnostics, not paths or raw backend
-            // errors. Project the app and fixed stage/reason during startup.
-            let source: Vec<_> = status["observation"]["sourceGraph"]["diagnostics"].as_array()
-                .into_iter().flatten().take(256)
-                .map(|row| json!({"name":row["name"],"code":"native_source_index_reconciliation_required",
-                    "message":format!("Database registration ({}): {}", row["stage"].as_str().unwrap_or("unavailable"),
-                        row["reason"].as_str().unwrap_or("Native metadata could not be validated."))})).collect();
-            if !source.is_empty() {
-                let mut projected = project_diagnostics(&json!(source));
-                projected.extend(
-                    diagnostics
-                        .into_iter()
-                        .take(256usize.saturating_sub(projected.len())),
-                );
-                diagnostics = projected;
-            }
-        }
+
         let pending = self
             .tracking_authorization_issues
             .lock()
@@ -924,7 +997,6 @@ impl super::WorkspaceService {
                 status["scanning"] != true,
                 "Application indexing is already active"
             );
-            self.tracking.reset_manual_upload_readiness()?;
             *status = json!({"enabled":persisted_enabled,"state":"scanning","scanning":true,"canRefresh":false,
                 "phase":"authorizing_policy","completedApplications":0,"indexedApplications":0,"totalApplications":0,"currentApp":null,"diagnostics":[]});
         }
@@ -957,12 +1029,20 @@ impl super::WorkspaceService {
                 .context("Native inventory worker failed")??;
                 stage = ScanStage::Report;
                 super::boundary::bounded(&report, 64 * 1024 * 1024)?;
-                stage = ScanStage::Index;
                 if let Ok(mut status) = service.app_tracking.lock() {
+                    project_detected_apps(&mut status, &report);
+                    let candidates = report["bundlePlans"].as_array().map_or(0, Vec::len);
                     status["phase"] = json!("materializing_real_file_indices");
-                    status["totalApplications"] =
-                        json!(report["bundlePlans"].as_array().map_or(0, Vec::len));
+                    status["totalApplications"] = json!(candidates);
+                    if let Some(detected) = report["discoveredApplications"]
+                        .as_u64()
+                        .filter(|total| (candidates as u64..=4096).contains(total))
+                    {
+                        status["discoveredApplications"] = json!(detected);
+                    }
                 }
+
+                stage = ScanStage::Index;
                 // This marker is assembled here after spending native consent;
                 // it is never accepted as renderer-supplied authority.
                 let input = json!({"report":report,"replacePolicy":false,
@@ -1049,9 +1129,66 @@ mod provider_tests {
 mod diagnostic_tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn new_snap_bases_only_grant_reviewed_runtime_roles() -> Result<()> {
+        let all = requested_tracking_roles(&json!({}))?;
+        let data_only = requested_tracking_roles(&json!({"roles":["save","config"]}))?;
+        for base in quicksave_integrations::bundles::LINUX_REVIEWED_SNAP_RUNTIME_BASES {
+            let path = Path::new(base);
+            assert_eq!(roles_for_base(&json!({}), path, &all)?, BTreeSet::from(["runtime".to_owned()]));
+            assert!(roles_for_base(&json!({}), path, &data_only)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn detected_app_projection_is_independent_of_verified_file_indices() {
+        let report = json!({"bundlePlans":[
+            {"appId":"fixture:a","displayName":"Candidate A","sourceRoots":[{"path":"/private-path"}]},
+            {"appId":"fixture:b","displayName":"Candidate B"},
+        ],"unresolvedApplications":[{"appId":"unresolved:/private-path","displayName":"Detected without a root"}],
+        "discoveredApplications":3});
+        let mut status = json!({"totalApplications":2});
+        project_detected_apps(&mut status, &report);
+        assert_eq!(status["detectedApps"][0]["status"], "checking");
+        assert_eq!(status["detectedApps"][2]["status"], "unavailable");
+        assert!(!status.to_string().contains("/private-path"));
+        let completed = finish_scan(status, Ok(json!({"bundles":[{"appId":"fixture:b"}],"diagnostics":[]})), ScanStage::Index, true);
+        assert_eq!(completed["detectedApps"][0]["status"], "unavailable");
+        assert_eq!(completed["detectedApps"][1]["status"], "indexed");
+        assert_eq!(completed["indexedApplications"], 1);
+        assert_eq!(completed["refreshRecommended"], false);
+    }
+
+    #[test]
+    fn incomplete_refresh_recommends_followup_only_if_policy_is_still_valid() {
+        let result = json!({"bundles":[{"appId":"fixture:a"}],"incomplete":true});
+        let partial = finish_scan(json!({}), Ok(result.clone()), ScanStage::Index, true);
+        assert_eq!(partial["state"], "ready");
+        assert_eq!(partial["refreshRecommended"], true);
+        let revoked = finish_scan(json!({}), Ok(result), ScanStage::Index, false);
+        assert_eq!(revoked["state"], "error");
+        assert_eq!(revoked["refreshRecommended"], false);
+    }
+
+    #[test]
+    fn detected_registry_launcher_is_indexed_without_exposing_its_registry_id() {
+        let app_id = r"windows-registry:HKEY_CURRENT_USER:software\microsoft\windows\currentversion\uninstall\fixture";
+        let report = json!({"bundlePlans":[{"appId":app_id,"displayName":"Registry fixture"}]});
+        let mut status = json!({"totalApplications":1});
+        project_detected_apps(&mut status, &report);
+        let display_id = status["detectedApps"][0]["id"].clone();
+        assert_eq!(status["detectedApps"][0]["status"], "checking");
+        finish_detected_apps(&mut status, Some(&json!({"bundles":[{"appId":app_id}]})));
+        assert_eq!(status["detectedApps"][0]["id"], display_id);
+        assert_eq!(status["detectedApps"][0]["status"], "indexed");
+        assert!(!status.to_string().contains("HKEY_CURRENT_USER"));
+    }
+
     #[test]
     fn scan_progress_counts_rejects_separately_and_retains_terminal_total() {
-        let mut status = json!({"scanning":true});
+        let mut status = json!({"scanning":true,"discoveredApplications":101});
         apply_scan_progress(
             &mut status,
             quicksave_tracking::BundleMaterializationProgress {
@@ -1075,6 +1212,7 @@ mod diagnostic_tests {
             "completedApplications",
             "indexedApplications",
             "totalApplications",
+            "discoveredApplications",
             "currentApp",
         ] {
             assert_eq!(failed[field], status[field]);
@@ -1089,6 +1227,7 @@ mod diagnostic_tests {
         );
         assert_eq!(finished["completedApplications"], 78);
         assert_eq!(finished["totalApplications"], 78);
+        assert_eq!(finished["discoveredApplications"], 101);
         assert_eq!(finished["indexedApplications"], 3);
         assert_eq!(finished["currentApp"], Value::Null);
     }
@@ -1276,6 +1415,24 @@ mod diagnostic_tests {
         assert!(roles_for_base(&native, &local, &installation_only)
             .unwrap()
             .is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reviewed_resource_bases_require_installation_role() {
+        let native = json!({});
+        let save_config = BTreeSet::from(["save".into(), "config".into(), "data".into()]);
+        let mut all = save_config.clone();
+        all.extend(["runtime".into(), "installation".into()]);
+        for base in quicksave_integrations::bundles::LINUX_REVIEWED_RESOURCE_BASES {
+            assert!(roles_for_base(&native, Path::new(base), &save_config)
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                roles_for_base(&native, Path::new(base), &all).unwrap(),
+                BTreeSet::from(["installation".into()])
+            );
+        }
     }
 
     #[test]

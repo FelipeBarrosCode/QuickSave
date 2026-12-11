@@ -30,7 +30,12 @@ Parent integration contract (not a webview API):
   unknown epochs, and root candidates. Snapshots are shared native
   `Arc<ObservationSnapshot>` values, not duplicate full inventories.
 * `ObservationWorker::start(engine, config, callback)` owns notify and the
-  bounded command queue. `shutdown()` releases watchers and joins its worker.
+  bounded command queue. Watches are installed before the first source poll;
+  `watermark().pending_loss` stays true during startup/unavailable coverage.
+  Native loss triggers re-registration at the bounded poll cadence and a restart
+  gap; rescan flags take precedence over ignored read-access noise. Close-write
+  events remain mutations. Event epochs fail closed rather than wrap.
+  `shutdown()` releases watchers and joins its worker.
   Callback receives `Arc<ObservationSnapshot>`; the parent may use its capture
   triggers to request its own separately approved stable-file reconciliation.
   Known identities still require exact native policy validation; unknown
@@ -39,6 +44,11 @@ Parent integration contract (not a webview API):
   whole native snapshot.
   Page `observation:…` evidence IDs are not tracking file IDs and cannot select
   capture/upload files; the parent's validated native index owns those IDs.
+
+The current observation/tracking parity handoff and source provenance are in
+[`../quicksave-tracking/OBSERVATION-PARITY.md`](../quicksave-tracking/OBSERVATION-PARITY.md).
+Observation remains nonrecursive, incomplete process/file evidence; it is not a
+Docker launch lock, a complete write audit, or a payload-reuse proof.
 
 The parent owns workspace/dependency wiring and serialized Cargo validation.
 The expanded assignment also implements the native owned service adapter in

@@ -2,6 +2,7 @@
 // Only sanitized workspace metadata and transient provider inputs enter the webview.
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
+import { normalizeOperationDiagnostics, type OperationDiagnostics } from './operationDiagnostics'
 
 export type Provider = {
   id: string; name: string; kind: string
@@ -17,9 +18,10 @@ export type Software = {
   id: string; appId?: string; name: string; tracked: boolean; providerId?: string | null
   status: 'needs_backup' | 'saved' | 'checking' | 'uploading' | 'error' | 'not_tracked'
   autosave: boolean; dirty?: boolean; verificationPending?: boolean; previouslyIndexed?: boolean
-  startupReadOnly?: boolean; localIndexReady?: boolean; lastSavedAt?: string | null
+  startupReadOnly?: boolean; localIndexReady?: boolean; refreshRecommended?: boolean; lastSavedAt?: string | null
   fileCount?: number | null; logicalBytes?: number | null; error?: string | null
   manualUploadReady?: boolean; fullScopeCaptureBlocked?: boolean; roots?: SoftwareRoot[]
+  attribution?: 'software' | 'unassigned'
 }
 export type SoftwareRoot = {
   id: string; path: string; role?: string; roles?: string[]
@@ -33,13 +35,19 @@ export type SourceGraph = {
   indexedBundles: number; sourceIndexedInstances: number; sourceCanonicalApps: number; sourceIndexedNodes: number
   incomplete: boolean; omittedDiagnostics: number
 }
+export type DetectedApp = {
+  id: string; name: string; status: 'detected' | 'checking' | 'indexed' | 'unavailable'; reason?: string
+}
 export type AppTracking = {
   enabled: boolean; scanning: boolean; completedApps: number; totalApps: number
-  indexedApplications?: number; softwareRevision?: number; manualUploadRevision?: number; currentApp?: string
+  platform?: 'linux' | 'macos' | 'windows'
+  indexedApplications?: number; discoveredApplications?: number
+  softwareRevision?: number; manualUploadRevision?: number; currentApp?: string
   observation?: { state: 'unsupported' | 'disabled' | 'reconciliation_required' | 'unknown'; sourceGraph?: SourceGraph }
   diagnostics: TrackingDiagnostic[]
+  detectedApps?: DetectedApp[]; omittedDetectedApps?: number
   state?: 'disabled' | 'scanning' | 'ready' | 'error' | 'failed'
-  error?: string; phase?: typeof trackingPhases[number]; incomplete?: boolean
+  error?: string; phase?: typeof trackingPhases[number]; incomplete?: boolean; refreshRecommended?: boolean
 }
 export type NoLandSource = {
   id: string; label: string; path: string; modifiedAt?: string; profileCount?: number
@@ -97,7 +105,8 @@ export type BatchReference = {
 }
 export type FileItem = {
   id: string; name: string; path: string; directory: boolean; size: number
-  status?: string; rootId?: string; role?: string
+  status?: string; rootId?: string; role?: string; kind?: 'file' | 'directory' | 'symlink'
+  softwareOwner?: { id: string; name: string } | null
 }
 export type Activity = {
   id: string; kind: 'upload' | 'download' | 'delete' | 'connect' | 'autosave'
@@ -105,13 +114,14 @@ export type Activity = {
   planSetId?: string
   state: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
   phase?: string; completedBytes?: number; totalBytes?: number
+  diagnostics?: OperationDiagnostics
   completedFiles?: number; totalFiles?: number; error?: string | null
-  canCancel?: boolean; canRetry?: boolean; canRecover?: boolean
+  canCancel?: boolean; canRetry?: boolean; canRecover?: boolean; completionOnly?: boolean
   startedAt?: string; finishedAt?: string | null
 }
 export type Dashboard = {
   providers: Provider[]; software: Software[]; activity: Activity[]
-  activityUnavailable?: boolean; activityIssue?: string
+  activityUnavailable?: boolean; activityIssue?: string; cloudConnectionsDisabled?: boolean
   summary: { needsBackup: number; autosaveEnabled: number; connectedProviders: number }
 }
 export type ProviderField = {
@@ -161,6 +171,7 @@ export type ActionParams = {
   refresh_app_tracking: Record<string, never>
   track_software: { appId?: string; name: string; roots: { path: string; role?: string }[]; providerId?: string }
   add_files: { paths: string[]; providerId?: string }
+  add_folder: { roots: [{ path: string }]; providerId?: string }
   set_provider: { softwareId: string; providerId: string }
   set_autosave: { softwareId: string; providerId: string; enabled: boolean }
   upload: { softwareId: string; providerId: string; fileIds?: string[] }
@@ -182,6 +193,7 @@ export const FILE_PAGE_SIZE = 100
 export const MAX_SELECTION = 512
 export const MAX_APP_SELECTION = 512
 const MAX_CURSOR = 8_192
+const MAX_DETECTED_APPS = 256
 export const nativeRuntime = () => isTauri()
 
 // Format metadata only: never credentials, encrypted payloads, or unlock proof.
@@ -297,19 +309,35 @@ function provider(item: Record<string, unknown>): Provider {
     ...(item.status === 'connecting' && item.verifyOnUse === true ? { verifyOnUse: true } : {}),
   }
 }
+export function normalizeProviderDisconnect(value: unknown, expectedProvider: string) {
+  const receipt = record(value)
+  const row = record(receipt?.provider)
+  if (!row) throw new Error('The native disconnect did not return its provider.')
+  const disconnected = provider(row)
+  if (disconnected.id !== expectedProvider || disconnected.status !== 'disconnected') {
+    throw new Error('The disconnect result does not match the approved provider.')
+  }
+  return { provider: disconnected, affectedSoftwareIds: texts(receipt?.affectedSoftwareIds, 4096) }
+}
+
 function software(item: Record<string, unknown>): Software {
+  const attribution = item.attribution === 'software' || item.attribution === 'unassigned' ? item.attribution : undefined
   if (item.verificationPending === true) return {
     id: requiredText(item.id), name: requiredText(item.name), status: 'checking',
     verificationPending: true, tracked: false, autosave: false, dirty: false,
+    ...(attribution === undefined ? {} : { attribution }),
     ...(typeof item.previouslyIndexed === 'boolean' ? { previouslyIndexed: item.previouslyIndexed } : {}),
   }
   return {
     id: requiredText(item.id), appId: text(item.appId), name: requiredText(item.name),
     tracked: bool(item.tracked), providerId: text(item.providerId),
+    ...(attribution === undefined ? {} : { attribution }),
     status: member(item.status, ['needs_backup', 'saved', 'checking', 'uploading', 'error', 'not_tracked']),
     autosave: bool(item.autosave), dirty: item.dirty == null ? undefined : bool(item.dirty),
     ...(item.startupReadOnly == null ? {} : { startupReadOnly: bool(item.startupReadOnly) }),
     ...(item.localIndexReady == null ? {} : { localIndexReady: bool(item.localIndexReady) }),
+    ...(item.tracked === true && item.localIndexReady === true && item.startupReadOnly !== true
+      && item.refreshRecommended === true ? { refreshRecommended: true } : {}),
     ...(item.tracked === true && item.startupReadOnly !== true && item.manualUploadReady === true ? { manualUploadReady: true } : {}),
     ...(item.fullScopeCaptureBlocked == null ? {} : { fullScopeCaptureBlocked: bool(item.fullScopeCaptureBlocked) }),
     lastSavedAt: text(item.lastSavedAt), fileCount: count(item.fileCount),
@@ -324,16 +352,21 @@ function software(item: Record<string, unknown>): Software {
 export function normalizeActivity(value: unknown): Activity {
   const item = record(value)
   if (!item) throw new Error('The native activity response is invalid.')
+  const kind = member(item.kind, ['upload', 'download', 'delete', 'connect', 'autosave'])
+  const state = member(item.state, ['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted'])
+  const canRetry = item.canRetry === true
+  const completionOnly = item.completionOnly === true && canRetry && state === 'completed'
+    && (kind === 'upload' || kind === 'autosave')
   return {
-    id: requiredText(item.id), name: requiredText(item.name),
-    kind: member(item.kind, ['upload', 'download', 'delete', 'connect', 'autosave']),
-    state: member(item.state, ['queued', 'running', 'completed', 'failed', 'cancelled', 'interrupted']),
+    id: requiredText(item.id), name: requiredText(item.name), kind, state,
     providerId: text(item.providerId), softwareId: text(item.softwareId), phase: text(item.phase),
     planSetId: text(item.planSetId),
+    diagnostics: normalizeOperationDiagnostics(item.diagnostics),
     completedBytes: count(item.completedBytes), totalBytes: count(item.totalBytes),
     completedFiles: count(item.completedFiles), totalFiles: count(item.totalFiles),
     error: text(item.error), startedAt: text(item.startedAt), finishedAt: text(item.finishedAt),
-    canCancel: item.canCancel === true, canRetry: item.canRetry === true, canRecover: item.canRecover === true,
+    canCancel: item.canCancel === true, canRetry, canRecover: item.canRecover === true,
+    ...(completionOnly ? { completionOnly: true } : {}),
   }
 }
 export function normalizeDashboard(value: unknown): Dashboard {
@@ -346,6 +379,7 @@ export function normalizeDashboard(value: unknown): Dashboard {
     activity: list(item.activity, 128, normalizeActivity),
     activityUnavailable: item.activityUnavailable == null ? false : bool(item.activityUnavailable),
     activityIssue: text(item.activityIssue),
+    ...(item.cloudConnectionsDisabled === true ? { cloudConnectionsDisabled: true } : {}),
     summary: {
       needsBackup: requiredCount(summary.needsBackup),
       autosaveEnabled: requiredCount(summary.autosaveEnabled),
@@ -354,7 +388,7 @@ export function normalizeDashboard(value: unknown): Dashboard {
   }
 }
 const trackingPhases = ['authorizing_policy', 'discovering_verified_roots', 'validating_inventory',
-  'materializing_real_file_indices', 'verifying_saved_indices', 'registering_saved_indices', 'saved_index_check_complete',
+  'materializing_real_file_indices', 'verifying_saved_indices', 'registering_saved_indices', 'saved_index_check_complete', 'inventory_ready',
     'provider_diagnostics_only', 'indexed', 'reconciliation_required'] as const
 // Exact public projections from the service enrollment scanner; unknown worker text is never displayed.
 const trackingErrors = [
@@ -390,19 +424,44 @@ function normalizeTrackingObservation(value: unknown): NonNullable<AppTracking['
   }
   return { state, sourceGraph }
 }
+function normalizeDetectedApps(value: unknown): DetectedApp[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const apps: DetectedApp[] = []
+  const seen = new Set<string>()
+  // Optional display metadata must not interfere with scan or upload status.
+  for (let index = 0; index < Math.min(value.length, MAX_DETECTED_APPS); index += 1) {
+    const item = record(value[index])
+    const id = text(item?.id)
+    const name = text(item?.name)
+    const status = item?.status
+    if (!id || !name || seen.has(id) || (status !== 'detected' && status !== 'checking' && status !== 'indexed' && status !== 'unavailable')) continue
+    seen.add(id)
+    const reason = text(item?.reason)
+    apps.push({ id, name, status, ...(reason === undefined ? {} : { reason }) })
+  }
+  return apps
+}
 export function normalizeAppTracking(value: unknown): AppTracking {
   const item = record(value)
   if (!item) throw new Error('The native app-tracking response is invalid.')
   const completedApps = requiredCount(item.completedApps)
   const totalApps = requiredCount(item.totalApps)
   const indexedApplications = item.indexedApplications == null ? undefined : requiredCount(item.indexedApplications)
+  const discoveredApplications = item.discoveredApplications == null ? undefined : requiredCount(item.discoveredApplications)
   const softwareRevision = item.softwareRevision == null ? undefined : requiredCount(item.softwareRevision)
   const currentApp = item.currentApp == null ? undefined : requiredText(item.currentApp)
+  const detectedApps = normalizeDetectedApps(item.detectedApps)
+  const omittedDetectedApps = count(item.omittedDetectedApps)
   if (currentApp !== undefined && new TextEncoder().encode(currentApp).length > 512) throw new Error('The native current app exceeds its bound.')
-  if (completedApps > totalApps || (indexedApplications !== undefined && indexedApplications > completedApps)) throw new Error('The native app-tracking counts do not match.')
+  if (completedApps > totalApps || (indexedApplications !== undefined && indexedApplications > completedApps)
+    || (discoveredApplications !== undefined && (discoveredApplications < totalApps || discoveredApplications > 4_096))) {
+    throw new Error('The native app-tracking counts do not match.')
+  }
   return {
     enabled: bool(item.enabled), scanning: bool(item.scanning), completedApps, totalApps,
+    ...(item.platform === 'linux' || item.platform === 'macos' || item.platform === 'windows' ? { platform: item.platform } : {}),
     ...(indexedApplications === undefined ? {} : { indexedApplications }),
+    ...(discoveredApplications === undefined ? {} : { discoveredApplications }),
     ...(softwareRevision === undefined ? {} : { softwareRevision }),
     ...(item.manualUploadRevision == null ? {} : { manualUploadRevision: requiredCount(item.manualUploadRevision) }),
     ...(item.observation == null ? {} : { observation: normalizeTrackingObservation(item.observation) }),
@@ -411,6 +470,9 @@ export function normalizeAppTracking(value: unknown): AppTracking {
     ...(item.error == null ? {} : { error: trackingErrors.includes(requiredText(item.error)) ? item.error as string : unknownTrackingError }),
     ...(item.phase == null ? {} : { phase: member(item.phase, trackingPhases) }),
     ...(item.incomplete == null ? {} : { incomplete: bool(item.incomplete) }),
+    ...(item.refreshRecommended === undefined ? {} : { refreshRecommended: bool(item.refreshRecommended) }),
+    ...(detectedApps === undefined ? {} : { detectedApps }),
+    ...(omittedDetectedApps === undefined ? {} : { omittedDetectedApps }),
     diagnostics: item.diagnostics == null ? [] : list(item.diagnostics, 256, (diagnostic) => ({
       appId: text(diagnostic.appId), name: text(diagnostic.name), code: text(diagnostic.code),
       message: requiredText(diagnostic.message), path: text(diagnostic.path),
@@ -458,11 +520,28 @@ export function normalizeProviderTypes(value: unknown): ProviderType[] {
 export function normalizeFiles(value: unknown): PageResult<FileItem> {
   const item = record(value)
   return {
-    items: list(item?.files, FILE_PAGE_SIZE, (file) => ({
-      id: requiredText(file.id), name: requiredText(file.name), path: requiredText(file.path),
-      directory: bool(file.directory), size: requiredCount(file.size),
-      status: text(file.status), rootId: text(file.rootId), role: text(file.role),
-    })),
+    items: list(item?.files, FILE_PAGE_SIZE, (file): FileItem => {
+      const directory = bool(file.directory)
+      const kind = file.kind == null ? undefined : member(file.kind, ['file', 'directory', 'symlink'] as const)
+      const status = text(file.status)
+      let softwareOwner: FileItem['softwareOwner']
+      if (!directory && kind === 'file' && (status === 'new' || status === 'changed' || status === 'saved')) {
+        if (file.softwareOwner === null) softwareOwner = null
+        else {
+          const owner = record(file.softwareOwner)
+          const id = text(owner?.id)
+          const name = text(owner?.name)
+          if (id && /^[A-Za-z0-9._:@-]{1,512}$/.test(id) && name && !/\p{Cc}/u.test(name)
+            && new TextEncoder().encode(name).length <= 512) softwareOwner = { id, name }
+        }
+      }
+      return {
+        id: requiredText(file.id), name: requiredText(file.name), path: requiredText(file.path),
+        directory, size: requiredCount(file.size), ...(kind === undefined ? {} : { kind }),
+        status, rootId: text(file.rootId), role: text(file.role),
+        ...(softwareOwner === undefined ? {} : { softwareOwner }),
+      }
+    }),
     nextCursor: item?.nextCursor == null ? null : cursorText(item.nextCursor),
   }
 }
@@ -701,6 +780,15 @@ async function action<A extends Action>(name: A, params: ActionParams[A], signal
     || new Set(captured.softwareIds).size !== captured.softwareIds.length)) {
     throw new Error('Choose between 1 and 512 exact app identities, or use the native all-apps preview.')
   }
+  if (name === 'add_folder') {
+    const roots = captured.roots
+    const root = Array.isArray(roots) && roots.length === 1 ? record(roots[0]) : null
+    if (!root || !text(root.path) || Object.keys(root).some((key) => key !== 'path')
+      || Object.keys(captured).some((key) => key !== 'roots' && key !== 'providerId')
+      || ('providerId' in captured && !text(captured.providerId))) {
+      throw new Error('Folder tracking requires one exact folder path and an optional provider.')
+    }
+  }
   if (name === 'upload_all') {
     const id = requiredText(captured.planSetId)
     if (['*', '_all'].includes(id)) throw new Error('Batch upload requires a frozen native plan-set ID, not a wildcard.')
@@ -778,9 +866,9 @@ export const api = {
   action,
 }
 
-export async function chooseFolder(title: string): Promise<string | null> {
+export async function chooseFolder(title?: string): Promise<string | null> {
   if (!nativeRuntime()) throw new Error('Open QuickSave desktop to choose a folder.')
-  const selected = await open({ title, directory: true, multiple: false })
+  const selected = await open({ ...(title ? { title } : {}), directory: true, multiple: false })
   if (selected === null) return null
   return requiredText(selected)
 }

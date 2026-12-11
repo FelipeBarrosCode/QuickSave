@@ -40,5 +40,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 zstd.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 sha2.workspace = true
+noland-storage = { workspace = true, features = ["native-test-runtime"] }

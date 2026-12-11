@@ -11,17 +11,22 @@ use crate::{
     },
     root_guard, Queue, WorkspaceService,
 };
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use quicksave_noland::NativeEngine;
 use quicksave_state::{ProviderAccess, WorkspaceStore};
 use quicksave_tracking::{Tracker, TrackingPolicy, TrackingStore};
 use serde_json::{json, Value};
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
+
+#[cfg(all(test, windows))]
+#[path = "native/windows_retry_tests.rs"]
+mod windows_retry_tests;
 
 #[cfg(all(test, unix))]
 #[path = "native/capture_integration_tests.rs"]
@@ -29,13 +34,19 @@ mod capture_integration_tests;
 #[cfg(all(test, unix))]
 #[path = "native/encrypted_vault_integration_tests.rs"]
 mod encrypted_vault_integration_tests;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "native/linux_launcher_tracking_tests.rs"]
+mod linux_launcher_tracking_tests;
+#[cfg(all(test, unix))]
+#[path = "native/macos_launcher_tracking_tests.rs"]
+mod macos_launcher_tracking_tests;
 
 pub(super) async fn open(
     data_dir: &Path,
     home: &Path,
     isolated: bool,
 ) -> Result<Arc<WorkspaceService>> {
-    open_with_vault(data_dir, home, isolated, None).await
+    open_with_vault(data_dir, home, isolated, None, None).await
 }
 
 pub(super) async fn open_with_vault(
@@ -43,18 +54,38 @@ pub(super) async fn open_with_vault(
     home: &Path,
     isolated: bool,
     injected_vault: Option<Arc<dyn quicksave_state::CredentialVault>>,
+    discovery_home: Option<std::path::PathBuf>,
 ) -> Result<Arc<WorkspaceService>> {
     ensure!(
-        isolated || injected_vault.is_none(),
-        "native vault injection is restricted to isolated workspaces"
+        isolated || (injected_vault.is_none() && discovery_home.is_none()),
+        "native vault and discovery overrides are restricted to isolated workspaces"
     );
-    let discovery = Arc::new(NativeDiscovery::new(home, data_dir, isolated)?);
+    let preview = discovery_home.is_some();
+    let mut discovery = NativeDiscovery::new(
+        discovery_home.as_deref().unwrap_or(home),
+        data_dir,
+        isolated && !preview,
+    )?;
+    let mut preview_protected = Vec::new();
+    if let Some(host_home) = discovery_home {
+        let directories = quicksave_platform::app_directories()?;
+        for kind in ["data", "config", "cache", "state", "runtime"] {
+            if let Some(path) = directories[kind].as_str() {
+                preview_protected.push(std::path::PathBuf::from(path));
+            }
+        }
+        for relative in [".ssh", ".gnupg", ".aws", ".azure", ".config/rclone"] {
+            preview_protected.push(host_home.join(relative));
+        }
+        discovery.protect_paths(&preview_protected);
+    }
+    let discovery = Arc::new(discovery);
     let import_dirs = isolated.then(|| quicksave_state::KnownDataDirs {
         bases: vec![home_application_data(home)],
     });
     let data = data_dir.to_path_buf();
     let home = home.to_path_buf();
-    let (store, engine, policy, document) = tokio::task::spawn_blocking(move || {
+    let (store, engine, policy, document, retry) = tokio::task::spawn_blocking(move || {
         let store = if isolated {
             WorkspaceStore::open_with_vault(
                 &data,
@@ -65,6 +96,7 @@ pub(super) async fn open_with_vault(
         };
         let engine = NativeEngine::open(&data, &home)?.with_workspace(store.clone())?;
         let mut policy = TrackingPolicy::new(&data);
+        policy.defer_idle_rescans = true;
         // These capabilities are implemented by the actual source capture
         // coordinator and publication receipt, including authenticated empty
         // roots and additive omission history. They are not folder-copy flags.
@@ -87,8 +119,13 @@ pub(super) async fn open_with_vault(
         ] {
             policy.excluded_paths.push(home.join(relative));
         }
+        policy.excluded_paths.extend(preview_protected);
         let document = store.document()?;
-        Ok::<_, anyhow::Error>((store, engine, policy, document))
+        #[cfg(any(unix, windows))]
+        let retry = Arc::new(crate::ordinary_retry::Store::open(&data, store.clone())?);
+        #[cfg(not(any(unix, windows)))]
+        let retry = ();
+        Ok::<_, anyhow::Error>((store, engine, policy, document, retry))
     })
     .await
     .map_err(|_| anyhow!("The native workspace initialization worker failed"))?
@@ -136,8 +173,8 @@ pub(super) async fn open_with_vault(
         if resume_saved_indices && !isolated {
             let engine = engine.clone();
             let history_owner = startup.clone();
-            // Read already-linked SQLite rows before starting any live source
-            // verification. A historical read failure isn't a failed scan.
+            // Read already-linked SQLite rows for the pending dashboard. They
+            // are historical hints, never a current source acknowledgement.
             let _ = tokio::task::spawn_blocking(move || {
                 use std::io::Write;
                 let started = std::time::Instant::now();
@@ -156,9 +193,10 @@ pub(super) async fn open_with_vault(
         }
         startup
     };
+    #[cfg(not(windows))]
+    let saved_index_startup = Arc::new(SavedIndexStartup::default());
     let tracking = Arc::new(TrackingAdapter {
         tracker: Mutex::new(None),
-        #[cfg(windows)]
         saved_index_startup,
         #[cfg(all(test, windows))]
         source_prepare_hook: None,
@@ -172,14 +210,6 @@ pub(super) async fn open_with_vault(
             policy,
         }),
     });
-    #[cfg(not(windows))]
-    if resume_saved_indices {
-        let startup = tracking.clone();
-        tokio::task::spawn_blocking(move || startup.tracker())
-            .await
-            .map_err(|_| anyhow!("The autosave initialization worker failed"))?
-            .map_err(|_| anyhow!("Persisted autosave authority could not be validated safely"))?;
-    }
     let service = WorkspaceService::assemble(
         adapter,
         Arc::new(EngineAdapter(engine.clone())),
@@ -192,12 +222,20 @@ pub(super) async fn open_with_vault(
         },
         queue,
     )?;
+    #[cfg(any(unix, windows))]
+    service.ordinary_retry.set(retry).ok().context("Ordinary capture locator already installed")?;
+    #[cfg(not(any(unix, windows)))]
+    let _ = retry;
+    if preview {
+        // Host inspection starts only after the native tracking approval.
+        return Ok(service);
+    }
     #[cfg(unix)]
     if !isolated {
         let adapters = Arc::new(crate::batch_adapter::NativeBatchAdapters::new(
             store.clone(),
             engine,
-            tracking,
+            tracking.clone(),
         ));
         let signer = Arc::new(crate::native_plans::WorkspaceOperationSigner::new(store));
         let runtime = crate::batch::NativeBatchRuntime::open(
@@ -237,191 +275,92 @@ pub(super) async fn open_with_vault(
             "[QuickSave startup progress] phase=provider_diagnostics_only app_verification=deferred");
         return Ok(service);
     }
-    #[cfg(windows)]
-    if resume_saved_indices {
-        service.resume_saved_windows_indices(tracking, resume_tracking)?;
-        // The saved workspace already has a verification pass scheduled. New
-        // app discovery is a separate refresh, not a second startup walk.
-        return Ok(service);
-    }
-    if resume_tracking {
-        // Plain settings only schedule verification; they never authorize
-        // inventory/content access until the native-vault policy MAC is valid.
-        if service
-            .tracking_call("verify_app_tracking_policy", json!({}))
-            .await
-            .is_ok()
-        {
-            service.start_app_tracking(json!({}), false)?;
-        }
+    if resume_saved_indices || resume_tracking {
+        service.resume_saved_tracking(tracking, resume_saved_indices, resume_tracking)?;
     }
     Ok(service)
 }
 
-#[cfg(windows)]
 impl WorkspaceService {
-    fn resume_saved_windows_indices(
+    fn resume_saved_tracking(
         &self,
         tracking: Arc<TrackingAdapter>,
+        resume_indices: bool,
         resume_policy: bool,
     ) -> Result<()> {
         let service = self.strong()?;
         let active = super::Active::acquire(&self.lifetime, false)?;
-        // Reserve before exposing the service: another lazy Tracker caller must
-        // not start the background worker ahead of the saved-index worker.
-        let startup = tracking.saved_index_startup.reserve()?;
-        *self
-            .app_tracking
-            .lock()
-            .map_err(|_| anyhow!("Native tracking status lock failed"))? = json!({"enabled":false,"state":"scanning","scanning":true,"canRefresh":false,
-                "phase":"verifying_saved_indices","completedApplications":0,"totalApplications":0,"diagnostics":[]});
-        let task = tokio::spawn(async move {
+        // Reserve before exposing the service so no lazy caller can start an
+        // independent Tracker while authenticated local state is being loaded.
+        let startup = resume_indices
+            .then(|| tracking.saved_index_startup.reserve())
+            .transpose()?;
+        *self.app_tracking.lock().map_err(|_| anyhow!("Native tracking status lock failed"))? = json!({
+            "enabled":false,"state":"scanning","scanning":true,"canRefresh":false,
+            "phase":if resume_indices { "verifying_saved_indices" } else { "authorizing_policy" },
+            "completedApplications":0,"indexedApplications":0,"totalApplications":0,"diagnostics":[],
+        });
+        self.remember_task(tokio::spawn(async move {
             let _active = active;
-            let started = std::time::Instant::now();
-            let startup_timings =
-                Arc::new(crate::observation::WindowsStartupSourceTimings::default());
-            let report_phase = move |phase: &'static str, total: usize| {
-                use std::io::Write;
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "[QuickSave startup progress] phase={phase} total_apps={total} elapsed_ms={}",
-                    started.elapsed().as_millis(),
-                );
-            };
-            if resume_policy {
-                report_phase("policy_preflight", 0);
-            }
-            let enabled = resume_policy
-                && service
-                    .tracking_call("verify_app_tracking_policy", json!({}))
-                    .await
-                    .is_ok();
-            let policy_preflight = if resume_policy {
-                started.elapsed()
+            let enabled = resume_policy && service
+                .tracking_call("verify_app_tracking_policy", json!({}))
+                .await
+                .is_ok();
+            let result = if let Some(startup) = startup {
+                let worker = service.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let _startup = startup;
+                    // Hydrate signed sidecars and check pinned root identities.
+                    // No discovery or live source DB preparation belongs here:
+                    // a metadata import can verify every live file in a bundle.
+                    let (_tracker, _admission) = tracking.open_startup_tracker(
+                        &|completed, total| {
+                            if let Ok(mut status) = worker.app_tracking.lock() {
+                                status["completedApplications"] = json!(completed);
+                                status["totalApplications"] = json!(total);
+                            }
+                        },
+                        &mut |_tracker, _software, restored| {
+                            if let Ok(mut status) = worker.app_tracking.lock() {
+                                match restored {
+                                    quicksave_tracking::RestoredIndex::Verified(_row) => {
+                                        let verified = status["indexedApplications"].as_u64().unwrap_or(0);
+                                        status["indexedApplications"] = json!(verified + 1);
+                                        #[cfg(windows)]
+                                        if tracking.saved_index_startup.publish(_tracker, _software, _row).is_ok() {
+                                            bump_software_revision(&mut status);
+                                        }
+                                    }
+                                    quicksave_tracking::RestoredIndex::Unavailable { name, reason } => {
+                                        let diagnostics = status["diagnostics"].as_array_mut().expect("startup diagnostics");
+                                        if diagnostics.len() < 256 {
+                                            diagnostics.push(json!({"name":name,"code":"saved_index_unavailable","message":reason}));
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    )?;
+                    Ok(())
+                })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result)
             } else {
-                Default::default()
+                // An approved policy with no records is not an instruction to
+                // discover anything. Let the user choose Refresh to index apps.
+                Ok(())
             };
-            #[cfg(debug_assertions)]
-            if std::env::var_os("QUICKSAVE_DEV_SCAN_DIAGNOSTICS").as_deref()
-                == Some(std::ffi::OsStr::new("1"))
-            {
-                let outcome = match (resume_policy, enabled) {
-                    (false, _) => "not_requested",
-                    (true, true) => "verified",
-                    (true, false) => "unavailable",
-                };
-                use std::io::Write;
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "[QuickSave scan diagnostics] phase=startup_policy_preflight outcome={outcome}"
-                );
-            }
             if let Ok(mut status) = service.app_tracking.lock() {
-                status["enabled"] = json!(enabled);
-            }
-            let worker = service.clone();
-            let source_timings = startup_timings.clone();
-            let result = tokio::task::spawn_blocking(move || -> Result<Option<Value>> {
-                let _startup = startup;
-                let total_candidates = std::cell::Cell::new(0);
-                let mut verified_apps = 0usize;
-                let progress_owner = worker.clone();
-                let publish = Arc::new(move |graph: Value| {
-                    if let Ok(mut status) = progress_owner.app_tracking.lock() {
-                        let mut observation = windows_observation_status();
-                        attach_source_index_status(&mut observation, &graph);
-                        status["observation"] = observation;
-                    }
-                });
-                let mut source = tracking.engine.as_ref()
-                    .filter(|_| enabled && tracking.observation_enabled)
-                    .map(|engine| crate::observation::WindowsSourceHandoff::new(
-                        tracking.store.clone(), engine.clone(), Vec::new(), Some(publish),
-                        #[cfg(test)]
-                        tracking.source_prepare_hook.clone(),
-                    ).with_acknowledgements(tracking.saved_index_startup.acknowledgements())
-                        .with_startup_timings(source_timings));
-                let (_tracker, _background) = tracking.open_startup_tracker(
-                    &|completed, total| {
-                        total_candidates.set(total);
-                        if let Ok(mut status) = worker.app_tracking.lock() {
-                            status["completedApplications"] = json!(completed);
-                            status["totalApplications"] = json!(total);
-                        }
-                    },
-                    &mut |tracker, software, restored| {
-                        match restored {
-                            quicksave_tracking::RestoredIndex::Verified(row) => {
-                                verified_apps += 1;
-                                let name = row["name"].clone();
-                                if tracking.saved_index_startup.publish(tracker, software, row).is_ok() {
-                                    if let Ok(mut status) = worker.app_tracking.lock() {
-                                        bump_software_revision(&mut status);
-                                    }
-                                }
-                                if let Some(source) = &mut source {
-                                    source.submit(tracker, software, &name, total_candidates.get());
-                                }
-                            }
-                            quicksave_tracking::RestoredIndex::Unavailable { name, reason } => {
-                                if let Ok(mut status) = worker.app_tracking.lock() {
-                                    let diagnostics = status["diagnostics"].as_array_mut().expect("startup diagnostics");
-                                    if diagnostics.len() < 256 {
-                                        diagnostics.push(json!({"name":name,"code":"saved_index_unavailable","message":reason}));
-                                    }
-                                }
-                            }
-                        }
-                    },
-                )?;
-                if let Ok(mut status) = worker.app_tracking.lock() {
-                    status["indexedApplications"] = json!(verified_apps);
+                if resume_indices {
                     bump_software_revision(&mut status);
                 }
-                if !enabled || !tracking.observation_enabled {
-                    return Ok(None);
-                }
-                if let Ok(mut status) = worker.app_tracking.lock() {
-                    status["phase"] = json!("registering_saved_indices");
-                }
-                // Keep Tracker's background guard until the source writer has
-                // drained. Only verified frozen indexes, no discovery refresh.
-                report_phase("source_registration_drain", total_candidates.get());
-                let graph = source
-                    .ok_or_else(|| anyhow!("The native source graph owner is unavailable"))
-                    .and_then(|source| source.finish_submitted());
-                let mut observation = windows_observation_status();
-                match graph {
-                    Ok(graph) => attach_source_index_status(&mut observation, &graph),
-                    Err(_) => {
-                        #[cfg(debug_assertions)]
-                        if std::env::var_os("QUICKSAVE_DEV_SCAN_DIAGNOSTICS").as_deref() == Some(std::ffi::OsStr::new("1")) {
-                            eprintln!("[QuickSave source-index] startup_candidate_admission_failed");
-                        }
-                        observation["sourceIndexMaterialized"] = json!(false);
-                        observation["sourceIndexStatus"] = json!("reconciliation_required");
-                    }
-                }
-                Ok(Some(observation))
-            })
-            .await;
-            startup_timings.log(started.elapsed(), policy_preflight);
-            if let Ok(mut status) = service.app_tracking.lock() {
-                finish_saved_index_check(
-                    &mut status,
-                    result
-                        .map_err(anyhow::Error::from)
-                        .and_then(|result| result),
-                    resume_policy,
-                    enabled,
-                );
+                finish_saved_index_check(&mut status, result, resume_policy, enabled);
             }
-        });
-        self.remember_task(task)
+        }))
     }
 }
 
-#[cfg(windows)]
 fn bump_software_revision(status: &mut Value) {
     status["softwareRevision"] = json!(status["softwareRevision"]
         .as_u64()
@@ -433,44 +372,26 @@ struct StoreAdapter(WorkspaceStore, Option<quicksave_state::KnownDataDirs>);
 
 impl ServiceStore for StoreAdapter {
     fn snapshot(&self) -> Result<Value> {
-        let mut value = serde_json::to_value(self.0.document()?)?;
-        // Persisted encrypted credentials are native storage, not service/IPC
-        // output. Public metadata keeps references only.
-        if let Some(document) = value.as_object_mut() {
-            document.remove("encryptedSecrets");
-        }
-        Ok(value)
+        Ok(serde_json::to_value(self.0.metadata_document()?)?)
     }
     fn provider_types(&self) -> Value {
         self.0.provider_types()
+    }
+    fn allows_live_provider_connections(&self) -> bool {
+        self.1.is_none()
     }
     fn connect_provider(&self, input: &Value) -> Result<Value> {
         ensure!(
             self.1.is_none(),
             "Isolated development workspaces cannot connect live storage accounts"
         );
-        let before = self
-            .0
-            .document()?
-            .providers
-            .into_iter()
-            .map(|p| p.id)
-            .collect::<std::collections::BTreeSet<_>>();
-        self.0.connect_provider(input)?;
-        let after = self.0.document()?;
-        let created = after
-            .providers
-            .iter()
-            .filter(|provider| !before.contains(&provider.id))
-            .collect::<Vec<_>>();
-        ensure!(
-            created.len() == 1,
-            "Native provider creation did not produce exactly one profile"
-        );
-        Ok(json!({"id":created[0].id}))
+        Ok(json!({"id":self.0.connect_provider_id(input)?}))
     }
-    fn disconnect_provider(&self, id: &str) -> Result<()> {
-        self.0.disconnect_provider(id)
+    fn disconnect_provider(&self, id: &str) -> Result<Value> {
+        self.0.disconnect_provider_with_result(id)
+    }
+    fn provider_profile(&self, id: &str) -> Result<Value> {
+        self.0.provider_record(id)
     }
     fn import_noland(&self, input: &Value) -> Result<Value> {
         self.0.import_noland(input)
@@ -495,6 +416,18 @@ impl ServiceStore for StoreAdapter {
         );
         self.0.provider_access(id, operation_id)
     }
+    fn provider_setup_access(
+        &self,
+        id: &str,
+        operation_id: &str,
+        profile: &Value,
+    ) -> Result<ProviderAccess> {
+        ensure!(
+            self.1.is_none(),
+            "Isolated development workspaces cannot access live storage accounts"
+        );
+        self.0.provider_setup_access(id, operation_id, profile)
+    }
     fn record_provider_health(&self, id: &str, report: &Value) -> Result<()> {
         self.0.record_provider_health(id, report)
     }
@@ -507,9 +440,7 @@ impl ServiceStore for StoreAdapter {
         self.0
             .record_provider_health_for_profile(id, profile, report)
     }
-    fn record_drive_folder_health(&self, id: &str, profile: &Value, report: &Value) -> Result<()> {
-        self.0.record_drive_folder_health(id, profile, report)
-    }
+
     fn grant_provider_write(&self, id: &str) -> Result<()> {
         self.0.grant_provider_write(id)
     }
@@ -648,7 +579,7 @@ impl TrackingStore for StoreAdapter {
                 bundle_index_source: issued.bundle_index_source,
             }))
     }
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", windows))]
     fn commit_metadata_reenrollment(
         &self,
         expected: &Value,
@@ -684,6 +615,7 @@ impl TrackingStore for StoreAdapter {
             .verify_grant_batch(checks)
             .map_err(tracking_grant_error)
     }
+
     fn revoke_grant(&self, kind: &str, scope: &Value) -> Result<()> {
         self.0.revoke_grant(kind, scope)
     }
@@ -760,64 +692,59 @@ fn attach_source_index_status(status: &mut Value, graph: &Value) {
     );
 }
 
-#[cfg(windows)]
 fn finish_saved_index_check(
     status: &mut Value,
-    result: Result<Option<Value>>,
+    result: Result<()>,
     resume_policy: bool,
     enabled: bool,
 ) {
     let verified = status["indexedApplications"].as_u64().unwrap_or(0);
-    let unverified = status["totalApplications"]
-        .as_u64()
-        .is_some_and(|total| verified < total);
-    let tracker_failed = result.is_err();
-    let policy_failed = resume_policy && !enabled;
-    let error = match result {
-        Ok(Some(observation)) => {
-            let incomplete = observation["sourceIndexStatus"] == "reconciliation_required";
-            status["observation"] = observation;
-            incomplete.then_some("Some saved indexes could not be registered in the native source database. Existing records are retained.")
-        }
-        Ok(None) => None,
-        Err(_) => Some("Saved local indexes could not be verified. Existing records are retained."),
-    }
-    .or_else(|| policy_failed.then_some("App tracking policy could not be verified. Source database registration was not started."))
-    .or_else(|| unverified.then_some("Some saved local indexes could not be verified. Existing records are retained."));
-    // One refused app does not invalidate other authenticated apps. Keep the
-    // incomplete phase for inventory-wide actions, not as an upload/restore gate.
-    let failed = error.is_some() && (tracker_failed || policy_failed || verified == 0);
-    status["incomplete"] = json!(error.is_some());
+    let total = status["totalApplications"].as_u64().unwrap_or(0);
+    let unverified = verified < total;
+    let error = if result.is_err() {
+        Some("Saved local indexes could not be verified. Existing records are retained.")
+    } else if resume_policy && !enabled {
+        Some("App tracking policy could not be verified. Enable app tracking again to renew native approval.")
+    } else if unverified && verified == 0 {
+        Some("No saved local indexes could be verified. Existing records are retained.")
+    } else {
+        None
+    };
+    status["enabled"] = json!(enabled);
+    status["incomplete"] = json!(error.is_some() || unverified);
     status["scanning"] = json!(false);
     status["canRefresh"] = json!(enabled);
-    status["state"] = json!(if failed { "error" } else { "ready" });
-    status["phase"] = json!(if error.is_some() {
-        "reconciliation_required"
+    status["refreshRecommended"] = json!(enabled && error.is_none());
+    status["state"] = json!(if error.is_some() { "error" } else if enabled { "ready" } else { "disabled" });
+    status["phase"] = if error.is_some() || unverified {
+        json!("reconciliation_required")
+    } else if total > 0 {
+        json!("saved_index_check_complete")
     } else {
-        "saved_index_check_complete"
-    });
+        // There was no app inventory to check or report.
+        Value::Null
+    };
     if let Some(error) = error {
         status["error"] = json!(error);
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[test]
 fn saved_index_warnings_preserve_partial_readiness_but_not_fatal_results() {
     let mut partial = json!({"indexedApplications":1,"totalApplications":2,"scanning":true});
-    finish_saved_index_check(&mut partial, Ok(None), true, true);
+    finish_saved_index_check(&mut partial, Ok(()), true, true);
     assert_eq!(partial["state"], "ready");
     assert_eq!(partial["phase"], "reconciliation_required");
     assert_eq!(partial["incomplete"], true);
     assert_eq!(partial["scanning"], false);
-    assert_eq!(
-        partial["error"],
-        "Some saved local indexes could not be verified. Existing records are retained."
-    );
+    assert_eq!(partial["refreshRecommended"], true);
+    assert!(partial.get("error").is_none());
 
     let mut empty = json!({"indexedApplications":0,"totalApplications":2});
-    finish_saved_index_check(&mut empty, Ok(None), true, true);
+    finish_saved_index_check(&mut empty, Ok(()), true, true);
     assert_eq!(empty["state"], "error");
+    assert_eq!(empty["refreshRecommended"], false);
     let mut worker_failed = json!({"indexedApplications":1,"totalApplications":2});
     finish_saved_index_check(
         &mut worker_failed,
@@ -826,9 +753,11 @@ fn saved_index_warnings_preserve_partial_readiness_but_not_fatal_results() {
         true,
     );
     assert_eq!(worker_failed["state"], "error");
+    assert_eq!(worker_failed["refreshRecommended"], false);
     let mut policy_failed = json!({"indexedApplications":1,"totalApplications":2});
-    finish_saved_index_check(&mut policy_failed, Ok(None), true, false);
+    finish_saved_index_check(&mut policy_failed, Ok(()), true, false);
     assert_eq!(policy_failed["state"], "error");
+    assert_eq!(policy_failed["refreshRecommended"], false);
 }
 
 #[cfg(windows)]
@@ -916,14 +845,17 @@ impl StartupIndexInventory {
     }
 }
 
-#[cfg(windows)]
 #[derive(Default)]
 struct SavedIndexStartup {
     provider_diagnostics_only: bool,
     pending: AtomicBool,
+    #[cfg(windows)]
     history: std::sync::OnceLock<StartupIndexInventory>,
+    #[cfg(windows)]
     browse: Mutex<StartupBrowse>,
+    #[cfg(windows)]
     source_acks: Mutex<std::collections::BTreeMap<String, AcknowledgedSource>>,
+    #[cfg(windows)]
     manual_progress: AtomicU64,
 }
 
@@ -935,7 +867,6 @@ struct StartupBrowse {
     hydrated: bool,
 }
 
-#[cfg(windows)]
 impl SavedIndexStartup {
     fn reserve(self: &Arc<Self>) -> Result<SavedIndexStartupReservation> {
         self.ensure_available()?;
@@ -945,6 +876,7 @@ impl SavedIndexStartup {
         Ok(SavedIndexStartupReservation(self.clone()))
     }
 
+    #[cfg(windows)]
     fn publish(&self, tracker: &Arc<Tracker>, software: &str, mut row: Value) -> Result<()> {
         let mut browse = self
             .browse
@@ -956,6 +888,7 @@ impl SavedIndexStartup {
         Ok(())
     }
 
+    #[cfg(windows)]
     fn cold_inventory(&self) -> Result<Option<Value>> {
         let Some(history) = self.history.get() else {
             return Ok(None);
@@ -972,6 +905,7 @@ impl SavedIndexStartup {
         )
     }
 
+    #[cfg(windows)]
     fn browse_tracker(&self, software: &str) -> Result<Option<Arc<Tracker>>> {
         let browse = self
             .browse
@@ -984,6 +918,7 @@ impl SavedIndexStartup {
             .flatten())
     }
 
+    #[cfg(windows)]
     fn acknowledgements(self: &Arc<Self>) -> crate::observation::SourceAcknowledgement {
         let state = self.clone();
         Arc::new(move |ack, current| {
@@ -1004,6 +939,7 @@ impl SavedIndexStartup {
         })
     }
 
+    #[cfg(windows)]
     fn source_ack(&self, software: &str) -> Result<Option<AcknowledgedSource>> {
         Ok(self
             .source_acks
@@ -1046,25 +982,24 @@ fn provider_diagnostics_opens_only_historical_index_rows() {
     assert!(state.browse_tracker("fixture").unwrap().is_none());
 }
 
-#[cfg(windows)]
 struct SavedIndexStartupReservation(Arc<SavedIndexStartup>);
 
-#[cfg(windows)]
 impl Drop for SavedIndexStartupReservation {
     fn drop(&mut self) {
+        // Hold the Windows browse lock through the transition so a reader
+        // cannot see a cleared startup cache while startup remains pending.
+        #[cfg(windows)]
         let mut browse = self.0.browse.lock().ok();
+        #[cfg(windows)]
         if let Some(browse) = browse.as_deref_mut() {
             *browse = StartupBrowse::default();
         }
-        // Hold the browse lock through the transition so a reader cannot see
-        // a cleared startup cache without also seeing that startup has ended.
         self.0.pending.store(false, Ordering::Release);
     }
 }
 
 struct TrackingAdapter {
     tracker: Mutex<Option<Arc<Tracker>>>,
-    #[cfg(windows)]
     saved_index_startup: Arc<SavedIndexStartup>,
     #[cfg(all(test, windows))]
     source_prepare_hook: Option<crate::observation::WindowsSourcePrepareHook>,
@@ -1115,6 +1050,17 @@ impl TrackingAdapter {
                 vec![],
             )?;
             #[cfg(unix)]
+            if !cfg!(debug_assertions)
+                || std::env::var_os("QUICKSAVE_DEV_PROCESS_OBSERVATION").as_deref()
+                    != Some(std::ffi::OsStr::new("1"))
+            {
+                // File tracking uses the Tracker's native filesystem watches.
+                // A process observer is not needed to index, attribute or back up files.
+                let mut status = json!({"state":"disabled"});
+                attach_source_index_status(&mut status, &graph);
+                return Ok(status);
+            }
+            #[cfg(unix)]
             let session = crate::observation::ObservationSession::start_with_source_engine(
                 self.store.clone(),
                 tracker,
@@ -1153,7 +1099,6 @@ impl TrackingAdapter {
             return Ok(tracker.clone());
         }
         // Only browse-specific routes can use the partial Tracker during hydration.
-        #[cfg(windows)]
         self.saved_index_startup.ensure_available()?;
         let bootstrap = self
             .bootstrap
@@ -1168,7 +1113,6 @@ impl TrackingAdapter {
         Ok(tracker)
     }
 
-    #[cfg(windows)]
     fn open_startup_tracker(
         &self,
         progress: &dyn Fn(usize, usize),
@@ -1196,17 +1140,20 @@ impl TrackingAdapter {
             progress,
             on_index,
         )?;
-        // The complete Tracker is usable while source registration proceeds.
-        // The background worker stays suspended until the guarded import returns.
+        // Only publish the mutable owner after all saved records and index
+        // accounting have finished hydrating.
         *self
             .tracker
             .lock()
             .map_err(|_| anyhow!("Native tracker ownership lock failed"))? = Some(tracker.clone());
-        self.saved_index_startup
-            .browse
-            .lock()
-            .map_err(|_| anyhow!("Startup browse lock failed"))?
-            .hydrated = true;
+        #[cfg(windows)]
+        {
+            self.saved_index_startup
+                .browse
+                .lock()
+                .map_err(|_| anyhow!("Startup browse lock failed"))?
+                .hydrated = true;
+        }
         Ok((tracker, background))
     }
 
@@ -1443,7 +1390,6 @@ impl TrackingAdapter {
                         self.store.clone(),
                         engine.clone(),
                         Vec::new(),
-                        None,
                         #[cfg(test)]
                         self.source_prepare_hook.clone(),
                     )
@@ -1625,18 +1571,22 @@ impl TrackingAdapter {
                 // Idle/dashboard startup must not unlock a vault or start
                 // watchers for unverified manual records. Explicit source
                 // browsing/mutation initializes and validates the tracker.
-                let ready = self
-                    .tracker
-                    .lock()
-                    .map_err(|_| anyhow!("Native tracker ownership lock failed"))?
-                    .is_some();
-                if !ready {
-                    return Ok(self.store.sanitized()?["software"].clone());
+                let tracker = match self.tracker.try_lock() {
+                    Ok(slot) => slot.clone(),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                    Err(std::sync::TryLockError::Poisoned(_)) => bail!("Native tracker ownership lock failed"),
+                };
+                if let Some(tracker) = tracker {
+                    // Tracker validates each signed scope before returning an indexed DTO.
+                    return Ok(json!(tracker.software()?));
                 }
-                // Tracker validates each signed scope/policy before returning a
-                // real indexed DTO. Re-reading and parsing the entire state file
-                // once again for every app would turn this into quadratic I/O.
-                Ok(json!(self.tracker()?.software()?))
+                // Show only a pending label, never persisted roots or saved
+                // state as live authority while this owner is initializing.
+                Ok(json!(self.store.document()?.software.iter()
+                    .filter(|record| record.tracking_grant.is_some() && !record.roots.is_empty())
+                    .map(|record| json!({"id":record.id,"name":record.name,"status":"checking",
+                        "verificationPending":true,"tracked":false,"autosave":false,"dirty":false}))
+                    .collect::<Vec<_>>()))
             }
             "approve_software" => self.tracker()?.approve_software(input),
             "add_files" => {
@@ -1790,28 +1740,24 @@ impl TrackingAdapter {
                 )?;
                 Ok(json!({}))
             }
-            "disconnect_provider" => {
-                let provider = dto::id(input, "providerId")?;
-                let tracker = self
-                    .tracker
-                    .lock()
-                    .map_err(|_| anyhow!("Native tracker ownership lock failed"))?
-                    .clone();
-                let Some(tracker) = tracker else {
-                    return Ok(json!({}));
-                };
-                for software in tracker.software()? {
-                    if software["providerId"] == provider {
-                        tracker.configure_autosave(dto::id(&software, "id")?, provider, false)?;
-                    }
-                }
-                Ok(json!({}))
-            }
+
             _ => bail!("This native tracker operation is not supported"),
         }
     }
 }
 impl ServiceTracking for TrackingAdapter {
+    fn disconnect_provider(&self, provider: &str, commit: Box<dyn FnOnce() -> Result<Value> + '_>) -> Result<Value> {
+        // Hold ownership while choosing the path, so first-time Tracker
+        // startup cannot load pre-disconnect records concurrently.
+        let tracker = self.tracker.lock().map_err(|_| anyhow!("Native tracker ownership lock failed"))?;
+        if let Some(tracker_ref) = tracker.clone() {
+            drop(tracker);
+            tracker_ref.disconnect_provider(provider, commit)
+        } else {
+            commit()
+        }
+    }
+
     fn materialize_with_progress(
         &self,
         input: &Value,
@@ -1847,6 +1793,29 @@ impl ServiceTracking for TrackingAdapter {
             self.call_inner(method, input)
         }
     }
+    fn review_manual_upload(
+        &self,
+        software: &str,
+        _provider: &str,
+    ) -> Result<Option<crate::interfaces::ManualUploadRevision>> {
+        // No directory walk, transfer or source DB registration in review.
+        // The fully hydrated native owner must already have a verified index.
+        let (_, tracker) = self.verify_with_tracker(software, || {
+            self.tracker.try_lock().ok().and_then(|slot| slot.clone())
+                .context("The approved file index is not ready for backup review")
+        })?;
+        tracker.bundle_record(software)?;
+        #[cfg(windows)]
+        if self.saved_index_startup.source_ack(software)?.is_some() {
+            // An outdated DB index is never used for capture, but the normal
+            // native rooted path can reconcile the verified source itself.
+            if let Ok(revision) = self.manual_upload_revision(software, _provider) {
+                return Ok(Some(revision));
+            }
+        }
+        Ok(None)
+    }
+
     #[cfg(windows)]
     fn manual_upload_revision(
         &self,
@@ -1899,18 +1868,17 @@ impl ServiceTracking for TrackingAdapter {
     }
 
     #[cfg(windows)]
-    fn reset_manual_upload_readiness(&self) -> Result<()> {
-        let mut acks = self
-            .saved_index_startup
-            .source_acks
-            .lock()
-            .map_err(|_| anyhow!("Source acknowledgement lock failed"))?;
-        if !acks.is_empty() {
-            acks.clear();
-            self.saved_index_startup
-                .manual_progress
-                .fetch_add(1, Ordering::AcqRel);
-        }
+    fn check_manual_upload_revision(&self, software: &str, provider: &str, expected: &str) -> Result<()> {
+        // After a receipt is accepted, Tracker can advance the browse index.
+        // Recheck the original indexed admission and current grant, not that
+        // mutable browse revision. The capture guard verifies the work separately.
+        let ack = self.saved_index_startup.source_ack(software)?
+            .context("The original native source acknowledgement is unavailable")?;
+        let current = self.store.software_record(software)?;
+        let grant_digest = dto::fingerprint(&current["trackingGrant"])?;
+        ensure!(ack.tracking_grant_digest == grant_digest && current["appId"] == ack.scope.instance_id
+            && manual_upload_fingerprint(&ack.scope, provider, &grant_digest)? == expected,
+            "The original indexed upload authority changed");
         Ok(())
     }
 
@@ -1990,12 +1958,14 @@ pub(super) fn bound_manual_upload_revision(
 ) -> Result<crate::interfaces::ManualUploadRevision> {
     let scope = crate::observation::source_index_scope(record)?;
     Ok(crate::interfaces::ManualUploadRevision {
-        fingerprint: dto::fingerprint(&json!({
-            "scope":scope, "providerId":provider,
-            "trackingGrant":dto::fingerprint(&record["trackingGrant"])?,
-        }))?,
+        fingerprint: manual_upload_fingerprint(&scope, provider, &dto::fingerprint(&record["trackingGrant"])?)?,
         snapshot_identity: scope.snapshot_identity,
     })
+}
+
+#[cfg(any(unix, windows))]
+fn manual_upload_fingerprint(scope: &impl serde::Serialize, provider: &str, grant_digest: &str) -> Result<String> {
+    dto::fingerprint(&json!({"scope":scope, "providerId":provider, "trackingGrant":grant_digest}))
 }
 
 pub(super) fn upload_registration(
@@ -2039,6 +2009,101 @@ pub(super) fn authority_roots(record: &Value) -> Result<Value> {
 
 struct EngineAdapter(Arc<NativeEngine>);
 impl ServiceEngine for EngineAdapter {
+    #[cfg(unix)]
+    fn retry_storage_supported(&self) -> bool { true }
+    #[cfg(unix)]
+    fn retry_roots_fingerprint(&self, app: &str) -> Result<String> {
+        self.0.retry_roots_fingerprint(app)
+    }
+    #[cfg(unix)]
+    fn bind_retry_operation(&self, operation: uuid::Uuid,
+        approval: Arc<dyn quicksave_noland::retry_control::NativeRetryApproval>) -> Result<()> {
+        self.0.set_retry_operation_authority(operation, approval)
+    }
+    #[cfg(unix)]
+    fn release_retry_operation(&self, operation: uuid::Uuid) -> Result<()> {
+        self.0.release_retry_operation_authority(operation)
+    }
+    #[cfg(any(unix, windows))]
+    fn original_capture_retryable(&self, operation: uuid::Uuid) -> NativeFuture<'_, bool> {
+        Box::pin(async move { self.0.original_capture_retryable(operation) })
+    }
+    #[cfg(unix)]
+    fn original_unix_completion_ready(&self, operation: uuid::Uuid) -> NativeFuture<'_, bool> {
+        Box::pin(async move { self.0.original_unix_completion_ready(operation) })
+    }
+    #[cfg(unix)]
+    fn recover_completed_ordinary_capture(
+        &self,
+        access: ProviderAccess,
+        binding: Value,
+        original: Arc<quicksave_tracking::NativeFrozenWork>,
+        tracking: Arc<dyn ServiceTracking>,
+        guard: PublishGuard,
+    ) -> NativeFuture<'_, ()> {
+        Box::pin(crate::batch_adapter::recover_completed_ordinary(
+            self.0.clone(), access, binding, original, tracking, guard,
+        ))
+    }
+    #[cfg(windows)]
+    fn original_windows_completion_ready(&self, operation: uuid::Uuid) -> NativeFuture<'_, bool> {
+        Box::pin(async move { self.0.original_windows_completion_ready(operation) })
+    }
+    #[cfg(windows)]
+    fn recover_completed_windows_capture(
+        &self,
+        access: ProviderAccess,
+        operation: uuid::Uuid,
+        original: Arc<quicksave_tracking::NativeFrozenWork>,
+        guard: PublishGuard,
+    ) -> NativeFuture<'_, Arc<dyn quicksave_tracking::NativeCaptureReceipt>> {
+        Box::pin(async move {
+            self.0.recover_completed_capture_guarded(access, operation, original, guard).await
+        })
+    }
+    #[cfg(windows)]
+    fn retry_windows_capture(
+        &self,
+        access: ProviderAccess,
+        operation: uuid::Uuid,
+        original: Arc<quicksave_tracking::NativeFrozenWork>,
+        guard: PublishGuard,
+        controller: Arc<dyn quicksave_noland::capture_control::NativeCaptureController>,
+    ) -> NativeFuture<'_, Value> {
+        Box::pin(async move {
+            self.0.retry_original_capture_guarded(access, operation, original, guard, controller).await
+        })
+    }
+    #[cfg(unix)]
+    fn retry_recovered_ordinary_capture(
+        &self,
+        access: ProviderAccess,
+        binding: Value,
+        original: Arc<quicksave_tracking::NativeFrozenWork>,
+        tracking: Arc<dyn ServiceTracking>,
+        guard: PublishGuard,
+        reconcile_missing_catalog: bool,
+    ) -> NativeFuture<'_, Value> {
+        Box::pin(async move {
+            let work = original.work()?;
+            let frozen = original.header()?["frameReference"].clone();
+            let receipt_seal = original.accepted_receipt()?;
+            let controller = Arc::new(crate::batch_adapter::OriginalRecoveryController::new(
+                tracking, self.0.clone(), Arc::new(binding.clone()), original, &work, receipt_seal.clone(),
+            )?);
+            self.0.retry_recovered_ordinary_capture(
+                access,
+                json!({"binding":binding,"work":work,"frozenWork":frozen,"captureReceipt":receipt_seal}),
+                guard,
+                controller,
+                reconcile_missing_catalog,
+            ).await
+        })
+    }
+    #[cfg(unix)]
+    fn verify_ordinary_retry_commit<'a>(&'a self, binding: &'a Value) -> NativeFuture<'a, ()> {
+        Box::pin(async move { self.0.verify_ordinary_retry_commit(binding).await })
+    }
     #[cfg(any(unix, windows))]
     fn verify_capture_completion<'a>(
         &'a self,
@@ -2107,12 +2172,20 @@ impl ServiceEngine for EngineAdapter {
                 .await
         })
     }
-    fn create_drive_folder<'a>(
+    fn prepare_provider_destination<'a>(
         &'a self,
         access: ProviderAccess,
         guard: PublishGuard,
     ) -> NativeFuture<'a, Value> {
-        Box::pin(async move { self.0.create_drive_folder(&access, guard).await })
+        #[cfg(any(unix, windows))]
+        return Box::pin(async move { self.0.prepare_provider_destination(&access, guard).await });
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (access, guard);
+            Box::pin(async {
+                anyhow::bail!(quicksave_noland::ProviderRootCreationFailure::UnsupportedPlatform)
+            })
+        }
     }
     fn upload_guarded<'a>(
         &'a self,
@@ -2414,6 +2487,351 @@ mod tests {
         refreshed.shutdown().unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_reviewed_zed_discovery_creates_one_real_indexed_bundle() {
+        use crate::interfaces::{NativeDiscovery, ServiceDiscovery};
+        use std::os::unix::fs::PermissionsExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let base = temporary.path().canonicalize().unwrap();
+        let data = base.join("workspace-data");
+        let home = base.join("fixture-home");
+        let xdg_data = home.join(".local/share");
+        let desktop = xdg_data.join("applications");
+        let config = home.join(".config");
+        let installation = home.join(".local/zed.app");
+        let executable = installation.join("bin/zed");
+        for path in [
+            desktop.clone(),
+            config.join("zed"),
+            installation.join("bin"),
+            installation.join("lib"),
+            installation.join("libexec"),
+            installation.join("share"),
+        ] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(&executable, b"synthetic executable").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(installation.join("share/resource"), b"synthetic resource").unwrap();
+        std::fs::write(config.join("zed/settings.json"), b"{}\n").unwrap();
+        std::fs::write(
+            desktop.join("dev.zed.Zed.desktop"),
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Synthetic Zed\nExec={} %U\n",
+                executable.display()
+            ),
+        )
+        .unwrap();
+
+        let discovery = NativeDiscovery::new(&home, &data, true).unwrap();
+        let mut scope = discovery.tracking_scope().unwrap();
+        assert!(scope["baseDirectories"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(installation)));
+        let paths = [xdg_data, config, installation];
+        scope["baseDirectories"] = json!(paths);
+        let proofs = paths.iter().map(|path| json!({"path":path,"kind":"directory",
+            "identity":quicksave_platform::SafeRoot::open(path).unwrap().identity().unwrap(),
+        })).collect::<Vec<_>>();
+        let report = discovery
+            .software_bundles_approved(&json!({
+                "baseDirectories":proofs,"excludedPaths":scope["excludedPaths"],
+            }))
+            .unwrap();
+        let store = WorkspaceStore::open_with_vault(
+            &data,
+            Arc::new(quicksave_state::MemoryVault::default()),
+        )
+        .unwrap();
+        let tracker = Tracker::open(
+            Arc::new(StoreAdapter(store.clone(), None)),
+            Arc::new(|_| bail!("no autosave in this fixture")),
+            TrackingPolicy::new(&data),
+        )
+        .unwrap();
+        let result = crate::enrollment::materialize(
+            &store,
+            &tracker,
+            &json!({
+                "report":report,"replacePolicy":true,"nativeScope":scope,"_approvedPaths":proofs,
+            }),
+        )
+        .unwrap();
+        let bundles = result["bundles"].as_array().unwrap();
+        assert_eq!(bundles.len(), 1, "{result}");
+        let id = bundles[0]["id"].as_str().unwrap();
+        assert!(store.verify_tracking_grant(id).unwrap());
+        let record = store.software_record(id).unwrap();
+        assert_eq!(record["fileCount"], 3);
+        let roots = record["roots"].as_array().unwrap();
+        assert!(roots.iter().any(|root| root["role"] == "installation"));
+        assert!(roots.iter().any(|root| {
+            root["role"] == "runtime"
+                || root["source"]["roles"]
+                    .as_array()
+                    .is_some_and(|roles| roles.contains(&json!("runtime")))
+        }));
+        assert!(record["bundleIndexSource"].is_object());
+        assert_eq!(record["autosave"], false);
+        assert_ne!(record["status"], "saved");
+        tracker.shutdown().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_text_editor_exact_session_and_drafts_index_together_but_aliases_fail() -> Result<()> {
+        use quicksave_platform::SafeRoot;
+
+        for alias in [false, true] {
+            let temporary = tempfile::tempdir()?;
+            let base = temporary.path().canonicalize()?;
+            let data = base.join("workspace");
+            let bin = base.join("usr/bin");
+            let resources = base.join("usr/share/gnome-text-editor");
+            let styles = resources.join("styles");
+            let xdg = base.join("home/.local/share");
+            let app_data = xdg.join("org.gnome.TextEditor");
+            let drafts = app_data.join("drafts");
+            for path in [&bin, &styles, &drafts] {
+                std::fs::create_dir_all(path)?;
+            }
+            let executable = bin.join("gnome-text-editor");
+            let session = app_data.join("session.gvariant");
+            std::fs::write(&executable, b"synthetic executable")?;
+            std::fs::write(styles.join("style.xml"), b"synthetic style")?;
+            std::fs::write(&session, b"synthetic session")?;
+            std::fs::write(app_data.join("unrelated.txt"), b"not approved")?;
+            std::fs::write(bin.join("another-tool"), b"not approved")?;
+            if alias {
+                std::fs::hard_link(&session, drafts.join("draft.txt"))?;
+            } else {
+                std::fs::write(drafts.join("draft.txt"), b"synthetic draft")?;
+            }
+
+            let app_id = "xdg-desktop:org.gnome.TextEditor.desktop";
+            let evidence = json!([{"kind":"reviewed_exact_product_mapping","identifier":app_id}]);
+            let root = |id: &str, path: &Path, kind: &str, class: &str| -> Result<Value> {
+                let (device, inode) = if kind == "directory" {
+                    let id = SafeRoot::open(path)?.identity()?;
+                    (id.device, id.file_id[0])
+                } else {
+                    let parent = SafeRoot::open(path.parent().unwrap())?;
+                    let file = parent.file_metadata(path.file_name().unwrap().to_str().unwrap())?;
+                    (file.device, file.file_id[0])
+                };
+                Ok(
+                    json!({"rootId":id,"path":path,"classification":class,"roles":[class],
+                    "nativeIdentity":{"platform":"unix","device":device,"inode":inode,"kind":kind},
+                    "status":"verified_candidate","ownership":"reviewed_exact_product_mapping",
+                    "evidence":evidence}),
+                )
+            };
+            let report = json!({"bundlePlans":[{
+                "platform":"linux","appId":app_id,"productId":app_id,"displayName":"Text Editor",
+                "sourceIdentity":{"app_id":"desktop:org.gnome.TextEditor.desktop","display_name":"Text Editor",
+                    "canonical_executable":executable,"desktop_entry_id":"org.gnome.TextEditor.desktop",
+                    "steam_app_id":null,"launcher":"native","aliases":[],"identity_confidence":1.0,"icon_path":null},
+                "identityEvidence":evidence,"sourceRoots":[
+                    root("runtime", &executable, "regular_file", "runtime")?,
+                    root("styles", &styles, "directory", "install")?,
+                    root("drafts", &drafts, "directory", "save")?,
+                    root("session", &session, "regular_file", "save")?,
+                ],"rootsComplete":false,"unresolvedRoots":[],"unresolvedReasons":[],
+            }]});
+            let paths = [&bin, &resources, &xdg];
+            let proofs = paths
+                .iter()
+                .map(|path| {
+                    Ok(json!({"path":path,"kind":"directory",
+                        "identity":SafeRoot::open(path)?.identity()?,
+                    }))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let store = WorkspaceStore::open_with_vault(
+                &data,
+                Arc::new(quicksave_state::MemoryVault::default()),
+            )?;
+            let tracker = Tracker::open(
+                Arc::new(StoreAdapter(store.clone(), None)),
+                Arc::new(|_| bail!("no autosave in this fixture")),
+                TrackingPolicy::new(&data),
+            )?;
+            let result = crate::enrollment::materialize(
+                &store,
+                &tracker,
+                &json!({
+                    "report":report,"replacePolicy":true,"_approvedPaths":proofs,
+                    "nativeScope":{"baseDirectories":paths,"excludedPaths":[data]},
+                    "roles":["installation","runtime","save","config"],
+                }),
+            )?;
+            let bundles = result["bundles"].as_array().unwrap();
+            if alias {
+                assert!(bundles.is_empty(), "{result}");
+                assert!(
+                    result["diagnostics"]
+                        .to_string()
+                        .contains("a selected native file aliases another bundle root"),
+                    "{result}"
+                );
+            } else {
+                assert_eq!(bundles.len(), 1, "{result}");
+                let id = dto::id(&bundles[0], "id")?;
+                let record = store.software_record(id)?;
+                assert!(store.verify_tracking_grant(id)?);
+                assert_eq!(record["fileCount"], 4);
+                assert_eq!(record["roots"].as_array().unwrap().len(), 4);
+                assert!(record["roots"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|root| root["path"] == json!(app_data)
+                        && root["allowedFiles"] == json!(["session.gvariant"])));
+                let files = tracker.file_listing(id, None, 20)?;
+                let files: std::collections::BTreeSet<_> = files["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|file| file["path"].as_str().unwrap())
+                    .collect();
+                assert_eq!(
+                    files,
+                    [
+                        "gnome-text-editor",
+                        "style.xml",
+                        "draft.txt",
+                        "session.gvariant"
+                    ]
+                    .into_iter()
+                    .collect()
+                );
+            }
+            tracker.shutdown()?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_debian_steam_indexes_client_game_manifest_and_saves_from_pinned_roots() -> Result<()> {
+        use crate::interfaces::{NativeDiscovery, ServiceDiscovery};
+        use quicksave_platform::SafeRoot;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let temporary = tempfile::tempdir()?;
+        let base = temporary.path().canonicalize()?;
+        let home = base.join("fixture-home");
+        let data = base.join("workspace");
+        let steam = home.join(".steam/debian-installation");
+        let steamapps = steam.join("steamapps");
+        let install = steamapps.join("common/Fixture Game");
+        let manifest = steamapps.join("appmanifest_480.acf");
+        let save = steam.join("userdata/100/480/remote");
+        let launchers = home.join(".local/share/applications");
+        for path in [&install, &save, &launchers, &steam.join("ubuntu12_32"), &steam.join("deb-installer")] {
+            std::fs::create_dir_all(path)?;
+        }
+        std::fs::write(install.join("game.exe"), b"synthetic game")?;
+        std::fs::write(save.join("slot.sav"), b"synthetic slot")?;
+        std::fs::write(steam.join("userdata/100/private-fixture"), b"not a game root")?;
+        std::fs::write(&manifest,
+            r#""AppState" { "appid" "480" "name" "Fixture Game" "installdir" "Fixture Game" "InstalledDepots" { "481" { "manifest" "451261312" } } }"#,
+        )?;
+        let client = steam.join("ubuntu12_32/steam");
+        std::fs::write(&client, b"synthetic client")?;
+        std::fs::set_permissions(&client, std::fs::Permissions::from_mode(0o755))?;
+        let reviewed = steam.join("deb-installer/steam.desktop");
+        let launcher = launchers.join("steam.desktop");
+        let desktop = "[Desktop Entry]\nName=Steam\nType=Application\nExec=/usr/games/steam %U\n";
+        std::fs::write(&reviewed, desktop)?;
+        symlink(&reviewed, &launcher)?;
+        symlink(&steam, home.join(".steam/steam"))?;
+        let tool = steamapps.join("common/Proton - Experimental");
+        std::fs::create_dir(&tool)?;
+        std::fs::write(tool.join("proton"), b"not part of the game")?;
+        std::fs::write(steamapps.join("appmanifest_1493710.acf"),
+            r#""AppState" { "appid" "1493710" "name" "Proton Experimental" "installdir" "Proton - Experimental" }"#,
+        )?;
+        let discovery = NativeDiscovery::new(&home, &data, true)?;
+        let paths = [&launchers, &steam];
+        let proofs = paths.iter().map(|path| Ok(json!({
+            "path":path,"kind":"directory","identity":SafeRoot::open(path)?.identity()?,
+        }))).collect::<Result<Vec<_>>>()?;
+        let scan = |bases: &[Value]| discovery.software_bundles_approved(&json!({
+            "baseDirectories":bases,"excludedPaths":[],
+        }));
+        let report = scan(&proofs)?;
+        let plans = report["bundlePlans"].as_array().unwrap();
+        assert_eq!(plans.len(), 2, "{report}");
+        let game = plans.iter().find(|plan| plan["sourceIdentity"]["steam_app_id"] == 480).unwrap();
+        for path in [&install, &manifest] {
+            assert!(game["sourceRoots"].as_array().unwrap().iter().any(|root| root["path"] == json!(path)));
+        }
+        assert_eq!(plans[0]["sourceIdentity"]["canonical_executable"], json!(client));
+        assert!(scan(&proofs[..1])?["bundlePlans"].as_array().unwrap().is_empty(), "No Steam base grant");
+
+        let store = WorkspaceStore::open_with_vault(&data, Arc::new(quicksave_state::MemoryVault::default()))?;
+        let tracker = Tracker::open(
+            Arc::new(StoreAdapter(store.clone(), None)),
+            Arc::new(|_| bail!("no autosave in this fixture")),
+            TrackingPolicy::new(&data),
+        )?;
+        let result = crate::enrollment::materialize(&store, &tracker, &json!({
+            "report":report,"replacePolicy":true,"_approvedPaths":proofs,
+            "nativeScope":{"baseDirectories":paths,"excludedPaths":[data]},
+        }))?;
+        let bundles = result["bundles"].as_array().unwrap();
+        assert_eq!(bundles.len(), 2, "{result}");
+        let game_bundle = bundles.iter().find(|bundle| bundle["name"] == "Fixture Game").unwrap();
+        let game_id = dto::id(game_bundle, "id")?;
+        let record = store.software_record(game_id)?;
+        assert!(store.verify_tracking_grant(game_id)?);
+        assert_eq!(record["fileCount"], 3, "only game, one manifest and one app-owned save");
+        assert!(record["roots"].as_array().unwrap().iter().any(|root|
+            root["path"] == json!(steamapps) && root["allowedFiles"] == json!(["appmanifest_480.acf"])));
+        tracker.shutdown()?;
+
+        // A different symlink must not inherit the Steam launcher exception.
+        let other = steam.join("deb-installer/lookalike.desktop");
+        std::fs::write(&other, desktop)?;
+        std::fs::remove_file(&launcher)?;
+        symlink(other, launcher)?;
+        assert_eq!(scan(&proofs)?["bundlePlans"].as_array().unwrap().len(), 1);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_flatpak_steam_library_needs_its_own_retained_base() -> Result<()> {
+        use crate::interfaces::{NativeDiscovery, ServiceDiscovery};
+        use quicksave_platform::SafeRoot;
+
+        let temporary = tempfile::tempdir()?;
+        let base = temporary.path().canonicalize()?;
+        let home = base.join("fixture-home");
+        let sandbox = home.join(".var/app");
+        let flatpak = sandbox.join("com.valvesoftware.Steam/data/Steam");
+        let game = flatpak.join("steamapps/common/Fixture Game");
+        std::fs::create_dir_all(&game)?;
+        std::fs::write(game.join("game"), b"synthetic game")?;
+        std::fs::write(flatpak.join("steamapps/appmanifest_480.acf"),
+            r#""AppState" { "appid" "480" "name" "Fixture Game" "installdir" "Fixture Game" }"#,
+        )?;
+        let discovery = NativeDiscovery::new(&home, &base.join("workspace"), true)?;
+        assert!(discovery.tracking_scope()?["baseDirectories"].as_array().unwrap().contains(&json!(flatpak)));
+        let scan = |path: &Path| discovery.software_bundles_approved(&json!({
+            "baseDirectories":[{"path":path,"kind":"directory","identity":SafeRoot::open(path)?.identity()?}],
+            "excludedPaths":[],
+        }));
+        assert!(scan(&sandbox)?["bundlePlans"].as_array().unwrap().is_empty());
+        let report = scan(&flatpak)?;
+        assert_eq!(report["bundlePlans"][0]["sourceIdentity"]["steam_app_id"], 480);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn native_enrollment_persists_real_index_and_polling_never_hashes_app_data() {
         let temporary = tempfile::tempdir().unwrap();
@@ -2572,6 +2990,7 @@ mod tests {
         .unwrap();
         let adapter = TrackingAdapter {
             tracker: Mutex::new(Some(Arc::new(tracker))),
+            saved_index_startup: Default::default(),
             store: store.clone(),
             bootstrap: None,
             engine: None,
@@ -2628,6 +3047,7 @@ mod tests {
         vault.deny_access(true).unwrap();
         let adapter = TrackingAdapter {
             tracker: Mutex::new(None),
+            saved_index_startup: Default::default(),
             store: store.clone(),
             engine: None,
             observation: Mutex::new(None),
@@ -2639,8 +3059,7 @@ mod tests {
             }),
         };
         let software = adapter.call("software", &json!({})).unwrap();
-        assert_eq!(software[0]["tracked"], false);
-        assert_eq!(software[0]["autosave"], false);
+        assert!(software.as_array().unwrap().is_empty(), "Unsigned edited rows are not approved file sources");
         assert!(adapter.tracker.lock().unwrap().is_none());
         assert!(vault.access_log().unwrap()["reads"]
             .as_array()

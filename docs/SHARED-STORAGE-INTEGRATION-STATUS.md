@@ -4,6 +4,15 @@ This is **not a completion/acceptance record**. The binding scope remains
 [FULL-SHARED-STORAGE-CONTRACT.md](FULL-SHARED-STORAGE-CONTRACT.md), including the
 original optimizations. The older workspace-v2/folder preview is not parity.
 
+## Live pipeline port — December 7, 2026
+
+The current scan/capture/download adaptation uses the live No Land commit
+`6054cdf4d6223488f19a9a07ad10557b0b102b9f`, not the older snapshot as the
+behavioral reference. See [LIVE-PIPELINE-PORT.md](LIVE-PIPELINE-PORT.md) for the
+implemented paths, native safety differences, test results and remaining parity
+gaps. Earlier validation checkpoints below remain historical, not acceptance of
+this revision.
+
 ## Normal-mode macOS follow-up
 
 ### User-directed NSWorkspace / Launch Services discovery

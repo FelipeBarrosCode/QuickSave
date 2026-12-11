@@ -103,6 +103,140 @@ fn nested_escape_is_rejected_before_creation() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn reviewed_linux_link_matches_exact_text_without_relaxing_strict_apis() -> Result<()> {
+    let temp = isolated();
+    let install = temp.path().join("usr/lib/example");
+    let program = install.join("program");
+    let config = temp.path().join("usr/share/example/config");
+    fs::create_dir_all(&program)?;
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::write(&config, b"fixture")?;
+    let relative_target = "../../../share/example/config";
+    symlink(relative_target, program.join("relative"))?;
+    symlink(&config, program.join("absolute"))?;
+
+    let root = SafeRoot::open(&install)?;
+    for name in ["program/relative", "program/absolute"] {
+        assert!(root.matches_reviewed_linux_link(name, &config)?);
+        assert!(root.read_link(name).is_err());
+        assert!(root.read_file(name).is_err());
+    }
+    assert!(root.entries().is_err());
+    assert!(root.metadata_entries().is_err());
+    for target in [relative_target, config.to_str().unwrap()] {
+        assert!(root
+            .create_new_relative_symlink("program/new", target, None)
+            .is_err());
+    }
+    assert!(fs::symlink_metadata(program.join("new")).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reviewed_linux_link_does_not_normalize_either_spelling() -> Result<()> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+    let temp = isolated();
+    let install = temp.path().join("install");
+    let expected = temp.path().join("share/config");
+    fs::create_dir(&install)?;
+    let root = SafeRoot::open(&install)?;
+    let absolute = expected.to_str().unwrap();
+    for (index, target) in [
+        "../share/other".into(),
+        "./../share/config".into(),
+        "../install/../share/config".into(),
+        "../share/./config".into(),
+        "../share//config".into(),
+        "../share/config/".into(),
+        format!("/{absolute}"),
+        format!("{absolute}/"),
+        format!("{}/share/./config", temp.path().display()),
+        format!("{}/other/../share/config", temp.path().display()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let leaf = format!("link-{index}");
+        symlink(&target, install.join(&leaf))?;
+        assert!(
+            !root.matches_reviewed_linux_link(&leaf, &expected)?,
+            "{target}"
+        );
+    }
+    let non_utf8 = Path::new(OsStr::from_bytes(b"../share/config\xff"));
+    symlink(non_utf8, install.join("non-utf8"))?;
+    assert!(!root.matches_reviewed_linux_link("non-utf8", &expected)?);
+
+    symlink(&expected, install.join("valid"))?;
+    for invalid in [
+        "share/config".into(),
+        format!("/{absolute}"),
+        format!("{absolute}/"),
+        format!("{absolute}\0"),
+        format!("{absolute}\n"),
+        format!("{}/share//config", temp.path().display()),
+        format!("{}/share/./config", temp.path().display()),
+        format!("{}/other/../share/config", temp.path().display()),
+    ] {
+        assert!(root
+            .matches_reviewed_linux_link("valid", Path::new(&invalid))
+            .is_err());
+    }
+    assert!(root
+        .matches_reviewed_linux_link("valid", Path::new(OsStr::from_bytes(b"/bad\xff")))
+        .is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reviewed_linux_link_can_match_dangling_text_but_requires_a_symlink() -> Result<()> {
+    let temp = isolated();
+    let install = temp.path().join("install");
+    fs::create_dir(&install)?;
+    symlink("../missing/target", install.join("link"))?;
+    symlink(".", install.join("here"))?;
+    symlink("..", install.join("above"))?;
+    fs::write(install.join("regular"), b"not a link")?;
+    let root = SafeRoot::open(&install)?;
+    let missing = temp.path().join("missing/target");
+    assert!(!missing.exists());
+    assert!(root.matches_reviewed_linux_link("link", &missing)?);
+    assert!(root.matches_reviewed_linux_link("here", &install)?);
+    assert!(root.matches_reviewed_linux_link("above", temp.path())?);
+    assert!(root
+        .matches_reviewed_linux_link("regular", &missing)
+        .is_err());
+    assert!(root
+        .matches_reviewed_linux_link("not-there", &missing)
+        .is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn reviewed_linux_link_refuses_linked_parents_and_replaced_roots() -> Result<()> {
+    let temp = isolated();
+    let install = temp.path().join("install");
+    let expected = temp.path().join("target");
+    fs::create_dir_all(install.join("real"))?;
+    symlink("real", install.join("alias"))?;
+    symlink("../../target", install.join("real/link"))?;
+    let root = SafeRoot::open(&install)?;
+    assert!(root.matches_reviewed_linux_link("real/link", &expected)?);
+    assert!(root.matches_reviewed_linux_link("alias/link", &expected).is_err());
+
+    fs::rename(&install, temp.path().join("old"))?;
+    fs::create_dir_all(install.join("real"))?;
+    symlink("../../target", install.join("real/link"))?;
+    assert!(root.matches_reviewed_linux_link("real/link", &expected).is_err());
+    Ok(())
+}
+
 #[test]
 fn windows_looking_targets_remain_literal_relative_unix_names() -> Result<()> {
     let temp = isolated();

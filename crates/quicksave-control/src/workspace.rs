@@ -43,6 +43,7 @@ pub enum Action {
     RefreshAppTracking,
     TrackSoftware,
     AddFiles,
+    AddFolder,
     SetProvider,
     SetAutosave,
     Upload,
@@ -77,6 +78,7 @@ impl Action {
             "refresh_app_tracking" => Self::RefreshAppTracking,
             "track_software" => Self::TrackSoftware,
             "add_files" => Self::AddFiles,
+            "add_folder" => Self::AddFolder,
             "set_provider" => Self::SetProvider,
             "set_autosave" => Self::SetAutosave,
             "upload" => Self::Upload,
@@ -112,6 +114,7 @@ impl Action {
             Self::RefreshAppTracking => "refresh_app_tracking",
             Self::TrackSoftware => "track_software",
             Self::AddFiles => "add_files",
+            Self::AddFolder => "add_folder",
             Self::SetProvider => "set_provider",
             Self::SetAutosave => "set_autosave",
             Self::Upload => "upload",
@@ -149,6 +152,7 @@ impl Action {
             Self::EnableAppTracking => "Change automatic native application tracking and real bundle indexing",
             Self::RefreshAppTracking => "Reconcile real application identities, approved roots and bundle file indices",
             Self::AddFiles => "Track only the listed individual local files",
+            Self::AddFolder => "Index and watch eligible files in the approved folder and its descendants, including future files. This does not authorize uploads or enable Autosave.",
             Self::SetProvider => "Change this software's backup provider",
             Self::SetAutosave => "Change background autosave for this software and provider",
             Self::Upload => "Read the approved software selection and append a cloud backup",
@@ -234,6 +238,7 @@ impl Request {
             Action::EnableAppTracking => &["enabled", "defaultProviderId", "roles"],
             Action::TrackSoftware => &["appId", "name", "roots", "providerId"],
             Action::AddFiles => &["paths", "providerId"],
+            Action::AddFolder => &["roots", "providerId"],
             Action::SetProvider => &["softwareId", "providerId"],
             Action::SetAutosave => &["softwareId", "providerId", "enabled"],
             Action::Upload => &["softwareId", "providerId", "fileIds"],
@@ -328,6 +333,15 @@ impl Request {
                     absolute_path(path)?;
                 }
             }
+            Action::AddFolder => {
+                let roots = params["roots"]
+                    .as_array()
+                    .filter(|roots| roots.len() == 1)
+                    .context("Folder tracking requires exactly one approved folder")?;
+                let root = &roots[0];
+                fields(root, &["path"])?;
+                absolute_path(required_text(root, "path", 4096)?)?;
+            }
             Action::SetAutosave => {
                 ensure!(
                     params.get("enabled").and_then(Value::as_bool).is_some(),
@@ -375,7 +389,10 @@ impl Request {
             "restorePreviewId",
         ] {
             if allowed.contains(&field) {
-                let optional = matches!(action, Action::TrackSoftware | Action::AddFiles);
+                let optional = matches!(
+                    action,
+                    Action::TrackSoftware | Action::AddFiles | Action::AddFolder
+                );
                 if optional {
                     optional_text(&params, field, 4096)?;
                 } else {
@@ -384,8 +401,14 @@ impl Request {
             }
         }
         // Every non-secret top-level label may appear in a native dialog.
-        for field in ["bucket", "prefix", "clientId"] {
+        for field in ["bucket", "clientId"] {
             optional_text(&params, field, 4096)?;
+        }
+        if let Some(prefix) = params.get("prefix") {
+            let prefix = prefix.as_str().context("Provider prefix must be text")?;
+            if !prefix.is_empty() {
+                display_text(prefix, 4096)?;
+            }
         }
         Ok(Self {
             action,
@@ -444,6 +467,13 @@ impl Request {
                 "Local vault format does not match the requested native action"
             );
         }
+        if let Some(setup) = scope.get("providerSetup") {
+            ensure!(
+                scope.get("driveFolder").is_none(),
+                "Native approval cannot combine provider setup with legacy Drive folder authority"
+            );
+            ProviderSetup::parse(setup)?.verify(self.action, &self.params, &scope["provider"])?;
+        }
         if scope.get("driveFolder").is_some() {
             let folder = required_text(&scope, "driveFolder", 4096)?;
             let profile = &scope["provider"];
@@ -464,6 +494,12 @@ impl Request {
                     _ => false,
                 },
                 "Folder creation requires the exact native Google Drive scope"
+            );
+        }
+        if let Some(completion_only) = scope.get("completionOnly") {
+            ensure!(
+                self.action == Action::Retry && completion_only.is_boolean(),
+                "Completion-only scope requires a native retry approval"
             );
         }
         if self.action == Action::DeleteCloud {
@@ -544,10 +580,22 @@ impl Request {
     }
 
     pub fn confirmation_message(&self) -> Result<String> {
-        let mut message = format!("{}\n\n", self.action.description());
-        if let Some(folder) = self.scope["driveFolder"].as_str() {
+        let completion_only = self.action == Action::Retry && self.scope["completionOnly"] == true;
+        let description = if completion_only {
+            "Verify the original completed backup without uploading files"
+        } else {
+            self.action.description()
+        };
+        let mut message = format!("{description}\n\n");
+        if completion_only {
+            message.push_str("Read the original published backup proof and acknowledge only its captured revision. Newer changes remain unsaved. No capture, upload or deletion is authorized.\n\n");
+        }
+        let provider_setup = self.scope.get("providerSetup");
+        if let Some(setup) = provider_setup {
+            ProviderSetup::parse(setup)?.append_confirmation(&mut message);
+        } else if let Some(folder) = self.scope["driveFolder"].as_str() {
             display_text(folder, 4096)?;
-            message.push_str(&format!("Google Drive folder: {folder}\nIf the folder is missing, create this path (including missing parents) and verify it. This does not upload files or grant future writes.\n\n"));
+            message.push_str(&format!("Google Drive folder: {folder}\nIf the folder is missing, create this path (including missing parents) and verify it. If the repository is verified empty, create only missing QuickSave setup directories inside it. This does not upload files, create a catalog, or grant future writes.\n\n"));
         } else if self.action == Action::VerifyProvider {
             message.push_str("This is a read-only check.\n\n");
         }
@@ -572,7 +620,15 @@ impl Request {
             ("No Land state file (read only)", "stateFile"),
             ("EMPTY destination", "destination"),
         ] {
+            if provider_setup.is_some() && matches!(name, "kind" | "bucket" | "prefix") {
+                continue;
+            }
             if let Some(text) = self.params.get(name).and_then(Value::as_str) {
+                let text = if name == "prefix" && text.is_empty() {
+                    "(empty; destination root)"
+                } else {
+                    text
+                };
                 display_text(text, 4096)?;
                 message.push_str(&format!("{label}: {text}\n"));
             }
@@ -676,22 +732,24 @@ impl Request {
             }
         }
         if let Some(provider) = self.scope.get("provider") {
-            for (key, label) in [
-                ("kind", "Connected provider type"),
-                ("bucket", "Connected bucket / container"),
-                ("prefix", "Connected cloud prefix"),
-            ] {
-                if let Some(text) = provider
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.is_empty())
-                {
-                    display_text(text, 4096)?;
-                    message.push_str(&format!("{label}: {text}\n"));
+            if provider_setup.is_none() {
+                for (key, label) in [
+                    ("kind", "Connected provider type"),
+                    ("bucket", "Connected bucket / container"),
+                    ("prefix", "Connected cloud prefix"),
+                ] {
+                    if let Some(text) = provider
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        display_text(text, 4096)?;
+                        message.push_str(&format!("{label}: {text}\n"));
+                    }
                 }
             }
             if let Some(fields) = provider.get("publicScope").and_then(Value::as_object) {
-                append_destination_fields(&mut message, fields)?;
+                append_destination_fields(&mut message, fields, provider_setup.is_none())?;
             }
         }
         if matches!(self.action, Action::ConnectProvider | Action::ConnectOauth) {
@@ -699,7 +757,7 @@ impl Request {
             // used. They must be visible in native consent, not merely hashed
             // into an opaque scope. Never render arbitrary provider fields.
             if let Some(fields) = self.params.get("fields").and_then(Value::as_object) {
-                append_destination_fields(&mut message, fields)?;
+                append_destination_fields(&mut message, fields, provider_setup.is_none())?;
             }
         }
         for path in self.directory_paths()? {
@@ -844,6 +902,206 @@ impl Request {
     }
 }
 
+struct ProviderSetup<'a> {
+    kind: &'a str,
+    object_root_label: Option<&'static str>,
+    bucket: Option<&'a str>,
+    prefix: &'a str,
+}
+
+impl<'a> ProviderSetup<'a> {
+    fn parse(value: &'a Value) -> Result<Self> {
+        fields(value, &["kind", "bucket", "prefix"])?;
+        let kind = required_text(value, "kind", 128)?;
+        let object_root_label = match kind {
+            "amazon_s3" | "backblaze_b2" | "cloudflare_r2" | "wasabi" | "generic_s3"
+            | "google_cloud_storage" => Some("bucket"),
+            "digitalocean_spaces" => Some("space"),
+            "azure_blob" => Some("container"),
+            "google_drive" | "microsoft_onedrive" | "dropbox" | "box" | "sftp" | "webdav" => None,
+            _ => bail!("Unknown provider kind in native setup scope"),
+        };
+        let bucket = match (object_root_label, value.get("bucket")) {
+            (Some(_), Some(Value::String(bucket))) => {
+                display_text(bucket, 1024)?;
+                ensure!(
+                    !bucket.contains(['/', '\\', ':'])
+                        && !bucket.chars().any(char::is_whitespace)
+                        && !matches!(bucket.as_str(), "." | ".."),
+                    "Invalid bucket, space, or container in native setup scope"
+                );
+                Some(bucket.as_str())
+            }
+            (None, Some(Value::Null)) => None,
+            _ => bail!("Native provider setup requires an exact bucket or explicit null"),
+        };
+        let prefix = value["prefix"]
+            .as_str()
+            .context("Missing native provider setup prefix")?;
+        if !prefix.is_empty() {
+            display_text(prefix, 4096)?;
+            ensure!(
+                !prefix.contains(['\\', ':'])
+                    && !prefix.split('/').any(|part| matches!(part, "." | "..")),
+                "Invalid native provider setup prefix"
+            );
+        }
+        Ok(Self {
+            kind,
+            object_root_label,
+            bucket,
+            prefix,
+        })
+    }
+
+    fn verify(&self, action: Action, params: &Value, profile: &Value) -> Result<()> {
+        let (target, input_fields, default_folder) = match action {
+            Action::ConnectProvider | Action::ConnectOauth => {
+                let kind = required_text(params, "kind", 128)?;
+                let oauth = matches!(
+                    self.kind,
+                    "google_drive" | "microsoft_onedrive" | "dropbox" | "box"
+                );
+                ensure!(
+                    canonical_provider_kind(kind) == self.kind
+                        && oauth == (action == Action::ConnectOauth),
+                    "Native setup provider kind does not match the requested connection"
+                );
+                (params, &params["fields"], "QuickSave")
+            }
+            Action::VerifyProvider => {
+                ensure!(
+                    profile["id"] == params["providerId"]
+                        && profile["kind"] == self.kind
+                        && profile["origin"] == "quicksave"
+                        && profile["readOnly"] == false
+                        && profile["sourceProfileId"].is_null()
+                        && profile["authorityRevision"].as_u64().unwrap_or_default() == 0
+                        && matches!(profile["status"].as_str(), Some("error" | "connecting")),
+                    "Provider setup requires the selected unverified writable QuickSave connection"
+                );
+                (profile, &profile["publicScope"], "Noland Shared Storage")
+            }
+            _ => bail!("Provider setup requires a native connect or connection check"),
+        };
+        // The store uses top-level destinations before the provider fields.
+        // Compare the effective adapter path, not the raw UI spelling of it.
+        let bucket = optional_provider_target(target.get("bucket"))?.or(provider_target_field(
+            input_fields,
+            &["bucket", "space_name", "container"],
+        )?);
+        let prefix_fields: &[&str] = match (action, self.kind) {
+            (Action::ConnectOauth, _) => &["folder"],
+            (Action::VerifyProvider, "sftp") => &["remote_path"],
+            (Action::VerifyProvider, _) if self.object_root_label.is_some() => &[],
+            _ => &["folder", "remote_path"],
+        };
+        let prefix = optional_provider_target(target.get("prefix"))?
+            .or(provider_target_field(input_fields, prefix_fields)?)
+            .unwrap_or(if self.object_root_label.is_some() {
+                ""
+            } else {
+                default_folder
+            });
+        if !prefix.is_empty() {
+            display_text(prefix, 4096)?;
+        }
+        ensure!(
+            bucket == self.bucket && effective_provider_prefix(self.kind, prefix) == self.prefix,
+            "Provider setup requires the exact requested native destination"
+        );
+        Ok(())
+    }
+
+    fn append_confirmation(&self, message: &mut String) {
+        message.push_str(&format!("Setup provider type: {}\n", self.kind));
+        let prefix = if self.prefix.is_empty() {
+            "(empty; destination root)".to_owned()
+        } else {
+            format!("{:?}", self.prefix)
+        };
+        if let Some((label, bucket)) = self.object_root_label.zip(self.bucket) {
+            message.push_str(&format!(
+                "Setup {label}: {bucket:?}\nSetup prefix: {prefix}\nCreate only this exact {label}, and only if the provider confirms it is missing and the credentials permit creation. This may incur provider charges. A virtual subprefix is created only by separately authorized backup uploads.\n"
+            ));
+        } else {
+            message.push_str(&format!("Setup folder: {prefix}\n"));
+            let is_root = self.prefix.is_empty() || (self.kind == "sftp" && self.prefix == "/");
+            message.push_str(if is_root {
+                "Check the destination root; no folder creation is authorized.\n"
+            } else {
+                "Create this exact folder path (including missing parents) only if the provider confirms it is missing. If the repository is verified empty, create only missing QuickSave setup directories inside it.\n"
+            });
+        }
+        message.push_str("No placeholders, test data, or catalog will be written. Existing backups will not be modified. This does not authorize future uploads.\n\n");
+    }
+}
+
+fn effective_provider_prefix<'a>(kind: &str, prefix: &'a str) -> &'a str {
+    // Mirror default_storage_root/RcloneRoot::remote_path. Only SFTP preserves
+    // an absolute leading slash; an all-slash SFTP path is the server root.
+    if prefix.trim().is_empty() {
+        ""
+    } else if kind == "sftp" {
+        let trimmed = prefix.trim_end_matches('/');
+        if trimmed.is_empty() {
+            "/"
+        } else if trimmed.trim().is_empty() {
+            ""
+        } else {
+            trimmed
+        }
+    } else {
+        let trimmed = prefix.trim_matches('/');
+        if matches!(
+            kind,
+            "google_drive" | "microsoft_onedrive" | "dropbox" | "box" | "webdav"
+        )
+            && trimmed.trim().is_empty()
+        {
+            ""
+        } else {
+            trimmed
+        }
+    }
+}
+
+fn canonical_provider_kind(kind: &str) -> &str {
+    // Match the accepted native profile spellings without accepting aliases in
+    // the authority itself, which always names a canonical provider ID.
+    match kind {
+        "AmazonS3" => "amazon_s3",
+        "BackblazeB2" => "backblaze_b2",
+        "CloudflareR2" => "cloudflare_r2",
+        "Wasabi" => "wasabi",
+        "DigitalOceanSpaces" | "digital_ocean_spaces" => "digitalocean_spaces",
+        "GenericS3" => "generic_s3",
+        "GoogleCloudStorage" => "google_cloud_storage",
+        "AzureBlob" => "azure_blob",
+        "GoogleDrive" => "google_drive",
+        "MicrosoftOneDrive" | "microsoft_one_drive" => "microsoft_onedrive",
+        "Dropbox" => "dropbox",
+        "Box" => "box",
+        "Sftp" => "sftp",
+        "Webdav" => "webdav",
+        other => other,
+    }
+}
+
+fn optional_provider_target(value: Option<&Value>) -> Result<Option<&str>> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => Ok(Some(value.as_str().context("Provider target must be text")?)),
+    }
+}
+
+fn provider_target_field<'a>(input: &'a Value, keys: &[&str]) -> Result<Option<&'a str>> {
+    keys.iter()
+        .find_map(|key| input.get(*key))
+        .map(|value| value.as_str().context("Provider target field must be text"))
+        .transpose()
+}
+
 fn fields(value: &Value, allowed: &[&str]) -> Result<()> {
     let object = value
         .as_object()
@@ -877,9 +1135,11 @@ fn display_text(text: &str, max: usize) -> Result<()> {
 fn append_destination_fields(
     message: &mut String,
     fields: &serde_json::Map<String, Value>,
+    include_root: bool,
 ) -> Result<()> {
     for (key, label) in [
         ("endpoint", "HTTPS endpoint"),
+        ("project_number", "Google Cloud project number for bucket creation"),
         ("url", "WebDAV URL"),
         ("host", "SFTP host"),
         ("port", "SFTP port"),
@@ -896,6 +1156,11 @@ fn append_destination_fields(
         ("prefix", "Cloud prefix"),
         ("force_path_style", "Force path style"),
     ] {
+        if !include_root
+            && matches!(key, "remote_path" | "folder" | "bucket" | "space_name" | "container" | "prefix")
+        {
+            continue;
+        }
         if let Some(value) = fields.get(key) {
             let text = match value {
                 Value::String(text)
@@ -1333,6 +1598,33 @@ mod tests {
     }
 
     #[test]
+    fn completion_only_retry_confirmation_binds_no_upload_mode() {
+        let params = json!({"operationId":"original-operation"});
+        let completion = json!({"completionOnly":true});
+        assert!(Request::new(
+            "retry",
+            json!({"operationId":"original-operation","completionOnly":true})
+        )
+        .is_err());
+        let mut cancel = Request::new("cancel", params.clone()).unwrap();
+        assert!(cancel.bind_scope(completion.clone()).is_err());
+        let mut retry = Request::new("retry", params).unwrap();
+        assert!(retry.bind_scope(json!({"completionOnly":"true"})).is_err());
+        retry.bind_scope(completion.clone()).unwrap();
+        let message = retry.confirmation_message().unwrap();
+        assert!(message.starts_with("Verify the original completed backup without uploading files"));
+        assert!(message.contains("Newer changes remain unsaved"));
+        assert!(message.contains("Operation: original-operation"));
+        let proof = WorkspaceProofs::pin(&retry).unwrap();
+        let now = Instant::now();
+        let mut tickets = TicketStore::default();
+        let id = tickets.issue(retry, proof, now).unwrap().parse().unwrap();
+        let ticket = tickets.consume(id, now).unwrap();
+        ticket.verify(&completion).unwrap();
+        assert!(ticket.verify(&json!({"completionOnly":false})).is_err());
+    }
+
+    #[test]
     fn local_storage_actions_are_parameterless_format_bound_single_use_tickets() {
         assert!(validate_query("vault_readiness", &json!({})).is_ok());
         assert!(validate_query("vault_readiness", &json!({"authorize":true})).is_err());
@@ -1481,6 +1773,121 @@ mod tests {
     }
 
     #[test]
+    fn provider_setup_binds_every_connection_kind_and_its_native_default() {
+        for (kind, action, bucket, endpoint_label) in [
+            ("amazon_s3", "connect_provider", Some("test-bucket"), "bucket"),
+            ("backblaze_b2", "connect_provider", Some("test-bucket"), "bucket"),
+            ("cloudflare_r2", "connect_provider", Some("test-bucket"), "bucket"),
+            ("wasabi", "connect_provider", Some("test-bucket"), "bucket"),
+            ("digitalocean_spaces", "connect_provider", Some("test-space"), "space"),
+            ("generic_s3", "connect_provider", Some("test-bucket"), "bucket"),
+            ("google_cloud_storage", "connect_provider", Some("test-bucket"), "bucket"),
+            ("azure_blob", "connect_provider", Some("test-container"), "container"),
+            ("google_drive", "connect_oauth", None, "folder"),
+            ("microsoft_onedrive", "connect_oauth", None, "folder"),
+            ("dropbox", "connect_oauth", None, "folder"),
+            ("box", "connect_oauth", None, "folder"),
+            ("sftp", "connect_provider", None, "folder"),
+            ("webdav", "connect_provider", None, "folder"),
+        ] {
+            let mut params = json!({"kind":kind, "name":"Exact setting"});
+            let prefix = if let Some(bucket) = bucket {
+                params["bucket"] = json!(bucket);
+                ""
+            } else {
+                "QuickSave"
+            };
+            let mut request = Request::new(action, params.clone()).unwrap();
+            let scope = json!({"providerSetup":{"kind":kind, "bucket":bucket, "prefix":prefix}});
+            request.bind_scope(scope.clone()).unwrap();
+            let message = request.confirmation_message().unwrap();
+            assert!(message.contains(&format!("Setup provider type: {kind}")));
+            assert!(message.contains(&format!("Setup {endpoint_label}: {:?}", bucket.unwrap_or(prefix))));
+            assert!(message.contains("No placeholders, test data, or catalog"));
+            assert!(message.contains("Existing backups will not be modified"));
+            assert_eq!(message.contains("may incur provider charges"), bucket.is_some());
+            assert_eq!(message.contains("virtual subprefix"), bucket.is_some());
+            let mut forged = scope;
+            forged["providerSetup"]["prefix"] = json!("another-target");
+            assert!(request.bind_scope(forged).is_err());
+            params["providerSetup"] = json!({"kind":kind, "bucket":bucket, "prefix":prefix});
+            assert!(Request::new(action, params).is_err());
+        }
+    }
+
+    #[test]
+    fn provider_setup_displays_the_effective_destination_without_private_fields() {
+        let mut oauth = Request::new("connect_oauth", json!({
+            "kind":"microsoft_one_drive", "name":"Test", "clientSecret":"hidden-secret",
+            "fields":{"folder":"/Backup/Test/"}
+        })).unwrap();
+        for (kind, prefix) in [("microsoft_one_drive", "Backup/Test"), ("microsoft_onedrive", "/Backup/Test/")] {
+            assert!(oauth.bind_scope(json!({"providerSetup":{"kind":kind,"bucket":null,"prefix":prefix}})).is_err());
+        }
+        oauth.bind_scope(json!({"providerSetup":{"kind":"microsoft_onedrive","bucket":null,"prefix":"Backup/Test"}})).unwrap();
+        let message = oauth.confirmation_message().unwrap();
+        assert!(message.contains("Setup folder: \"Backup/Test\""));
+        assert!(!message.contains("/Backup/Test/") && !message.contains("hidden-secret"));
+
+        let mut sftp = Request::new("connect_provider", json!({
+            "kind":"sftp", "name":"Test", "fields":{"host":"storage.example.invalid","remote_path":"/Backup/Test/"},
+            "credentials":{"type":"username_password","value":{"password":"hidden-secret"}}
+        })).unwrap();
+        assert!(sftp.bind_scope(json!({"providerSetup":{"kind":"sftp","bucket":null,"prefix":"Backup/Test"}})).is_err());
+        sftp.bind_scope(json!({"providerSetup":{"kind":"sftp","bucket":null,"prefix":"/Backup/Test"}})).unwrap();
+        let message = sftp.confirmation_message().unwrap();
+        assert!(message.contains("Setup folder: \"/Backup/Test\""));
+        assert!(message.contains("SFTP host: storage.example.invalid") && !message.contains("hidden-secret"));
+
+        let mut blob = Request::new("connect_provider", json!({
+            "kind":"azure_blob", "name":"Test", "prefix":"", "fields":{"container":"test-container"}
+        })).unwrap();
+        blob.bind_scope(json!({"providerSetup":{"kind":"azure_blob","bucket":"test-container","prefix":""}})).unwrap();
+        assert!(blob.confirmation_message().unwrap().contains("Setup prefix: (empty; destination root)"));
+    }
+
+    #[test]
+    fn provider_setup_for_saved_checks_rejects_other_profiles_and_authority() {
+        let params = json!({"providerId":"saved"});
+        let mut request = Request::new("verify_provider", params.clone()).unwrap();
+        let scope = json!({
+            "providerSetup":{"kind":"backblaze_b2", "bucket":"test-bucket", "prefix":"backups"},
+            "provider":{"id":"saved", "kind":"backblaze_b2", "origin":"quicksave", "readOnly":false,
+                "status":"error", "bucket":"test-bucket", "prefix":"/backups/"}
+        });
+        request.bind_scope(scope.clone()).unwrap();
+        for (section, field, value) in [
+            ("provider", "id", json!("other")),
+            ("provider", "origin", json!("noland")),
+            ("provider", "readOnly", json!(true)),
+            ("provider", "status", json!("connected")),
+            ("provider", "authorityRevision", json!(1)),
+            ("provider", "sourceProfileId", json!("imported")),
+            ("providerSetup", "kind", json!("amazon_s3")),
+            ("providerSetup", "bucket", json!("other-bucket")),
+            ("providerSetup", "prefix", json!("backup\nelsewhere")),
+            ("providerSetup", "description", json!("renderer copy")),
+        ] {
+            let mut changed_scope = scope.clone();
+            changed_scope[section][field] = value;
+            assert!(request.bind_scope(changed_scope).is_err(), "{section}.{field}");
+        }
+        let mut missing_bucket = scope.clone();
+        missing_bucket["providerSetup"].as_object_mut().unwrap().remove("bucket");
+        assert!(request.bind_scope(missing_bucket).is_err());
+        let mut overlapping_authority = scope.clone();
+        overlapping_authority["driveFolder"] = json!("backups");
+        assert!(request.bind_scope(overlapping_authority).is_err());
+        let mut disconnect = Request::new("disconnect_provider", params.clone()).unwrap();
+        assert!(disconnect.bind_scope(scope.clone()).is_err());
+        let mut injected = params;
+        injected["providerSetup"] = scope["providerSetup"].clone();
+        assert!(Request::new("verify_provider", injected).is_err());
+        request.bind_scope(json!({"provider":scope["provider"]})).unwrap();
+        assert!(request.confirmation_message().unwrap().contains("read-only check"));
+    }
+
+    #[test]
     fn exact_action_schemas_reject_injected_authority_and_empty_selections() {
         assert!(Request::new(
             "upload",
@@ -1512,6 +1919,56 @@ mod tests {
         );
         assert!(Request::new("connect_unknown", json!({})).is_err());
         assert!(Request::new("track_software", json!({"name":"App","roots":[]})).is_err());
+    }
+
+    #[test]
+    fn add_folder_accepts_only_one_path_and_an_optional_provider() -> Result<()> {
+        let (path, filesystem_root) = if cfg!(windows) {
+            (r"C:\approved\project", r"C:\")
+        } else {
+            ("/approved/project", "/")
+        };
+        let params = json!({"roots":[{"path":path}]});
+        let request = Request::new("add_folder", params.clone())?;
+        assert!(request.action() == Action::AddFolder);
+        assert_eq!(request.action().name(), "add_folder");
+        let confirmation = request.confirmation_message()?;
+        assert!(confirmation.contains(&format!("Approved folder: {path}")));
+        assert!(confirmation.contains("folder and its descendants, including future files"));
+        assert!(confirmation.contains("does not authorize uploads or enable Autosave"));
+        Request::new(
+            "add_folder",
+            json!({"roots":[{"path":path}],"providerId":"provider-test"}),
+        )?;
+
+        for roots in [
+            json!([]),
+            json!([{"path":path},{"path":path}]),
+            json!([path]),
+            json!([{"path":"../outside"}]),
+            json!([{"path":filesystem_root}]),
+        ] {
+            assert!(Request::new("add_folder", json!({"roots":roots})).is_err());
+        }
+        for field in [
+            "name",
+            "appId",
+            "softwareId",
+            "sourceIdentity",
+            "attribution",
+            "_approvedPaths",
+            "_scopeFingerprint",
+        ] {
+            let mut injected = params.clone();
+            injected[field] = json!("forged");
+            assert!(Request::new("add_folder", injected).is_err(), "{field}");
+        }
+        for field in ["role", "id", "identity", "source", "allowedFiles"] {
+            let mut injected = params.clone();
+            injected["roots"][0][field] = json!("forged");
+            assert!(Request::new("add_folder", injected).is_err(), "{field}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -1708,6 +2165,34 @@ mod tests {
         assert!(validate_query("query_anything", &json!({})).is_err());
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn add_folder_spends_a_ticket_with_one_directory_proof_and_rejects_files() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let parent = temporary.path().canonicalize()?;
+        let root = parent.join("picked-folder");
+        let file = parent.join("picked-file.txt");
+        std::fs::create_dir(&root)?;
+        std::fs::write(&file, b"not a directory")?;
+        let invalid = Request::new("add_folder", json!({"roots":[{"path":file}]}))?;
+        assert!(WorkspaceProofs::pin(&invalid).is_err());
+
+        let mut request = Request::new("add_folder", json!({"roots":[{"path":root}]}))?;
+        let scope = json!({"action":"add_folder"});
+        request.bind_scope(scope.clone())?;
+        let proof = WorkspaceProofs::pin(&request)?;
+        let identities = proof.worker_identities()?;
+        assert_eq!(identities.as_array().unwrap().len(), 1);
+        assert_eq!(identities[0]["kind"], "directory");
+        assert_eq!(identities[0]["path"], json!(root));
+        let now = Instant::now();
+        let mut tickets = TicketStore::default();
+        let id = tickets.issue(request, proof, now)?.parse()?;
+        tickets.consume(id, now)?.verify(&scope)?;
+        assert!(tickets.consume(id, now).is_err());
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn real_root_and_individual_file_replacements_invalidate_workspace_proofs() {
@@ -1740,9 +2225,13 @@ mod tests {
         let identities = proof.worker_identities().unwrap();
         assert_eq!(identities[0]["kind"], "directory");
         assert!(identities[0]["identity"]["fileId"].is_array());
+        let request = Request::new("add_folder", json!({"roots":[{"path":root}]})).unwrap();
+        let folder_proof = WorkspaceProofs::pin(&request).unwrap();
+        assert_eq!(folder_proof.worker_identities().unwrap(), identities);
         std::fs::rename(&root, temp.path().join("kept-root")).unwrap();
         std::fs::create_dir(&root).unwrap();
         assert!(proof.verify().is_err());
+        assert!(folder_proof.verify().is_err());
     }
 
     #[cfg(unix)]

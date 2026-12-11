@@ -2,7 +2,10 @@
 use super::*;
 use noland_rclone_adapter::WorkerResources;
 
-pub(super) use noland_rclone_adapter::BACKUP_MEMORY_PER_WORKER as MEMORY_PER_WORKER;
+// Charge the shared producer stack and queue before CPU/memory admission.
+// Per-slot charging is conservative: an operation creates only one producer.
+pub(super) const MEMORY_PER_WORKER: u64 =
+    noland_rclone_adapter::BACKUP_MEMORY_PER_WORKER + noland_cas::held::MEMORY_OVERHEAD_PER_WORKER;
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Budget {
@@ -70,8 +73,12 @@ impl Budget {
         gameplay: bool,
     ) -> Self {
         let (_, workload) = backup_transfer_workloads(mode, gameplay);
-        let (hashing, packing) = resources.backup_worker_budget(workload);
-        Self { hashing, packing }
+        let total = resources.cpu_workers(workload, MEMORY_PER_WORKER).max(2);
+        let hashing = total.div_ceil(2);
+        Self {
+            hashing: hashing.min(noland_cas::held::MAX_READERS),
+            packing: total - hashing,
+        }
     }
 }
 

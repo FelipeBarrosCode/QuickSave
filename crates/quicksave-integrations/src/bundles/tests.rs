@@ -79,6 +79,124 @@ fn product<'a>(report: &'a Value, product_id: &str) -> &'a Value {
         .unwrap()
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn libreoffice_link_dependencies_are_exact_files_under_independently_approved_bases() -> Result<()> {
+    use quicksave_platform::SafeRoot;
+    use std::sync::Arc;
+
+    // Translate the reviewed Debian paths to a private test root. The two
+    // link/target paths still go through the real approved-bases adapter.
+    struct DebianFixture<'a> {
+        root: &'a Path,
+        fs: backend::NativeFilesystemBackend,
+        links: NativeApprovedBundleBackend,
+        inspected: Vec<PathBuf>,
+    }
+    impl DebianFixture<'_> {
+        fn local(&self, path: &Path) -> PathBuf {
+            self.root.join(path.strip_prefix("/").unwrap())
+        }
+    }
+    impl SoftwareBundleBackend for DebianFixture<'_> {
+        fn platform(&self) -> Platform {
+            Platform::Linux
+        }
+        fn kind(&self) -> BackendKind {
+            BackendKind::IsolatedFixture
+        }
+        fn inspect_native(&mut self, path: &Path) -> Result<Option<NativeNode>> {
+            self.inspected.push(path.to_owned());
+            let local = self.local(path);
+            self.fs.inspect_native(&local)
+        }
+        fn matches_reviewed_linux_link(&mut self, path: &Path, expected: &Path) -> Result<bool> {
+            let local = self.local(path);
+            let expected = self.local(expected);
+            self.links.matches_reviewed_linux_link(&local, &expected)
+        }
+        fn list_directory(&mut self, path: &Path, maximum: usize) -> Result<Option<DirectoryEntries>> {
+            let local = self.local(path);
+            self.fs.list_directory(&local, maximum)
+        }
+        fn read_metadata(&mut self, path: &Path, maximum: usize) -> Result<Option<MetadataDocument>> {
+            let local = self.local(path);
+            self.fs.read_metadata(&local, maximum)
+        }
+    }
+
+    let temp = temporary();
+    let local = |path: &str| temp.path().join(path.trim_start_matches('/'));
+    let launcher_base = "/usr/share/applications";
+    let installation = "/usr/lib/libreoffice";
+    let theme = Path::new(LIBREOFFICE_THEME_FILES).join("images_example.zip");
+    let print = Path::new(LIBREOFFICE_SYSTEM_CONFIG).join("psprint.conf");
+    let bad = Path::new(LIBREOFFICE_THEME_FILES).join("images_retargeted.zip");
+    let chain = Path::new(LIBREOFFICE_THEME_FILES).join("images_chain.zip");
+    for path in [launcher_base, LIBREOFFICE_THEME_LINKS, LIBREOFFICE_THEME_FILES,
+        LIBREOFFICE_SYSTEM_CONFIG, "/usr/lib/libreoffice/presets", "/usr/lib/libreoffice/share/psprint"]
+    {
+        fs::create_dir_all(local(path))?;
+    }
+    executable(&local("/usr/lib/libreoffice/program/soffice.bin"));
+    fs::write(local("/usr/share/applications/libreoffice-startcenter.desktop"),
+        b"[Desktop Entry]\nType=Application\nName=LibreOffice\nExec=libreoffice %U\n")?;
+    for path in [&theme, &print, &bad] {
+        fs::write(local(path.to_str().unwrap()), b"fixture")?;
+    }
+    symlink("../../../../share/libreoffice/share/config/images_example.zip",
+        local(LIBREOFFICE_THEME_LINKS).join("images_example.zip"))?;
+    symlink(local(print.to_str().unwrap()), local("/usr/lib/libreoffice/share/psprint/psprint.conf"))?;
+    // Even another file in the approved theme base is not an acceptable redirect.
+    symlink(local(theme.to_str().unwrap()), local(LIBREOFFICE_THEME_LINKS).join("images_retargeted.zip"))?;
+    symlink(local(chain.to_str().unwrap()), local(LIBREOFFICE_THEME_LINKS).join("images_chain.zip"))?;
+    symlink("images_example.zip", local(chain.to_str().unwrap()))?;
+
+    let pin = |path: &str| -> Result<ApprovedDiscoveryBase> {
+        let path = local(path);
+        let root = Arc::new(SafeRoot::open(&path)?);
+        ApprovedDiscoveryBase::from_pinned(path, Arc::clone(&root), root.identity()?)
+    };
+    let scope = BundleInventoryScope {
+        desktop_directories: vec![PathBuf::from(launcher_base)],
+        ..BundleInventoryScope::default()
+    };
+    let mut bases = vec![pin("/usr/lib")?, pin(LIBREOFFICE_THEME_FILES)?, pin(LIBREOFFICE_SYSTEM_CONFIG)?];
+    for expected_approved in [true, false] {
+        let mut backend = DebianFixture {
+            root: temp.path(),
+            fs: backend::NativeFilesystemBackend,
+            links: NativeApprovedBundleBackend::new(&BundleInventoryScope::default(), &bases)?,
+            inspected: Vec::new(),
+        };
+        let report = run(&mut backend, &scope);
+        let plan = product(&report, "xdg-desktop:libreoffice-startcenter.desktop");
+        assert!(has_path(plan, &Path::new(installation).join("program")));
+        assert!(has_path(plan, &Path::new(installation).join("presets")));
+        assert!(!has_path(plan, Path::new(installation)));
+        assert!(!has_path(plan, Path::new(LIBREOFFICE_THEME_FILES)));
+        assert!(!has_path(plan, &chain));
+        assert!(!has_path(plan, &bad));
+        assert!(!backend.inspected.contains(&bad));
+        assert_eq!(has_path(plan, &theme), expected_approved);
+        assert_eq!(has_path(plan, &print), expected_approved);
+        assert_eq!(backend.inspected.contains(&theme), expected_approved);
+        assert_eq!(backend.inspected.contains(&print), expected_approved);
+        assert_eq!(plan["rootsComplete"], false);
+        assert!(has_reason(plan, "libreoffice_split_installation_partial"));
+        assert!(has_reason(plan, "reviewed_linux_link_unverified"));
+        assert_eq!(report["contentScanAuthorized"], false);
+        if expected_approved {
+            let target_root = roots(plan).iter().find(|root| root["path"].as_str() == theme.to_str()).unwrap();
+            assert_eq!(target_root["nativeIdentity"]["kind"], "regular_file");
+            assert_eq!(target_root["classification"], "install");
+            assert!(target_root["evidence"].as_array().unwrap().iter().any(|e| e["kind"] == LINUX_REVIEWED_LINK_EVIDENCE));
+        }
+        bases.truncate(1);
+    }
+    Ok(())
+}
+
 #[test]
 fn protected_products_are_not_enrolled_or_treated_as_unresolved_apps() {
     let temp = temporary();
@@ -496,6 +614,52 @@ fn steam_app(root: &Path, id: u32, name: &str) {
 }
 
 #[test]
+fn steam_shortcut_matches_only_a_verified_installation_with_the_same_id() -> Result<()> {
+    let temp = temporary();
+    let root = temp.path();
+    let steam = root.join("Steam");
+    steam_app(&steam, 480, "Install");
+    let desktop = root.join("applications");
+    fs::create_dir(&desktop)?;
+    for (entry, command) in [
+        ("installed.desktop", "steam steam://rungameid/480"),
+        ("orphan.desktop", "/usr/games/steam steam://rungameid/481"),
+        ("wrapper.desktop", r#"sh -c "steam steam://rungameid/480""#),
+    ] {
+        fs::write(
+            desktop.join(entry),
+            format!("[Desktop Entry]\nType=Application\nName=Same title\nExec={command}\n"),
+        )?;
+    }
+    let mut scope = BundleInventoryScope {
+        desktop_directories: vec![desktop],
+        steam_roots: vec![steam.clone()],
+        ..Default::default()
+    };
+    let mut backend = FixtureBundleBackend::new(root, Platform::Linux)?;
+    let report = run(&mut backend, &scope);
+    assert_eq!(plans(&report).len(), 1, "{report}");
+    let app = product(&report, "steam:480");
+    assert!(has_path(app, &steam.join("steamapps/common/Install")));
+    assert_eq!(app["sourceIdentity"]["app_id"], "steam:480");
+    assert!(app["sourceIdentity"]["desktop_entry_id"].is_null());
+    assert_eq!(report["discoveredApplications"], 3, "{report}");
+    assert_eq!(unresolved(&report).len(), 2);
+    let orphan = product(&report, "xdg-desktop:orphan.desktop");
+    assert!(has_reason(orphan, "steam_shortcut_installation_unverified"));
+    assert!(roots(orphan).is_empty() && orphan["sourceIdentity"].is_null());
+    assert!(!has_reason(product(&report, "xdg-desktop:wrapper.desktop"), "steam_shortcut_installation_unverified"));
+
+    // Without an approved Steam scope, even the installed game's shortcut is
+    // just a detection. It cannot cause a manifest or an executable to be opened.
+    scope.steam_roots.clear();
+    let report = run(&mut backend, &scope);
+    assert!(plans(&report).is_empty());
+    assert!(has_reason(product(&report, "xdg-desktop:installed.desktop"), "steam_shortcut_installation_unverified"));
+    Ok(())
+}
+
+#[test]
 fn steam_userdata_uses_only_inventory_approved_exact_id_and_numeric_account_key() {
     let temp = temporary();
     let root = temp.path();
@@ -633,6 +797,420 @@ fn linux_exact_xdg_and_flatpak_ids_not_exec_parent_or_title_ownership() {
         product(&report, "xdg-desktop:simple-name.desktop"),
         "desktop_id_has_no_exact_data_namespace"
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_reviewed_zed_layout_requires_pinned_installation_and_exact_launcher() {
+    use std::sync::Arc;
+
+    let temp = temporary();
+    let home = temp.path();
+    let desktop = home.join(".local/share/applications");
+    let config = home.join(".config");
+    let installation = home.join(".local/zed.app");
+    let runtime = installation.join("bin/zed");
+    let launcher = desktop.join("dev.zed.Zed.desktop");
+    for path in [&desktop, &config.join("zed"), &installation.join("share")] {
+        fs::create_dir_all(path).unwrap();
+    }
+    executable(&runtime);
+    fs::create_dir_all(installation.join("lib")).unwrap();
+    fs::create_dir_all(installation.join("libexec")).unwrap();
+    let write_launcher = |path: &Path| {
+        fs::write(
+            &launcher,
+            format!(
+                "[Desktop Entry]\nType=Application\nName=Zed\nExec={} %U\n",
+                path.display()
+            ),
+        )
+        .unwrap();
+    };
+    write_launcher(&runtime);
+    let scope = BundleInventoryScope {
+        desktop_directories: vec![desktop.clone()],
+        xdg_config_home: Some(config.clone()),
+        home: Some(home.into()),
+        ..BundleInventoryScope::default()
+    };
+    let pin = |path: PathBuf| {
+        let root = Arc::new(quicksave_platform::SafeRoot::open(&path).unwrap());
+        ApprovedDiscoveryBase::from_pinned(path, root.clone(), root.identity().unwrap()).unwrap()
+    };
+    let mut proofs = vec![pin(desktop.clone()), pin(config.clone())];
+    let discover = |proofs: &[ApprovedDiscoveryBase]| {
+        discover_software_bundles_with_approved_bases(&scope, proofs).unwrap()
+    };
+    assert!(plans(&discover(&proofs)).is_empty());
+
+    proofs.push(pin(installation.clone()));
+    let report = discover(&proofs);
+    let plan = product(&report, "xdg-desktop:dev.zed.Zed.desktop");
+    for path in [
+        &runtime,
+        &installation.join("bin"),
+        &installation.join("share"),
+        &config.join("zed"),
+    ] {
+        assert!(has_path(plan, path), "missing reviewed root: {path:?}");
+    }
+    assert!(!has_path(plan, &installation));
+    assert!(!has_path(plan, &config));
+    assert_eq!(plan["rootsComplete"], false);
+    assert_eq!(
+        plan["sourceIdentity"]["canonical_executable"].as_str(),
+        runtime.to_str()
+    );
+
+    let other = installation.join("bin/other");
+    executable(&other);
+    write_launcher(&other);
+    let report = discover(&proofs);
+    let plan = product(&report, "xdg-desktop:dev.zed.Zed.desktop");
+    assert!(has_path(plan, &other));
+    assert!(!has_path(plan, &installation.join("share")));
+    assert!(!has_path(plan, &config.join("zed")));
+
+    write_launcher(&runtime);
+    fs::remove_file(&runtime).unwrap();
+    symlink(&other, &runtime).unwrap();
+    assert!(plans(&discover(&proofs)).is_empty());
+}
+
+// Project reviewed system paths onto a private directory. The actual approved
+// backend still opens and verifies the fixture paths with retained handles.
+#[cfg(target_os = "linux")]
+struct SystemFixture<'a> {
+    root: &'a Path,
+    approved: NativeApprovedBundleBackend,
+}
+#[cfg(target_os = "linux")]
+impl SystemFixture<'_> {
+    fn local(&self, path: &Path) -> PathBuf {
+        self.root.join(path.strip_prefix("/").unwrap())
+    }
+}
+#[cfg(target_os = "linux")]
+impl SoftwareBundleBackend for SystemFixture<'_> {
+    fn platform(&self) -> Platform {
+        Platform::Linux
+    }
+    fn kind(&self) -> BackendKind {
+        BackendKind::IsolatedFixture
+    }
+    fn inspect_native(&mut self, path: &Path) -> Result<Option<NativeNode>> {
+        self.approved.inspect_native(&self.local(path))
+    }
+    fn read_linux_snap_current(&mut self, base: &Path) -> Result<quicksave_platform::NativeLinkStamp> {
+        self.approved.read_linux_snap_current(&self.local(base))
+    }
+    fn list_directory(&mut self, path: &Path, maximum: usize) -> Result<Option<DirectoryEntries>> {
+        self.approved.list_directory(&self.local(path), maximum)
+    }
+    fn read_metadata(&mut self, path: &Path, maximum: usize) -> Result<Option<MetadataDocument>> {
+        self.approved.read_metadata(&self.local(path), maximum)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_launcher_fixture(root: &Path, desktop_dirs: &[&str], bases: &[&str]) -> Result<Value> {
+    use std::sync::Arc;
+    let local = |path: &str| root.join(path.trim_start_matches('/'));
+    let native_scope = BundleInventoryScope {
+        desktop_directories: desktop_dirs.iter().map(|path| local(path)).collect(),
+        ..BundleInventoryScope::default()
+    };
+    let proofs = bases.iter().map(|path| {
+        let path = local(path);
+        let pin = Arc::new(quicksave_platform::SafeRoot::open(&path)?);
+        ApprovedDiscoveryBase::from_pinned(path, pin.clone(), pin.identity()?)
+    }).collect::<Result<Vec<_>>>()?;
+    let mut backend = SystemFixture { root, approved: NativeApprovedBundleBackend::new(&native_scope, &proofs)? };
+    let scope = BundleInventoryScope {
+        desktop_directories: desktop_dirs.iter().map(PathBuf::from).collect(),
+        ..BundleInventoryScope::default()
+    };
+    Ok(run(&mut backend, &scope))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_system_desktop_bare_commands_use_only_exact_pinned_executable_leaves() -> Result<()> {
+    let temp = temporary();
+    let local = |path: &str| temp.path().join(path.trim_start_matches('/'));
+    let system = "/usr/share/applications";
+    let system_local = "/usr/local/share/applications";
+    let user = "/fixture/home/.local/share/applications";
+    let dirs = [user, system_local, system];
+    for root in dirs { fs::create_dir_all(local(root))?; }
+    for path in ["/usr/bin/fixture-files", "/usr/local/bin/fixture-files", "/usr/bin/env", "/usr/bin/other"] {
+        executable(&local(path));
+    }
+    symlink("other", local("/usr/bin/linked"))?;
+    let entry = |dir: &str, name: &str, command: &str, extra: &str| {
+        fs::write(local(dir).join(format!("{name}.desktop")), format!(
+            "[Desktop Entry]\nType=Application\nName=Synthetic launcher\nExec={command}\n{extra}"
+        ))
+    };
+    entry(system, "org.fixture.Files", "fixture-files --new-window %U", "")?;
+    entry(system_local, "local-files", "fixture-files %U", "")?;
+    entry(user, "user-files", "fixture-files", "")?;
+    entry(system, "wrapper", "env SOMETHING=value fixture-files", "")?;
+    entry(system, "relative", "../fixture-files", "")?;
+    entry(system, "linked", "linked", "")?;
+    entry(system, "helper", "fixture-files", "NoDisplay=true\n")?;
+
+    let report = linux_launcher_fixture(temp.path(), &dirs, &[user, system_local, system, "/usr/local/bin", "/usr/bin"])?;
+    assert_eq!(plans(&report).len(), 2, "{report}");
+    for (id, runtime) in [("org.fixture.Files", "/usr/bin/fixture-files"), ("local-files", "/usr/local/bin/fixture-files")] {
+        let plan = product(&report, &format!("xdg-desktop:{id}.desktop"));
+        assert_eq!(plan["sourceIdentity"]["canonical_executable"], runtime);
+        assert_eq!(roots(plan).len(), 1);
+        assert_eq!(roots(plan)[0]["classification"], "runtime");
+        assert_eq!(roots(plan)[0]["path"], runtime);
+        assert_eq!(plan["rootsComplete"], false);
+    }
+    let report = linux_launcher_fixture(temp.path(), &dirs, &[user, system_local, system, "/usr/local/bin"])?;
+    assert_eq!(plans(&report).len(), 1, "No /usr/bin runtime without its own approved base");
+    assert!(roots(product(&report, "xdg-desktop:org.fixture.Files.desktop")).is_empty());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_reviewed_snap_runtime_requires_exact_launcher_numeric_revision_and_approved_base() -> Result<()> {
+    let temp = temporary();
+    let local = |path: &str| temp.path().join(path.trim_start_matches('/'));
+    let snap_dir = LINUX_SNAP_DESKTOP_DIRECTORY;
+    fs::create_dir_all(local(snap_dir))?;
+    let launcher = local(snap_dir).join("firefox_firefox.desktop");
+    let exec = "/snap/firefox/87/usr/lib/firefox/firefox";
+    executable(&local(exec));
+    executable(&local("/snap/firefox/41/usr/lib/firefox/firefox"));
+    executable(&local("/snap/thunderbird/93/usr/lib/thunderbird/thunderbird"));
+    let link = local(FIREFOX_SNAP).join("current");
+    symlink("87", &link)?;
+    symlink("93", local(THUNDERBIRD_SNAP).join("current"))?;
+    let entry = "[Desktop Entry]\nType=Application\nName=Fixture Firefox\nX-SnapInstanceName=firefox\nExec=/snap/bin/firefox %U\n";
+    fs::write(&launcher, entry)?;
+    fs::write(local(snap_dir).join("lookalike.desktop"), entry)?;
+    fs::write(local(snap_dir).join("thunderbird_thunderbird.desktop"), entry.replace("firefox", "thunderbird"))?;
+    let discover = |bases: &[&str]| linux_launcher_fixture(temp.path(), &[snap_dir], bases);
+    let bases = [snap_dir, FIREFOX_SNAP, THUNDERBIRD_SNAP];
+    let report = discover(&bases)?;
+    assert_eq!(plans(&report).len(), 2, "{report}");
+    let firefox = |report: &Value| product(report, "xdg-desktop:firefox_firefox.desktop").clone();
+    let plan = firefox(&report);
+    assert_eq!(plan["sourceIdentity"]["canonical_executable"], exec);
+    assert_eq!(roots(&plan).len(), 1);
+    assert!(has_path(&plan, Path::new(exec)));
+    assert!(has_reason(&plan, "snap_installation_partial"));
+    assert!(has_reason(&plan, "snap_profile_unreviewed"));
+    assert!(roots(&firefox(&discover(&[snap_dir, THUNDERBIRD_SNAP])?)).is_empty());
+    assert!(roots(product(&report, "xdg-desktop:lookalike.desktop")).is_empty());
+    for target in ["/snap/firefox/87", "../thunderbird/93", "087", "87/usr"] {
+        fs::remove_file(&link)?;
+        symlink(target, &link)?;
+        assert!(roots(&firefox(&discover(&bases)?)).is_empty(), "adopted link {target}");
+    }
+    fs::remove_file(&link)?;
+    symlink("87", &link)?;
+    fs::remove_file(local(exec))?;
+    symlink("../../../../41/usr/lib/firefox/firefox", local(exec))?;
+    assert!(roots(&firefox(&discover(&bases)?)).is_empty(), "followed an executable link");
+    fs::write(launcher, entry.replace("/snap/bin/firefox", "env /snap/bin/firefox"))?;
+    assert!(has_reason(&firefox(&discover(&bases)?), "snap_launcher_mismatch"));
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn linux_reviewed_gnome_launchers_only_admit_exact_pinned_package_and_state_roots() -> Result<()> {
+    use quicksave_platform::SafeRoot;
+    use std::sync::Arc;
+
+    let temp = temporary();
+    let local = |path: &str| temp.path().join(path.trim_start_matches('/'));
+    let system = "/usr/share/applications";
+    let data = "/fixture/data";
+    let user = "/fixture/data/applications";
+    let text_id = "org.gnome.TextEditor.desktop";
+    let shotwell_id = "org.gnome.Shotwell.desktop";
+    let rhythmbox_id = "org.gnome.Rhythmbox3.desktop";
+    let text_bin = "/usr/bin/gnome-text-editor";
+    let shotwell_bin = "/usr/bin/shotwell";
+    let rb_bin = "/usr/bin/rhythmbox";
+    let text_drafts = "/fixture/data/org.gnome.TextEditor/drafts";
+    let text_session = "/fixture/data/org.gnome.TextEditor/session.gvariant";
+    let shotwell_data = "/fixture/data/shotwell/data";
+    let rb_db = "/fixture/data/rhythmbox/rhythmdb.xml";
+    let rb_playlists = "/fixture/data/rhythmbox/playlists.xml";
+    let text_styles = "/usr/share/gnome-text-editor/styles";
+    let shotwell_helpers = [
+        "/usr/libexec/shotwell/shotwell-authenticator",
+        "/usr/libexec/shotwell/shotwell-settings-migrator",
+        "/usr/libexec/shotwell/shotwell-video-metadata-handler",
+        "/usr/libexec/shotwell/shotwell-video-thumbnailer",
+    ];
+    let rb_resources = "/usr/share/rhythmbox/plugins";
+    let rb_profiles = "/usr/share/rhythmbox/rhythmbox.gep";
+    let shotwell_plugins = "/usr/lib/x86_64-linux-gnu/shotwell/plugins/builtin";
+    let rb_plugins = "/usr/lib/x86_64-linux-gnu/rhythmbox/plugins";
+    for path in [
+        system,
+        user,
+        text_drafts,
+        shotwell_data,
+        shotwell_plugins,
+        rb_plugins,
+        text_styles,
+        rb_resources,
+        "/fixture/data/rhythmbox",
+        "/fixture/data/shotwell/plugins",
+        "/fixture/data/gnome-text-editor",
+        "/fixture/data/gtksourceview-5/styles",
+        "/fixture/data/org.gnome.Rhythmbox3",
+        "/fixture/data/org.gnome.Shotwell",
+        "/usr/share/rhythmbox-lookalike",
+    ]
+    .into_iter()
+    .chain(LINUX_REVIEWED_RESOURCE_BASES.iter().copied())
+    {
+        fs::create_dir_all(local(path))?;
+    }
+    for path in [text_bin, shotwell_bin, rb_bin, "/usr/bin/rhythmbox-client"]
+        .into_iter()
+        .chain(shotwell_helpers)
+    {
+        executable(&local(path));
+    }
+    for path in [text_session, rb_db, rb_playlists, rb_profiles] {
+        fs::write(local(path), b"synthetic state")?;
+    }
+    let write_entry = |dir: &str, id: &str, command: &str| {
+        fs::write(local(dir).join(id), format!(
+            "[Desktop Entry]\nType=Application\nName=Display title is not identity\nExec={command} %U\n"
+        ))
+    };
+    write_entry(system, text_id, "gnome-text-editor")?;
+    write_entry(system, shotwell_id, "shotwell")?;
+    write_entry(system, rhythmbox_id, rb_bin)?;
+    let scope = BundleInventoryScope {
+        desktop_directories: vec![user.into(), system.into()],
+        xdg_data_home: Some(data.into()),
+        ..BundleInventoryScope::default()
+    };
+    let discover = |bases: &[&str]| -> Result<Value> {
+        let proofs = bases
+            .iter()
+            .map(|base| {
+                let path = local(base);
+                let handle = Arc::new(SafeRoot::open(&path)?);
+                ApprovedDiscoveryBase::from_pinned(path, Arc::clone(&handle), handle.identity()?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let native_scope = BundleInventoryScope {
+            desktop_directories: vec![local(user), local(system)],
+            xdg_data_home: Some(local(data)),
+            ..BundleInventoryScope::default()
+        };
+        let mut backend = SystemFixture {
+            root: temp.path(),
+            approved: NativeApprovedBundleBackend::new(&native_scope, &proofs)?,
+        };
+        Ok(run(&mut backend, &scope))
+    };
+    let bases = [system, data, "/usr/bin", "/usr/lib"];
+    let report = discover(&bases)?;
+    assert_eq!(plans(&report).len(), 3, "{report}");
+    assert!(!has_path(
+        product(&report, "xdg-desktop:org.gnome.TextEditor.desktop"),
+        Path::new(text_styles)
+    ));
+    let report = discover(&[&bases[..], LINUX_REVIEWED_RESOURCE_BASES].concat())?;
+    for (id, bin, expected) in [
+        (
+            text_id,
+            text_bin,
+            &[
+                (text_styles, "install"),
+                (text_drafts, "save"),
+                (text_session, "save"),
+            ][..],
+        ),
+        (
+            shotwell_id,
+            shotwell_bin,
+            &[
+                (shotwell_helpers[0], "install"),
+                (shotwell_helpers[1], "install"),
+                (shotwell_helpers[2], "install"),
+                (shotwell_helpers[3], "install"),
+                (shotwell_plugins, "install"),
+                (shotwell_data, "save"),
+            ][..],
+        ),
+        (
+            rhythmbox_id,
+            rb_bin,
+            &[
+                (rb_resources, "install"),
+                (rb_profiles, "install"),
+                (rb_plugins, "install"),
+                ("/usr/bin/rhythmbox-client", "install"),
+                (rb_db, "save"),
+                (rb_playlists, "save"),
+            ][..],
+        ),
+    ] {
+        let plan = product(&report, &format!("xdg-desktop:{id}"));
+        assert_eq!(plan["sourceIdentity"]["canonical_executable"], bin);
+        assert_eq!(roots(plan).len(), expected.len() + 1, "{plan}");
+        for anchor in LINUX_REVIEWED_RESOURCE_BASES {
+            assert!(!has_path(plan, Path::new(anchor)), "anchor is not a root");
+        }
+        for &(path, role) in expected {
+            assert!(
+                roots(plan)
+                    .iter()
+                    .any(|root| root["path"] == path && root["classification"] == role),
+                "missing {role}: {path}"
+            );
+        }
+        assert_eq!(plan["rootsComplete"], false);
+        assert!(has_reason(plan, "linux_package_dependencies_partial"));
+    }
+    let report = discover(&[system, data, "/usr/lib"])?;
+    assert!(
+        plans(&report).is_empty(),
+        "no reviewed executable base was approved"
+    );
+    write_entry(user, text_id, "gnome-text-editor")?;
+    write_entry(system, shotwell_id, "/usr/local/bin/shotwell")?;
+    fs::remove_file(local(rb_bin))?;
+    symlink(local(text_bin), local(rb_bin))?;
+    let report = discover(&[&bases[..], LINUX_REVIEWED_RESOURCE_BASES].concat())?;
+    assert!(plans(&report).is_empty(), "{report}");
+    for id in [text_id, shotwell_id] {
+        assert!(has_reason(
+            product(&report, &format!("xdg-desktop:{id}")),
+            "reviewed_linux_launcher_mismatch"
+        ));
+    }
+    assert!(has_reason(
+        product(&report, "xdg-desktop:org.gnome.Rhythmbox3.desktop"),
+        "desktop_executable_unverified"
+    ));
+
+    fs::remove_file(local(user).join(text_id))?;
+    fs::remove_file(local(text_session))?;
+    symlink(local(rb_db), local(text_session))?;
+    let report = discover(&bases)?;
+    let text = product(&report, "xdg-desktop:org.gnome.TextEditor.desktop");
+    assert!(!has_path(text, Path::new(text_session)));
+    assert!(has_path(text, Path::new(text_drafts)));
+    Ok(())
 }
 
 #[test]

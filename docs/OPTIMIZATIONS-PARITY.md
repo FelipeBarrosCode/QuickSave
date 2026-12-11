@@ -14,6 +14,16 @@ query-only browsing, observation-gap and resource-admission sections. Its
 historical cloud/debug timings are **not QuickSave measurements** and are not
 copied into this benchmark.
 
+The current Unix capture behavior follows the incremental live No Land
+`6054cdf4` port documented in [NATIVE-CAPTURE-PARITY.md](NATIVE-CAPTURE-PARITY.md).
+**Fresh native operations reread/hash every selected regular file.** A complete
+stamp plus notify/controller epoch cannot exclude shared mmap writes. Authenticated
+chunk deduplication and exact same-operation replay remain; neither is fresh
+zero-read content reuse. New manifests declare `BestEffort` and
+`capture_consistency = "validated_stable_files_not_application_atomic"`, not an
+application-atomic `Snapshot`. Original e81238a fixture/source notices remain;
+provenance manifests and the overall port summary are parent-owned.
+
 ## Windows engine cutover checkpoint
 
 The Unix StateAgent and Windows host both execute No Land's extracted
@@ -90,10 +100,14 @@ there is no payload/history retirement.
 
 ### Workload and ceilings
 
-- Default: **64 MiB / 1,000 files**. Three quarter-payload assets include an
+- Ignored benchmark default (not run in this integration validation): **64 MiB / 1,000 files**. Three quarter-payload assets include an
   independently generated duplicate and compressible content; remaining saves
   mix distinct and compressible small files.
-- Explicit upper limits: **256 MiB / 4,096 files**. Generation streams through one
+- Normal regressions use **1 MiB / 8 files**, except the legacy guard test at
+  **4 MiB / 32 files**; the exact-name fixture adds four 97-byte files. The Linux
+  mmap regression maps only a 4 KiB prefix of one generated file. The 250,000-row
+  status probe is metadata-only, not a 250,000-file payload capture.
+- Explicit benchmark upper limits: **256 MiB / 4,096 files**. Generation streams through one
   **64 KiB** buffer. No existing game/app tree is copied and no 34 GB workload is
   inferred from a file count.
 - Conservative scratch admission: `8 × payload + 256 MiB` available space. This is
@@ -116,9 +130,11 @@ there is no payload/history retirement.
 
 ## Execute without concurrent Cargo builds
 
-The coordinating parent owns **all Cargo execution**. Build/run commands below
-are acceptance instructions, not a record of builds performed by this subtask.
-Use one build lane and isolated synthetic fixtures:
+Use one build lane and isolated synthetic fixtures. The parent explicitly released
+`shared-storage/target` for this scoped integration validation; the normal tests
+were run offline with the existing host toolchain (exact command/results below).
+The following benchmark build/runner commands are acceptance instructions, **not**
+a record of a new benchmark run:
 
 ```sh
 cargo test --locked --manifest-path shared-storage/Cargo.toml \
@@ -141,8 +157,8 @@ sentinel, and measures elapsed time with a monotonic clock. Its 30-minute runawa
 guard is not a speed/performance pass threshold. Output from failing subprocesses
 is withheld instead of copying possible private diagnostics.
 
-To record the currently guarded full-rehash baseline while receipt wiring is
-incomplete, make that limitation explicit:
+To record the correctness-required fresh full-rehash baseline, make that
+performance limitation explicit (receipt wiring alone cannot remove these reads):
 
 ```sh
 python3 scripts/bench_native_shared_storage.py \
@@ -151,7 +167,9 @@ python3 scripts/bench_native_shared_storage.py \
 ```
 
 This reports `optimizedParity: false` with a specific gap. **Without that flag,
-full rehashing on unchanged/one-file-change capture fails the optimization gate.**
+full rehashing on unchanged/one-file-change capture fails the existing optimization
+gate.** That gate is not evidence that stamp/epoch reuse is safe. The runner and
+its policy are outside this integration task's edit scope and were not rerun.
 The flag cannot waive incorrect bytes, missing durability, marker-order failure,
 unbounded resources, lost chunk reuse, repeated/unrelated pack downloads, or
 no-event-clean safety regressions. An explicit larger run uses `--mib 256`;
@@ -169,9 +187,14 @@ python3 -m unittest discover -s tests -p test_native_bench_helpers.py -v
 
 ## Metrics: observed, estimated, unavailable
 
-### Recorded isolated run
+### Historical isolated run — superseded capture expectations
 
-The parent reran the default 64 MiB / 1,000-file ignored workload using the freshly
+**This predates the 6054cdf4 correctness correction. Its zero-read capture results
+are not valid expectations or performance evidence for the current port.** No
+ignored benchmark was rerun during this validation, and no new speedup is claimed.
+The historical receipt/table is retained rather than silently rewriting measurements.
+
+At that earlier checkpoint, the parent reran the default 64 MiB / 1,000-file ignored workload using the freshly
 built actual source integration-test binary through the bounded isolated runner.
 It passed in **46.57 s** of measured fixture work (**46.85 s** runner time). The
 raw receipt is
@@ -193,13 +216,15 @@ reconciliations. This does **not** establish whole-service IPC performance, phys
 read volume, RSS, live-provider throughput, power-loss recovery or native Windows/
 Linux acceptance. The limiter rate-limit test is explicitly a simulation.
 
+### Current metrics and fresh-capture expectations
+
 The report is structured JSON with source provenance and per-phase metrics.
 There is no fabricated throughput or assumed zero for missing instrumentation.
 
 | Field | Meaning / limitation |
 | --- | --- |
-| `bytesRead` on capture | Source `OperationMetrics.bytes_hashed`: logical input consumed by native content hashers. **Not physical read syscalls**, staging-copy reads, cache traffic or tracker prehash reads. |
-| `sourceFilesReused`, `filesRehashed` | Actual native operation fast-identity reuse/hash counters. Zero new packs alone does not establish source-read reuse. |
+| `bytesRead` on capture | Source `OperationMetrics.bytes_hashed`: operation-wide logical hash accounting. In the fresh-operation regressions it equals all selected regular-file bytes, including unchanged content. It is not a physical-read or retry-source-I/O measurement. |
+| `sourceFilesReused`, `filesRehashed` | Actual native operation fast-identity reuse/hash counters. Fresh native captures expect 0 reused files and every selected regular file rehashed, including legacy expected-hash selections. Zero new packs does not establish source-read reuse. |
 | `captureMetadataCounters` | Actual source-coordinator page fetches, metadata-only file opens, directory-pin validations, full-scope inventory nodes, recorded/reused proofs, proof-checkpoint bytes read and accepted receipts. It is an O(1) status snapshot, not a physical syscall counter or an inventory/revalidation poll. |
 | `chunksReused` | Authenticated manifest chunk references whose pack mapping points to packs actually uploaded before this capture. `hashWorkerChunksReused` separately retains the engine's hash-worker counter. |
 | `newPacks` | Actual payload pack upload completions through the source provider. Metadata writes are excluded, not hidden. |
@@ -207,9 +232,35 @@ There is no fabricated throughput or assumed zero for missing instrumentation.
 | `bytesRead` / `readback` on restore | Actual post-assembly verifier reads. Preview/preflight destination hashing is **not instrumented** and is explicitly null. |
 | `fixtureHashReadBytes`, `fixtureVerificationBytes` | Extra fixture expected-content/post-restore verification work, reported separately rather than silently charged to or omitted from the engine's readback count. |
 | `peakBuffers` | Measured capture codec/upload/reservation peaks and restore assembly-handle/hasher/unpublished-file/worker peaks, alongside their actual admission ceilings. Queue/reader capacity and estimated working set are explicitly limits/estimates; unexported queue/reader peaks and RSS peak are null. |
-| `fullScans`, `filesScanned` | Actual reconciliation counter delta and engine scan count. An unchanged complete capture can still reconcile a namespace even when it avoids content hashing. |
+| `fullScans`, `filesScanned` | Actual reconciliation counter delta and engine scan count. Namespace reconciliation and content hashing are separate work; observer loss still forces reconciliation, and fresh capture hashes all selected regular files regardless of epoch. |
 | `durableCompletion` | Capture returned successfully **and** its operation is `COMPLETED`, repository claim is `RELEASED`, and committed metadata authenticates. Restore returned with `verify_native_completion()?.is_clean_committed()` and all expected entries published/reused. Authenticated metadata-only recovery receipts may intentionally remain in staging; unknown/plaintext artifacts cannot pass. Upload EOF/100% pack bytes are insufficient. |
 | `elapsedSeconds` | Real monotonic elapsed time; worker/stage durations can overlap and must not be added. Restore post-run independent verification is outside its engine elapsed time. |
+
+Streaming pipeline counters have narrower meanings than operation-wide
+`bytes_hashed`: `read_bytes` counts current source (or legacy snapshot input)
+bytes actually read, `replay_read_bytes` counts verified CAS-prefix input rehashed,
+and `completed_receipt_bytes` counts completed content recovered without a fresh
+read. This fixture's `bytesRead` does not replace those counters or assert that
+same-operation replay performs a fresh full source read.
+
+Current fresh-operation expectations, enforced by the normal integration tests:
+
+| Case | Logical hash bytes / regular files rehashed | Fast-identity reuse / new payload packs |
+| --- | --- | --- |
+| Unchanged metadata-scoped capture, matching epoch | 1,048,576 / 8 | 0 / 0 |
+| Same scope after epoch change or observer loss | 1,048,576 / 8 | 0 / 0 |
+| One file changed, all eight selected | 1,048,576 / 8, not just the changed file | 0 / positive; unchanged chunks deduplicate |
+| Unchanged one-file subset | Selected file's 52,428 bytes / 1 | 0 / 0 |
+| Legacy native selection without a metadata receipt | 4,194,304 / 32 | 0 / 0 for the unchanged capture |
+| Full scope after deleting one file | 996,148 / 7 | 0 / 0 |
+| Unchanged full scope with Unix exact names | 1,048,964 / 12 | 0 / 0 |
+| Same-stamp mmap write to one selected file | 262,144 / 1 | 0 / changed content committed and restored |
+
+Thus unchanged and broad one-file-change captures cost a full selected content
+pass. Chunk dedup still avoids unchanged payload packing/upload, but it does not
+save those source reads or hash CPU. The ignored benchmark now asserts the same
+rules (64 MiB / 1,000 rehashed for both broad repeat phases by default); those
+larger assertions were compiled, **not executed** here.
 
 Stable pass/fail criteria are counts, integrity and read-amplification/resource
 ratios: zero unchanged payload uploads; retained FastCDC chunks after a prefix
@@ -242,7 +293,7 @@ optimized QuickSave service path has passed acceptance.
 | Required source optimization | Actual source entry points / implementation | Where a QuickSave adapter can lose it; required acceptance |
 | --- | --- | --- |
 | FastCDC + BLAKE3, bounded source reads | `noland-cas/src/lib.rs`: `ChunkFileReader::{chunk_open_file,capture_small_file}`, `chunk_reader_with`, `fastcdc_offsets`; `noland-state-agent/src/backup.rs`: `hash_one_file` | Never prehash the entire tree once per layer, then hash it again for every upload. Account tracker/bridge/source content reads separately. |
-| Unchanged-file identity reuse | `backup.rs`: `fresh_preflight`, fast-identity branch, `finish_backup_evidence`; `native_capture::prove_reuse`; DB `FileStateRecord`/capture generations | Native reconciliation still invalidates ordinary size/mtime trust. Only a previous actual source proof, matching complete native stamp and parent chunk hashes, canonical app/roots/software-instance binding and unchanged native uncertainty epoch independently prove scoped reuse. Do not remove reconciliation or treat event silence as proof. |
+| Fresh native hashing versus unchanged chunk dedup | `backup.rs`: `fresh_preflight`, native fast-identity exclusion, `finish_backup_evidence`; `native_capture::prove_reuse` (returns false); DB `FileStateRecord`/capture generations | Prior receipts, complete stamps, parent hashes and matching epochs cannot exclude mmap writes. Every fresh native operation hashes selected regular files; authenticated chunk mappings still avoid unchanged pack uploads. Any future zero-read path needs independent current-content or real writer-exclusion/write-audit authority. |
 | Dirty/gap/restart/concurrent-write preservation | `StateAgent::recover`, `process_events`; `StateDb::{mark_dirty,capture_generation,finish_backup_mutations}`; versioned app mutations | Propagate monotonic dirty/uncertainty epochs through tracking, frozen selection, upload and completion. Writes during upload must remain pending. Never acknowledge “whatever is current” instead of the captured generation. |
 | One authoritative prepared native revision | `backup.rs`: `PreparedBackup`, `write_prepared_backup`, `read_prepared_backup`, `finish_prepared_backup`; `native_host.rs`: `NativeSelection`, `native_check_publication` | Prepared backup helpers are private source implementation, not an existing public split-capture API. Parent must expose/wire the actual pipeline rather than fabricate a receipt from tracker hashes. Keep source handles, authenticated metadata, selection/provider/key binding and publication guard alive. |
 | Bounded metadata-to-receipt bridge | `crates/quicksave-tracking/src/receipt.rs`: `NativeCaptureReceipt::{evidence,revalidate}`, `Tracker::{prepared_node_listing,accept_capture_receipt,verify_capture_receipt}` | These are native Rust capabilities, not incoming JS authority. Page native metadata once, accept actual source evidence once, and retain its owner. Do not serialize 250k expected-file records at every poll or instantiate a fake successful receipt. |
@@ -274,8 +325,9 @@ in-process bridge in `crates/quicksave-noland/src/capture_control.rs`.
   `evidenceHash`, `rootCount`, `deletedCount`. It does not accept predicted content
   hashes. `validate_selection` binds that scope, those keys and the native roots
   fingerprint to the installed operation-owned Rust sink. Scoped selections also
-  require `software_instance_id`; source reuse partitions by canonical source
-  AppId, root fingerprint, software instance and uncertainty epoch.
+  require `software_instance_id`; captured evidence remains bound to canonical
+  source AppId, root fingerprint and software instance. Serialized epoch fields
+  support legacy proof compatibility, not fresh reuse authority.
 - Native root fingerprints use v3 and explicitly bind actual source kind and
   basename in addition to canonical app, role, path, native IDs and allowlists.
   `Installer` is an approved capture-only `ReconstructableApp/AppContent` role;
@@ -298,14 +350,20 @@ in-process bridge in `crates/quicksave-noland/src/capture_control.rs`.
   It does **not** require app data to remain unchanged throughout a long upload.
   Actual before/after capture checks and existing pack/immutable-upload receipts
   remain mandatory; later writes belong to a dirty/pending next generation.
-- Optional `prove_reuse` requires a previously minted actual source proof, the
-  same content/chunk-list digest, an exact complete current stamp, root binding,
-  and the same trusted controller-supplied reuse epoch. The default epoch is
-  absent and **disables reuse**. The native tracker must change its opaque epoch
-  after restart/overflow/observation loss; a JS flag or event silence is not proof.
-  The source's own observer-loss generation independently fences reuse even if a
-  controller accidentally supplies a stale epoch. It does not revoke an already
-  completed, immutable stable capture.
+- `prove_reuse` now unconditionally returns false; the cross-operation proof cache
+  was removed. Matching stamps/epochs do not exclude mmap writes, even with a
+  prior authenticated receipt. Legacy native size/mtime skipping is disabled too.
+  Observer loss still forces reconciliation even with a stale controller epoch.
+  Exact same-operation checkpoint/segment replay and original receipt recovery
+  remain separate authenticated paths, not fresh capture reuse.
+- New manifests declare `BestEffort`, top-level `capture_consistency =
+  "validated_stable_files_not_application_atomic"`, and nested
+  `quicksave_native.consistency = "validated_stable_files"`.
+  `has_stable_file_consistency` checks declaration compatibility only; it does not
+  authenticate anything. Frozen scopes, file proofs, root authority, receipt MACs,
+  manifests and publication checks remain mandatory. Legacy authenticated
+  `Snapshot` declarations without the new top-level field remain compatible;
+  relabeling a new authenticated manifest does not preserve its receipt.
 - `record_metadata` supports anchored directory and confined-relative-link
   observations, retaining full native entry stamps while logical size stays
   zero. Directory evidence has no invented content hash; link evidence binds
@@ -320,7 +378,12 @@ in-process bridge in `crates/quicksave-noland/src/capture_control.rs`.
   retain the legacy expected-hash/no-clean-proof guard, verify source crypto,
   publish old verified bytes while retaining a later mutation, and refuse a
   replaced approved root after capture.
-  Actual Rust execution and full service/IPC acceptance remain parent-owned gates.
+  Normal fixture execution is recorded below; full service/IPC acceptance remains
+  parent-owned. The Linux mmap regression proves identical stamps/epoch across a
+  content change, then checks fresh hash accounting, authenticated commit and
+  independent restoration of both old and new revisions. Additional assertions
+  reject relabeled manifests and receipt acceptance under a different operation,
+  while allowing original-operation acceptance after a later source mutation.
 
 ### Additive full-scope and empty/deleted generations
 
@@ -433,10 +496,11 @@ bounded; no real helper/account/configuration fallback is allowed.
 
 ### Actionable integration priorities
 
-1. Wire source capture preparation to the tracker receipt boundary and service
-   publication guard. The strict benchmark should then show zero **source**
-   rehash bytes for proven unchanged files and only the changed file's bytes for
-   a selective change. Keep a negative no-proof/no-event test alongside it.
+1. Preserve source receipt and service publication integration without claiming
+   it proves fresh zero-read reuse. Broad captures must reread all selected files;
+   a genuine one-file selection reads that file. Any future unchanged-file read
+   avoidance requires independent current-content or writer-exclusion/write-audit
+   proof, including mmap coverage. Keep same-stamp/no-event regressions.
 2. Remove duplicate content hashing across tracker/service/bridge **by consuming
    actual source receipts**, not by relaxing evidence requirements. Add counters
    for the tracker/bridge and staging physical reads; current source logical hash
@@ -456,9 +520,41 @@ bounded; no real helper/account/configuration fallback is allowed.
 - Python benchmark-helper unit tests exercise containment, bounded output,
   provenance/schema checks and counter gates. Their synthetic report dictionaries
   are explicitly test data, **not native performance results**.
-- No Cargo command or native workload was executed by this documentation/benchmark
-  subtask; Rust compilation, normal regressions and the opt-in measured workload
-  are parent-owned pending gates.
+- Scoped Linux host integration validation used the existing Rust/Cargo 1.100.1
+  toolchain/cache, offline/locked, one test thread and the shared
+  `shared-storage/target`. Each invocation had a **180-second** external timeout.
+  Sizes were inspected before execution; about 3.9 GiB of scratch space was
+  available. The ignored 64–256 MiB benchmark was never executed.
+- Before changes: **16 passed, 5 failed, 1 ignored** (26.29 s test execution;
+  26.62 s build). All five failures were stale zero-read expectations: unchanged
+  same-epoch capture, observer-loss precondition, exact-name history,
+  installation-identity history and single-deletion history.
+- After changes: **22 passed, 0 failed, 1 ignored** (32.54 s test execution;
+  2.60 s build). Exact reread/file-count assertions replaced the stale expectations;
+  existing dedup, content/authentication, tombstone/history, root replacement,
+  mutation-pending, marker-order and publication-refusal checks remain. The added
+  mmap test uses the actual source/provider/restore fixture, not fabricated metrics.
+- No remaining failures in this integration target. Existing dependency/workspace
+  warnings remain outside scope. This does not clear the separately documented
+  all-app/cache-policy failure in [NATIVE-CAPTURE-PARITY.md](NATIVE-CAPTURE-PARITY.md),
+  whose suite was not rerun here. The benchmark runner's strict zero-read parity
+  gate remains incompatible with correctness-required fresh full hashing; neither
+  that runner nor provenance artifacts were modified.
+- Scoped host `rustfmt --edition 2021 --check` and `git diff --check` passed.
+  No Docker, network, live state, real credentials, or no_land/upstream edits.
+
+Exact command from `QuickSave` (same command before and after edits):
+
+```sh
+umask 077
+CARGO_HOME=/home/macm/Documents/QuickSave/target/host-validation-tools/cargo-cache \
+RUSTC=/home/macm/Documents/QuickSave/target/host-validation-tools/rust/bin/rustc \
+CARGO_TARGET_DIR=/home/macm/Documents/QuickSave/shared-storage/target \
+/home/macm/Documents/QuickSave/target/host-validation-tools/rust/bin/cargo test \
+  --locked --offline --manifest-path shared-storage/Cargo.toml \
+  -p noland-testkit --features noland-state-agent/native-host \
+  --test native_optimized_pipeline -- --test-threads=1
+```
 - No live-provider speedup, total physical-read reduction, peak RSS, source-native
   Windows/Linux acceptance, native packaging, code-signing, launch reconstruction
   or full optimized product completion is claimed.

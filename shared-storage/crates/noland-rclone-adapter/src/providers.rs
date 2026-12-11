@@ -65,13 +65,13 @@ impl RcloneProviderAdapter for Dispatcher {
                 AdapterCredential::S3 {
                     access_key_id,
                     secret_access_key,
-                    ..
+                    session_token,
                 },
             ) => {
                 let account_id = fields.get("account_id").cloned().ok_or_else(|| {
                     AdapterError::Invalid("Cloudflare R2 account_id is missing.".into())
                 })?;
-                Ok(RcloneRemoteConfig::new(name, "s3")
+                let mut cfg = RcloneRemoteConfig::new(name, "s3")
                     .entry("provider", "Cloudflare")
                     .entry("access_key_id", access_key_id)
                     .entry("secret_access_key", secret_access_key)
@@ -79,7 +79,11 @@ impl RcloneProviderAdapter for Dispatcher {
                     .entry(
                         "endpoint",
                         format!("https://{account_id}.r2.cloudflarestorage.com"),
-                    ))
+                    );
+                if let Some(token) = session_token.as_ref().filter(|v| !v.is_empty()) {
+                    cfg = cfg.entry("session_token", token);
+                }
+                Ok(cfg)
             }
             (
                 ProviderKind::Wasabi,
@@ -89,21 +93,26 @@ impl RcloneProviderAdapter for Dispatcher {
                     ..
                 },
             ) => {
-                let mut cfg = RcloneRemoteConfig::new(name, "s3")
+                let region = fields
+                    .get("region")
+                    .map(String::as_str)
+                    .unwrap_or("us-east-1");
+                let endpoint = match fields.get("endpoint").filter(|v| !v.trim().is_empty()) {
+                    Some(endpoint) => endpoint.clone(),
+                    // Match No Land's default and regional endpoints; the region
+                    // must be a DNS label before it can choose a hostname.
+                    None if region == "us-east-1" => "https://s3.wasabisys.com".into(),
+                    None if valid_region_label(region) => {
+                        format!("https://s3.{region}.wasabisys.com")
+                    }
+                    None => return Err(AdapterError::Invalid("Invalid Wasabi region.".into())),
+                };
+                Ok(RcloneRemoteConfig::new(name, "s3")
                     .entry("provider", "Wasabi")
                     .entry("access_key_id", access_key_id)
                     .entry("secret_access_key", secret_access_key)
-                    .entry(
-                        "region",
-                        fields
-                            .get("region")
-                            .cloned()
-                            .unwrap_or_else(|| "us-east-1".into()),
-                    );
-                if let Some(endpoint) = fields.get("endpoint").filter(|v| !v.trim().is_empty()) {
-                    cfg = cfg.entry("endpoint", endpoint);
-                }
-                Ok(cfg)
+                    .entry("region", region)
+                    .entry("endpoint", endpoint))
             }
             (
                 ProviderKind::DigitalOceanSpaces,
@@ -116,19 +125,27 @@ impl RcloneProviderAdapter for Dispatcher {
                 let region = fields.get("region").cloned().ok_or_else(|| {
                     AdapterError::Invalid("DigitalOcean Spaces region is missing.".into())
                 })?;
+                if !valid_region_label(&region) {
+                    return Err(AdapterError::Invalid(
+                        "Invalid DigitalOcean Spaces region.".into(),
+                    ));
+                }
                 Ok(RcloneRemoteConfig::new(name, "s3")
                     .entry("provider", "DigitalOcean")
                     .entry("access_key_id", access_key_id)
                     .entry("secret_access_key", secret_access_key)
                     .entry("region", &region)
-                    .entry("endpoint", format!("{region}.digitaloceanspaces.com")))
+                    .entry(
+                        "endpoint",
+                        format!("https://{region}.digitaloceanspaces.com"),
+                    ))
             }
             (
                 ProviderKind::GenericS3,
                 AdapterCredential::S3 {
                     access_key_id,
                     secret_access_key,
-                    ..
+                    session_token,
                 },
             ) => {
                 let mut cfg = RcloneRemoteConfig::new(name, "s3")
@@ -144,6 +161,9 @@ impl RcloneProviderAdapter for Dispatcher {
                     );
                 if let Some(endpoint) = fields.get("endpoint") {
                     cfg = cfg.entry("endpoint", endpoint);
+                }
+                if let Some(token) = session_token.as_ref().filter(|v| !v.is_empty()) {
+                    cfg = cfg.entry("session_token", token);
                 }
                 if let Some(v) = fields.get("force_path_style") {
                     cfg = cfg.entry(
@@ -263,6 +283,16 @@ impl RcloneProviderAdapter for Dispatcher {
             ))),
         }
     }
+}
+
+fn valid_region_label(region: &str) -> bool {
+    !region.is_empty()
+        && region.len() <= 63
+        && !region.starts_with('-')
+        && !region.ends_with('-')
+        && region
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 fn required_config_field(

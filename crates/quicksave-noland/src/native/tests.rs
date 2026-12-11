@@ -231,6 +231,7 @@ impl Fixture {
         })?;
         let provider = LocalStorage::new(self.cloud.clone());
         let master = MasterKey::from_bytes([0x71; 32]);
+        retry_control::install_local_fixture(&self.engine, id, &app, &selected, &provider, &master)?;
         Ok(noland_state_agent::backup::run_backup(
             &self.engine.agent,
             &app,
@@ -242,6 +243,22 @@ impl Fixture {
         )
         .await?)
     }
+}
+
+#[test]
+fn bundled_rclone_digest_rejects_changed_bytes() -> Result<()> {
+    use std::io::Seek;
+
+    let mut file = tempfile::tempfile()?;
+    file.write_all(b"abc")?;
+    file.rewind()?;
+    let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    verify_rclone_digest(&mut file, expected)?;
+    file.rewind()?;
+    file.write_all(b"abd")?;
+    file.rewind()?;
+    assert!(verify_rclone_digest(&mut file, expected).is_err());
+    Ok(())
 }
 
 #[test]
@@ -525,6 +542,74 @@ fn activity_projection_never_serializes_private_details_errors_or_secret_values(
     ));
     assert!(!error.to_string().contains("SECRET"));
     assert!(!error.to_string().contains("private.invalid"));
+}
+
+#[tokio::test]
+async fn native_failed_upload_classifies_only_exact_journal_errors() -> Result<()> {
+    use NativeUploadFailure as Failure;
+
+    let fixture = Fixture::new().await?;
+    let access_rejected = "storage: rclone failed (Authentication); private provider output withheld";
+    let private_text = "SYNTHETIC-TOKEN https://private.invalid/signed /private/fixture/save.dat";
+    let lookalike = format!("{access_rejected}\n{private_text}");
+    for (state, last_error, expected) in [
+        (
+            "FAILED",
+            Some(access_rejected),
+            Some(Failure::ProviderAccessRejected),
+        ),
+        (
+            "FAILED",
+            Some("not found: configured upload destination does not exist; create it explicitly before uploading"),
+            Some(Failure::ProviderDestinationMissing),
+        ),
+        (
+            "FAILED",
+            Some("conflict: approved native capture roots changed since submission"),
+            Some(Failure::SourceRootBindingChanged),
+        ),
+        (
+            "FAILED",
+            Some("conflict: tracker refused the actual source capture receipt before publication"),
+            Some(Failure::CaptureReceiptRejected),
+        ),
+        (
+            "FAILED",
+            Some("conflict: native publication authorization was revoked or changed after capture"),
+            Some(Failure::PublicationAuthorityUnverified),
+        ),
+        ("FAILED", Some(lookalike.as_str()), Some(Failure::Unknown)),
+        ("FAILED", Some(private_text), Some(Failure::Unknown)),
+        ("FAILED", None, Some(Failure::Unknown)),
+        ("UPLOADING", Some(access_rejected), None),
+        ("COMPLETED", Some(access_rejected), None),
+        ("CANCELLED", Some(access_rejected), None),
+    ] {
+        let id = Uuid::new_v4();
+        let now = chrono::Utc::now();
+        fixture.engine.agent.db.upsert_operation(&OperationRecord {
+            operation_id: id,
+            kind: "backup".into(),
+            app_id: Some(AppId("quicksave:fixture".into())),
+            state: state.into(),
+            created_at: now,
+            updated_at: now,
+            last_error: last_error.map(str::to_owned),
+            detail_json: json!({"private":private_text}),
+        })?;
+        let mut progress = noland_state_core::OperationProgress::new("uploading", 0);
+        progress.message = Some(private_text.into());
+        fixture.engine.agent.db.set_operation_progress(id, Some(&progress))?;
+        let activity = fixture.engine.status(&id.to_string()).await?;
+        assert_eq!(activity["error"].as_str(), expected.map(Failure::message));
+        assert!(activity.get("last_error").is_none());
+        assert!(activity.get("progress").is_none());
+        let serialized = activity.to_string();
+        for secret in ["SYNTHETIC-TOKEN", "private.invalid", "/private/fixture"] {
+            assert!(!serialized.contains(secret));
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -1028,6 +1113,52 @@ async fn native_database_rejects_hardlinked_or_insecure_main_without_repair() ->
         }
         drop(_temp);
     }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires verified rclone >=1.76; only synthetic local directories are accessed"]
+async fn installed_rclone_first_upload_requires_an_existing_destination() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let missing = fixture.root.join("missing-destination");
+    let mut access = fixture.access(false);
+    access.session["root"] = json!(missing);
+    let submitted = fixture
+        .engine
+        .upload_guarded(access, fixture.capture_input(None)?, Arc::new(|| Ok(())))
+        .await?;
+    let id = submitted["operationId"]
+        .as_str()
+        .context("missing operation ID")?;
+    let failed = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let value = fixture.engine.status(id).await?;
+            if !matches!(value["state"].as_str(), Some("queued" | "running")) {
+                return Ok::<_, anyhow::Error>(value);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    assert_eq!(failed["state"], "failed", "{failed}");
+    assert_eq!(failed["error"], NativeUploadFailure::ProviderDestinationMissing.message());
+    assert!(!missing.exists(), "an upload must not create a missing destination");
+
+    let submitted = fixture
+        .engine
+        .upload_guarded(
+            fixture.access(false),
+            fixture.capture_input(None)?,
+            Arc::new(|| Ok(())),
+        )
+        .await?;
+    let id = submitted["operationId"]
+        .as_str()
+        .context("missing operation ID")?;
+    wait(&fixture.engine, id).await?;
+    let catalog = fixture.engine.catalog(&fixture.access(false)).await?;
+    assert_eq!(catalog["bundles"].as_array().map(Vec::len), Some(1), "{catalog}");
+    assert!(!missing.exists());
     Ok(())
 }
 

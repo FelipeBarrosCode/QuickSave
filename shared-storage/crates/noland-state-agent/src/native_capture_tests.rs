@@ -275,10 +275,17 @@ async fn native_custom_rpc_local_child() -> Result<()> {
         "Custom selection must never create a complete head"
     );
     assert_eq!(fs::read(save)?, bytes);
-    assert!(
-        root.join("helper-commands.log").is_file(),
-        "actual session transport must have executed"
+    let commands = fs::read_to_string(root.join("helper-commands.log"))?;
+    assert_eq!(
+        commands.lines().next(),
+        Some("lsd"),
+        "verify before claiming"
     );
+    assert_eq!(
+        commands.lines().filter(|command| *command == "lsd").count(),
+        1
+    );
+    assert!(!commands.lines().any(|command| command == "mkdir"));
     assert!(
         agent.config.paths.rpc_socket.exists() == false,
         "no server or live application is launched"
@@ -348,7 +355,11 @@ def copied(source, destination, name):
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_bytes(data)
     print(json.dumps({"level":"info","object":name,"msg":"Copied (new)"}),file=sys.stderr)
-if method == "mkdir": remote(operands[0]).mkdir(parents=True,exist_ok=True)
+if method == "lsd":
+    path = remote(operands[0])
+    if path != repository: reject("list must address the exact repository root")
+    if not path.is_dir(): missing()
+elif method == "mkdir": reject("ordinary native upload must not provision the destination")
 elif method == "lsjson":
     path = remote(operands[0])
     if not path.exists(): missing()

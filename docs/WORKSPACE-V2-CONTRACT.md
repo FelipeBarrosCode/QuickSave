@@ -58,7 +58,8 @@ Queries:
 
 - `dashboard` => Dashboard below (only sanitized state)
 - `provider_types` => available provider definitions with field schema
-- `software` => `{software: Software[]}` (discovered + tracked, no false grants)
+- `app_tracking` => `AppTracking` (bounded, display-only detection and progress)
+- `software` => `{software: Software[]}` (approved local sources; detection alone adds no source)
 - `software_files` `{softwareId, cursor?, limit?}` => `{files: FileItem[], nextCursor?}`
 - `bundles` `{providerId, cursor?}` => `{bundles: Bundle[], nextCursor?}`
 - `bundle_files` `{providerId, bundleId, appId, cursor?, limit?}` => `{files: FileItem[], nextCursor?}`
@@ -79,9 +80,11 @@ Actions:
 - `import_noland` `{stateFile?,profileIds?}`
 - `track_software` `{appId?,name,roots:[{path,role?}],providerId?}`
 - `add_files` `{paths:string[],providerId?}` (native-picked individual files)
+- `add_folder` `{roots:[{path:string}],providerId?}` (exactly one native-picked folder; native confirmation pins and rechecks its directory identity)
 - `set_provider` `{softwareId,providerId}`
-- `set_autosave` `{softwareId,providerId,enabled}` (explicit persistent scope)
-- `upload` `{softwareId,providerId,fileIds?:string[]}` (absent list = whole approved software)
+- `set_autosave` `{softwareId,providerId,enabled}` (explicit persistent app scope; not available for Unassigned sources)
+- `upload` `{softwareId,providerId,fileIds?:string[]}` (absent list requests whole approved app scope only; Unassigned requires a nonempty exact selection and produces a `Custom` backup)
+- `preview_upload_all` `{providerId,softwareIds?:string[]}` freezes tracked app instances bound to that provider, excluding Unassigned even with explicit IDs; `upload_all` `{planSetId}` requires separate native confirmation
 - `download` `{providerId,bundleId,appId,destination,fileIds?:string[]}`
 - `preview_delete` `{providerId,bundleId,appId}` => frozen deletion preview
 - `delete_cloud` `{providerId,previewId,acknowledgeDependencies:boolean}`
@@ -105,6 +108,14 @@ type Software = {
   status:'needs_backup'|'saved'|'checking'|'uploading'|'error'|'not_tracked';
   autosave:boolean; dirty?:boolean; lastSavedAt?:string|null;
   fileCount?:number|null; logicalBytes?:number|null; error?:string|null;
+  attribution?:'software'|'unassigned'; fullScopeCaptureBlocked?:boolean;
+  manualUploadReady?:boolean;
+}
+type AppTracking = {
+  enabled:boolean; scanning:boolean; completedApps:number; totalApps:number;
+  platform?:'linux'|'macos'|'windows';
+  detectedApps?:{id:string;name:string;status:'detected'|'checking'|'indexed'|'unavailable';reason?:string}[];
+  omittedDetectedApps?:number;
 }
 type Bundle = {
   id:string; appId:string; name:string; providerId:string;
@@ -114,6 +125,7 @@ type Bundle = {
 type FileItem = {
   id:string; name:string; path:string; directory:boolean; size:number;
   status?:string; rootId?:string;
+  softwareOwner?:{id:string;name:string}|null;
 }
 type Activity = {
   id:string; kind:'upload'|'download'|'delete'|'connect'|'autosave';
@@ -129,9 +141,15 @@ type Dashboard = {
 }
 ```
 
-Names/IDs from untrusted metadata are validated and rendered as text. `fileIds`
-bind logical-root + relative-path identities, not unrestricted absolute paths.
-Lazy paginated file browsing; do not mount a 186k-entry DOM tree. No fake progress.
+Names/IDs from untrusted metadata are validated and rendered as text. Detected app
+IDs are display-only and their rows may appear before any file index exists.
+`Software.attribution` labels the approved source. `FileItem.softwareOwner` is a
+separate per-file display hint derived from an exact approved path and matching
+native file stamp in authenticated indexes. `null` means Unassigned (no current,
+unambiguous match); absent means no attribution was supplied. Neither field
+changes the approving grant, moves a file between sources, or authorizes upload.
+`fileIds` bind logical-root + relative-path identities, not unrestricted absolute
+paths. Use lazy paginated file browsing; do not mount a 186k-entry DOM tree.
 
 ## Rust state/provider crate (agent-owned `quicksave-state`)
 
@@ -196,8 +214,16 @@ paths must be reported clearly until actually ported; never use remote Linux.
 
 Expose `Tracker` + pure testable scheduling state:
 
-- Track only explicitly approved roots, including manual files.
+- On Linux, Windows, and macOS, track only natively approved folders and files.
+  Unassigned sources have a signed private storage identity, not a fabricated app
+  identity. Tracking alone never grants cloud writes.
+- Publish app detection separately from source indexing. A backup bundle is an
+  output, not a requirement for listing a detected app or tracking a file.
 - Native `notify` events + bounded queue, coalescing and quiet-period debounce.
+  Do not follow symlinks; process/kernel attribution is not needed for normal tracking.
+- Load saved indexes separately from discovery. When backing up one source,
+  reconcile that exact source or reuse its still-current authenticated native
+  acknowledgement; do not wait for unrelated app discovery.
 - Overflow, permission loss, restart/remount => reconciliation required, never
   falsely "clean". Compare a durable baseline; changed means changed after the
   last confirmed snapshot, not merely after the last UI scan.

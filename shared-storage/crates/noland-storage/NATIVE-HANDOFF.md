@@ -78,6 +78,38 @@ upload/download ceilings. Registrations are operation/session scoped and bounded
 source-created storage objects preserve this policy when automatic tuning is
 applied. No global config/credential env variables or per-progress vault reads.
 
+## Approved provider destination setup
+
+The native setup path takes layout cues from the read-only No Land checkout
+`6054cdf4d6223488f19a9a07ad10557b0b102b9f`, specifically
+`src-tauri/src/services/shared_storage/shared_storage_manager.rs` and
+`src-tauri/scripts/prepare_shared_storage_destination.sh`. QuickSave does not
+run the remote script or port its create/write/read/delete marker workflow.
+
+`ensure_approved_destination` checks the exact physical folder, bucket, or
+container before any mkdir and reads it back after a creation attempt. Folder
+creation can create missing ancestors named by the exact approved path, but only
+when the full path is definitively absent. It then creates and verifies each
+missing component under a verified parent instead of relying on a backend's
+recursive mkdir behavior. Bucket/container creation never uses the user's prefix
+as the mkdir target. Per-command rclone
+connection-string options override no-create only for this one guarded
+bucket/container command. The private config and normal credential handoff
+are not changed; region, project and switch options are non-secret. Native B2
+has no equivalent no-create setting for its normal write backend; use a
+bucket-scoped key without creation permission for least-privilege writes after
+setup. No check here grants general write access.
+
+`prepare_verified_empty_destination` requires the caller's read-only repository
+probe and verifies a bounded complete inventory before creating missing fixed
+folders. When a backend reports directory-not-found for an exact virtual prefix,
+setup inventory, provider health, and native upload admission require a fresh
+successful listing of the exact bucket/container using the unchanged session.
+This is not catalog evidence or write permission, and a denied/missing bucket
+still fails. No setup uploads, marker files, deletions, or catalog writes are
+issued. Transport uncertainty or an unverified read-back fails setup without
+claiming rollback of any remote side effect.
+
 ## Crash recovery and helpers
 
 Startup cleanup retains OAuth/unknown artifacts rather than erase an unpersisted

@@ -5,6 +5,26 @@ was copied into this crate.
 
 ## API
 
+### Pre-enumeration directory visitor
+
+`SafeRoot::metadata_entries_with_directory_visitor` takes a synchronous
+`FnMut(&str, &std::fs::File) -> anyhow::Result<()>`. It lends the actual opened
+directory handle immediately before listing that directory's children; the root
+uses an empty relative path. This supports native watch installation in the
+existing inventory pass, without reopening names or doing a second traversal.
+The ordinary `metadata_entries()` API remains compatible and uses a no-op visitor.
+
+Unix and Windows metadata walkers implement the callback. Existing no-follow,
+ancestor/namespace and stamp verification, depth/entry/path limits, confined-link
+handling, and deterministic result sorting remain in place. A link is an entry,
+not a visited directory. A callback error aborts the complete inventory, never
+returns a partial success, and is propagated to the caller. Callbacks must not
+mutate sources or consume the directory stream; handles/results are not writer
+exclusion, content-reuse proof, or application-atomic snapshots.
+
+Tracking's Linux integration follows No Land `Walk::visit` sequencing; see
+`../quicksave-tracking/OBSERVATION-PARITY.md` for pinned provenance and validation.
+
 ### Directory-identity approval (not capture)
 
 ```rust

@@ -286,7 +286,7 @@ pub(crate) async fn probe_repository(
 async fn repository_namespace_has_payloads(
     provider: &dyn SharedStorageProvider,
 ) -> Result<bool, ProviderProbeFailure> {
-    for prefix in [
+    const RESERVED: [&str; 9] = [
         "packs",
         "catalog",
         "bundles",
@@ -296,20 +296,20 @@ async fn repository_namespace_has_payloads(
         "deletions",
         "objects",
         "commits",
-    ] {
-        let entries = provider
-            .list_prefix(&RemoteKey::new(prefix))
-            .await
-            .map_err(|error| {
-                ProviderProbeFailure::NamespaceInventory(ProviderProbeClass::from_state_error(
-                    error,
-                ))
-            })?;
-        if entries.iter().any(|entry| !entry.is_prefix) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    ];
+    let entries = provider
+        .list_prefix(&RemoteKey::new(""))
+        .await
+        .map_err(|error| {
+            ProviderProbeFailure::NamespaceInventory(ProviderProbeClass::from_state_error(error))
+        })?;
+    Ok(entries.iter().any(|entry| {
+        let key = entry.key.as_str();
+        let top = key.split_once('/').map_or(key, |(top, _)| top);
+        // Some folder backends match names case-insensitively. Also treat a
+        // file occupying the namespace itself as a conflict, not a scaffold.
+        !entry.is_prefix && RESERVED.iter().any(|name| top.eq_ignore_ascii_case(name))
+    }))
 }
 
 #[cfg(test)]
@@ -454,6 +454,8 @@ mod tests {
                 "packs/orphan.pack",
                 "catalog/commits/staged.enc",
                 "objects/foreign",
+                "PACKS/orphan.pack",
+                "maintenance",
             ] {
                 let temp = tempfile::tempdir().unwrap();
                 let storage = LocalStorage::new(temp.path());
@@ -490,6 +492,56 @@ mod tests {
             );
             assert!(report["error"].is_null());
             assert!(fs::read_dir(temp.path()).unwrap().next().is_none());
+        }
+
+        #[tokio::test]
+        async fn probe_ignores_unreserved_entries_and_empty_scaffolding() {
+            let temp = tempfile::tempdir().unwrap();
+            let storage = LocalStorage::new(temp.path());
+            storage.ensure_root().await.unwrap();
+            fs::create_dir_all(temp.path().join("packs-not-reserved/nested")).unwrap();
+            fs::write(
+                temp.path().join("packs-not-reserved/nested/file"),
+                b"unrelated",
+            )
+            .unwrap();
+            let before = repository_snapshot(temp.path());
+            let master = MasterKey::from_bytes([7; 32]);
+
+            let report = probe_repository(&storage, &master, "fixture").await.unwrap();
+            assert_eq!(report["repositoryEmpty"], true);
+            assert_eq!(report["keyVerified"], false);
+            assert_eq!(repository_snapshot(temp.path()), before);
+        }
+
+        #[tokio::test]
+        async fn probe_never_reports_empty_when_catalog_reads_fail() {
+            let temp = tempfile::tempdir().unwrap();
+            let storage = LocalStorage::new(temp.path());
+            fs::create_dir_all(temp.path().join(catalog_latest_key())).unwrap();
+            let before = repository_snapshot(temp.path());
+            let master = MasterKey::from_bytes([7; 32]);
+
+            let report = probe_repository(&storage, &master, "fixture").await.unwrap();
+            assert_unverified(&report, Failure::CatalogVerification);
+            assert_eq!(repository_snapshot(temp.path()), before);
+        }
+
+        #[cfg(unix)]
+        #[tokio::test]
+        async fn probe_fails_closed_when_root_inventory_cannot_establish_absence() {
+            let temp = tempfile::tempdir().unwrap();
+            let storage = LocalStorage::new(temp.path());
+            let link = temp.path().join("unverified-entry");
+            let target = temp.path().join("missing-target");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let master = MasterKey::from_bytes([7; 32]);
+
+            assert_eq!(
+                probe_repository(&storage, &master, "fixture").await,
+                Err(Failure::NamespaceInventory(Class::Transport)),
+            );
+            assert_eq!(fs::read_link(link).unwrap(), target);
         }
 
         fn assert_unverified(report: &serde_json::Value, failure: Failure) {

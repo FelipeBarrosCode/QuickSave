@@ -13,6 +13,7 @@ quicksave-platform.workspace = true
 
 [target.'cfg(any(unix, windows))'.dependencies]
 blake3.workspace = true
+sha2 = "0.10"
 chrono.workspace = true
 uuid.workspace = true
 tokio = { version = "1.41", features = ["sync", "rt-multi-thread", "time", "process", "io-util", "macros"] }
@@ -25,6 +26,7 @@ noland-snapshot = { path = "../../shared-storage/crates/noland-snapshot" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+noland-cas = { path = "../../shared-storage/crates/noland-cas" }
 noland-state-agent = { path = "../../shared-storage/crates/noland-state-agent", features = ["native-host"] }
 noland-rpc = { path = "../../shared-storage/crates/noland-rpc" }
 
@@ -32,7 +34,6 @@ noland-rpc = { path = "../../shared-storage/crates/noland-rpc" }
 async-trait = "0.1"
 bytes = "1.7"
 hmac = "0.12"
-sha2 = "0.10"
 noland-state-db = { path = "../../shared-storage/crates/noland-state-db" }
 noland-cas = { path = "../../shared-storage/crates/noland-cas" }
 noland-pack = { path = "../../shared-storage/crates/noland-pack" }

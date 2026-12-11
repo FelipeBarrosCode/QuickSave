@@ -1,12 +1,13 @@
 //! Agent-local identity adapter. All transfer/scheduling methods delegate
 //! unchanged; only immutable catalog ciphertext can be served from a hint.
+use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use noland_crypto::{derive_keys, MasterKey};
-use noland_rclone_adapter::{EphemeralRcloneSession, ProviderRootIdentity};
+use noland_rclone_adapter::{EphemeralRcloneSession, ProviderKind, ProviderRootIdentity};
 use noland_state_core::{AppId, CatalogDocument, Result, StateError};
 use noland_storage::*;
 use uuid::Uuid;
@@ -27,6 +28,104 @@ pub(crate) struct SessionStorage<'a, P> {
     misses: AtomicU64,
     cache_us: AtomicU64,
     native_operation: Option<Uuid>,
+    upload_diagnostics: Option<UploadDiagnostics>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum UploadIo {
+    VerifyDestination,
+    ReadRepository,
+    ReadClaim,
+    WriteClaim,
+    UploadPacks,
+    WriteMetadata,
+    PublishBundle,
+    PublishCatalog,
+    ReleaseClaim,
+}
+
+impl UploadIo {
+    fn read(key: &RemoteKey) -> Self {
+        if Self::is_claim(key) {
+            Self::ReadClaim
+        } else {
+            Self::ReadRepository
+        }
+    }
+
+    fn write(key: &RemoteKey) -> Self {
+        let path = key.as_str();
+        if Self::is_claim(key) {
+            Self::WriteClaim
+        } else if path.starts_with("catalog/") {
+            Self::PublishCatalog
+        } else if path.starts_with("bundles/") && path.ends_with("/COMMITTED") {
+            Self::PublishBundle
+        } else {
+            Self::WriteMetadata
+        }
+    }
+
+    fn is_claim(key: &RemoteKey) -> bool {
+        key.as_str() == "maintenance/activity" || key.as_str().starts_with("maintenance/activity/")
+    }
+}
+
+struct UploadDiagnostics {
+    operation: Uuid,
+    provider: ProviderKind,
+    reported: AtomicU64,
+}
+
+impl UploadDiagnostics {
+    fn report(&self, mut output: impl Write, step: UploadIo, error: &StateError) {
+        let reason = match error {
+            StateError::NotFound(_)
+                if matches!(step, UploadIo::ReadRepository | UploadIo::ReadClaim) =>
+            {
+                return
+            }
+            StateError::NotFound(_) => "not_found",
+            StateError::Conflict(_) => "conflict",
+            StateError::Integrity(_) | StateError::Crypto(_) | StateError::Json(_) => "integrity",
+            StateError::Io(_) => "local_io",
+            StateError::Storage(message) => storage_failure_kind(message),
+            _ => "native_failure",
+        };
+        // Several pack groups can fail together. Log each step at most once per
+        // session, and never emit any part of a path, provider error or config.
+        let bit = 1 << step as u8;
+        if self.reported.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            let _ = writeln!(output,
+                "[QuickSave native upload I/O] operation={} provider={} stage={step:?} outcome=failed reason={reason}",
+                self.operation, self.provider.as_str());
+        }
+    }
+}
+
+fn storage_failure_kind(message: &str) -> &'static str {
+    let class = [
+        ("rclone failed (", "); private provider output withheld"),
+        (
+            "rclone metadata read failed (",
+            "); provider diagnostics withheld",
+        ),
+        (
+            "rclone pack verification failed (",
+            "); provider diagnostics withheld",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(prefix, suffix)| message.strip_prefix(prefix)?.strip_suffix(suffix));
+    match class {
+        Some("Authentication") => "authentication_or_access",
+        Some("RateLimited") => "rate_limited",
+        Some("Retryable") => "temporary_failure",
+        Some("Permanent") => "permanent_failure",
+        Some("NotFound") => "not_found",
+        Some("ImmutableConflict") => "immutable_conflict",
+        _ => "storage_failure",
+    }
 }
 
 impl<'a, P> SessionStorage<'a, P> {
@@ -51,7 +150,33 @@ impl<'a, P> SessionStorage<'a, P> {
             misses: 0.into(),
             cache_us: 0.into(),
             native_operation: Uuid::parse_str(&session.operation_id).ok(),
+            upload_diagnostics: None,
         }
+    }
+
+    pub(crate) fn with_upload_diagnostics(mut self) -> Self
+    where
+        P: SharedStorageProvider,
+    {
+        if self.agent.config.native_host {
+            if let (Some(operation), Some(provider)) =
+                (self.native_operation, self.inner.provider_kind())
+            {
+                self.upload_diagnostics = Some(UploadDiagnostics {
+                    operation,
+                    provider,
+                    reported: 0.into(),
+                });
+            }
+        }
+        self
+    }
+
+    fn report_upload_io<T>(&self, step: UploadIo, result: Result<T>) -> Result<T> {
+        if let (Some(diagnostics), Err(error)) = (&self.upload_diagnostics, &result) {
+            diagnostics.report(std::io::stderr().lock(), step, error);
+        }
+        result
     }
 
     pub(crate) fn metadata_metrics(&self) -> serde_json::Value {
@@ -125,14 +250,17 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
         self.inner.health_check().await
     }
     async fn ensure_root(&self) -> Result<()> {
-        self.inner.ensure_root().await
+        self.report_upload_io(UploadIo::VerifyDestination, self.inner.ensure_root().await)
     }
     async fn stat(&self, key: &RemoteKey) -> Result<Option<RemoteMeta>> {
-        self.inner.stat(key).await
+        self.report_upload_io(UploadIo::read(key), self.inner.stat(key).await)
     }
     async fn upload_immutable(&self, local: &Path, key: &RemoteKey) -> Result<RemoteMeta> {
         self.native_deletion_guard()?;
-        self.inner.upload_immutable(local, key).await
+        self.report_upload_io(
+            UploadIo::UploadPacks,
+            self.inner.upload_immutable(local, key).await,
+        )
     }
     async fn download(&self, key: &RemoteKey, dest: &Path) -> Result<()> {
         self.inner.download(key, dest).await
@@ -143,8 +271,9 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
                 "small read limit exceeds metadata bound".into(),
             ));
         }
+        let step = UploadIo::read(key);
         let Some(id) = catalog_commit_id(key) else {
-            return self.inner.read_small(key, limit).await;
+            return self.report_upload_io(step, self.inner.read_small(key, limit).await);
         };
         let binding = &self.binding;
         let started = Instant::now();
@@ -166,7 +295,6 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
                 // hit rechecks the current immutable object, in addition to
                 // load_catalog's fresh LATEST/COMMITTED/tombstone checks.
                 let current = self
-                    .inner
                     .stat(key)
                     .await?
                     .ok_or_else(|| StateError::NotFound(key.as_str().into()))?;
@@ -182,7 +310,7 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let bytes = self.inner.read_small(key, limit).await?;
+        let bytes = self.report_upload_io(step, self.inner.read_small(key, limit).await)?;
         let started = Instant::now();
         // Cache only small immutable catalogs; no whole-index memory duplication.
         if bytes.len() <= 8 * 1024 * 1024 {
@@ -207,7 +335,7 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
         Ok(bytes)
     }
     async fn list_prefix(&self, prefix: &RemoteKey) -> Result<Vec<RemoteEntry>> {
-        self.inner.list_prefix(prefix).await
+        self.report_upload_io(UploadIo::read(prefix), self.inner.list_prefix(prefix).await)
     }
     async fn put_small_versioned(
         &self,
@@ -218,7 +346,10 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
         if key.as_str() == "catalog/LATEST" {
             self.native_upload_publication_guard()?;
         }
-        self.inner.put_small_versioned(bytes, key).await
+        self.report_upload_io(
+            UploadIo::write(key),
+            self.inner.put_small_versioned(bytes, key).await,
+        )
     }
     fn supports_streaming_downloads(&self) -> bool {
         self.inner.supports_streaming_downloads()
@@ -247,14 +378,17 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
     }
     async fn delete_object(&self, key: &RemoteKey) -> Result<()> {
         self.native_deletion_guard()?;
-        self.inner.delete_object(key).await
+        self.report_upload_io(UploadIo::ReleaseClaim, self.inner.delete_object(key).await)
     }
     async fn delete_prevalidated(&self, object: &PrevalidatedDeletion) -> Result<()> {
         self.native_deletion_guard()?;
         self.inner.delete_prevalidated(object).await
     }
     async fn stat_for_deletion(&self, key: &RemoteKey) -> Result<Option<RemoteMeta>> {
-        self.inner.stat_for_deletion(key).await
+        self.report_upload_io(
+            UploadIo::ReleaseClaim,
+            self.inner.stat_for_deletion(key).await,
+        )
     }
     fn deletion_concurrency(&self) -> usize {
         self.inner.deletion_concurrency()
@@ -263,16 +397,21 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
         self.inner.remove_empty_bundle(app, bundle).await
     }
     async fn upload_immutable_bulk(&self, uploads: &[ImmutableUpload]) -> Result<Vec<RemoteMeta>> {
-        self.inner.upload_immutable_bulk(uploads).await
+        self.report_upload_io(
+            UploadIo::UploadPacks,
+            self.inner.upload_immutable_bulk(uploads).await,
+        )
     }
     async fn upload_immutable_bulk_observed(
         &self,
         uploads: &[ImmutableUpload],
         observer: Option<&(dyn ImmutableUploadObserver + '_)>,
     ) -> Result<Vec<RemoteMeta>> {
-        self.inner
+        let result = self
+            .inner
             .upload_immutable_bulk_observed(uploads, observer)
-            .await
+            .await;
+        self.report_upload_io(UploadIo::UploadPacks, result)
     }
     async fn upload_immutable_bulk_known_observed(
         &self,
@@ -280,9 +419,11 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
         known: &RemoteKnownSet,
         observer: Option<&(dyn ImmutableUploadObserver + '_)>,
     ) -> Result<Vec<RemoteMeta>> {
-        self.inner
+        let result = self
+            .inner
             .upload_immutable_bulk_known_observed(uploads, known, observer)
-            .await
+            .await;
+        self.report_upload_io(UploadIo::UploadPacks, result)
     }
     fn supports_parallel_upload_groups(&self) -> bool {
         self.inner.supports_parallel_upload_groups()
@@ -295,24 +436,29 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
     }
     async fn put_metadata_batch(&self, batch: &MetadataBatch) -> Result<Vec<RemoteMeta>> {
         self.native_deletion_guard()?;
+        let step = batch
+            .entries()
+            .first()
+            .map_or(UploadIo::WriteMetadata, |entry| UploadIo::write(&entry.key));
         if self.agent.config.native_host && batch.committed().is_some() {
             // Recheck after ordinary metadata I/O, immediately before the
             // visibility marker. A slow metadata upload must not retain stale
             // provider/tracking/autosave authority until COMMITTED.
-            let mut written = self
+            let ordinary = self
                 .inner
                 .put_metadata_batch(&MetadataBatch::new(batch.entries().to_vec()))
-                .await?;
+                .await;
+            let mut written = self.report_upload_io(step, ordinary)?;
             self.native_upload_publication_guard()?;
             let committed = batch.committed().expect("checked native marker");
-            written.extend(
-                self.inner
-                    .put_metadata_batch(&MetadataBatch::new(vec![committed.clone()]))
-                    .await?,
-            );
+            let result = self
+                .inner
+                .put_metadata_batch(&MetadataBatch::new(vec![committed.clone()]))
+                .await;
+            written.extend(self.report_upload_io(UploadIo::write(&committed.key), result)?);
             return Ok(written);
         }
-        self.inner.put_metadata_batch(batch).await
+        self.report_upload_io(step, self.inner.put_metadata_batch(batch).await)
     }
     fn provider_kind(&self) -> Option<ProviderKind> {
         self.inner.provider_kind()

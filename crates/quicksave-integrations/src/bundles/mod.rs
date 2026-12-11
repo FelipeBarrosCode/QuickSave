@@ -36,6 +36,44 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+const LIBREOFFICE_THEME_LINKS: &str = "/usr/lib/libreoffice/share/config";
+const LIBREOFFICE_THEME_FILES: &str = "/usr/share/libreoffice/share/config";
+const LIBREOFFICE_SYSTEM_CONFIG: &str = "/etc/libreoffice";
+
+/// These are install-only consent anchors, not grants to scan their trees.
+pub const LINUX_REVIEWED_LINK_BASES: &[&str] = &[LIBREOFFICE_THEME_FILES, LIBREOFFICE_SYSTEM_CONFIG];
+const TEXT_EDITOR_RESOURCES: &str = "/usr/share/gnome-text-editor";
+const SHOTWELL_HELPERS: &str = "/usr/libexec/shotwell";
+const RHYTHMBOX_RESOURCES: &str = "/usr/share/rhythmbox";
+const FIREFOX_SNAP: &str = "/snap/firefox";
+const THUNDERBIRD_SNAP: &str = "/snap/thunderbird";
+const DEBIAN_STEAM_ROOT: &str = ".steam/debian-installation";
+const DEBIAN_STEAM_DESKTOP: &str = "deb-installer/steam.desktop";
+
+pub const LINUX_STEAM_HOME_BASES: &[&str] = &[
+    ".local/share/Steam",
+    ".steam/steam",
+    DEBIAN_STEAM_ROOT,
+    ".var/app/com.valvesoftware.Steam/data/Steam",
+];
+pub const LINUX_STEAM_SYSTEM_BASE: &str = "/usr/share/steam";
+
+fn debian_steam_launcher(scope: &BundleInventoryScope) -> Option<PathBuf> {
+    let base = scope.home.as_ref()?.join(DEBIAN_STEAM_ROOT);
+    scope.steam_roots.contains(&base).then(|| base.join(DEBIAN_STEAM_DESKTOP))
+}
+
+pub const LINUX_SNAP_DESKTOP_DIRECTORY: &str = "/var/lib/snapd/desktop/applications";
+/// Exact approved runtime anchors, not permission to back up the Snap tree.
+pub const LINUX_REVIEWED_SNAP_RUNTIME_BASES: &[&str] = &[FIREFOX_SNAP, THUNDERBIRD_SNAP];
+
+/// App-specific install-only anchors outside the standard Linux bases.
+pub const LINUX_REVIEWED_RESOURCE_BASES: &[&str] =
+    &[TEXT_EDITOR_RESOURCES, SHOTWELL_HELPERS, RHYTHMBOX_RESOURCES];
+
+/// Bind a reviewed link mapping to the independently inspected destination.
+pub const LINUX_REVIEWED_LINK_EVIDENCE: &str = "reviewed_linux_package_link";
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BundleInventoryScope {

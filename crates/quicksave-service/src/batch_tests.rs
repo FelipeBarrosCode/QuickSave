@@ -28,7 +28,7 @@ impl ServiceStore for FixtureStore {
     fn connect_provider(&self, _: &Value) -> Result<Value> {
         bail!("No live accounts in batch fixtures")
     }
-    fn disconnect_provider(&self, _: &str) -> Result<()> {
+    fn disconnect_provider(&self, _: &str) -> Result<Value> {
         bail!("Not a fixture action")
     }
     fn import_noland(&self, _: &Value) -> Result<Value> {
@@ -1615,6 +1615,28 @@ async fn forged_source_json_is_not_authenticated_completion_or_a_saved_tracker_b
     );
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn native_retry_policy_is_signed_and_legacy_absence_preserves_serialization() {
+    let fixture = Fixture::new(1);
+    let preview = fixture.preview(None).await;
+    let id = parse_id(preview["planSetId"].as_str().unwrap()).unwrap();
+    let child = fixture.batch.ledger.load(id).unwrap().jobs[0].children[0].clone();
+    let plan = fixture.batch.plans.plan(id, &child).unwrap();
+    let policy = quicksave_noland::retry_control::native_retry_policy();
+    assert_eq!(plan.retry_storage_policy.as_ref(), Some(&policy));
+    let mut changed = plan.clone();
+    changed.retry_storage_policy.as_mut().unwrap()["limits"]["disk_bytes"] = json!(1);
+    assert!(changed.validate().is_err());
+    let mut legacy = serde_json::to_value(&plan).unwrap();
+    legacy.as_object_mut().unwrap().remove("retryStoragePolicy");
+    let decoded: FrozenNativePlan = serde_json::from_value(legacy.clone()).unwrap();
+    decoded.validate().unwrap();
+    assert!(decoded.retry_storage_policy.is_none());
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), legacy);
+    fixture.service.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn native_plan_sidecars_use_real_workspace_mac_and_reject_unsigned_scope_changes() {
     let fixture = Fixture::new(1);
@@ -1639,6 +1661,39 @@ async fn native_plan_sidecars_use_real_workspace_mac_and_reject_unsigned_scope_c
     assert!(fixture.batch.execute(&id.to_string()).is_err());
     assert!(fixture.engine.submissions.lock().unwrap().is_empty());
     assert!(std::fs::metadata(path).unwrap().len() < (MAX_NATIVE_PLAN_BYTES as u64));
+}
+
+#[tokio::test]
+async fn unassigned_folders_do_not_block_or_enter_app_batches() {
+    let fixture = Fixture::new(2);
+    {
+        let mut state = fixture.state.state.lock().unwrap();
+        let record = &mut state["software"][1];
+        record["appId"] = json!(format!("quicksave.manual.{}", Uuid::new_v4()));
+        record["sourceIdentity"] = Value::Null;
+        record["roots"][0]["role"] = json!("manual");
+        record["trackingGrant"] = fixture.signer.seal(&tracking_scope(record)).unwrap();
+    }
+    let preview = fixture.preview(None).await;
+    assert_eq!(preview["softwareCount"], 1);
+    let id = parse_id(preview["planSetId"].as_str().unwrap()).unwrap();
+    let plan = fixture.batch.ledger.load(id).unwrap();
+    assert_eq!(
+        plan.children()
+            .map(|child| child.software_id.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("software-0")]
+    );
+    let error = fixture
+        .batch
+        .preview_upload_all(json!({
+            "providerId":"fixture-provider","softwareIds":["software-0","software-1"],
+        }))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Unassigned"), "{error}");
+    assert_eq!(fixture.state.provider_accesses.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.tracking.prepared.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

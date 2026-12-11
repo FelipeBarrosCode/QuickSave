@@ -68,6 +68,8 @@ pub trait NativeCaptureController: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<FrozenCaptureNode>>;
+    /// Observer uncertainty identity only. A stable notify epoch does not prove
+    /// launch-lock/write-audit or mmap coverage and cannot authorize hashless reuse.
     fn reuse_epoch(&self, _scope: &CaptureScope) -> Result<Option<String>> {
         Ok(None)
     }

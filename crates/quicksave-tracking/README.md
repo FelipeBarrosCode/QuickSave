@@ -1,6 +1,24 @@
 # QuickSave native tracking
 
-Original GPL-3.0-only implementation. No upstream code is copied.
+GPL-3.0-only implementation, including source-derived native watch/scan sequencing.
+See [OBSERVATION-PARITY.md](OBSERVATION-PARITY.md) for the pinned No Land source,
+validation, conservative reuse gates, and remaining parent integration work.
+
+## Retained native watcher lifecycle
+
+Successful scan watches are retained by the tracker across initial publication,
+subsequent capture and reconciliation. Each scan holds a revision lease; ordinary
+file changes invalidate old leases without reinstalling directories. Scope or
+subtree replacement, overflow and shutdown revoke coverage. The worker drains
+sessions even while reconciliation is deferred and removes duplicate notify
+registrations for exact covered scopes.
+
+Unavailable initial/fused watch installation uses fresh payload reads plus native
+verification, not a trusted metadata shortcut. `performance_counters()` exposes
+`watchFallbacks`; an unobserved cold index remains dirty/historical. Windows/macOS
+callbacks are asynchronous hints, and no retained session grants content reuse,
+writer exclusion or app-atomic consistency. See the parity report for resource
+bounds, validation and platform gaps.
 
 ## Native materialized-bundle API (parent handoff)
 
@@ -94,7 +112,8 @@ produce bounded `diagnostics`, not zero-count or discovered-app placeholders.
 Real empty roots have a real empty index, not fabricated file counts.
 The metadata index has real node kinds, sizes, pinned native stamps, ownership/
 permission metadata and link text. File content hashes remain explicitly absent
-until capture, never zero/fabricated hashes. `contentState` distinguishes this
+until actual content reads (including the unobserved full-read fallback), never
+zero/fabricated hashes. `contentState` distinguishes this
 index from a frozen content-verified capture.
 The provider report's `protectedSourceRoots` must be copied into the sealed
 policy's `excludedPaths` by the native service. Report-wide protected paths are
@@ -117,8 +136,9 @@ Unix/Windows metadata remains native and stamp-bound. A read-denied regular file
 can therefore be `metadata_indexed` with absent content hashes and
 `payloadReadability:"not_established"`. Actual capture still opens/reads the real
 file and validates its complete pre/post stamps; read denial cannot become Saved.
-Existing hash reuse still requires the existing full native stamp and qualified
-watcher/uncertainty proof.
+Ordinary cross-scan hash reuse is disabled without native writer/audit proof;
+matching native stamps and watcher epochs alone are insufficient. Verified
+owned-receipt metadata comparison remains supported without a duplicate hash pass.
 
 Per-root failures are all-or-nothing, never partial subtrees. Native
 `diagnostics[].rootDiagnostics` and authenticated `autoEnrollment.unresolvedRoots`
@@ -410,26 +430,31 @@ Rust-only host/test dependency (`TrackingClock: Debug + Send + Sync`,
 asserting cached UI/index import counters, then explicitly advance it through
 the quiet/audit threshold. This never disables native watchers, discards hints,
 changes production intervals, or asserts that a missed-event gap was clean.
-In particular, the first watch registered **after** indexing still requires a
-real reconciliation; a slower live-clock polling test can legitimately overlap
-that independent worker audit. Frame/receipt JSON writes in the private bundle
-directory do not increment source `fsWalks`/`metadataNodes` counters.
+A first watch registered **after** indexing cannot prove freshness. With
+`TrackingPolicy::defer_idle_rescans` enabled, indexed scopes remain browseable
+and recommend a refresh instead of scheduling a worker audit merely because of
+startup or watch installation. See [deferred native tracking](../../docs/DEFERRED-TRACKING-TRACKER.md).
+Frame/receipt JSON writes in the private bundle directory do not increment
+source `fsWalks`/`metadataNodes` counters.
 
 `software`, `bundles`, and `file_listing` do **no source I/O**. Initial bundle
 materialization and `scan_metadata` walk metadata only. They do not hash app
 installations simply to populate a dashboard. `performance_counters` reports
-`bytesRead`, `filesHashed`, `fsWalks`, and `metadataNodes` for test/diagnostic
-verification. Cached content hashes are reused only with matching complete
-native stamps and valid watcher/uncertainty epochs; overflow/restart remains
-unknown until a real capture/full reconciliation.
+`bytesRead`, `filesHashed`, `fsWalks`, `metadataNodes`, `watchWalks`, and
+`watchDirectories` for test/diagnostic verification. Ordinary cross-scan payload
+hash reuse additionally needs complete writer/audit evidence not currently
+provided for arbitrary native apps, so it is conservatively disabled. Overflow/
+restart remains unknown until real capture/reconciliation. This does not disable
+cached status/index pages or the verified owned-receipt completion path.
 Full-scope comparison includes the approved root directory's native timestamps:
 returning identical file bytes does not erase an actual root metadata change.
 An unchanged returning subtree can become clean only after a real verified
 comparison against its authenticated confirmed baseline.
-The cache additionally qualifies native filesystem semantics: local APFS or the
-implemented fine-grained Linux filesystem set, with unchanged native device IDs.
-Unknown, cross-device, network/FUSE, HFS, ext-family precision and overlay cases
-remain conservative. These gates are not platform-native acceptance claims.
+The capture reuse partition tag additionally qualifies native filesystem
+semantics and device IDs. Unknown, cross-device, network/FUSE, HFS, ext-family
+precision and overlay cases remain conservative. This tag is not content trust:
+even high-resolution ctime can miss repeated writable-mapping changes. These
+gates are not platform-native acceptance claims.
 `fsWalks`/`metadataNodes` count tracker index traversals/nodes, not individual OS
 syscalls; platform exclusion/alias inspections and source-engine pack/network
 I/O have their own boundaries and are not claimed in these counters.

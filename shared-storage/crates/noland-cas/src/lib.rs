@@ -12,6 +12,8 @@ use noland_state_core::{ChunkRef, Result, StateError};
 use serde::{Deserialize, Serialize};
 
 mod capture;
+pub mod direct;
+pub mod held;
 pub mod native;
 pub use capture::{CapturePut, ChunkSource, ChunkSourceReader, CAPTURE_SEGMENT_MAX};
 

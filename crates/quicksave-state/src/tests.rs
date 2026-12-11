@@ -62,6 +62,46 @@ fn connected(store: &WorkspaceStore) -> String {
 }
 
 #[test]
+fn encrypted_disconnect_batches_revocation_and_returns_only_affected_rows() -> Result<()> {
+    let (_temp, _, store) = fixture();
+    let first = connected(&store);
+    let other = connected(&store);
+    for (id, provider) in [("app-a", &first), ("app-b", &first), ("app-c", &other)] {
+        store.update_software(&json!({
+            "id":id,"appId":id,"name":id,"tracked":true,
+            "roots":roots(&format!("/synthetic/{id}")),"providerId":provider,"dirtyGeneration":1,
+        }))?;
+        store.seal_tracking_grant(id)?;
+        store.set_autosave(id, provider, true)?;
+    }
+    store.migrate_to_encrypted_state()?;
+    let before = store.document()?;
+    let receipt = store.disconnect_provider_with_result(&first)?;
+    assert_eq!(receipt["provider"]["status"], "disconnected");
+    assert_eq!(receipt["provider"]["id"], first);
+    assert!(receipt["provider"].get("credentialRef").is_none());
+    let affected = receipt["affectedSoftwareIds"].as_array().unwrap();
+    assert_eq!(affected.len(), 2);
+    assert!(affected.contains(&json!("app-a")) && affected.contains(&json!("app-b")));
+    let after = store.document()?;
+    assert_eq!(after.generation, before.generation + 1);
+    assert_eq!(after.encrypted_secrets.as_ref().unwrap().current.revision,
+        before.encrypted_secrets.as_ref().unwrap().current.revision + 1);
+    assert!(store.provider_access(&first, "fixture-after-disconnect").is_err());
+    assert!(store.provider_writable(&other)?);
+    for old in &before.software {
+        let saved = before.providers.iter().find(|p| Some(&p.id) == old.provider_id.as_ref()).unwrap();
+        let scope = grant::autosave_scope(old, saved)?;
+        let valid = store.verify_grant("autosave", &scope, old.autosave_grant.as_ref().unwrap())?;
+        let current = after.software.iter().find(|s| s.id == old.id).unwrap();
+        assert_eq!(valid, saved.id == other);
+        assert_eq!(current.autosave, saved.id == other);
+        assert_eq!(current.last_saved_at, old.last_saved_at);
+    }
+    Ok(())
+}
+
+#[test]
 fn stale_provider_probe_cannot_clear_health_for_a_changed_profile() {
     let (_temp, _vault, store) = fixture();
     let id = connected(&store);
@@ -607,11 +647,14 @@ fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
             | ProviderKind::GenericS3
             | ProviderKind::DigitalOceanSpaces
             | ProviderKind::CloudflareR2 => (
-                json!({"type":"s3","value":{"access_key_id":"test-access","secret_access_key":"test-secret","session_token":null}}),
+                json!({"type":"s3","value":{"access_key_id":"test-access","secret_access_key":"test-secret",
+                    "session_token":matches!(kind, ProviderKind::AmazonS3 | ProviderKind::CloudflareR2 | ProviderKind::GenericS3).then_some("synthetic-session")}}),
                 match kind {
                     ProviderKind::GenericS3 => json!({"endpoint":"https://storage.invalid"}),
                     ProviderKind::DigitalOceanSpaces => json!({"region":"nyc3"}),
-                    ProviderKind::CloudflareR2 => json!({"account_id":"synthetic"}),
+                    ProviderKind::CloudflareR2 => {
+                        json!({"account_id":"0123456789abcdef0123456789abcdef"})
+                    }
                     _ => json!({}),
                 },
             ),
@@ -631,7 +674,7 @@ fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
             ),
             ProviderKind::GoogleCloudStorage => (
                 json!({"type":"service_account","value":{"json":json!({"type":"service_account","private_key":"SYNTHETIC-KEY","client_email":"synthetic@example.invalid"}).to_string()}}),
-                json!({}),
+                json!({"project_number":"123456789"}),
             ),
             ProviderKind::AzureBlob | ProviderKind::Sftp | ProviderKind::Webdav => (
                 json!({"type":"username_password","value":{"username":"synthetic-user","password":"synthetic-password"}}),
@@ -645,18 +688,132 @@ fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
             ),
             ProviderKind::Local => unreachable!(),
         };
-        let result = store.connect_provider(&json!({
+        let (raw_prefix, effective_prefix) = match kind {
+            ProviderKind::Sftp => (Some("/srv/test-prefix///"), "/srv/test-prefix"),
+            ProviderKind::BackblazeB2 => (Some("///"), ""),
+            ProviderKind::Dropbox => (None, "QuickSave"),
+            _ => (Some("/test-prefix/"), "test-prefix"),
+        };
+        let input = json!({
             "kind":kind.as_str(),"name":kind.label(),"bucket":kind.uses_bucket_root().then_some("test-bucket"),
-            "prefix":"test-prefix","fields":fields,"credentials":credentials,
+            "prefix":raw_prefix,"fields":fields,"credentials":credentials,
+        });
+        let expected = ProviderSetup::from_connection(&input, kind.is_oauth()).unwrap();
+        assert_eq!(expected.prefix, effective_prefix);
+        assert_eq!(expected.bucket.as_deref(), kind.uses_bucket_root().then_some("test-bucket"));
+        let result = store.connect_provider(&input).unwrap();
+        let id = result["providers"].as_array().unwrap().last().unwrap()["id"]
+            .as_str()
+            .unwrap();
+        let document = store.document().unwrap();
+        let record = document.providers.last().unwrap();
+        let profile = serde_json::to_value(record).unwrap();
+        if kind == ProviderKind::GoogleCloudStorage {
+            assert_eq!(profile["publicScope"]["project_number"], "123456789");
+            assert_eq!(store.read_secret(record).unwrap().provider_fields["project_number"], "123456789");
+        }
+        assert_eq!(ProviderSetup::from_saved_profile(&profile).unwrap().as_ref(), Some(&expected));
+        let access = store.provider_setup_access(id, "test-operation", &profile).unwrap();
+        assert!(expected.matches_access(&access));
+        let mut stale = profile;
+        stale["prefix"] = json!("another-destination");
+        assert!(store.provider_setup_access(id, "test-operation", &stale).is_err());
+        let session: EphemeralRcloneSession =
+            serde_json::from_value(access.session.clone()).unwrap();
+        assert_eq!(session.provider, kind.as_str());
+        assert_eq!(session.backend_type, kind.backend_type());
+        if kind == ProviderKind::GoogleCloudStorage {
+            // Only the guarded mkdir uses this field; ordinary reads and
+            // transfers keep the base backend config and no-create policy.
+            assert!(!session.config_ini.contains("project_number"));
+        }
+        assert_eq!(
+            session.config_ini.lines().any(|line| line == "no_check_bucket = true"),
+            matches!(session.backend_type.as_str(), "s3" | "google cloud storage"),
+            "{} bucket check policy", kind.label(),
+        );
+        assert_eq!(
+            session.config_ini.lines().any(|line| line == "no_check_container = true"),
+            session.backend_type == "azureblob",
+            "{} container check policy", kind.label(),
+        );
+        assert_eq!(
+            session
+                .config_ini
+                .contains("session_token = synthetic-session"),
+            matches!(
+                kind,
+                ProviderKind::AmazonS3 | ProviderKind::CloudflareR2 | ProviderKind::GenericS3
+            )
+        );
+        let effective_root = match (kind.uses_bucket_root(), effective_prefix) {
+            (true, "") => "test-bucket".to_owned(),
+            (true, prefix) => format!("test-bucket/{prefix}"),
+            (false, prefix) => prefix.to_owned(),
+        };
+        assert_eq!(session.root, effective_root);
+        for expected in match kind {
+            ProviderKind::AmazonS3 => &["provider = AWS", "region = us-east-1"][..],
+            ProviderKind::BackblazeB2 => &["account = "],
+            ProviderKind::CloudflareR2 => &[
+                "region = auto",
+                "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+            ],
+            ProviderKind::Wasabi => &["endpoint = https://s3.wasabisys.com"],
+            ProviderKind::DigitalOceanSpaces => &["endpoint = https://nyc3.digitaloceanspaces.com"],
+            ProviderKind::GenericS3 => &["endpoint = https://storage.invalid"],
+            ProviderKind::MicrosoftOneDrive => {
+                &["drive_id = synthetic-drive", "drive_type = personal"]
+            }
+            ProviderKind::GoogleDrive | ProviderKind::Dropbox | ProviderKind::Box => {
+                &["client_id = registered-client"]
+            }
+            ProviderKind::GoogleCloudStorage => &["service_account_credentials = "],
+            ProviderKind::AzureBlob => &["account = synthetic-user"],
+            ProviderKind::Sftp => &["host_keys = ssh-ed25519 SYNTHETIC-ONLY"],
+            ProviderKind::Webdav => &["vendor = other"],
+            ProviderKind::Local => unreachable!(),
+        } {
+            assert!(
+                session.config_ini.contains(expected),
+                "{} missing {expected}",
+                kind.label()
+            );
+        }
+    }
+}
+
+#[test]
+fn wasabi_uses_region_endpoint_or_explicit_https_override() {
+    let (_temp, _vault, store) = fixture();
+    for (region, override_url, expected) in [
+        (
+            "eu-central-1",
+            None,
+            "https://s3.eu-central-1.wasabisys.com",
+        ),
+        (
+            "us-east-1",
+            Some("https://regional.example.invalid"),
+            "https://regional.example.invalid",
+        ),
+    ] {
+        let mut fields = json!({"region":region});
+        if let Some(endpoint) = override_url {
+            fields["endpoint"] = json!(endpoint);
+        }
+        let result = store.connect_provider(&json!({"kind":"wasabi","name":"Fixture", "bucket":"test-bucket",
+            "fields":fields,"credentials":{"type":"s3","value":{"access_key_id":"fixture-key","secret_access_key":"fixture-secret"}},
         })).unwrap();
         let id = result["providers"].as_array().unwrap().last().unwrap()["id"]
             .as_str()
             .unwrap();
         let access = store.provider_access(id, "test-operation").unwrap();
-        let session: EphemeralRcloneSession =
-            serde_json::from_value(access.session.clone()).unwrap();
-        assert_eq!(session.provider, kind.as_str());
-        assert_eq!(session.backend_type, kind.backend_type());
+        assert!(access.session["config_ini"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .any(|line| line == format!("endpoint = {expected}")));
     }
 }
 
@@ -676,6 +833,9 @@ fn rejects_local_remote_unknown_fields_missing_clients_and_unpinned_sftp() {
         .is_err());
     let sftp = json!({"kind":"sftp","name":"No host trust","fields":{"host":"example.invalid"},"credentials":{"type":"username_password","value":{"username":"user","password":"password"}}});
     assert!(store.connect_provider(&sftp).is_err());
+    let mut invalid_bucket = b2_input("Bad bucket");
+    invalid_bucket["bucket"] = json!("b2-invalid");
+    assert!(store.connect_provider(&invalid_bucket).is_err());
     let mut injected = b2_input("Bad prefix");
     injected["prefix"] = json!("../different-root");
     assert!(store.connect_provider(&injected).is_err());
@@ -3093,9 +3253,16 @@ fn provider_definition_field_types_match_native_ui_normalization_contract() {
             assert!(fields
                 .iter()
                 .any(|field| field["key"] == "client_id" && field["fieldType"] == "text"));
-            assert!(fields
-                .iter()
-                .any(|field| field["key"] == "client_secret" && field["fieldType"] == "password"));
+            let secret = fields.iter().find(|field| field["key"] == "client_secret");
+            match definition["kind"].as_str().unwrap() {
+                "google_drive" => assert_eq!(secret.unwrap()["required"], false),
+                "box" => assert_eq!(secret.unwrap()["required"], true),
+                "microsoft_onedrive" | "dropbox" => assert!(secret.is_none()),
+                _ => unreachable!("unknown OAuth provider"),
+            }
+            if let Some(secret) = secret {
+                assert_eq!(secret["fieldType"], "password");
+            }
         }
     }
 }

@@ -65,6 +65,9 @@ impl Identity {
 pub(super) struct State {
     #[serde(default)]
     streaming: bool,
+    /// Absent on old jobs: never reinterpret or upgrade their receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_storage: Option<streaming::RetryPolicy>,
     jobs: Vec<(HashJob, Identity)>,
     ranges: Vec<(usize, usize)>,
     snapshot: Option<PathBuf>,
@@ -72,6 +75,20 @@ pub(super) struct State {
 }
 impl State {
     fn validate(&self) -> Result<()> {
+        if let Some(policy) = &self.retry_storage {
+            policy.validate()?;
+            if !self.streaming
+                || self.snapshot.is_some()
+                || self
+                    .jobs
+                    .iter()
+                    .any(|(job, _)| !job.native_direct || job.staged.is_some())
+            {
+                return Err(StateError::Integrity(
+                    "retry storage requires frozen direct native sources".into(),
+                ));
+            }
+        }
         let mut next = 0;
         for &(start, end) in &self.ranges {
             if start != next || end <= start || end > self.jobs.len() || end - start > BATCH_FILES {
@@ -129,11 +146,19 @@ impl State {
         }
         Ok(Self {
             streaming: false,
+            retry_storage: None,
             jobs,
             ranges,
             snapshot,
             budget,
         })
+    }
+
+    pub fn freeze_retry_storage(&mut self) -> Result<()> {
+        self.retry_storage = Some(streaming::RetryPolicy::for_readers(
+            self.budget.hashing.min(self.jobs.len()),
+        ));
+        self.validate()
     }
 
     pub fn new_streaming(
@@ -143,9 +168,22 @@ impl State {
     ) -> Result<Self> {
         let mut state = Self::new(jobs, snapshot, budget)?;
         state.streaming = true;
+        // Docker's descriptor queue distributes even a small app across readers.
+        // Freeze smaller native ranges once, rather than letting a sub-1,024-file
+        // app serialize behind one range. Retries never repartition these IDs.
+        let max_files =
+            if !state.jobs.is_empty() && state.jobs.iter().all(|(job, _)| job.native_direct) {
+                state
+                    .jobs
+                    .len()
+                    .div_ceil(state.budget.hashing.max(1))
+                    .clamp(1, BATCH_FILES)
+            } else {
+                BATCH_FILES
+            };
         state.ranges = noland_storage::streaming_upload::capture_ranges(
             state.jobs.iter().map(|(_, identity)| identity.size),
-            BATCH_FILES,
+            max_files,
         );
         Ok(state)
     }
@@ -373,7 +411,8 @@ fn start(
     })
 }
 
-pub(super) async fn run(
+#[cfg(test)]
+async fn run(
     agent: &StateAgent,
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
@@ -381,12 +420,44 @@ pub(super) async fn run(
     prepared: &mut PreparedBackup,
     current: preparation::Budget,
 ) -> Result<()> {
+    run_with_repository_claim(agent, provider, master, operation, prepared, current, None).await
+}
+
+pub(super) async fn run_with_repository_claim(
+    agent: &StateAgent,
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    operation: Uuid,
+    prepared: &mut PreparedBackup,
+    current: preparation::Budget,
+    first_repository_claim: Option<&noland_storage::RemoteKey>,
+) -> Result<()> {
+    if first_repository_claim.is_some()
+        && prepared
+            .capture
+            .as_ref()
+            .is_none_or(|state| !state.streaming || state.retry_storage.is_none())
+    {
+        return Err(StateError::Conflict(
+            "missing-catalog retry requires a streaming retry checkpoint".into(),
+        ));
+    }
     let Some(state) = prepared.capture.take() else {
         return cleanup(agent, operation, prepared);
     };
     if state.streaming {
         state.validate()?;
-        return streaming::run(agent, provider, master, operation, prepared, current, state).await;
+        return streaming::run_with_repository_claim(
+            agent,
+            provider,
+            master,
+            operation,
+            prepared,
+            current,
+            state,
+            first_repository_claim,
+        )
+        .await;
     }
     let state = state.admitted(current)?;
     let binding = repository_cache_binding(provider.storage_identity(), master);
@@ -766,6 +837,7 @@ mod tests {
                 source,
                 snapshot_root: agent.config.paths.snapshots.clone(),
                 staged: None,
+                native_direct: false,
                 record,
                 association,
                 logical,

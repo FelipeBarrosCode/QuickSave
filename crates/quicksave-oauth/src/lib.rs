@@ -69,6 +69,19 @@ impl Drop for OAuthTokens {
     }
 }
 
+/// Only the failure category crosses the native OAuth boundary; the opener's
+/// underlying output and the authorization URL are never carried in the error.
+#[derive(Debug)]
+pub struct BrowserHandoffFailed;
+
+impl std::fmt::Display for BrowserHandoffFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The native authorization browser could not be opened.")
+    }
+}
+
+impl std::error::Error for BrowserHandoffFailed {}
+
 type Opener = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 const MAX_UNEXPECTED_CALLBACKS: usize = 16;
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -400,13 +413,8 @@ async fn authorize_with_transport(
         // The caller's opener must return promptly; a running blocking OS call
         // cannot be forcibly interrupted by Rust when the outer deadline expires.
         let opening = tokio::task::spawn_blocking(move || open(url.as_str()).is_ok());
-        let opened = opening
-            .await
-            .map_err(|_| anyhow!("The native authorization browser could not be opened."))?;
-        ensure!(
-            opened,
-            "The native authorization browser could not be opened."
-        );
+        let opened = opening.await.map_err(|_| BrowserHandoffFailed)?;
+        ensure!(opened, BrowserHandoffFailed);
 
         let expected = callback::Expected {
             path: &secrets.callback_path,

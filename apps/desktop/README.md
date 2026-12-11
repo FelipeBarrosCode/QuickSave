@@ -15,7 +15,29 @@ npm run build
 `npm run dev` is a browser-only preview on `127.0.0.1:1420`: native actions are
 disabled, with no mock data or browser storage/network fallback. `dev:native` and
 `build:native` belong to native integration; frontend checks do not establish
-packaging, signing, filesystem safety, or Windows/Linux acceptance.
+packaging, signing, filesystem safety, or Windows/Linux acceptance. Both native
+commands require Python 3.11+ and bundle a target-specific rclone v1.76.0 from
+its official, checksum-pinned archive (cached in `target/rclone-cache`). Users
+of the resulting desktop builds do not need to install rclone separately. Use
+these commands rather than invoking `tauri` directly for provider-capable builds.
+Desktop release builds reject a missing platform rclone pin instead of producing
+an unbundled app that expects a system installation.
+For a normal-mode debug executable without an installer, first run `npm run build`,
+then `npm run build:native:local`. It stages and pins the same helper beside the
+binary under `target/native-desktop/<target>/debug/`. Add `-- --offline` to
+require a cached archive. A bare Cargo build does not stage the helper. See
+[the provider connection audit](../../docs/PROVIDER-CONNECTION-PARITY.md) for
+required fields and differences from No Land.
+
+For a Linux debug-only inspection of installed apps, set
+`QUICKSAVE_DEV_WORKSPACE` to a new private subdirectory of the native temporary
+folder and `QUICKSAVE_DEV_HOST_DISCOVERY=1`. This mode presents real host app
+bases for native tracking approval while retaining temporary QuickSave state,
+an in-memory vault, isolated imports, and no live provider access or startup
+tracking resume. The native service rejects provider connection requests before
+approval or preflight, and the desktop explains why the control is disabled. Leave the host XDG data/config variables unchanged for normal
+launcher and app-data discovery. Without the second flag the development window
+only inspects synthetic roots under its temporary home.
 
 ## Native interface
 
@@ -59,22 +81,34 @@ for filesystem identities, confinement, provider verification and all safety.
   No key bytes enter the UI. Only a `{written:true,keyMaterialReturned:false}`
   receipt produces an export notice; existing-file/native failures never cause
   an overwrite fallback. Export remains available for disconnected profiles.
-- App tracking is opt-in via native consent for `enable_app_tracking` with
-  `{enabled:true,defaultProviderId?,roles:['installation','save','config','runtime']}`.
-  `app_tracking` supplies `{enabled,scanning,completedApps,totalApps,diagnostics?}`;
-  `refresh_app_tracking {}` requests native exact-scope reconciliation. The
-  existing `Software` DTO is retained, with optional actual `roots[]`
-  (`id,path,role?,roles?,fileCount?,logicalBytes?`). Only tracked native inventory
-  renders as rows; untracked metadata and diagnostics never become fake bundles.
-  Expanding a row lazily loads native `software_files`, including actual root
-  IDs/roles. Counts remain unknown when not supplied by native code.
+- **Track folder** picks one directory and prepares `add_folder {roots:[{path}],providerId?}`.
+  QuickSave requires native confirmation and rechecks the exact directory's identity
+  before watching. **Add files** still approves explicit native-picked files. Both
+  work without a connected provider and do not enable writes or Autosave.
+- **Detected apps** is a separate, display-only list from `app_tracking`, which
+  supplies scan progress and optional `detectedApps[]` (`id,name,status,reason?`)
+  and `omittedDetectedApps`. Apps may appear before their files are indexed or
+  without verified roots. Bundles are backup outputs, not inventory entries.
+  App tracking is opt-in via native consent for `enable_app_tracking`. Linux
+  preselects installation/runtime in addition to saves/settings; users can opt out.
+  The expansion control is inactive on Windows. `refresh_app_tracking {}` checks
+  the existing scope without expanding it.
+- **Software** and **Unassigned** list approved sources, using optional
+  `Software.attribution` (`software` or `unassigned`) and actual `roots[]`.
+  Expanding a row loads paged `software_files`. A current regular file can show
+  `softwareOwner:{id,name}` for a verified match or `null` for Unassigned. The label
+  never moves files to another source or changes backup authority. An individual
+  backup reviews the selected source without waiting for unrelated app discovery.
+  For Unassigned, browse and select files to make a `Custom` backup; there is no
+  whole-source upload or Autosave.
 - Individual transfer IDs never derive from arbitrary path inputs. File pages
   contain at most 100 rows; replacing pages keeps the DOM bounded. A selection is
   limited to 512 IDs; discovered software renders 20 rows per page.
 - All-app and selected-app uploads first prepare/execute
   `preview_upload_all {providerId,softwareIds?}`. **All** omits `softwareIds`:
-  the backend chooses all actual approved instances bound to that provider,
-  irrespective of the UI's filter/page. Selected apps retain at most 512 exact
+  the backend chooses approved app instances bound to that provider,
+  irrespective of the UI's filter/page. Unassigned sources are excluded from both
+  all-app and explicit app batches. Selected apps retain at most 512 exact
   software IDs across display pages. The response requires
   `{planSetId,providerId,softwareCount,summary?}`; bounded native `sampleNames`,
   `jobCount`, `selection`, and optional file/byte totals are displayed when known.

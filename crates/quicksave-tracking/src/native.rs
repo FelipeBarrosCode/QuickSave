@@ -168,13 +168,59 @@ pub(crate) enum Hint {
     Wake,
 }
 
+/// Latest actual route for this app membership. A queued ID alone does not
+/// show that the current epoch was routed after the latest known gap.
+#[derive(Default)]
+pub(crate) struct RoutedEvents(Mutex<Option<(u64, u64)>>);
+
+impl RoutedEvents {
+    fn record(&self, event: u64, uncertainty: u64) {
+        if let Ok(mut latest) = self.0.lock() {
+            if latest.is_none_or(|(previous, _)| event > previous) {
+                *latest = Some((event, uncertainty));
+            }
+        }
+    }
+
+    fn matches(&self, fence: ReconcileFence) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|latest| *latest == Some((fence.event, fence.uncertainty)))
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct WatchRoute {
     software_id: String,
     root: ApprovedRoot,
     epoch: Arc<AtomicU64>,
+    routed_events: Arc<RoutedEvents>,
 }
 
 impl WatchRoute {
+    fn new(app: &Runtime, root: &ApprovedRoot) -> Self {
+        Self {
+            software_id: app.record.id.clone(),
+            root: root.clone(),
+            epoch: app.event_epoch.clone(),
+            routed_events: app.routed_events.clone(),
+        }
+    }
+
+    fn note_change(&self, shared: &Shared, uncertainty: u64) -> bool {
+        // Advance before queueing: publication fences must see source changes
+        // even when the queue has not been drained or loses the hint.
+        let Ok(previous) = crate::increment_epoch(&self.epoch) else {
+            shared.stop.store(true, Ordering::Release);
+            shared.wake();
+            return false;
+        };
+        if shared.policy.defer_idle_rescans {
+            self.routed_events.record(previous + 1, uncertainty);
+        }
+        true
+    }
+
     fn matches(&self, path: &Path) -> bool {
         if let Some(leaves) = &self.root.allowed_files {
             // Some native backends report a parent-directory modification only.
@@ -197,20 +243,14 @@ pub(crate) fn start(shared: Arc<Shared>, receiver: Receiver<Hint>) -> Result<Joi
         .name("quicksave-tracking".into())
         .spawn(move || {
             let callback_shared = shared.clone();
-            let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
-                deliver(&callback_shared, event);
-            });
-            let mut watcher = match watcher {
-                Ok(watcher) => {
-                    let _ = started_tx.send(Ok::<(), String>(()));
-                    watcher
-                }
-                Err(_) => {
-                    let _ =
-                        started_tx.send(Err("native notify watcher initialization failed".into()));
-                    return;
-                }
-            };
+            let watcher = RecommendedWatcher::new(
+                move |event: notify::Result<Event>| deliver(&callback_shared, event),
+                notify::Config::default().with_follow_symlinks(false),
+            );
+            let mut watcher = watcher.ok();
+            // Observation is optional for a full native read, not permission to
+            // call an unobserved baseline clean or enable autosave.
+            let _ = started_tx.send(Ok::<(), String>(()));
             let mut registered: BTreeMap<PathBuf, RecursiveMode> = BTreeMap::new();
 
             let mut pending = PendingTick::default();
@@ -236,12 +276,32 @@ pub(crate) fn start(shared: Arc<Shared>, receiver: Receiver<Hint>) -> Result<Joi
                     break;
                 }
 
-                // Drain hints but retain work and epochs without contending for apps.
+                // Drain retained kernel sessions even while scan/publication
+                // defers reconciliation. This never takes the apps lock.
+                poll_sessions(&shared, &mut pending);
                 if shared.background.deferred() {
                     continue;
                 }
+                if shared.io.sessions.changed.swap(false, Ordering::AcqRel) {
+                    shared.reconfigure.store(true, Ordering::Release);
+                }
+                if watcher.is_none() {
+                    let callback_shared = shared.clone();
+                    watcher = RecommendedWatcher::new(
+                        move |event| deliver(&callback_shared, event),
+                        notify::Config::default().with_follow_symlinks(false),
+                    )
+                    .ok();
+                    shared.reconfigure.store(true, Ordering::Release);
+                }
                 if shared.reconfigure.swap(false, Ordering::AcqRel) {
-                    match rebuild(&shared, &mut watcher, &mut registered) {
+                    let rebuilt = match watcher.as_mut() {
+                        Some(watcher) => rebuild(&shared, watcher, &mut registered),
+                        None => rebuild_with(&shared, &mut registered, &mut |_, _| {
+                            anyhow::bail!("native notify unavailable")
+                        }),
+                    };
+                    match rebuilt {
                         Ok(true) => {}
                         Ok(false) => {
                             shared.reconfigure.store(true, Ordering::Release);
@@ -250,6 +310,7 @@ pub(crate) fn start(shared: Arc<Shared>, receiver: Receiver<Hint>) -> Result<Joi
                         Err(_) => shared.uncertain(true),
                     }
                 }
+
                 let (requests, _) = tick_pending(&shared, &mut pending);
                 for request in requests {
                     if shared.stop.load(Ordering::Acquire) {
@@ -272,6 +333,7 @@ pub(crate) fn start(shared: Arc<Shared>, receiver: Receiver<Hint>) -> Result<Joi
             }
             // Drop native notify resources before clearing route references/joining.
             drop(watcher);
+            shared.io.sessions.clear();
             if let Ok(mut routes) = shared.routes.write() {
                 routes.clear();
             }
@@ -292,7 +354,65 @@ pub(crate) fn start(shared: Arc<Shared>, receiver: Receiver<Hint>) -> Result<Joi
     }
 }
 
+pub(crate) fn drain_sessions(shared: &Shared) {
+    let mut pending = PendingTick::default();
+    poll_sessions(shared, &mut pending);
+    for id in pending.hints {
+        if shared.wake.try_send(Hint::Software(id)).is_err() {
+            shared.uncertain(false);
+        }
+    }
+}
+
+fn poll_sessions(shared: &Shared, pending: &mut PendingTick) {
+    let _dispatch = match shared.io.sessions.dispatch.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            shared.uncertain(true);
+            return;
+        }
+    };
+    if shared.io.sessions.loss.swap(false, Ordering::AcqRel) {
+        shared.uncertain(true);
+    }
+    let routes = match shared.routes.read() {
+        Ok(routes) => routes.clone(),
+        Err(_) => {
+            shared.uncertain(true);
+            return;
+        }
+    };
+    let roots = routes
+        .iter()
+        .map(|route| route.root.clone())
+        .collect::<Vec<_>>();
+    let uncertainty = shared.uncertainty_epoch.load(Ordering::Acquire);
+    let (changed, lost) = shared.io.sessions.poll(&roots);
+    if lost {
+        shared.uncertain(true);
+    }
+    let mut seen = BTreeSet::new();
+    for route in &routes {
+        if changed.contains(&route.root)
+            && seen.insert(&route.software_id)
+            && route.note_change(shared, uncertainty)
+        {
+            pending.hint(route.software_id.clone());
+        }
+    }
+}
+
 fn deliver(shared: &Shared, event: notify::Result<Event>) {
+    deliver_with(shared, event, |id| {
+        shared.wake.try_send(Hint::Software(id)).is_ok()
+    });
+}
+
+fn deliver_with(
+    shared: &Shared,
+    event: notify::Result<Event>,
+    mut send_hint: impl FnMut(String) -> bool,
+) {
     let event = match event {
         Ok(event) => event,
         Err(_) => {
@@ -301,13 +421,17 @@ fn deliver(shared: &Shared, event: notify::Result<Event>) {
             return;
         }
     };
-    if matches!(event.kind, EventKind::Access(_)) {
+    // A rescan flag wins over event kind, including backend access events.
+    if event.need_rescan() || event.paths.is_empty() || event.paths.len() > 1024 {
+        shared.uncertain(true);
         return;
     }
-    if event.need_rescan() || event.paths.is_empty() {
-        shared.uncertain(false);
+    if matches!(event.kind, EventKind::Access(kind)
+        if kind != notify::event::AccessKind::Close(notify::event::AccessMode::Write))
+    {
         return;
     }
+
     let routes = match shared.routes.read() {
         Ok(routes) => routes,
         Err(_) => {
@@ -315,27 +439,33 @@ fn deliver(shared: &Shared, event: notify::Result<Event>) {
             return;
         }
     };
-    // The OS event payload itself may contain many paths; we never retain it.
-    // Bounded routes × bounded inspected paths, otherwise invalidate coverage.
-    if event.paths.len() > 1024 {
-        shared.uncertain(false);
-        return;
-    }
+
     let mut seen = BTreeSet::new();
+    let mut reset = false;
+    let mut uncertainty = shared.uncertainty_epoch.load(Ordering::Acquire);
     for route in routes.iter() {
         if event.paths.iter().any(|path| route.matches(path)) && seen.insert(&route.software_id) {
-            // Increment before queueing. Completion sees mutations even if the
-            // bounded hint has not yet been consumed (or the queue overflows).
-            if crate::increment_epoch(&route.epoch).is_err() {
-                shared.stop.store(true, Ordering::Release);
-                shared.wake();
+            use notify::event::{CreateKind, ModifyKind, RemoveKind};
+            // New/moved subtrees may have an installation gap. A sibling of an
+            // exact selected leaf is not authority to reset another app.
+            if !reset
+                && matches!(
+                    event.kind,
+                    EventKind::Create(CreateKind::Folder | CreateKind::Any | CreateKind::Other)
+                        | EventKind::Remove(
+                            RemoveKind::Folder | RemoveKind::Any | RemoveKind::Other
+                        )
+                        | EventKind::Modify(ModifyKind::Name(_))
+                )
+            {
+                shared.uncertain(true);
+                uncertainty = shared.uncertainty_epoch.load(Ordering::Acquire);
+                reset = true;
+            }
+            if !route.note_change(shared, uncertainty) {
                 return;
             }
-            if shared
-                .wake
-                .try_send(Hint::Software(route.software_id.clone()))
-                .is_err()
-            {
+            if !send_hint(route.software_id.clone()) {
                 shared.uncertain(false);
             }
         }
@@ -346,6 +476,20 @@ fn rebuild(
     shared: &Shared,
     watcher: &mut RecommendedWatcher,
     registered: &mut BTreeMap<PathBuf, RecursiveMode>,
+) -> Result<bool> {
+    rebuild_with(shared, registered, &mut |path, mode| {
+        match mode {
+            Some(mode) => watcher.watch(path, mode)?,
+            None => watcher.unwatch(path)?,
+        }
+        Ok(())
+    })
+}
+
+fn rebuild_with(
+    shared: &Shared,
+    registered: &mut BTreeMap<PathBuf, RecursiveMode>,
+    configure: &mut impl FnMut(&Path, Option<RecursiveMode>) -> Result<()>,
 ) -> Result<bool> {
     if shared.background.deferred() {
         return Ok(false);
@@ -359,7 +503,7 @@ fn rebuild(
         // A native watcher error is not evidence that old registrations remain
         // healthy. Keep the proof fence raised through all re-registrations.
         for path in registered.keys() {
-            let _ = watcher.unwatch(path);
+            let _ = configure(path, None);
         }
         registered.clear();
     }
@@ -373,7 +517,8 @@ fn rebuild(
         if app.scheduler.paused {
             continue;
         }
-        if !app.watch_ok {
+        let deferred = shared.defers_idle_rescans(app);
+        if !app.watch_ok && !deferred {
             needs_reconcile.insert(app.record.id.clone());
         }
         app.watch_ok = true;
@@ -389,46 +534,90 @@ fn rebuild(
                     Some("Root watcher requires native source reconciliation.".into());
                 continue;
             }
-            let mode = if root.allowed_files.is_some() {
-                RecursiveMode::NonRecursive
-            } else {
-                RecursiveMode::Recursive
-            };
-            desired
-                .entry(root.path.clone())
-                .and_modify(|previous| {
-                    if mode == RecursiveMode::Recursive {
-                        *previous = mode;
-                    }
-                })
-                .or_insert(mode);
-            routes.push(WatchRoute {
-                software_id: app.record.id.clone(),
-                root: root.clone(),
-                epoch: app.event_epoch.clone(),
-            });
+            if !shared.io.sessions.contains(root) {
+                // notify's Linux recursive inotify registration walks the tree.
+                // For a deferred manual scope, keep root hints without that walk;
+                // the next authorized census installs deeper watches in its visitor.
+                let shallow_tree = cfg!(target_os = "linux")
+                    && deferred
+                    && !app.record.autosave
+                    && root.allowed_files.is_none();
+                app.watch_ok &= !shallow_tree;
+                let mode = if shallow_tree || root.allowed_files.is_some() {
+                    RecursiveMode::NonRecursive
+                } else {
+                    RecursiveMode::Recursive
+                };
+                desired
+                    .entry(root.path.clone())
+                    .and_modify(|previous| {
+                        if mode == RecursiveMode::Recursive {
+                            *previous = mode;
+                        }
+                    })
+                    .or_insert(mode);
+            }
+            routes.push(WatchRoute::new(app, root));
         }
     }
+    // Publish routes BEFORE registration. Backends may deliver callbacks from
+    // watch() itself; publishing afterwards loses those initial mutations.
+    let previous_routes = {
+        let mut published = shared
+            .routes
+            .write()
+            .map_err(|_| anyhow!("native watch routing lock poisoned"))?;
+        std::mem::replace(&mut *published, routes.clone())
+    };
+    shared.io.sessions.prune(
+        &routes
+            .iter()
+            .map(|route| route.root.clone())
+            .collect::<Vec<_>>(),
+    );
     // Update only changed paths. Periodic audits must not drop healthy watches.
     let removed: Vec<_> = registered
         .iter()
         .filter(|(path, mode)| desired.get(*path) != Some(*mode))
         .map(|(path, _)| path.clone())
         .collect();
-    if !removed.is_empty() {
-        // Changing an existing native registration creates a real coverage gap,
-        // unlike merely adding a disjoint application's first watch.
+    let coverage_gap = removed.iter().any(|path| {
+        let previous: Vec<_> = previous_routes
+            .iter()
+            .filter(|route| &route.root.path == path)
+            .collect();
+        // Retiring a duplicate is an overlapping handoff, not a restart. Every
+        // old route must still have its exact scope and an independent retained
+        // session. Mode/scope changes or missing coverage keep the gap fence.
+        desired.contains_key(path)
+            || previous.is_empty()
+            || previous.iter().any(|old| {
+                !routes.iter().any(|new| {
+                    new.software_id == old.software_id
+                        && new.root == old.root
+                        && Arc::ptr_eq(&new.epoch, &old.epoch)
+                }) || !shared.io.sessions.contains(&old.root)
+            })
+            || routes
+                .iter()
+                .filter(|route| &route.root.path == path)
+                .any(|route| !shared.io.sessions.contains(&route.root))
+    });
+    if coverage_gap {
         shared.uncertain(false);
     }
     for path in removed {
-        let _ = watcher.unwatch(&path);
+        let _ = configure(&path, None);
         registered.remove(&path);
     }
     for (path, mode) in &desired {
         if registered.get(path) == Some(mode) {
             continue;
         }
-        match watcher.watch(path, *mode) {
+        if cfg!(target_os = "linux") && *mode == RecursiveMode::Recursive {
+            shared.io.watch_walks.fetch_add(1, Ordering::Relaxed);
+        }
+        match configure(path, Some(*mode)) {
             Ok(()) => {
                 registered.insert(path.clone(), *mode);
                 needs_reconcile.extend(
@@ -439,6 +628,7 @@ fn rebuild(
                 );
             }
             Err(_) => {
+                shared.reconfigure.store(true, Ordering::Release);
                 for route in routes.iter().filter(|route| &route.root.path == path) {
                     if let Some(app) = apps.get_mut(&route.software_id) {
                         app.watch_ok = false;
@@ -457,14 +647,14 @@ fn rebuild(
     // rebuilding unchanged registrations for another enrolled app is not a gap.
     // A global gap still invalidates prior observations, even after reinstalling watches.
     for app in apps.values_mut() {
-        if !app.scheduler.paused && needs_reconcile.contains(&app.record.id) {
+        if !app.scheduler.paused
+            && !shared.defers_idle_rescans(app)
+            && needs_reconcile.contains(&app.record.id)
+        {
             app.scheduler.require_reconcile();
         }
     }
-    *shared
-        .routes
-        .write()
-        .map_err(|_| anyhow!("native watch routing lock poisoned"))? = routes;
+
     // A concurrent later error has a larger requested epoch and cannot be
     // erased by this rebuild's completion.
     shared
@@ -493,6 +683,7 @@ struct ReconcileFence {
 
 impl ReconcileFence {
     fn read(shared: &Shared, event_epoch: &AtomicU64) -> Self {
+        drain_sessions(shared);
         Self {
             event: event_epoch.load(Ordering::Acquire),
             uncertainty: shared.uncertainty_epoch.load(Ordering::Acquire),
@@ -541,6 +732,13 @@ impl ReconcileInput {
             || app.record.authorization_pending
             || !app.scheduler.can_reconcile(shared.now())
             || !fence.is_current(shared, &app.event_epoch)
+        {
+            return None;
+        }
+        if shared.defers_idle_rescans(app)
+            && (!fence.watch_confirmed()
+                || !app.has_autosave_event(fence.event, fence.uncertainty)
+                || !shared.validate_autosave(app).unwrap_or(false))
         {
             return None;
         }
@@ -654,7 +852,8 @@ impl ReconcileInput {
             self.watch_ok
                 && self.fence.watch_confirmed()
                 && !self.force_hash
-                && self.fence.uncertainty == self.observations.1,
+                && self.fence.uncertainty == self.observations.1
+                && self.fence.event == self.observations.0,
             scan::CaptureMode::Metadata(scan::MetadataCensus::Tracking),
         )?;
         let analysis = snapshot.analyze(&self.record.roots)?;
@@ -974,12 +1173,21 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
         }
         app.force_hash |= uncertainty;
         let now = shared.now();
-        if pending.hints.remove(&id) && app.scheduler.hint(now).is_err() {
-            app.scheduler.revoke();
+        if pending.hints.remove(&id) && (!shared.policy.defer_idle_rescans || source_event) {
+            if app.scheduler.hint(now).is_err() {
+                app.scheduler.revoke();
+            } else if shared.policy.defer_idle_rescans
+                && app.record.autosave
+                && app.routed_events.matches(fence)
+            {
+                app.scheduler.note_autosave_event(fence.event, fence.uncertainty);
+            }
+        }
+        if shared.defers_idle_rescans(app) && !app.has_autosave_event(fence.event, fence.uncertainty) {
+            continue;
         }
         // A watcher gap invalidates every old observation but identifies no
-        // app to recheck. Leave those rows dirty until explicit or startup
-        // reconciliation; a routed event can still recheck its own app.
+        // app to recheck. Only a routed change can admit its own app here.
         if uncertainty && !source_event {
             continue;
         }
@@ -1047,9 +1255,8 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
 
 fn admit_upload(shared: &Shared, app: &mut Runtime) -> Option<serde_json::Value> {
     let fence = ReconcileFence::read(shared, &app.event_epoch);
-    if !app
-        .scheduler
-        .ready(shared.now(), app.record.autosave && app.watch_ok)
+    if (shared.policy.defer_idle_rescans && !app.has_autosave_event(fence.event, fence.uncertainty))
+        || !app.scheduler.ready(shared.now(), app.record.autosave && app.watch_ok)
         || !fence.watch_confirmed()
         || shared.validate_tracking(app).is_err()
     {
@@ -1094,16 +1301,29 @@ pub(crate) fn inject_event(shared: &Shared, event: notify::Result<Event>) {
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn route_test_event(shared: &Shared, event: Event) -> BTreeSet<String> {
+    // The deterministic restart fixture has no receive thread. Use the same
+    // routing path with an in-memory sink, not a disconnected channel (loss).
+    let mut hints = BTreeSet::new();
+    deliver_with(shared, Ok(event), |id| {
+        hints.insert(id);
+        true
+    });
+    hints
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn test_watch_registration(shared: &Shared) -> BTreeMap<PathBuf, RecursiveMode> {
+    let mut registered = BTreeMap::new();
+    assert!(rebuild_with(shared, &mut registered, &mut |_, _| Ok(())).unwrap());
+    registered
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 pub(crate) fn install_test_routes(shared: &Shared) {
     let apps = shared.apps().unwrap();
     *shared.routes.write().unwrap() = apps
         .values()
-        .flat_map(|app| {
-            app.record.roots.iter().map(|root| WatchRoute {
-                software_id: app.record.id.clone(),
-                root: root.clone(),
-                epoch: app.event_epoch.clone(),
-            })
-        })
+        .flat_map(|app| app.record.roots.iter().map(|root| WatchRoute::new(app, root)))
         .collect();
 }

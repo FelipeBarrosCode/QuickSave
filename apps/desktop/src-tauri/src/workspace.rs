@@ -45,6 +45,16 @@ impl WorkspaceHost {
                 let (data, home) = workspace_directories()?;
                 #[cfg(debug_assertions)]
                 if std::env::var_os("QUICKSAVE_DEV_WORKSPACE").is_some() {
+                    #[cfg(target_os = "linux")]
+                    if host_discovery_preview() {
+                        return WorkspaceService::open_host_discovery_preview(
+                            &data,
+                            &home,
+                            self.isolated_vault.clone(),
+                        )
+                        .await
+                        .map_err(public_error);
+                    }
                     return WorkspaceService::open_isolated_with_vault(
                         &data,
                         &home,
@@ -140,6 +150,13 @@ impl WorkspaceHost {
             }
         });
     }
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+pub(crate) fn host_discovery_preview() -> bool {
+    std::env::var_os("QUICKSAVE_DEV_WORKSPACE").is_some()
+        && std::env::var_os("QUICKSAVE_DEV_HOST_DISCOVERY").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
 }
 
 fn workspace_directories() -> Result<(PathBuf, PathBuf), String> {
@@ -325,6 +342,9 @@ fn local_store_error(error: anyhow::Error, stage: &'static str) -> String {
 // Never forward raw vault, OAuth, provider HTTP or subprocess errors into the
 // webview. Validation errors are separately constructed by our pure policies.
 fn public_error(error: anyhow::Error) -> String {
+    if let Some(reason) = error.downcast_ref::<quicksave_service::IsolatedProviderConnection>() {
+        return reason.to_string();
+    }
     if let Some(message) =
         durability_error(&error).or_else(|| quicksave_service::provider_health_diagnostic(&error))
     {
@@ -338,7 +358,7 @@ fn public_error(error: anyhow::Error) -> String {
     } else if text.contains("read-only") || text.contains("read only") {
         "This imported connection is read-only. Explicitly allow uploads before changing cloud data.".into()
     } else if text.contains("rclone") && (text.contains("not found") || text.contains("missing")) {
-        "The required rclone executable is unavailable. Install the supported version before connecting storage.".into()
+        "QuickSave’s bundled rclone is unavailable. Reinstall QuickSave or rebuild it with the bundled helper.".into()
     } else if text.contains("scope") || text.contains("identity") || text.contains("grant") {
         "The approved software, provider, or file identity changed. Review it and request a new native approval.".into()
     } else {

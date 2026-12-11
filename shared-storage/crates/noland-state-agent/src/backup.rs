@@ -18,7 +18,7 @@ use noland_state_core::*;
 use noland_storage::{
     commit_bundle_with_pack_index_for_operation, read_committed_manifest, read_pack_index,
     update_catalog_with_bundle, write_guarded_ephemeral_session, LocalStorage, RcloneStorage,
-    SharedStorageProvider,
+    RemoteKey, SharedStorageProvider,
 };
 use uuid::Uuid;
 
@@ -35,6 +35,7 @@ pub(crate) mod finalization;
 mod group;
 #[cfg(test)]
 mod metadata_tests;
+mod native_parity;
 #[cfg(test)]
 mod optimizations;
 mod packing;
@@ -127,6 +128,9 @@ struct HashJob {
     source: PathBuf,
     snapshot_root: PathBuf,
     staged: Option<PathBuf>,
+    /// Frozen by the native Unix caller; legacy retry jobs retain their old mode.
+    #[serde(default)]
+    native_direct: bool,
     record: PathRecord,
     association: PathAssociation,
     logical: LogicalPath,
@@ -146,6 +150,7 @@ struct HashMetricsDelta {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct HashResult {
     snapshot_duration_ms: u64,
+    // Internal per-file stability result, not the manifest's app-wide wire claim.
     consistency: ConsistencyKind,
     manifest_file: ManifestFile,
     file_state: FileStateRecord,
@@ -369,7 +374,18 @@ fn hash_one_file(
     let mut remote_entries = Vec::new();
     let mut cas_observations = Vec::new();
     let mut metrics = HashMetricsDelta::default();
+    let mut captured_bytes = 0u64;
     let mut capture = |chunk: &ChunkRef, payload: &[u8]| {
+        if job.native_direct {
+            captured_bytes = captured_bytes
+                .checked_add(chunk.size)
+                .ok_or_else(|| StateError::Integrity("native capture length overflow".into()))?;
+            if captured_bytes > source_before.len() {
+                return Err(StateError::Conflict(
+                    "native source grew during capture".into(),
+                ));
+            }
+        }
         if cancelled() {
             return Err(cancellation_error());
         }
@@ -378,12 +394,17 @@ fn hash_one_file(
             return Ok(());
         }
         if let Some(remote_entry) = remote_chunks.lookup(&chunk.hash)? {
+            native_parity::validate_chunk_location(chunk, &remote_entry)?;
             metrics.remote_index_hits = metrics.remote_index_hits.saturating_add(1);
             metrics.chunks_reused = metrics.chunks_reused.saturating_add(1);
             remote_entries.push(remote_entry);
             return Ok(());
         }
-        let stored = cas.capture_prehashed(&chunk.hash, payload)?;
+        let stored = if job.native_direct {
+            cas.capture_streaming_prehashed(&chunk.hash, payload)?
+        } else {
+            cas.capture_prehashed(&chunk.hash, payload)?
+        };
         if let Some(path) = &stored.cache_path {
             cas_observations.push(LocalCasEntry {
                 object_kind: ContentObjectKind::Chunk,
@@ -421,6 +442,27 @@ fn hash_one_file(
             ));
         }
         (summary, metadata)
+    } else if job.native_direct {
+        // Port of docker_upload/filesystem.rs at 6054cdf4: one anchored read,
+        // FastCDC/BLAKE3 directly into a lease, never a whole-file copy fallback.
+        let mut direct = noland_cas::direct::DirectReader::from_chunker(std::mem::take(reader));
+        let summary = direct.capture(
+            &mut source,
+            source_before.len(),
+            usize::MAX,
+            &std::sync::atomic::AtomicU64::new(0),
+            &mut capture,
+        );
+        *reader = direct.into_chunker();
+        let summary = summary?;
+        if !noland_snapshot::same_file_identity(&source_before, &source.metadata()?)
+            || summary.size != source_before.len()
+        {
+            return Err(StateError::Conflict(
+                "native source changed during capture".into(),
+            ));
+        }
+        (summary, source_before.clone())
     } else if let Some(captured) = reader.capture_small_file(&mut source, &mut capture)? {
         captured
     } else {
@@ -846,14 +888,30 @@ pub async fn run_backup(
     let id = operation_id.unwrap_or_else(Uuid::new_v4);
     let before = provider.operation_metrics();
     let metadata_before = provider.metadata_read_metrics();
-    let mut network = agent
-        .db
-        .get_operation(id)?
-        .as_ref()
-        .map(operation_metrics)
-        .unwrap_or_default();
+    let record = agent.db.get_operation(id)?;
+    let mut network = record.as_ref().map(operation_metrics).unwrap_or_default();
+    #[cfg(unix)]
+    let first_repository_retry =
+        crate::native_capture::resume::take_first_repository_retry(agent, id)?;
+    #[cfg(not(unix))]
+    let first_repository_retry = false;
+    if first_repository_retry
+        && !record.as_ref().is_some_and(|record| {
+            record.kind == "backup"
+                && record.app_id.as_ref() == Some(app_id)
+                && record.state == BackupState::Queued.as_str()
+                && record.detail_json["retry_count"].as_u64().unwrap_or(0) > 0
+        })
+    {
+        return Err(StateError::Conflict(
+            "missing-catalog reconciliation requires the queued original retry".into(),
+        ));
+    }
     let repository_guard = crate::repository::acquire(agent, provider, master, id).await?;
     let result = async {
+        let claim = first_repository_retry
+            .then(|| repository_guard.active_exclusive_claim_key())
+            .transpose()?;
         let retired = noland_storage::retired_pack_ids(provider, master).await?;
         if let Some(binding) = repository_cache_binding(provider.storage_identity(), master) {
             agent.db.invalidate_remote_pack_paths(
@@ -861,7 +919,17 @@ pub async fn run_backup(
                 &retired.iter().map(|id| pack_key(id)).collect::<Vec<_>>(),
             )?;
         }
-        run_backup_inner(agent, app_id, mode, performance, provider, master, Some(id)).await
+        run_backup_inner(
+            agent,
+            app_id,
+            mode,
+            performance,
+            provider,
+            master,
+            id,
+            claim.as_ref(),
+        )
+        .await
     }
     .await;
     let _finalization = result
@@ -910,6 +978,25 @@ pub async fn run_backup(
     result
 }
 
+fn reconcile_selected_backup_app(
+    agent: &StateAgent,
+    app_id: &AppId,
+    mode: BackupMode,
+    op: &mut OperationRecord,
+    metrics: &mut OperationMetrics,
+) -> Result<()> {
+    persist_operation(agent, op, BackupState::Reconciling, metrics)?;
+    let started = Instant::now();
+    let reconciled = if mode == BackupMode::CompleteApplication {
+        reconcile_app_for_complete_backup(agent, app_id)?
+    } else {
+        reconcile_app(agent, app_id)?
+    };
+    metrics.reconciliation_duration_ms = elapsed_ms(started);
+    metrics.num_files_scanned = reconciled as u64;
+    Ok(())
+}
+
 async fn run_backup_inner(
     agent: &StateAgent,
     app_id: &AppId,
@@ -917,10 +1004,10 @@ async fn run_backup_inner(
     performance: BackupPerformanceMode,
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
-    operation_id: Option<Uuid>,
+    op_id: Uuid,
+    first_repository_claim: Option<&RemoteKey>,
 ) -> Result<BundleManifest> {
     let total_started = Instant::now();
-    let op_id = operation_id.unwrap_or_else(Uuid::new_v4);
     let mut op = agent
         .db
         .get_operation(op_id)?
@@ -940,7 +1027,17 @@ async fn run_backup_inner(
     let cache_policy =
         RegenerableCachePolicy::from_value(op.detail_json.get("regenerable_caches"))?;
     let mut metrics = operation_metrics(&op);
-    if let Some(prepared) = read_prepared_backup(agent, provider, master, op_id, app_id, mode)? {
+    #[cfg(unix)]
+    let frozen_restart_paths =
+        crate::native_capture::resume::take_never_prepared_paths(agent, &op)?;
+    #[cfg(not(unix))]
+    let frozen_restart_paths: Option<Vec<PathBuf>> = None;
+    let prepared = if frozen_restart_paths.is_none() {
+        read_prepared_backup(agent, provider, master, op_id, app_id, mode)?
+    } else {
+        None
+    };
+    if let Some(prepared) = prepared {
         if !cache_policy.matches_parent(&prepared.manifest) {
             return Err(StateError::Invalid(
                 "backup retry cache policy differs from its captured revision".into(),
@@ -956,13 +1053,35 @@ async fn run_backup_inner(
             0,
             true,
             performance,
+            first_repository_claim,
         )
         .await;
+    }
+    if first_repository_claim.is_some() {
+        return Err(StateError::Conflict(
+            "missing-catalog retry lost its original preparation".into(),
+        ));
+    }
+    #[cfg(unix)]
+    if agent.config.native_host
+        && frozen_restart_paths.is_none()
+        && (op.detail_json["retry_count"].as_u64().unwrap_or(0) > 0
+            || matches!(op.state.as_str(), "FAILED" | "CANCELLED" | "INTERRUPTED"))
+        && op.detail_json["native_selection"]["capture_scope"].is_object()
+    {
+        return Err(StateError::Conflict(
+            "native capture retry lacks its original prepared boundary; no recapture performed"
+                .into(),
+        ));
     }
     // Authenticated prepared revisions returned above do not depend on current
     // discovery or registration validity. Fresh selection must discover first
     // and consume the full observer watermark before consulting clean-file trust.
-    let discovery_in_elapsed_ms = fresh_preflight(agent, Some(&mut op), &mut metrics)?;
+    let discovery_in_elapsed_ms = if frozen_restart_paths.is_some() {
+        0
+    } else {
+        fresh_preflight(agent, Some(&mut op), &mut metrics)?
+    };
 
     let identity = agent
         .db
@@ -1009,7 +1128,9 @@ async fn run_backup_inner(
         .unwrap_or_default();
     let mutated_paths = pending_mutations
         .iter()
-        .map(|mutation| mutation.path.as_str())
+        .flat_map(|mutation| {
+            std::iter::once(mutation.path.as_str()).chain(mutation.previous_path.as_deref())
+        })
         .collect::<std::collections::HashSet<_>>();
     metrics.num_dirty_paths = dirty_state
         .as_ref()
@@ -1019,6 +1140,23 @@ async fn run_backup_inner(
 
     let parent_started = Instant::now();
     let parent = load_parent(provider, master, agent, app_id).await;
+    #[cfg(unix)]
+    let mut parent = parent;
+    #[cfg(unix)]
+    let prepared_boundaries =
+        if agent.config.native_host && crate::native_capture::is_installed(agent, op_id) {
+            let owner = agent.native_retry_authority(op_id)?;
+            if owner
+                .prepared_boundary_mac(b"QuickSave/prepared-start/capability/v1")?
+                .is_some()
+            {
+                Some(native_boundaries::parent_binding(parent.as_mut())?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
     let native_tombstones = crate::native_capture::prepare_history(
         agent,
         op_id,
@@ -1067,16 +1205,19 @@ async fn run_backup_inner(
             .list_dirty_roots(Some(app_id))?
             .iter()
             .any(|root| root.requires_reconciliation);
-    if requires_reconciliation || mode == BackupMode::CompleteApplication {
+    #[cfg(unix)]
+    if let Some(paths) = frozen_restart_paths {
         persist_operation(agent, &mut op, BackupState::Reconciling, &metrics)?;
         let started = Instant::now();
-        let reconciled = if mode == BackupMode::CompleteApplication {
-            reconcile_app_for_complete_backup(agent, app_id)?
-        } else {
-            reconcile_app(agent, app_id)?
-        };
+        let reconciled = crate::reconcile::reconcile_native_frozen_paths(agent, app_id, paths)?;
         metrics.reconciliation_duration_ms = elapsed_ms(started);
         metrics.num_files_scanned = reconciled as u64;
+    } else if requires_reconciliation || mode == BackupMode::CompleteApplication {
+        reconcile_selected_backup_app(agent, app_id, mode, &mut op, &mut metrics)?;
+    }
+    #[cfg(not(unix))]
+    if requires_reconciliation || mode == BackupMode::CompleteApplication {
+        reconcile_selected_backup_app(agent, app_id, mode, &mut op, &mut metrics)?;
     }
 
     let planning_started = Instant::now();
@@ -1237,6 +1378,10 @@ async fn run_backup_inner(
         ),
     };
     manifest.environment["regenerable_caches"] = serde_json::json!(cache_policy.as_str());
+    if agent.config.native_host {
+        manifest.environment["capture_consistency"] =
+            serde_json::json!("validated_stable_files_not_application_atomic");
+    }
     if let Some(selection) = &native_selection {
         manifest.environment["quicksave_native"] = serde_json::json!({
             "version": 1, "platform": std::env::consts::OS,
@@ -1664,19 +1809,23 @@ async fn run_backup_inner(
         let receipt_scoped = native_selection
             .as_ref()
             .is_some_and(|selection| selection.capture_scope.is_some());
-        let native_reuse =
-            if receipt_scoped && performance != BackupPerformanceMode::Full && indexed.is_some() {
-                match inherited.as_ref() {
-                    Some(file) => crate::native_capture::prove_reuse(agent, op_id, file)?,
-                    None => false,
-                }
-            } else {
-                false
-            };
-        // Native reconciliation still invalidates ordinary size/mtime trust.
-        // Only an actual prior source receipt, full current native stamp and
-        // unchanged native uncertainty epoch may independently prove reuse.
-        let ordinary_reuse = !receipt_scoped
+        let native_reuse = if receipt_scoped
+            && performance != BackupPerformanceMode::Full
+            && indexed.is_some()
+            && !dirty_path_ids.contains(&record.path_id)
+            && !mutated_paths.contains(canonical.as_str())
+        {
+            match inherited.as_ref() {
+                Some(file) => crate::native_capture::prove_reuse(agent, op_id, file)?,
+                None => false,
+            }
+        } else {
+            false
+        };
+        // Native stamps/notify epochs cannot exclude mmap writes. This applies
+        // to legacy native selections too, not just metadata-frozen receipts.
+        let ordinary_reuse = !agent.config.native_host
+            && !receipt_scoped
             && !requires_reconciliation
             && !dirty_path_ids.contains(&record.path_id)
             && !mutated_paths.contains(canonical.as_str())
@@ -1805,6 +1954,9 @@ async fn run_backup_inner(
                 _ => read_committed_manifest(provider, master, app_id, parent_bundle_id).await,
             };
             if let Ok(parent_manifest) = parent {
+                if agent.config.native_host {
+                    native_parity::verify_reused_packs(provider, &pack_index, &[]).await?;
+                }
                 if !cache_policy.matches_parent(&parent_manifest) {
                     return Err(StateError::Integrity(
                         "parent capture policy changed".into(),
@@ -1909,7 +2061,13 @@ async fn run_backup_inner(
     drop(sizes);
     drop(snapshot_sizes);
     drop(include_paths);
-    manifest.consistency = ConsistencyKind::Snapshot;
+    // Per-file identity validation does not create an app-wide atomic snapshot.
+    // HashResult's internal stability flag remains separate from this wire label.
+    manifest.consistency = if agent.config.native_host {
+        ConsistencyKind::BestEffort
+    } else {
+        ConsistencyKind::Snapshot
+    };
 
     persist_operation(agent, &mut op, BackupState::Hashing, &metrics)?;
     progress.phase = "hashing".into();
@@ -1958,6 +2116,7 @@ async fn run_backup_inner(
                 app_id: app_id.clone(),
                 snapshot_root: agent.config.paths.snapshots.clone(),
                 staged: staged_paths.remove(&source),
+                native_direct: cfg!(unix) && agent.config.native_host,
                 source,
                 record,
                 association,
@@ -1971,11 +2130,23 @@ async fn run_backup_inner(
     if provider.storage_identity().is_some() {
         // Persist the selected scope before publishing any partial capture. A
         // retry resumes these jobs and sealed batches, never a fresh discovery.
-        let capture = capture_pipeline::State::new_streaming(
+        let mut capture = capture_pipeline::State::new_streaming(
             jobs,
             atomic_cleanup.as_ref().map(|v| v.0.clone()),
             preparation_budget,
         )?;
+        #[cfg(unix)]
+        if agent.config.native_host {
+            // Fail before freezing a new format if its native persistence owner
+            // was not installed. Old pending captures retain their old decoder.
+            agent.native_retry_authority(op_id)?;
+            capture.freeze_retry_storage()?;
+            crate::native_capture::bind_pending_capture(agent, op_id, &mut manifest)?;
+            if let Some(parent) = prepared_boundaries {
+                crate::native_capture::set_frozen_retry_parent(agent, op_id, parent.clone())?;
+                native_boundaries::bind_parent(&mut manifest, parent);
+            }
+        }
         // Job identities now include the exact registry/receipt bytes' file
         // generations. Do not freeze new controls with an older selected scope.
         verify_runtime_scope(agent, app_id, &runtime_scope)?;
@@ -2019,6 +2190,7 @@ async fn run_backup_inner(
             discovery_in_elapsed_ms,
             false,
             performance,
+            None,
         )
         .await;
     }
@@ -2197,6 +2369,7 @@ async fn run_backup_inner(
         discovery_in_elapsed_ms,
         false,
         performance,
+        None,
     )
     .await
 }
@@ -2248,13 +2421,17 @@ fn write_prepared_backup(
     }
     let path = prepared_backup_path(agent, operation_id);
     let parent = path.parent().expect("resume parent");
-    std::fs::create_dir_all(parent)?;
     let encrypted = noland_storage::seal_metadata(
         &noland_crypto::derive_keys(master).manifest,
         format!("backup-resume:{operation_id}").as_bytes(),
         prepared,
     )?
     .envelope;
+    #[cfg(unix)]
+    if agent.config.native_host && native_boundaries::enabled(&prepared.manifest) {
+        return native_boundaries::write(agent, master, operation_id, prepared, &encrypted);
+    }
+    std::fs::create_dir_all(parent)?;
     let temp = path.with_extension("partial");
     disk::ensure_space(parent, encrypted.len() as u64)?;
     let mut file = std::fs::File::create(&temp)?;
@@ -2276,17 +2453,36 @@ fn read_prepared_backup(
     app_id: &AppId,
     mode: BackupMode,
 ) -> Result<Option<PreparedBackup>> {
-    let path = prepared_backup_path(agent, operation_id);
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    #[cfg(unix)]
+    let prepared = if agent.config.native_host {
+        let storage = provider
+            .storage_identity()
+            .map(|identity| identity.cache_key());
+        let Some(loaded) = native_boundaries::read(
+            agent,
+            master,
+            operation_id,
+            app_id,
+            mode,
+            storage.as_deref(),
+        )?
+        else {
+            return Ok(None);
+        };
+        loaded
+    } else {
+        let Some(prepared) = read_legacy_prepared(agent, master, operation_id)? else {
+            return Ok(None);
+        };
+        prepared
     };
-    let prepared: PreparedBackup = noland_storage::open_metadata(
-        &noland_crypto::derive_keys(master).manifest,
-        format!("backup-resume:{operation_id}").as_bytes(),
-        bytes,
-    )?;
+    #[cfg(not(unix))]
+    let prepared = {
+        let Some(prepared) = read_legacy_prepared(agent, master, operation_id)? else {
+            return Ok(None);
+        };
+        prepared
+    };
     let storage_id = provider
         .storage_identity()
         .map(|identity| identity.cache_key());
@@ -2326,6 +2522,896 @@ fn read_prepared_backup(
     Ok(Some(prepared))
 }
 
+fn read_legacy_prepared(
+    agent: &StateAgent,
+    master: &MasterKey,
+    operation: Uuid,
+) -> Result<Option<PreparedBackup>> {
+    let bytes = match std::fs::read(prepared_backup_path(agent, operation)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(noland_storage::open_metadata(
+        &noland_crypto::derive_keys(master).manifest,
+        format!("backup-resume:{operation}").as_bytes(),
+        bytes,
+    )?))
+}
+
+#[cfg(unix)]
+pub(crate) use native_boundaries::{pending, prove_never_prepared, PendingPrepared};
+
+#[cfg(unix)]
+pub(crate) fn native_prepared_parent(
+    manifest: &BundleManifest,
+) -> Result<Option<Option<noland_storage::retry_storage::ParentBinding>>> {
+    native_boundaries::enabled(manifest)
+        .then(|| native_boundaries::frozen_parent(manifest))
+        .transpose()
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_native_retry_parent(
+    manifest: &BundleManifest,
+    parent: &Option<noland_storage::retry_storage::ParentBinding>,
+) -> Result<()> {
+    if native_boundaries::enabled(manifest)
+        && native_boundaries::frozen_parent(manifest)? != *parent
+    {
+        return Err(StateError::Integrity(
+            "retry parent differs from the original prepared boundary".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+mod native_boundaries {
+    use super::*;
+    use crate::native_retry::NativeRetryAuthority;
+    use noland_snapshot::native_metadata as nm;
+    use noland_storage::retry_storage::{Digest, Header, ParentBinding};
+    use serde::{Deserialize, Serialize};
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+
+    const TICKET_LIMIT: u64 = 4096;
+    const CHECKPOINT_LIMIT: usize = 16 << 20;
+    const ENVELOPE_LIMIT: u64 = noland_storage::MAX_METADATA_BYTES + (1 << 20);
+
+    fn blocked(reason: &str) -> StateError {
+        StateError::Integrity(format!(
+            "native prepared boundary: {reason}; no recapture performed"
+        ))
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Start {
+        operation: Uuid,
+        revision: u64,
+        ciphertext: Digest,
+        parent: Option<ParentBinding>,
+        mac: Digest,
+    }
+
+    impl Start {
+        fn mac(
+            owner: &dyn NativeRetryAuthority,
+            ciphertext: Digest,
+            parent: &Option<ParentBinding>,
+        ) -> Result<Digest> {
+            let bytes = serde_json::to_vec(&(
+                "QuickSave/native-prepared-start/v1",
+                owner.operation(),
+                owner.revision(),
+                ciphertext,
+                parent,
+            ))?;
+            owner
+                .prepared_boundary_mac(&bytes)?
+                .ok_or_else(|| blocked("device MAC unavailable"))
+        }
+
+        fn verify(&self, owner: &dyn NativeRetryAuthority) -> Result<()> {
+            if self.operation != owner.operation()
+                || self.revision != owner.revision()
+                || blake3::Hash::from_bytes(self.mac)
+                    != blake3::Hash::from_bytes(Self::mac(owner, self.ciphertext, &self.parent)?)
+            {
+                return Err(blocked(
+                    "original prepared-start ticket authentication failed",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Final {
+        initial: Digest,
+        ciphertext: Digest,
+        proof_hash: String,
+    }
+
+    #[derive(Deserialize)]
+    struct Checkpoint {
+        header: Header,
+        prepared_boundary_v1: Option<Final>,
+    }
+
+    fn checkpoint(owner: &dyn NativeRetryAuthority, bytes: &[u8]) -> Result<Checkpoint> {
+        if bytes.len() > CHECKPOINT_LIMIT {
+            return Err(blocked("checkpoint over its bound"));
+        }
+        let checkpoint: Checkpoint = serde_json::from_slice(bytes)?;
+        checkpoint.header.validate()?;
+        if checkpoint.header.operation != owner.operation()
+            || checkpoint.header.revision != owner.revision()
+        {
+            return Err(blocked("checkpoint identity changed"));
+        }
+        owner.authorize(&checkpoint.header)?;
+        Ok(checkpoint)
+    }
+
+    fn hash(bytes: &[u8]) -> Digest {
+        *blake3::hash(bytes).as_bytes()
+    }
+
+    fn json_hash<T: Serialize + ?Sized>(value: &T) -> Result<Digest> {
+        let text = noland_storage::compact_json_hash(value)?;
+        let mut digest = [0; 32];
+        hex::decode_to_slice(&text[7..], &mut digest)
+            .map_err(|_| blocked("invalid canonical digest"))?;
+        Ok(digest)
+    }
+
+    pub(super) fn parent_binding(
+        parent: Option<&mut (BundleManifest, Vec<PackIndexEntry>)>,
+    ) -> Result<Option<ParentBinding>> {
+        let Some((manifest, index)) = parent else {
+            return Ok(None);
+        };
+        Ok(Some(parent_identity(manifest, index)?))
+    }
+
+    fn parent_identity(
+        manifest: &BundleManifest,
+        index: &mut [PackIndexEntry],
+    ) -> Result<ParentBinding> {
+        index.sort_by(|a, b| a.chunk_hash.cmp(&b.chunk_hash));
+        Ok(ParentBinding {
+            bundle: manifest.bundle_id,
+            commit: manifest.commit_id,
+            manifest_digest: json_hash(manifest)?,
+            index_digest: json_hash(index)?,
+        })
+    }
+
+    pub(super) fn verify_parent(
+        agent: &StateAgent,
+        operation: Uuid,
+        manifest: &BundleManifest,
+        index: &mut [PackIndexEntry],
+    ) -> Result<()> {
+        if let Some(expected) = crate::native_capture::frozen_retry_parent(agent, operation)? {
+            if expected != parent_identity(manifest, index)? {
+                return Err(blocked(
+                    "authenticated parent differs from its original frozen identity",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn binding(manifest: &BundleManifest) -> &serde_json::Value {
+        &manifest.environment["quicksave_native"]["pending_capture"]["prepared_boundaries"]
+    }
+
+    pub(super) fn enabled(manifest: &BundleManifest) -> bool {
+        !binding(manifest).is_null()
+    }
+
+    pub(super) fn bind_parent(manifest: &mut BundleManifest, parent: Option<ParentBinding>) {
+        manifest.environment["quicksave_native"]["pending_capture"]["prepared_boundaries"] =
+            serde_json::json!({"version": 1, "parent": parent});
+    }
+
+    pub(super) fn frozen_parent(manifest: &BundleManifest) -> Result<Option<ParentBinding>> {
+        let binding = binding(manifest);
+        if binding["version"] != 1 || binding.get("parent").is_none() {
+            return Err(blocked("unknown prepared boundary version"));
+        }
+        let parent: Option<ParentBinding> = serde_json::from_value(binding["parent"].clone())?;
+        if parent.as_ref().map(|parent| parent.bundle) != manifest.parent_bundle_id {
+            return Err(blocked("prepared parent identity changed"));
+        }
+        Ok(parent)
+    }
+
+    struct Dir {
+        path: PathBuf,
+        file: File,
+        operation: Uuid,
+    }
+
+    impl Dir {
+        fn open(agent: &StateAgent, operation: Uuid, create: bool) -> Result<Option<Self>> {
+            let path = agent.config.paths.packs.join("resume");
+            let source = SourcePath::new(&path)?;
+            let file = match source.open_directory() {
+                Ok(file) => file,
+                Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    if !create {
+                        return Ok(None);
+                    }
+                    match source.create_private_directory() {
+                        Ok(()) => {}
+                        Err(StateError::Io(error))
+                            if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error),
+                    }
+                    source.open_directory()?
+                }
+                Err(error) => return Err(error),
+            };
+            let dir = Self {
+                path,
+                file,
+                operation,
+            };
+            dir.check()?;
+            Ok(Some(dir))
+        }
+
+        fn check(&self) -> Result<()> {
+            let meta = self.file.metadata()?;
+            // Historical resume directories were created with the user's umask.
+            if meta.mode() & 0o022 != 0
+                || meta.uid() != unsafe { libc::geteuid() }
+                || SourcePath::new(&self.path)?.native_identity()?
+                    != nm::identity_from_file(&self.file)?
+            {
+                return Err(blocked(
+                    "prepared directory changed or is not owner-controlled",
+                ));
+            }
+            Ok(())
+        }
+
+        fn name(&self, ext: &str) -> String {
+            format!("{}.{ext}", self.operation)
+        }
+
+        fn source(&self, ext: &str) -> Result<SourcePath> {
+            self.check()?;
+            SourcePath::child(&self.file, self.name(ext).into())
+        }
+
+        fn metadata(&self, ext: &str) -> Result<Option<SourceMetadata>> {
+            match self.source(ext)?.metadata() {
+                Ok(meta) => Ok(Some(meta)),
+                Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(None)
+                }
+                Err(error) => Err(error),
+            }
+        }
+
+        fn read(&self, ext: &str, limit: u64, private: bool) -> Result<(Vec<u8>, SourceMetadata)> {
+            let path = self.source(ext)?;
+            let file = path.open_regular()?;
+            if private {
+                nm::verify_private_file(&file)?;
+            }
+            let meta = SourceMetadata::from_file(&file)?;
+            if meta.len() > limit {
+                return Err(blocked("prepared artifact exceeds its bound"));
+            }
+            let mut bytes = Vec::new();
+            (&file).take(limit + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != meta.len()
+                || SourceMetadata::from_file(&file)? != meta
+                || path.metadata()? != meta
+            {
+                return Err(blocked("prepared artifact changed while reading"));
+            }
+            self.check()?;
+            Ok((bytes, meta))
+        }
+
+        fn digest(&self, ext: &str) -> Result<(Digest, SourceMetadata)> {
+            let path = self.source(ext)?;
+            let file = path.open_regular()?;
+            nm::verify_private_file(&file)?;
+            let meta = SourceMetadata::from_file(&file)?;
+            if meta.len() > ENVELOPE_LIMIT {
+                return Err(blocked("prepared artifact exceeds its bound"));
+            }
+            let mut digest = blake3::Hasher::new();
+            let mut source = (&file).take(ENVELOPE_LIMIT + 1);
+            let mut buffer = [0; 64 * 1024];
+            let mut count = 0u64;
+            loop {
+                let read = source.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                digest.update(&buffer[..read]);
+                count += read as u64;
+            }
+            if count != meta.len()
+                || SourceMetadata::from_file(&file)? != meta
+                || path.metadata()? != meta
+            {
+                return Err(blocked("prepared artifact changed while hashing"));
+            }
+            self.check()?;
+            Ok((*digest.finalize().as_bytes(), meta))
+        }
+
+        fn write_new(&self, ext: &str, bytes: &[u8]) -> Result<SourceMetadata> {
+            disk::ensure_space(&self.path, bytes.len() as u64)?;
+            let path = self.source(ext)?;
+            let mut file = path.open_partial_private(true)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            let meta = SourceMetadata::from_file(&file)?;
+            if meta.len() != bytes.len() as u64 || path.metadata()? != meta {
+                return Err(blocked("staged prepared identity changed"));
+            }
+            self.file.sync_all()?;
+            self.check()?;
+            Ok(meta)
+        }
+
+        fn promote(&self, next: &SourceMetadata, active: Option<&SourceMetadata>) -> Result<()> {
+            let path = self.source("partial")?;
+            let file = path.open_regular()?;
+            nm::verify_private_file(&file)?;
+            if &SourceMetadata::from_file(&file)? != next
+                || &path.metadata()? != next
+                || self.metadata("enc")?.as_ref() != active
+            {
+                return Err(blocked("prepared names changed before promotion"));
+            }
+            file.sync_all()?;
+            let from = CString::new(self.name("partial")).expect("UUID filename");
+            let to = CString::new(self.name("enc")).expect("UUID filename");
+            // The exclusive native operation owner serializes all prepared writers.
+            if unsafe {
+                libc::renameat(
+                    self.file.as_raw_fd(),
+                    from.as_ptr(),
+                    self.file.as_raw_fd(),
+                    to.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let published = self.source("enc")?.metadata()?;
+            if published.native_identity() != next.native_identity()
+                || published.len() != next.len()
+                || published.mtime_ns() != next.mtime_ns()
+                || self.metadata("partial")?.is_some()
+            {
+                return Err(blocked("promoted prepared identity changed"));
+            }
+            self.file.sync_all()?;
+            self.check()
+        }
+
+        fn sync_entry(&self, ext: &str, expected: &SourceMetadata) -> Result<()> {
+            let path = self.source(ext)?;
+            let file = path.open_regular()?;
+            nm::verify_private_file(&file)?;
+            if &SourceMetadata::from_file(&file)? != expected || &path.metadata()? != expected {
+                return Err(blocked("prepared durability target changed"));
+            }
+            file.sync_all()?;
+            self.file.sync_all()?;
+            self.check()
+        }
+
+        fn ticket(&self, owner: &dyn NativeRetryAuthority) -> Result<(Start, SourceMetadata)> {
+            let (bytes, meta) = self.read("native-start", TICKET_LIMIT, true)?;
+            let ticket: Start = serde_json::from_slice(&bytes)?;
+            ticket.verify(owner)?;
+            Ok((ticket, meta))
+        }
+    }
+
+    fn require_pristine(owner: &dyn NativeRetryAuthority) -> Result<()> {
+        let root = owner.directory()?;
+        match root.names()?.as_slice() {
+            [] => {}
+            [name] if name == ".cas.lock" => {
+                nm::verify_private_file(&root.read(name)?)?;
+            }
+            _ => {
+                return Err(blocked(
+                    "unexpected data without an authoritative checkpoint",
+                ))
+            }
+        }
+        root.check()
+    }
+
+    fn append_final(mut bytes: Vec<u8>, marker: &Final) -> Result<Vec<u8>> {
+        // Keep the exact streaming checkpoint, including inventory and journal tip.
+        // The producer's compact checkpoint is a JSON object; append only a field.
+        if bytes.first() != Some(&b'{') || bytes.pop() != Some(b'}') {
+            return Err(blocked("unexpected checkpoint encoding"));
+        }
+        bytes.extend_from_slice(b",\"prepared_boundary_v1\":");
+        serde_json::to_writer(&mut bytes, marker)?;
+        bytes.push(b'}');
+        if bytes.len() > CHECKPOINT_LIMIT {
+            return Err(blocked("final checkpoint exceeds its bound"));
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn write(
+        agent: &StateAgent,
+        master: &MasterKey,
+        op: Uuid,
+        prepared: &PreparedBackup,
+        encrypted: &[u8],
+    ) -> Result<()> {
+        let owner = agent.native_retry_authority(op)?;
+        let dir =
+            Dir::open(agent, op, true)?.ok_or_else(|| blocked("prepared directory missing"))?;
+        let parent = frozen_parent(&prepared.manifest)?;
+        if prepared.version != 3
+            || prepared.packing.is_some()
+            || !prepared.pack_files.is_empty()
+            || prepared.release_capture.is_some()
+            || prepared.release_lease.is_some()
+            || encrypted.len() as u64 > ENVELOPE_LIMIT
+            || dir.metadata("partial")?.is_some()
+        {
+            return Err(blocked("unknown prepared state or retained staging"));
+        }
+        if prepared.capture.is_some() {
+            if dir.metadata("enc")?.is_some()
+                || dir.metadata("native-start")?.is_some()
+                || owner.load()?.is_some()
+            {
+                return Err(blocked("cannot overwrite the original prepared revision"));
+            }
+            require_pristine(owner.as_ref())?;
+            crate::native_capture::require_no_precheckpoint_proof(agent, op)?;
+            let ciphertext = hash(encrypted);
+            let staged = dir.write_new("partial", encrypted)?;
+            let mac = Start::mac(owner.as_ref(), ciphertext, &parent)?;
+            let ticket = Start {
+                operation: op,
+                revision: owner.revision(),
+                ciphertext,
+                parent,
+                mac,
+            };
+            dir.write_new("native-start", &serde_json::to_vec(&ticket)?)?;
+            return dir.promote(&staged, None);
+        }
+        let (start, _) = dir.ticket(owner.as_ref())?;
+        let (active_digest, active_meta) = dir.digest("enc")?;
+        if active_digest != start.ciphertext {
+            return Err(blocked("initial prepared bytes changed"));
+        }
+        let bytes = owner
+            .load()?
+            .ok_or_else(|| blocked("streaming checkpoint missing before final preparation"))?;
+        let checkpoint = checkpoint(owner.as_ref(), &bytes)?;
+        verify_header_manifest(&checkpoint.header, &prepared.manifest)?;
+        if parent != start.parent || checkpoint.prepared_boundary_v1.is_some() {
+            return Err(blocked("final preparation already recorded"));
+        }
+        let proof_hash = crate::native_capture::seal_prepared_boundary_proof(agent, op, master)?;
+        let marker = Final {
+            initial: start.ciphertext,
+            ciphertext: hash(encrypted),
+            proof_hash,
+        };
+        let previous = hash(&bytes);
+        let final_checkpoint = append_final(bytes, &marker)?;
+        let staged = dir.write_new("partial", encrypted)?;
+        owner.store(Some(previous), &final_checkpoint)?;
+        dir.promote(&staged, Some(&active_meta))
+    }
+
+    #[derive(Debug)]
+    enum Selection {
+        Active,
+        Staged,
+    }
+
+    fn select(
+        initial: Digest,
+        final_marker: Option<&Final>,
+        active: Option<Digest>,
+        staged: Option<Digest>,
+        checkpoint_present: bool,
+    ) -> Result<Selection> {
+        match (final_marker, active, staged) {
+            (None, Some(active), None) if active == initial => Ok(Selection::Active),
+            (None, None, Some(next)) if !checkpoint_present && next == initial => {
+                Ok(Selection::Staged)
+            }
+            (Some(marker), Some(active), None)
+                if marker.initial == initial && active == marker.ciphertext =>
+            {
+                Ok(Selection::Active)
+            }
+            (Some(marker), Some(active), Some(next))
+                if marker.initial == initial && active == initial && next == marker.ciphertext =>
+            {
+                Ok(Selection::Staged)
+            }
+            _ => Err(blocked(
+                "missing, mismatched or ambiguous prepared artifacts",
+            )),
+        }
+    }
+
+    struct Loaded {
+        prepared: PreparedBackup,
+        phase: Option<Phase>,
+        durability: Option<(SourceMetadata, Promotion)>,
+    }
+
+    enum Promotion {
+        Active(SourceMetadata),
+        Staged(SourceMetadata, Option<SourceMetadata>),
+    }
+
+    enum Phase {
+        BeforeCheckpoint,
+        Streaming(Header),
+        Final(Header, Final),
+    }
+
+    fn verify_header_manifest(header: &Header, manifest: &BundleManifest) -> Result<()> {
+        if header.native_authority_digest
+            != json_hash(&(
+                header.scope_digest,
+                manifest.bundle_id,
+                &manifest.app,
+                &manifest.environment,
+            ))?
+            || header.parent.as_ref().map(|parent| parent.bundle) != manifest.parent_bundle_id
+        {
+            return Err(blocked(
+                "prepared manifest differs from its device checkpoint",
+            ));
+        }
+        validate_native_retry_parent(manifest, &header.parent)
+    }
+
+    fn load(dir: &Dir, agent: &StateAgent, master: &MasterKey, op: Uuid) -> Result<Option<Loaded>> {
+        let active_present = dir.metadata("enc")?.is_some();
+        let staged_present = dir.metadata("partial")?.is_some();
+        let ticket_present = dir.metadata("native-start")?.is_some();
+        let (bytes, phase, durability, ticket_parent) = if ticket_present {
+            let owner = agent.native_retry_authority(op)?;
+            let (start, ticket_meta) = dir.ticket(owner.as_ref())?;
+            let checkpoint = owner
+                .load()?
+                .map(|bytes| checkpoint(owner.as_ref(), &bytes))
+                .transpose()?;
+            if checkpoint.is_none() {
+                require_pristine(owner.as_ref())?;
+                crate::native_capture::require_no_precheckpoint_proof(agent, op)?;
+            }
+            let (active, active_digest, active_meta) = match (active_present, staged_present) {
+                // Only the final stage can be promoted when both files exist. The
+                // original active envelope needs a digest, not another buffer.
+                (true, true) => {
+                    let (digest, meta) = dir.digest("enc")?;
+                    (None, Some(digest), Some(meta))
+                }
+                (true, false) => {
+                    let active = dir.read("enc", ENVELOPE_LIMIT, true)?;
+                    let digest = hash(&active.0);
+                    (Some(active), Some(digest), None)
+                }
+                (false, _) => (None, None, None),
+            };
+            let staged = staged_present
+                .then(|| dir.read("partial", ENVELOPE_LIMIT, true))
+                .transpose()?;
+            let selected = select(
+                start.ciphertext,
+                checkpoint
+                    .as_ref()
+                    .and_then(|cp| cp.prepared_boundary_v1.as_ref()),
+                active_digest,
+                staged.as_ref().map(|(bytes, _)| hash(bytes)),
+                checkpoint.is_some(),
+            )?;
+            let (bytes, promotion) = match selected {
+                Selection::Active => {
+                    let (bytes, stamp) =
+                        active.ok_or_else(|| blocked("active envelope missing"))?;
+                    (bytes, Promotion::Active(stamp))
+                }
+                Selection::Staged => {
+                    let (bytes, next) = staged.ok_or_else(|| blocked("staged envelope missing"))?;
+                    (bytes, Promotion::Staged(next, active_meta))
+                }
+            };
+            let phase = match checkpoint {
+                None => Phase::BeforeCheckpoint,
+                Some(checkpoint) => match checkpoint.prepared_boundary_v1 {
+                    Some(marker) => Phase::Final(checkpoint.header, marker),
+                    None => Phase::Streaming(checkpoint.header),
+                },
+            };
+            (
+                bytes,
+                Some(phase),
+                Some((ticket_meta, promotion)),
+                start.parent,
+            )
+        } else {
+            if staged_present {
+                return Err(blocked("unattested prepared staging retained"));
+            }
+            if !active_present {
+                return Ok(None);
+            }
+            (dir.read("enc", ENVELOPE_LIMIT, false)?.0, None, None, None)
+        };
+        let prepared: PreparedBackup = noland_storage::open_metadata_with_limit(
+            &noland_crypto::derive_keys(master).manifest,
+            format!("backup-resume:{op}").as_bytes(),
+            bytes,
+            noland_storage::MAX_METADATA_BYTES,
+        )?;
+        if enabled(&prepared.manifest) != phase.is_some() {
+            return Err(blocked(
+                "prepared boundary ticket or manifest marker is missing",
+            ));
+        }
+        if let Some(phase) = &phase {
+            if frozen_parent(&prepared.manifest)? != ticket_parent
+                || prepared.version != 3
+                || prepared.packing.is_some()
+                || !prepared.pack_files.is_empty()
+                || prepared.release_capture.is_some()
+                || prepared.release_lease.is_some()
+                || prepared.capture.is_some() == matches!(phase, Phase::Final(..))
+            {
+                return Err(blocked(
+                    "prepared phase is inconsistent with the native authority",
+                ));
+            }
+            match phase {
+                Phase::Streaming(header) | Phase::Final(header, _) => {
+                    verify_header_manifest(header, &prepared.manifest)?
+                }
+                Phase::BeforeCheckpoint => {}
+            }
+        } else if let Ok(owner) = agent.native_retry_authority(op) {
+            // The independent authority prevents removing the ticket/marker and
+            // using the legacy decoder to downgrade an operation after a CAS.
+            if let Some(bytes) = owner.load()? {
+                let checkpoint = checkpoint(owner.as_ref(), &bytes)?;
+                if checkpoint.prepared_boundary_v1.is_some() || prepared.version != 3 {
+                    return Err(blocked(
+                        "device-bound prepared ticket or v4 envelope is missing",
+                    ));
+                }
+                verify_header_manifest(&checkpoint.header, &prepared.manifest)?;
+            } else if (crate::native_capture::is_installed(agent, op)
+                || agent.db.get_operation(op)?.is_some_and(|record| {
+                    record.detail_json["native_selection"]["capture_scope"].is_object()
+                }))
+                && owner
+                    .prepared_boundary_mac(b"QuickSave/prepared-start/capability/v1")?
+                    .is_some()
+            {
+                return Err(blocked(
+                    "pre-checkpoint prepared envelope has no device ticket",
+                ));
+            }
+        }
+        Ok(Some(Loaded {
+            prepared,
+            phase,
+            durability,
+        }))
+    }
+
+    pub(super) fn read(
+        agent: &StateAgent,
+        master: &MasterKey,
+        op: Uuid,
+        app: &AppId,
+        mode: BackupMode,
+        storage: Option<&str>,
+    ) -> Result<Option<PreparedBackup>> {
+        let loaded = match Dir::open(agent, op, false)? {
+            Some(dir) => load(&dir, agent, master, op)?.map(|loaded| (dir, loaded)),
+            None => None,
+        };
+        let Some((dir, loaded)) = loaded else {
+            if let Ok(owner) = agent.native_retry_authority(op) {
+                if owner.load()?.is_some() {
+                    return Err(blocked("prepared envelope lost with existing checkpoint"));
+                }
+                require_pristine(owner.as_ref())?;
+            }
+            return Ok(None);
+        };
+        let prepared = loaded.prepared;
+        if prepared.manifest.app.app_id != *app
+            || prepared.manifest.mode != mode
+            || storage.is_none()
+            || prepared.storage_id.as_deref() != storage
+        {
+            return Err(blocked("prepared app, mode or repository changed"));
+        }
+        if let Some(Phase::Final(_, marker)) = &loaded.phase {
+            crate::native_capture::verify_prepared_boundary_proof(
+                agent,
+                op,
+                master,
+                &marker.proof_hash,
+            )?;
+        }
+        if let Some((ticket, promotion)) = loaded.durability {
+            dir.sync_entry("native-start", &ticket)?;
+            match promotion {
+                Promotion::Active(active) => dir.sync_entry("enc", &active)?,
+                Promotion::Staged(next, active) => dir.promote(&next, active.as_ref())?,
+            }
+        }
+        Ok(Some(prepared))
+    }
+
+    /// A separate case from a device-attested prepared ticket before the
+    /// streaming checkpoint. Called with the original operation owner held.
+    pub(crate) fn prove_never_prepared(
+        agent: &StateAgent,
+        record: &OperationRecord,
+        before_queue: bool,
+    ) -> Result<bool> {
+        let op = record.operation_id;
+        let dir = Dir::open(agent, op, false)?
+            .ok_or_else(|| blocked("original prepare directory missing"))?;
+        for ext in ["enc", "partial", "native-start"] {
+            if dir.metadata(ext)?.is_some() {
+                return Ok(false);
+            }
+        }
+        // The diagnostic narrows eligibility; it never authorizes recapture.
+        // Disk admission groups requests by device and reports one of these
+        // three directories, not the provider or a source application path.
+        if before_queue {
+            let error = record.last_error.as_deref().unwrap_or_default();
+            let paths = &agent.config.paths;
+            let initial_disk_admission =
+                disk::insufficient_storage_path(error).is_some_and(|path| {
+                    [&paths.snapshots, &paths.cache, &paths.packs]
+                        .into_iter()
+                        .any(|candidate| candidate.as_os_str() == path.as_os_str())
+                });
+            if !initial_disk_admission
+                && error
+                    != blocked("prepared directory changed or is not owner-controlled").to_string()
+            {
+                return Err(blocked(
+                    "original failure is not eligible for a before-preparation retry",
+                ));
+            }
+        }
+        let packs = Dir {
+            path: agent.config.paths.packs.clone(),
+            file: SourcePath::new(&agent.config.paths.packs)?.open_directory()?,
+            operation: op,
+        };
+        packs.check()?;
+        let proof_stage = format!("{op}.native-capture.native-partial-");
+        if packs.metadata("native-capture.enc")?.is_some()
+            || nm::directory_names(&packs.file)?
+                .iter()
+                .any(|name| name.as_encoded_bytes().starts_with(proof_stage.as_bytes()))
+        {
+            return Err(blocked("retained native capture proof or proof staging"));
+        }
+        let owner = agent.native_retry_authority(op)?;
+        if owner.operation() != op || owner.verify_never_prepared().is_err() {
+            return Err(blocked(
+                "original device authority could not prove generation zero",
+            ));
+        }
+        let completion_keys = ["bundle_id", "commit_id", "completion", "finalization"];
+        let progress = agent.db.get_operation_progress(op)?;
+        if agent.db.sync_journal_summary(op)?.total_items != 0
+            || completion_keys.iter().any(|key| {
+                !record.detail_json[*key].is_null()
+                    || !record.detail_json["previous_attempt_diagnostics"][*key].is_null()
+                    || progress
+                        .as_ref()
+                        .is_some_and(|p| !p.detail_json[*key].is_null())
+            })
+        {
+            return Err(blocked(
+                "original operation has transfer or completion evidence",
+            ));
+        }
+        packs.check()?;
+        dir.check()?;
+        Ok(true)
+    }
+
+    pub(crate) enum PendingPrepared {
+        Legacy(BundleManifest),
+        BeforeCheckpoint(BundleManifest, Option<ParentBinding>),
+        Streaming(BundleManifest, Header),
+        Final(BundleManifest, String),
+    }
+
+    // Native caller authenticates the original submission and installs the device
+    // owner before requesting this projection. No file is promoted here.
+    pub(crate) fn pending(
+        agent: &StateAgent,
+        operation: Uuid,
+        storage: &str,
+        master: &MasterKey,
+    ) -> Result<PendingPrepared> {
+        let dir = Dir::open(agent, operation, false)?
+            .ok_or_else(|| blocked("original prepare directory missing"))?;
+        let loaded = load(&dir, agent, master, operation)?
+            .ok_or_else(|| blocked("original prepared envelope missing"))?;
+        if loaded.prepared.storage_id.as_deref() != Some(storage)
+            || loaded.prepared.version != 3
+            || loaded.prepared.packing.is_some()
+        {
+            return Err(blocked("prepared capture storage or version changed"));
+        }
+        let manifest = loaded.prepared.manifest;
+        Ok(match loaded.phase {
+            None => {
+                let capture = loaded
+                    .prepared
+                    .capture
+                    .ok_or_else(|| blocked("legacy final preparation has no device boundary"))?;
+                let projection = serde_json::to_value(&capture)?;
+                if projection["streaming"] != true
+                    || !projection["snapshot"].is_null()
+                    || projection["retry_storage"]["format"] != "quicksave-unix-capture-v4"
+                {
+                    return Err(blocked("not an original v4 streaming capture"));
+                }
+                PendingPrepared::Legacy(manifest)
+            }
+            Some(Phase::BeforeCheckpoint) => {
+                let parent = frozen_parent(&manifest)?;
+                PendingPrepared::BeforeCheckpoint(manifest, parent)
+            }
+            Some(Phase::Streaming(header)) => PendingPrepared::Streaming(manifest, header),
+            Some(Phase::Final(_, marker)) => PendingPrepared::Final(manifest, marker.proof_hash),
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/native_capture_boundary_tests.rs"
+        ));
+    }
+}
+
 // Keep current performance explicit alongside dependencies and frozen operation
 // state: replay must not recover its live admission policy from the checkpoint.
 #[allow(clippy::too_many_arguments)]
@@ -2339,6 +3425,7 @@ async fn finish_prepared_backup(
     discovery_in_elapsed_ms: u64,
     resumed: bool,
     performance: BackupPerformanceMode,
+    first_repository_claim: Option<&RemoteKey>,
 ) -> Result<BundleManifest> {
     if agent.operations.cancel_requested(op.operation_id) {
         return Err(cancellation_error());
@@ -2381,13 +3468,14 @@ async fn finish_prepared_backup(
     // pools. Both first-finish and replay retain the caller's CURRENT mode, game
     // and IO profile; saved counts must not replace Balanced with Automatic.
     let current = preparation::Budget::detect(agent, performance)?;
-    capture_pipeline::run(
+    capture_pipeline::run_with_repository_claim(
         agent,
         provider,
         master,
         op.operation_id,
         &mut prepared,
         current,
+        first_repository_claim,
     )
     .await?;
     packing::pack_and_upload(
@@ -2400,6 +3488,10 @@ async fn finish_prepared_backup(
         current,
     )
     .await?;
+    if agent.config.native_host {
+        native_parity::verify_reused_packs(provider, &prepared.pack_index, &prepared.pack_files)
+            .await?;
+    }
     crate::native_capture::accept_prepared(agent, op.operation_id, &prepared.manifest, master)?;
     if agent.operations.cancel_requested(op.operation_id) {
         return Err(cancellation_error());
@@ -2747,6 +3839,12 @@ pub(crate) async fn read_restore_metadata(
     let cache_ms = elapsed_ms(started);
     let remote_started = Instant::now();
     if let Some((manifest, index)) = cached {
+        #[cfg(unix)]
+        let index = {
+            let mut index = index;
+            native_boundaries::verify_parent(agent, operation_id, &manifest, &mut index)?;
+            index
+        };
         let prefix = bundle_dir(app_id, bundle_id);
         let marker_key = RemoteKey::new(format!("{prefix}/{COMMITTED_MARKER}"));
         let (deleted, marker) = tokio::try_join!(
@@ -2800,6 +3898,12 @@ pub(crate) async fn read_restore_metadata(
         Some(operation_id),
     )
     .await?;
+    #[cfg(unix)]
+    let index = {
+        let mut index = index;
+        native_boundaries::verify_parent(agent, operation_id, &manifest, &mut index)?;
+        index
+    };
     let fetch_ms = elapsed_ms(remote_started);
     let cache_started = Instant::now();
     if let Err(error) = cache_parent(agent, &manifest, &index, binding.as_deref(), master) {
@@ -3381,7 +4485,12 @@ pub async fn run_backup_with_session_performance(
         let tuning = transfer_tuning(agent, performance, session);
         let storage =
             RcloneStorage::try_from_session(session, &config_path)?.with_transfer_tuning(tuning);
-        let storage = crate::session_storage::SessionStorage::new(storage, agent, session, master);
+        let storage = crate::session_storage::SessionStorage::new(storage, agent, session, master)
+            .with_upload_diagnostics();
+        if agent.config.native_host {
+            // Verify the destination before attempting the first repository write.
+            storage.ensure_root().await?;
+        }
         run_backup(
             agent,
             app_id,
@@ -3432,7 +4541,8 @@ pub async fn run_backup_all_with_session_performance(
         let tuning = transfer_tuning(agent, performance, session);
         let storage =
             RcloneStorage::try_from_session(session, &config_path)?.with_transfer_tuning(tuning);
-        let storage = crate::session_storage::SessionStorage::new(storage, agent, session, master);
+        let storage = crate::session_storage::SessionStorage::new(storage, agent, session, master)
+            .with_upload_diagnostics();
         run_backup_all(agent, mode, performance, &storage, master, operation_id).await
     }
     .await;
@@ -3732,6 +4842,7 @@ mod tests {
                 source: source.clone(),
                 snapshot_root: agent.config.paths.snapshots.clone(),
                 staged: None,
+                native_direct: false,
                 shared_app_ids: Vec::new(),
             });
             sources.push(source);

@@ -60,8 +60,9 @@ sessions and native authority objects never cross renderer IPC.
   acknowledgement and never expands a new plan automatically. If no frozen plan
   was published before interruption, a new preview/native confirmation is needed.
 - `SourceRuntime::discover().await` / `NativeEngine::preflight().await` verifies
-  an absolute installed rclone executable, version >=1.76 and required flags.
-  No PATH modification. Missing/old tools are explicit errors.
+  the desktop package's build-pinned rclone, version >=1.76 and required flags.
+  Unpinned Unix developer builds retain fixed-location system discovery. Packaged
+  builds do not fall back to a system binary or download tools at runtime.
 - `probe(&ProviderAccess).await` (alias `health`) returns
   `{providerId,canList,canRead,repositoryAccessible,repositoryEmpty,keyVerified,
   observedAt,evidence,error}` when it obtains repository evidence and finalizes
@@ -87,20 +88,40 @@ sessions and native authority objects never cross renderer IPC.
   Its `stage()`, `reason()` and `message()` are fixed strings; do not retain
   native error text. After serialization, use `approved_message()` to accept
   only exact messages from this type.
-- `create_drive_folder(&ProviderAccess, Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>).await`
-  is the guarded native Google Drive verification entry point on Windows and Unix
-  for normal OAuth connection and saved-provider Verify. Pass the same workspace's
-  non-read-only native Drive profile and a guard that rechecks the exact authorized
-  provider/account/client/folder, key reference, authority revision, and write
-  policy while permitting ordinary OAuth token rotation. The method never accepts
-  a replacement path and does not require existing repository health or grant
-  general writes. A healthy existing root returns its verified report without
-  calling `mkdir`. Only a fresh typed root-listing `NotFound` allows one root-only
-  `mkdir`, followed by a fresh repository probe. Unverified repository reports,
-  other probe failures, and finalization failures remain typed `ProviderProbeFailure`
-  errors. Success returns the same report shape as `probe`, with full repository
-  checks and finalized OAuth handoff. The caller owns health persistence; failure
-  after a mkdir attempt does not imply the provider rolled the change back.
+- `prepare_provider_destination(&ProviderAccess, Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>).await`
+  is the guarded native setup entry point on Windows and Unix. Pass a writable
+  native QuickSave profile and a guard that rechecks the exact approved profile,
+  account/client, endpoint and destination, creation fields, key reference,
+  authority revision and write policy; ordinary OAuth token rotation is allowed.
+  The service owns consent, serialization across aliases and health persistence.
+  `create_drive_folder` is a Drive-only compatibility alias.
+  - Drive, OneDrive, Dropbox, Box, SFTP and WebDAV can create missing components
+    of the exact approved path. Setup first confirms absence of the full path,
+    then uses an authenticated parent inventory and typed exact-directory
+    not-found for each missing component. It verifies each `mkdir` before
+    proceeding. A verified empty repository may gain
+    only the missing `catalog`, `bundles`, `packs`, `checkpoints` and `instances`
+    directories; foreign entries, duplicates and files occupying those names
+    fail closed. Authenticated nonempty repositories are not changed.
+  - S3, R2, Wasabi, Spaces, generic S3, B2, GCS and Azure check the named bucket or
+    container independently of its prefix. Only a definitive absence may reach a
+    scoped backend-native creation command. B2 and generic S3 also need the
+    account listing to corroborate absence. Recheck the exact base after creation.
+    S3, Wasabi, Spaces and generic S3 need an explicit saved region for creation;
+    GCS requires the saved project number. The native S3 backend does not offer
+    safe automatic creation in AWS `us-east-1` (a concurrent CreateBucket can
+    reset an existing bucket ACL there). Use an existing bucket in that region.
+  - Prefixes get no dummy files or marker directories. A typed missing virtual
+    prefix is accepted only after a read-only listing of its exact bucket or
+    container succeeds in the unchanged session. The normal probe still checks
+    catalog authentication and repository contents, and the first authorized
+    upload still performs its usual admission checks. A successful setup report
+    has the same evidence shape as `probe`; it does not prove object-write
+    permission, initialize a catalog, or assert the repository key was verified
+    for an empty repository. Failures use fixed `ProviderProbeFailure` and
+    `ProviderRootCreationFailure` diagnostics. After any attempted mutation,
+    a failure does not imply rollback. Remote listings and mkdir are not an
+    atomic compare-and-create across independent clients.
 
 ## Tracker/service selection contract
 

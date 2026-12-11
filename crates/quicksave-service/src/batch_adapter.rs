@@ -350,16 +350,26 @@ impl BatchRecovery for NativeBatchAdapters {
                     FrozenCaptureBinding::from_work(plan, &work)? == *capture,
                     "Recovered Tracker work is not the original signed batch capture"
                 );
-                let receipt_seal = original
-                    .accepted_receipt()?
-                    .context("Original post-capture device receipt was not retained")?;
-                ensure!(
-                    receipt_seal["scope"]["workId"] == capture.work_id
-                        && receipt_seal["scope"]["generation"] == capture.generation
-                        && receipt_seal["scope"]["metadataIdentity"] == capture.metadata_identity
-                        && receipt_seal["scope"]["immutablePreparedCapture"] == true,
-                    "Original post-capture device receipt is unavailable"
-                );
+                let receipt_seal = original.accepted_receipt()?;
+                let pending_capture = receipt_seal.is_none();
+                if let Some(seal) = &receipt_seal {
+                    ensure!(
+                        seal["scope"]["workId"] == capture.work_id
+                            && seal["scope"]["generation"] == capture.generation
+                            && seal["scope"]["metadataIdentity"] == capture.metadata_identity
+                            && seal["scope"]["immutablePreparedCapture"] == true,
+                        "Original post-capture device receipt is unavailable"
+                    );
+                } else {
+                    ensure!(
+                        !completed && plan.retry_storage_policy.is_some(),
+                        "Pre-receipt restart requires the original signed v4 replay policy"
+                    );
+                    ensure!(
+                        work["captureSource"]["stage"] == "awaiting_native_capture_receipt",
+                        "Original work is not awaiting its first native receipt"
+                    );
+                }
                 let controller = Arc::new(OriginalRecoveryController::new(
                     self.tracking.clone(),
                     self.engine.clone(),
@@ -401,8 +411,12 @@ impl BatchRecovery for NativeBatchAdapters {
                     result["sourceOperationId"] == plan.source_id.to_string()
                         && result["workId"] == capture.work_id
                         && result["sourceAlreadyCompleted"] == completed
-                        && result["originalReceiptReattached"] == true,
-                    "Actual source did not reattach the original native receipt"
+                        && if pending_capture {
+                            result["pendingCaptureReattached"] == true
+                        } else {
+                            result["originalReceiptReattached"] == true
+                        },
+                    "Actual source did not reattach the original native capture owner"
                 );
                 (guard)()?;
                 // Same original request, including work ID/generation, exact
@@ -544,8 +558,56 @@ impl quicksave_tracking::NativeCaptureReceipt for RecoveredTrackerReceipt {
     }
 }
 
+/// Ordinary completion-only uses the same accepted-receipt controller as a
+/// completed signed-batch child, never the pending/first-acceptance branch.
 #[cfg(unix)]
-struct OriginalRecoveryController {
+pub(super) async fn recover_completed_ordinary(
+    engine: Arc<NativeEngine>,
+    access: quicksave_state::ProviderAccess,
+    binding: Value,
+    original: Arc<quicksave_tracking::NativeFrozenWork>,
+    tracking: Arc<dyn ServiceTracking>,
+    guard: PublishGuard,
+) -> Result<()> {
+    ensure!(
+        access.read_only,
+        "Ordinary completion access must be read-only"
+    );
+    let work = original.work()?;
+    let frame = original.header()?["frameReference"].clone();
+    let receipt = original
+        .accepted_receipt()?
+        .context("Original accepted native receipt unavailable")?;
+    let controller = Arc::new(OriginalRecoveryController::new(
+        tracking,
+        engine.clone(),
+        Arc::new(binding.clone()),
+        original,
+        &work,
+        Some(receipt.clone()),
+    )?);
+    let result = engine
+        .recover_completed_ordinary_capture(
+            access,
+            json!({
+                "binding":binding,"work":work,"frozenWork":frame,"captureReceipt":receipt,
+            }),
+            guard.clone(),
+            controller,
+        )
+        .await?;
+    ensure!(
+        result["sourceOperationId"] == binding["sourceId"]
+            && result["workId"] == work["workId"]
+            && result["sourceAlreadyCompleted"] == true
+            && result["originalReceiptReattached"] == true,
+        "The source did not reattach the exact completed ordinary capture"
+    );
+    guard()
+}
+
+#[cfg(unix)]
+pub(super) struct OriginalRecoveryController {
     // Retain the actual authenticated Tracker owner through receipt admission;
     // a work ID or JSON locator cannot replace this native capability.
     original: Arc<quicksave_tracking::NativeFrozenWork>,
@@ -556,7 +618,7 @@ struct OriginalRecoveryController {
     app_id: String,
     metadata_identity: String,
     full_scope: Option<Arc<OriginalFrozenFullScope>>,
-    receipt_seal: Value,
+    receipt_seal: Option<Value>,
 }
 #[cfg(unix)]
 struct OriginalFrozenFullScope {
@@ -574,13 +636,13 @@ impl quicksave_noland::capture_control::NativeFullScopeAuthority for OriginalFro
 }
 #[cfg(unix)]
 impl OriginalRecoveryController {
-    fn new(
+    pub(super) fn new(
         tracking: Arc<dyn ServiceTracking>,
         engine: Arc<NativeEngine>,
         binding: Arc<Value>,
         original: Arc<quicksave_tracking::NativeFrozenWork>,
         work: &Value,
-        receipt_seal: Value,
+        receipt_seal: Option<Value>,
     ) -> Result<Self> {
         original.revalidate()?;
         let full_scope = if work["captureSource"]["selectionKind"] == "full_scope" {
@@ -673,17 +735,34 @@ impl quicksave_noland::capture_control::NativeCaptureController for OriginalReco
             owner as Arc<dyn quicksave_noland::capture_control::NativeFullScopeAuthority>
         }))
     }
+    fn revalidate_pending(&self) -> Result<()> {
+        ensure!(
+            self.receipt_seal.is_none(),
+            "Accepted receipt requires its distinct recovery path"
+        );
+        self.original.revalidate()
+    }
     fn accept(
         &self,
         receipt: Arc<quicksave_noland::capture_control::PreparedCaptureReceipt>,
     ) -> Result<()> {
         receipt.revalidate()?;
-        // A typed native receipt, not an incoming JSON "authenticated" field.
-        // The actual Tracker implementation verifies its ORIGINAL receipt and
-        // sidecar grants and MUST NOT mint a replacement capture receipt here.
-        // Pass the retained owner directly; never look it up again by work ID.
+        // Accepted recovery preserves its original seal. Pending recovery may
+        // issue its FIRST grant only now, from the actual completed source proof.
+        // Refresh the same authenticated locator after an interrupted acceptance
+        // so a previously persisted first receipt is never minted a second time.
+        let work = self.original.work()?;
+        let generation = work["generation"]
+            .as_u64()
+            .context("Original generation missing")?;
+        let original = if self.receipt_seal.is_none() {
+            self.tracking
+                .original_work(&self.binding["registration"], &self.work_id, generation)?
+        } else {
+            self.original.clone()
+        };
         let attached = self.tracking.resume_pending(
-            self.original.clone(),
+            original,
             Arc::new(RecoveredTrackerReceipt {
                 source: receipt,
                 engine: self.engine.clone(),
@@ -695,9 +774,31 @@ impl quicksave_noland::capture_control::NativeCaptureController for OriginalReco
             .get("captureReceipt")
             .unwrap_or(&attached["captureSource"]["captureReceipt"]);
         ensure!(
-            attached["workId"] == self.work_id && *seal == self.receipt_seal,
-            "Tracker reattachment changed the original device capture/sidecar grant"
+            attached["workId"] == self.work_id && attached["generation"] == generation,
+            "Tracker reattachment changed the original work/revision"
         );
+        if let Some(original_seal) = &self.receipt_seal {
+            ensure!(
+                seal == original_seal,
+                "Tracker reattachment changed the original device capture/sidecar grant"
+            );
+        } else {
+            let accepted = self.tracking.original_work(
+                &self.binding["registration"],
+                &self.work_id,
+                generation,
+            )?;
+            ensure!(
+                accepted.accepted_receipt()?.as_ref() == Some(seal),
+                "First recovered receipt was not durably accepted"
+            );
+            self.engine.bind_first_recovered_receipt(
+                &self.binding,
+                &accepted.work()?,
+                &accepted.header()?["frameReference"],
+                seal,
+            )?;
+        }
         Ok(())
     }
     fn verify_publication(&self) -> Result<()> {

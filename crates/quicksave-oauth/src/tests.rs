@@ -1038,7 +1038,11 @@ async fn native_opener_failure_is_redacted_and_releases_the_already_bound_listen
         Limits::default(),
     )
     .await;
-    assert!(error_message(result).contains("browser could not be opened"));
+    assert!(result.as_ref().is_err_and(|error| {
+        error.is::<BrowserHandoffFailed>()
+            && error.to_string() == "The native authorization browser could not be opened."
+    }));
+    error_message(result);
     let (redirect, _) = redirect_data(opened.lock().unwrap().as_ref().unwrap());
     assert!(
         TcpStream::connect((Ipv4Addr::LOCALHOST, redirect.port().unwrap()))

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  api, nativeRuntime, normalizeAppTracking, normalizeDashboard, record, safeError, terminal,
+  api, nativeRuntime, normalizeAppTracking, normalizeDashboard, normalizeProviderDisconnect, record, safeError, terminal,
   type Action, type ActionParams, type Activity, type AppTracking, type BatchReference, type Dashboard,
 } from './api'
 
@@ -139,20 +139,16 @@ export function useQuickSave() {
     }
     const scanStarted = newScan || previous?.scanning === false
     const baseline = !scanStarted && previous?.scanning ? previous : null
-    // Revision catches changes that leave the count unchanged. Older native scans
-    // can signal growth with the indexed count; checked apps alone are not inventory.
+    // Detection is displayed directly from status. Only native inventory and readiness
+    // revisions (or the legacy indexed count) are reasons to reread sources.
     const changed = next.softwareRevision !== undefined
       ? next.softwareRevision > (baseline?.softwareRevision ?? 0)
       : next.indexedApplications !== undefined && next.indexedApplications !== (baseline?.indexedApplications ?? 0)
     const ackChanged = next.manualUploadRevision !== undefined
       && next.manualUploadRevision !== (baseline?.manualUploadRevision ?? 0)
     if (scanStarted && next.manualUploadRevision !== undefined) {
-      // An explicit scan resets native acknowledgements. Progress within that
-      // scan does not, and the next dashboard carries the per-app changes.
-      setDashboard((current) => current?.software.some((app) => app.manualUploadReady === true)
-        ? { ...current, software: current.software.map((app) => app.manualUploadReady
-          ? { ...app, manualUploadReady: false } : app) }
-        : current)
+      // Native now retains independent source readiness. Fetch the new
+      // projection without making unrelated verified sources disappear.
       void refresh('fresh')
     } else if (ackChanged || changed) {
       void refresh('progress')
@@ -350,6 +346,24 @@ export function useQuickSave() {
         void refresh('fresh')
         return result
       }
+      if (action === 'disconnect_provider') {
+        const id = (params as ActionParams['disconnect_provider']).providerId
+        const receipt = normalizeProviderDisconnect(result, id)
+        const affected = new Set(receipt.affectedSoftwareIds)
+        setDashboard((current) => {
+          if (!current) return current
+          const providers = current.providers.map((row) => row.id === id ? receipt.provider : row)
+          const software = current.software.map((app) =>
+            affected.has(app.id) && app.providerId === id ? { ...app, autosave: false } : app)
+          return { ...current, providers, software, summary: { ...current.summary,
+            connectedProviders: providers.filter((row) => row.status === 'connected').length,
+            autosaveEnabled: software.filter((app) => app.autosave).length } }
+        })
+        setError(null)
+        // A dashboard request already in flight might still have the old row.
+        if (dashboardRefresh.current.pending) void refresh('fresh')
+        return result
+      }
       if (record(result)?.summary) {
         const next = normalizeDashboard(result)
         acceptDashboard(next)
@@ -405,11 +419,15 @@ export function useQuickSave() {
     finally { lock.current = false; if (mounted.current) setBusy(null) }
   }
 
-  const trackedSoftware = useMemo(() => dashboard?.software.filter((item) =>
+  const trackedSources = useMemo(() => dashboard?.software.filter((item) =>
     item.verificationPending || item.startupReadOnly || (item.tracked && item.status !== 'not_tracked')) ?? [], [dashboard?.software])
+  const { trackedSoftware, unassignedSources } = useMemo(() => ({
+    trackedSoftware: trackedSources.filter((item) => item.attribution !== 'unassigned'),
+    unassignedSources: trackedSources.filter((item) => item.attribution === 'unassigned'),
+  }), [trackedSources])
 
   return {
-    native, dashboard, trackedSoftware, activity, batches, tracking, trackingError, trackingPollIssue,
+    native, dashboard, trackedSources, trackedSoftware, unassignedSources, activity, batches, tracking, trackingError, trackingPollIssue,
     loading, error, notice, busy, pollIssue, ready, checkingProviderId,
     refresh, refreshTracking, run, pick, checkProvider, reportError,
     dismissNotice: () => setNotice(null),

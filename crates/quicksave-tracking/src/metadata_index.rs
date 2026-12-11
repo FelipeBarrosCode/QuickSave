@@ -1149,6 +1149,7 @@ mod tests {
                 current: Some(snapshot.clone()),
                 pending: None,
                 event_epoch: Arc::new(AtomicU64::new(0)),
+                routed_events: Arc::default(),
                 force_hash: true,
                 watch_ok: false,
                 index_identity: Some(index_identity.clone()),

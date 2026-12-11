@@ -16,6 +16,11 @@ pub struct DesktopMetadata {
     /// A literal absolute first executable only; never shell/env/wrapper
     /// evaluation, PATH lookup, or ownership of its containing directory.
     pub absolute_executable: Option<std::path::PathBuf>,
+    /// Exact bare command token for reviewed system paths. Never searched in PATH.
+    pub(crate) bare_executable: Option<String>,
+    pub(crate) snap_instance: Option<String>,
+    /// Display-only hint. A shortcut cannot authorize a Steam application root.
+    pub(crate) steam_shortcut_app_id: Option<u32>,
 }
 
 pub fn parse_desktop_entry(text: &str) -> Result<DesktopMetadata> {
@@ -50,7 +55,7 @@ pub fn parse_desktop_entry(text: &str) -> Result<DesktopMetadata> {
             // Only retain bounded metadata. Never interpret shell commands.
             if matches!(
                 key,
-                "Type" | "Name" | "Hidden" | "NoDisplay" | "X-Flatpak" | "Exec"
+                "Type" | "Name" | "Hidden" | "NoDisplay" | "X-Flatpak" | "X-SnapInstanceName" | "Exec"
             ) {
                 ensure!(
                     fields.insert(key, value.trim()).is_none(),
@@ -82,18 +87,67 @@ pub fn parse_desktop_entry(text: &str) -> Result<DesktopMetadata> {
             Ok::<_, anyhow::Error>((*id).to_owned())
         })
         .transpose()?;
+    let executable_token = fields
+        .get("Exec")
+        .and_then(|value| literal_executable_token(value));
+    let bare_executable = executable_token
+        .as_ref()
+        .filter(|token| {
+            !matches!(token.as_str(), "." | "..")
+                && !launcher_wrapper(token)
+                && token.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+        .cloned();
     Ok(DesktopMetadata {
         display_name,
         hidden,
         no_display: parse_boolean(fields.get("NoDisplay").copied())?,
         flatpak_id,
-        absolute_executable: fields
+        absolute_executable: executable_token
+            .as_deref()
+            .and_then(literal_absolute_executable),
+        bare_executable,
+        steam_shortcut_app_id: fields
             .get("Exec")
-            .and_then(|value| literal_absolute_executable(value)),
+            .filter(|_| !fields.contains_key("X-Flatpak") && !fields.contains_key("X-SnapInstanceName"))
+            .and_then(|value| steam_shortcut_app_id(value)),
+        snap_instance: fields
+            .get("X-SnapInstanceName")
+            .filter(|name| {
+                !name.is_empty() && name.len() <= 64 && name.bytes().all(|b|
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            })
+            .map(|name| (*name).to_owned()),
     })
 }
 
-fn literal_absolute_executable(value: &str) -> Option<std::path::PathBuf> {
+fn steam_shortcut_app_id(command: &str) -> Option<u32> {
+    if command.len() > 256 || command.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return None;
+    }
+    let mut parts = command.split_ascii_whitespace();
+    if !matches!(parts.next()?, "steam" | "/usr/bin/steam" | "/usr/games/steam") {
+        return None;
+    }
+    let raw_uri = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let uri = raw_uri
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.strip_suffix('"'))
+        .unwrap_or(raw_uri);
+    let id = uri
+        .strip_prefix("steam://rungameid/")
+        .or_else(|| uri.strip_prefix("steam://run/"))?;
+    if !(1..=10).contains(&id.len()) {
+        return None;
+    }
+    let numeric = id.parse::<u32>().ok()?;
+    (numeric != 0 && numeric.to_string() == id).then_some(numeric)
+}
+
+fn literal_executable_token(value: &str) -> Option<String> {
     if value.len() > 16384 || value.chars().any(char::is_control) {
         return None;
     }
@@ -121,21 +175,27 @@ fn literal_absolute_executable(value: &str) -> Option<std::path::PathBuf> {
         }
         out.push(ch);
     }
-    if !closed || !out.starts_with('/') || out.len() > 4096 {
+    (closed && !out.is_empty() && out.len() <= 4096).then_some(out)
+}
+
+fn literal_absolute_executable(out: &str) -> Option<std::path::PathBuf> {
+    if !out.starts_with('/') {
         return None;
     }
-    let path = std::path::PathBuf::from(&out);
+    let path = std::path::PathBuf::from(out);
     let basename = path.file_name()?.to_str()?;
-    if matches!(
-        basename,
-        "env" | "sh" | "bash" | "dash" | "zsh" | "fish" | "flatpak" | "gtk-launch" | "snap"
-    ) {
+    if launcher_wrapper(basename) {
         return None;
     }
     if out.split('/').any(|part| part == "." || part == "..") {
         return None;
     }
     Some(path)
+}
+
+fn launcher_wrapper(name: &str) -> bool {
+    matches!(name, "env" | "sh" | "bash" | "dash" | "zsh" | "fish" | "flatpak" | "gtk-launch"
+        | "snap" | "xdg-open" | "pkexec" | "sudo" | "systemd-run")
 }
 
 fn parse_boolean(value: Option<&str>) -> Result<bool> {
@@ -175,6 +235,32 @@ mod tests {
         assert_eq!(parsed.display_name.as_deref(), Some("Fixture App"));
         assert!(!parsed.hidden);
         assert!(!parsed.no_display);
+    }
+
+    #[test]
+    fn steam_shortcut_hint_requires_a_literal_launcher_and_one_exact_numeric_uri() -> Result<()> {
+        for command in [
+            "steam steam://rungameid/3241660",
+            r#"/usr/games/steam "steam://run/3241660""#,
+        ] {
+            let entry = format!("[Desktop Entry]\nType=Application\nExec={command}\n");
+            assert_eq!(parse_desktop_entry(&entry)?.steam_shortcut_app_id, Some(3241660));
+        }
+        for command in [
+            r#"sh -c "steam steam://rungameid/3241660""#,
+            "env steam steam://rungameid/3241660",
+            "steam steam://rungameid/3241660 %U",
+            "steam steam://rungameid/3241660?arg=other",
+            "steam steam://rungameid/0",
+            "steam steam://rungameid/0480",
+            "steam steam://rungameid/4294967296",
+            "steam steam://rungameid/480/extra",
+        ] {
+            let entry = format!("[Desktop Entry]\nType=Application\nExec={command}\n");
+            assert!(parse_desktop_entry(&entry)?.steam_shortcut_app_id.is_none(), "{command}");
+        }
+        assert!(parse_desktop_entry("[Desktop Entry]\nType=Application\nX-Flatpak=org.fixture.Game\nExec=steam steam://rungameid/480\n")?.steam_shortcut_app_id.is_none());
+        Ok(())
     }
 
     #[test]

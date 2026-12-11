@@ -32,6 +32,63 @@ fn assert_shared_admission(
             + options.max_parallel_packs as u64 * DECODER_WORKING_BYTES
             + options.reconstruction_workers as u64 * VERIFIER_WORKING_BYTES
             + options.buffered_chunks as u64 * FASTCDC_MAX
+            + options.durability_memory_bytes()
+    );
+}
+
+// No Land 6054cdf4d6223488f19a9a07ad10557b0b102b9f,
+// state-agent/crates/noland-restore/src/pipeline/resource_tests.rs.
+#[test]
+fn automatic_restore_reserves_durability_capacity_without_exceeding_shared_limits() {
+    let host = resources(11, Some(64 * PACK_MAX), false);
+    let tuning = TransferTuning {
+        max_parallel_downloads: 11,
+        ..TransferTuning::default()
+    };
+    let options = PipelineOptions::for_transfer_tuning(host, TransferWorkload::Throughput, &tuning);
+    let expected = (5, 5);
+    assert_eq!(
+        options.durability_workers(),
+        if cfg!(target_os = "linux") { 7 } else { 0 }
+    );
+    assert_eq!(
+        (options.max_parallel_packs, options.reconstruction_workers),
+        expected
+    );
+    assert_shared_admission(options, host, TransferWorkload::Throughput);
+    let readmitted = options.admit(host, true);
+    assert_eq!(
+        (
+            readmitted.max_parallel_packs,
+            readmitted.reconstruction_workers
+        ),
+        expected
+    );
+    let limited = PipelineOptions::for_transfer_tuning(
+        host,
+        TransferWorkload::Throughput,
+        &TransferTuning {
+            max_parallel_downloads: 1,
+            ..tuning
+        },
+    );
+    assert_eq!(limited.max_parallel_packs, 1);
+    assert_shared_admission(limited, host, TransferWorkload::Throughput);
+    // The native non-overlap policy must allocate no separate sync pool/queue.
+    let staged = PipelineOptions {
+        overlap_file_syncs: false,
+        ..options
+    };
+    assert_eq!(staged.durability_workers(), 0);
+    assert_eq!(staged.durability_memory_bytes(), 0);
+    let overlapping = PipelineOptions {
+        overlap_file_syncs: true,
+        ..options
+    };
+    assert_eq!(overlapping.durability_workers(), 7);
+    assert_eq!(
+        overlapping.working_bytes() - staged.working_bytes(),
+        DURABILITY_QUEUE_BYTES + 7 * DURABILITY_WORKING_BYTES
     );
 }
 
@@ -780,9 +837,14 @@ fn production_constructor_only_spawns_verifiers_for_eligible_nonidentical_files(
             &mut transaction,
             effective.reconstruction_workers,
             io,
-            |workers| {
+            |workers, durability| {
                 constructed.store(workers, Ordering::Release);
-                VerificationPool::new(workers)
+                assert_eq!(durability, count - identical);
+                if durability == 0 {
+                    VerificationPool::new(workers)
+                } else {
+                    VerificationPool::new_staged(workers, durability)
+                }
             },
             |_| Ok(()),
         )
@@ -795,6 +857,11 @@ fn production_constructor_only_spawns_verifiers_for_eligible_nonidentical_files(
         }
         let report = pipeline.finish().unwrap();
         assert_eq!(report.io.verification_pool_workers, expected_pool as u64);
+        assert_eq!(
+            report.io.durability_pool_workers,
+            (count - identical) as u64
+        );
+        assert!(report.io.peak_durability_workers <= report.io.durability_pool_workers);
         assert_eq!(report.io.file_syncs, (count - identical) as u64);
         assert_eq!(report.restore.reused_entries, identical);
         assert_eq!(report.restore.published_entries, count - identical);

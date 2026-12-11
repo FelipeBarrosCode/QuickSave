@@ -24,10 +24,13 @@ pub struct Scheduler {
     quiet_until: u64,
     retry_at: u64,
     failures: u32,
+    autosave_event: Option<(u64, u64)>,
+    autosave_ignore_through: u64,
 }
 
 impl Scheduler {
-    /// Restart always requires a real audit, even when the saved counters match.
+    /// Restart needs a fresh observation before claiming freshness, even when
+    /// saved counters match. Native policy decides when to schedule that work.
     pub fn new(dirty: u64, confirmed: u64, now: u64) -> Result<Self> {
         ensure!(dirty >= confirmed, "invalid tracking generation ordering");
         Ok(Self {
@@ -40,6 +43,8 @@ impl Scheduler {
             quiet_until: now.saturating_add(QUIET_MS),
             retry_at: now,
             failures: 0,
+            autosave_event: None,
+            autosave_ignore_through: 0,
         })
     }
 
@@ -48,6 +53,25 @@ impl Scheduler {
         self.needs_reconcile = true;
         self.quiet_until = now.saturating_add(QUIET_MS);
         Ok(())
+    }
+
+    // Only the worker can record a routed native hint. Generic dirtiness,
+    // restart, watch installation, and an authority change are not triggers.
+    pub(crate) fn note_autosave_event(&mut self, event: u64, uncertainty: u64) {
+        if event > self.autosave_ignore_through {
+            self.autosave_event = Some((event, uncertainty));
+        }
+    }
+
+    pub(crate) fn has_autosave_event(&self, event: u64, uncertainty: u64) -> bool {
+        self.autosave_event == Some((event, uncertainty))
+    }
+
+    pub(crate) fn reset_autosave_event(&mut self, epoch: u64) {
+        self.autosave_ignore_through = self.autosave_ignore_through.max(epoch);
+        if self.autosave_event.is_some_and(|(event, _)| event <= epoch) {
+            self.autosave_event = None;
+        }
     }
 
     /// Invalidating coverage does not postpone a real event's quiet period.
@@ -176,6 +200,7 @@ impl Scheduler {
         self.paused = true;
         self.needs_reconcile = true;
         self.content_dirty = true;
+        self.autosave_event = None;
     }
 
     pub fn resume(&mut self, now: u64) {

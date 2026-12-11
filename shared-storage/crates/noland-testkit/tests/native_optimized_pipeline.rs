@@ -701,7 +701,7 @@ impl Fixture {
     }
 
     async fn execute(&self, id: Uuid) -> Result<BundleManifest> {
-        run_backup(
+        let manifest = run_backup(
             &self.agent,
             &self.app,
             BackupMode::parse(
@@ -714,7 +714,14 @@ impl Fixture {
             &self.master,
             Some(id),
         )
-        .await
+        .await?;
+        assert_eq!(manifest.consistency, ConsistencyKind::BestEffort);
+        assert_eq!(
+            manifest.environment["capture_consistency"],
+            "validated_stable_files_not_application_atomic"
+        );
+        assert!(native_capture::has_stable_file_consistency(&manifest));
+        Ok(manifest)
     }
 
     async fn capture(&self, relative: Option<&str>) -> Result<(BundleManifest, Value)> {
@@ -1871,10 +1878,16 @@ async fn workload(bytes: u64, files: usize) -> Result<Value> {
     }
     assert!(zstd_used);
     let (_, unchanged_capture) = fixture.capture(None).await?;
+    assert_eq!(unchanged_capture["bytesRead"], bytes);
+    assert_eq!(unchanged_capture["filesRehashed"], files);
+    assert_eq!(unchanged_capture["sourceFilesReused"], 0);
     assert_eq!(unchanged_capture["newPacks"], 0);
     assert_eq!(unchanged_capture["remoteBytes"]["packUploaded"], 0);
     fixture.modify_large_file()?;
     let (changed, mut changed_capture) = fixture.capture(None).await?;
+    assert_eq!(changed_capture["bytesRead"], bytes);
+    assert_eq!(changed_capture["filesRehashed"], files);
+    assert_eq!(changed_capture["sourceFilesReused"], 0);
     let first_large = first
         .files
         .iter()
@@ -1906,6 +1919,12 @@ async fn workload(bytes: u64, files: usize) -> Result<Value> {
     let (subset, subset_capture) = fixture.capture(Some(&selected)).await?;
     assert_eq!(subset.files.len(), 1);
     assert_eq!(subset.files[0].relative_path, selected);
+    assert_eq!(
+        subset_capture["bytesRead"],
+        fixture.files.last().unwrap().size
+    );
+    assert_eq!(subset_capture["filesRehashed"], 1);
+    assert_eq!(subset_capture["sourceFilesReused"], 0);
     assert_eq!(subset_capture["newPacks"], 0);
     let catalog = noland_storage::load_catalog(&fixture.provider, &fixture.master).await?;
     assert!(catalog.apps[0]
@@ -1984,9 +2003,11 @@ async fn native_capture_retains_guards_and_chunk_reuse_without_clean_event_proof
     assert_eq!(first["bytesRead"], 4 * MIB);
     assert_eq!(unchanged["newPacks"], 0);
     assert!(unchanged["chunksReused"].as_u64().unwrap() > 0);
-    // Do not demand an unsafe no-event shortcut. The Python strict parity gate
-    // separately refuses an unoptimized full-revalidation baseline.
-    assert!(unchanged["bytesRead"].as_u64().unwrap() <= 4 * MIB);
+    // Legacy native selections also lack independent writer-exclusion proof.
+    assert_eq!(unchanged["bytesRead"], 4 * MIB);
+    assert_eq!(unchanged["filesRehashed"], fixture.files.len());
+    assert_eq!(unchanged["sourceFilesReused"], 0);
+    assert_eq!(unchanged["remoteBytes"]["packUploaded"], 0);
     assert!(assert_marker_order(&fixture.provider));
     let (no_event, marker) = fixture.refusal_checks().await?;
     assert!(no_event && marker);
@@ -2019,6 +2040,37 @@ async fn native_metadata_only_scope_receives_actual_authenticated_capture_before
     assert_eq!(record.state, "COMPLETED");
     assert!(assert_marker_order(&fixture.provider));
     native_capture::verify_prepared(&fixture.agent, operation, &manifest)?;
+    let committed = noland_storage::read_committed_manifest(
+        &fixture.provider,
+        &fixture.master,
+        &fixture.app,
+        manifest.bundle_id,
+    )
+    .await?;
+    assert_eq!(committed.consistency, ConsistencyKind::BestEffort);
+    assert!(native_capture::has_stable_file_consistency(&committed));
+    native_capture::verify_prepared(&fixture.agent, operation, &committed)?;
+    let mut relabeled = committed.clone();
+    relabeled.consistency = ConsistencyKind::Snapshot;
+    assert!(!native_capture::has_stable_file_consistency(&relabeled));
+    assert!(native_capture::verify_prepared(&fixture.agent, operation, &relabeled).is_err());
+    // A legacy-compatible declaration is not authority to rewrite a signed capture.
+    relabeled
+        .environment
+        .as_object_mut()
+        .unwrap()
+        .remove("capture_consistency");
+    assert!(native_capture::has_stable_file_consistency(&relabeled));
+    assert!(native_capture::verify_prepared(&fixture.agent, operation, &relabeled).is_err());
+    let (uncaptured, uncaptured_sink) = queue_metadata_capture(&fixture, false)?;
+    assert!(native_capture::accept_prepared(
+        &fixture.agent,
+        uncaptured,
+        &committed,
+        &fixture.master,
+    )
+    .is_err());
+    assert!(!uncaptured_sink.accepted.load(Ordering::Acquire));
     Ok(())
 }
 
@@ -2064,6 +2116,123 @@ async fn native_source_change_after_capture_publishes_old_verified_bytes_and_kee
         )
         .await?;
     assert_eq!(report["durableCompletion"], true);
+    // Exact same-operation receipt acceptance survives later source writes;
+    // this is not permission to reuse content for a fresh operation.
+    native_capture::accept_prepared(&fixture.agent, operation, &manifest, &fixture.master)?;
+    native_capture::verify_prepared(&fixture.agent, operation, &manifest)?;
+    assert!(!fixture
+        .agent
+        .db
+        .pending_app_mutations(&fixture.app, 100)?
+        .is_empty());
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_same_stamp_mmap_write_is_reread_committed_and_restored() -> Result<()> {
+    use std::ffi::{c_int, c_long, c_void};
+    use std::os::fd::AsRawFd;
+    // Test-only Linux 64-bit ABI, matching the source parity regression.
+    unsafe extern "C" {
+        fn mmap(
+            address: *mut c_void,
+            length: usize,
+            protection: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: c_long,
+        ) -> *mut c_void;
+        fn munmap(address: *mut c_void, length: usize) -> c_int;
+    }
+    struct Mapping(*mut u8, usize);
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the successful mapping for this exact length.
+            unsafe {
+                munmap(self.0.cast(), self.1);
+            }
+        }
+    }
+    let mut fixture = Fixture::create(MIB, 8)?;
+    let relative = fixture.files[0].relative.clone();
+    let path = fixture.source.join(&relative);
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    // SAFETY: the isolated fixture owns this fixed-size regular file; the mapped
+    // prefix is in bounds and writes happen only between completed captures.
+    let address = unsafe { mmap(std::ptr::null_mut(), 4096, 1 | 2, 1, file.as_raw_fd(), 0) };
+    assert_ne!(address as isize, -1, "fixture mmap failed");
+    let mapping = Mapping(address.cast(), 4096);
+    // Dirty the page before the baseline so the later store needs no write fault.
+    unsafe {
+        mapping.0.write_volatile(43);
+    }
+    fixture.files[0].hash = noland_cas::blake3_file(&path)?;
+    fixture.fixture_hash_reads += fixture.files[0].size;
+    let (first_id, first_sink) = queue_metadata_capture_selected(
+        &fixture,
+        Some(&relative),
+        false,
+        Some(fixture.reuse_epoch.clone()),
+    )?;
+    let first = fixture.execute(first_id).await?;
+    // SAFETY: byte 0 is within the live writable mapping; no capture is running.
+    unsafe {
+        mapping.0.write_volatile(44);
+    }
+    fixture.files[0].hash = noland_cas::blake3_file(&path)?;
+    fixture.fixture_hash_reads += fixture.files[0].size;
+    let (next_id, next_sink) = queue_metadata_capture_selected(
+        &fixture,
+        Some(&relative),
+        false,
+        Some(fixture.reuse_epoch.clone()),
+    )?;
+    assert_eq!(
+        first_sink.nodes[0].stamp, next_sink.nodes[0].stamp,
+        "regression requires identical complete stamps, not an ordinary timestamp change"
+    );
+    assert_eq!(first_sink.reuse_epoch, next_sink.reuse_epoch);
+    assert!(!native_capture::prove_reuse(
+        &fixture.agent,
+        next_id,
+        &first.files[0]
+    )?);
+    let next = fixture.execute(next_id).await?;
+    assert!(next_sink.accepted.load(Ordering::Acquire));
+    assert_ne!(first.files[0].file_hash, next.files[0].file_hash);
+    assert_eq!(next.files[0].file_hash, fixture.files[0].hash);
+    let metrics = fixture.agent.db.get_operation_metrics(next_id)?.unwrap();
+    assert_eq!(metrics.bytes_hashed, fixture.files[0].size);
+    assert_eq!(metrics.num_files_rehashed, 1);
+    assert_eq!(metrics.num_files_skipped_fast_identity, 0);
+    let committed = noland_storage::read_committed_manifest(
+        &fixture.provider,
+        &fixture.master,
+        &fixture.app,
+        next.bundle_id,
+    )
+    .await?;
+    native_capture::verify_prepared(&fixture.agent, next_id, &committed)?;
+    assert_eq!(committed.files[0].file_hash, next.files[0].file_hash);
+    assert_eq!(committed.consistency, ConsistencyKind::BestEffort);
+    fixture
+        .restore(
+            &committed,
+            &fixture._owned.path.join("mmap-current"),
+            None,
+            false,
+        )
+        .await?;
+    fixture
+        .restore(
+            &first,
+            &fixture._owned.path.join("mmap-original"),
+            None,
+            false,
+        )
+        .await?;
+    assert!(assert_marker_order(&fixture.provider));
     Ok(())
 }
 
@@ -2090,19 +2259,23 @@ async fn native_approved_root_replacement_still_blocks_captured_generation_publi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_unchanged_reuse_requires_actual_capture_and_same_uncertainty_epoch() -> Result<()> {
+async fn native_fresh_captures_reread_selected_files_despite_matching_uncertainty_epoch(
+) -> Result<()> {
     let mut fixture = Fixture::create(MIB, 8)?;
     let (_, first) = fixture.capture(None).await?;
     assert_eq!(first["bytesRead"], MIB);
     let (_, unchanged) = fixture.capture(None).await?;
     assert_eq!(
-        unchanged["bytesRead"], 0,
-        "actual source proof should avoid a second content pass"
+        unchanged["bytesRead"], MIB,
+        "a prior receipt and matching epoch cannot exclude mmap writes"
     );
-    assert_eq!(unchanged["sourceFilesReused"], fixture.files.len());
+    assert_eq!(unchanged["filesRehashed"], fixture.files.len());
+    assert_eq!(unchanged["sourceFilesReused"], 0);
     assert_eq!(unchanged["newPacks"], 0);
-    // A real uncertainty fence is distinct from a normal source-write event.
-    // No bytes changed, but a new epoch must invalidate old source reuse proof.
+    assert_eq!(unchanged["remoteBytes"]["packUploaded"], 0);
+    assert!(unchanged["chunksReused"].as_u64().unwrap() > 0);
+    // An uncertainty fence still forces reconciliation, but matching epochs
+    // already require fresh content reads; neither state grants zero-read reuse.
     fixture.reuse_epoch = format!("isolated-native-fixture-{}:gap-1", Uuid::new_v4());
     fixture.agent.db.mark_dirty(&fixture.app, None, true)?;
     let (_, after_gap) = fixture.capture(None).await?;
@@ -2112,6 +2285,22 @@ async fn native_unchanged_reuse_requires_actual_capture_and_same_uncertainty_epo
         after_gap["newPacks"], 0,
         "reverification can still deduplicate existing packs"
     );
+    fixture.modify_large_file()?;
+    let (_, changed) = fixture.capture(None).await?;
+    assert_eq!(changed["bytesRead"], MIB);
+    assert_eq!(changed["filesRehashed"], fixture.files.len());
+    assert_eq!(changed["sourceFilesReused"], 0);
+    assert!(changed["newPacks"].as_u64().unwrap() > 0);
+    assert!(changed["chunksReused"].as_u64().unwrap() > 0);
+    let selected = fixture.files.last().unwrap();
+    let (subset, sample) = fixture.capture(Some(&selected.relative)).await?;
+    assert_eq!(subset.files.len(), 1);
+    assert_eq!(subset.files[0].file_hash, selected.hash);
+    assert_eq!(sample["bytesRead"], selected.size);
+    assert_eq!(sample["filesRehashed"], 1);
+    assert_eq!(sample["sourceFilesReused"], 0);
+    assert_eq!(sample["newPacks"], 0);
+    assert_eq!(sample["remoteBytes"]["packUploaded"], 0);
     Ok(())
 }
 
@@ -2121,7 +2310,8 @@ async fn native_source_observer_loss_forces_reconciliation_despite_stale_control
     let fixture = Fixture::create(MIB, 8)?;
     fixture.capture(None).await?;
     let (_, unchanged) = fixture.capture(None).await?;
-    assert_eq!(unchanged["bytesRead"], 0);
+    assert_eq!(unchanged["bytesRead"], MIB);
+    assert_eq!(unchanged["sourceFilesReused"], 0);
     let before = fixture.agent.observer.loss_generation();
     fixture.agent.observer.signal_loss(
         "synthetic_overflow",
@@ -2129,8 +2319,8 @@ async fn native_source_observer_loss_forces_reconciliation_despite_stale_control
     );
     assert!(fixture.agent.observer.loss_generation() > before);
     fixture.agent.db.mark_dirty(&fixture.app, None, true)?;
-    // Deliberately retain the old fixture controller epoch. The source's own
-    // uncertainty fence must independently prevent its prior proof from reuse.
+    // Deliberately retain the controller epoch. Observer loss must still force
+    // reconciliation, independently of the unconditional fresh content read.
     let (_, after_loss) = fixture.capture(None).await?;
     assert_eq!(after_loss["bytesRead"], MIB);
     assert_eq!(after_loss["sourceFilesReused"], 0);
@@ -2337,8 +2527,12 @@ async fn native_unix_exact_names_roundtrip_files_directories_links_and_additive_
             .detail_json["metrics"]
             .clone(),
     )?;
-    assert_eq!(metrics.bytes_hashed, 0);
-    assert_eq!(metrics.num_files_rehashed, 0);
+    assert_eq!(
+        metrics.bytes_hashed,
+        fixture.files.iter().map(|file| file.size).sum::<u64>()
+    );
+    assert_eq!(metrics.num_files_rehashed, fixture.files.len() as u64);
+    assert_eq!(metrics.num_files_skipped_fast_identity, 0);
     assert_eq!(
         fixture.provider.snapshot().pack_uploads,
         before.pack_uploads
@@ -2542,13 +2736,11 @@ async fn native_full_scope_separates_private_software_installation_and_canonical
             .clone(),
     )?;
     assert_eq!(
-        metrics.bytes_hashed, 0,
-        "matching installation history may reuse actual captured file proofs"
+        metrics.bytes_hashed, MIB,
+        "matching installation history permits chunk dedup, not fresh zero-read capture"
     );
-    assert_eq!(
-        metrics.num_files_skipped_fast_identity,
-        fixture.files.len() as u64
-    );
+    assert_eq!(metrics.num_files_rehashed, fixture.files.len() as u64);
+    assert_eq!(metrics.num_files_skipped_fast_identity, 0);
     assert_eq!(
         fixture.provider.snapshot().pack_uploads,
         before.pack_uploads
@@ -2737,7 +2929,17 @@ async fn native_full_snapshot_deletes_one_exact_key_additively_and_reuses_remain
             .detail_json["metrics"]
             .clone(),
     )?;
-    assert_eq!(metrics.bytes_hashed, 0);
+    assert_eq!(
+        metrics.bytes_hashed,
+        fixture
+            .files
+            .iter()
+            .filter(|file| file.relative != removed)
+            .map(|file| file.size)
+            .sum::<u64>()
+    );
+    assert_eq!(metrics.num_files_rehashed, fixture.files.len() as u64 - 1);
+    assert_eq!(metrics.num_files_skipped_fast_identity, 0);
     let read = noland_storage::read_committed_manifest(
         &fixture.provider,
         &fixture.master,

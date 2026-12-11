@@ -84,7 +84,7 @@ fn source_binding(path: PathBuf, allowed_files: Option<BTreeSet<String>>) -> Sof
         instance: "steam:480@fixture".into(),
         name: "Fixture".into(),
         identity_fingerprint: noland_storage::compact_json_hash(&identity).unwrap(),
-        identity,
+        identity: Some(identity),
         roots: vec![Arc::new(BoundRoot {
             spec: root,
             scope,
@@ -319,7 +319,7 @@ fn full_scope_never_reads_manual_siblings_or_claims_their_parent_metadata() {
         "native stat data cannot promote original manual-leaf metadata authority"
     );
     let mut empty = BundleManifest::new(
-        noland_state_core::ManifestApp::from(&binding.identity),
+        noland_state_core::ManifestApp::from(binding.identity.as_ref().unwrap()),
         noland_state_core::ManifestSource {
             instance_id: Uuid::new_v4(),
             image_id: "isolated-fixture".into(),
@@ -631,7 +631,7 @@ fn tombstones_keep_original_history(manual_leaves: bool) {
     };
     let roots_hash = native_roots_fingerprint(&binding.app, &roots).unwrap();
     let mut parent = BundleManifest::new(
-        ManifestApp::from(&binding.identity),
+        ManifestApp::from(binding.identity.as_ref().unwrap()),
         source.clone(),
         BackupMode::CompleteApplication,
     );
@@ -679,7 +679,7 @@ fn tombstones_keep_original_history(manual_leaves: bool) {
     let (_, _, full) = capture::freeze(&binding, &frozen_scope(&owner), &owner, "fixture").unwrap();
     let full = full.unwrap();
     let mut current = BundleManifest::new(
-        ManifestApp::from(&binding.identity),
+        ManifestApp::from(binding.identity.as_ref().unwrap()),
         source,
         BackupMode::CompleteApplication,
     );

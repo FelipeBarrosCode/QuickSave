@@ -63,6 +63,12 @@ impl WorkspaceOperationSigner {
     pub fn new(store: WorkspaceStore) -> Self {
         Self { store }
     }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn seal_existing(&self, scope: &Value) -> Result<Value> {
+        let mac = self.store.operation_mac_existing(&canonical(scope, MAX_NATIVE_PLAN_BYTES)?)?;
+        Ok(json!({"version":1,"algorithm":"hmac-sha256","mac":hex(&mac)}))
+    }
 }
 impl StoreSigner for WorkspaceOperationSigner {
     fn seal(&self, scope: &Value) -> Result<Value> {
@@ -111,17 +117,29 @@ pub struct FrozenNativePlan {
     pub auto_enrollment: Option<Value>,
     pub root_authority_revision: String,
     pub roots_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_storage_policy: Option<Value>,
 }
 
 impl FrozenNativePlan {
+    /// Membership only. Native grant and root verification are still required.
+    pub(super) fn is_app_candidate(record: &Value, provider: &str) -> bool {
+        record["tracked"] == true
+            && record["providerId"] == provider
+            && !quicksave_tracking::is_unassigned_source(
+                record["appId"].as_str(),
+                !record["sourceIdentity"].is_null() || !record["autoEnrollment"].is_null(),
+            )
+    }
+
     /// `record` is native state already verified/pinned by the tracker, not a
     /// webview request. This method is structural; the caller MUST verify roots.
     pub fn from_record(plan_set_id: Uuid, provider: &Value, record: &Value) -> Result<Self> {
         let provider_scope = provider_scope(provider)?;
         let provider_id = dto::id(provider, "id")?.to_owned();
         ensure!(
-            record["tracked"] == true && record["providerId"] == provider_id,
-            "Only tracked software bound to this provider can enter an upload group"
+            Self::is_app_candidate(record, &provider_id),
+            "Only tracked applications bound to this provider can enter an upload group"
         );
         let software_id = dto::id(record, "id")?.to_owned();
         let tracker_app_id = dto::id(record, "appId")?.to_owned();
@@ -169,6 +187,16 @@ impl FrozenNativePlan {
             tracking_grant,
             auto_enrollment,
             root_authority_revision,
+            retry_storage_policy: {
+                #[cfg(unix)]
+                {
+                    Some(quicksave_noland::retry_control::native_retry_policy())
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            },
         };
         result.validate()?;
         Ok(result)
@@ -176,6 +204,13 @@ impl FrozenNativePlan {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "Unsupported native batch plan version");
+        #[cfg(unix)]
+        ensure!(
+            self.retry_storage_policy.as_ref().is_none_or(|policy| {
+                quicksave_noland::retry_control::supported_retry_policy(policy)
+            }),
+            "Unsupported frozen retry policy"
+        );
         for (name, value) in [
             ("softwareId", &self.software_id),
             ("appId", &self.tracker_app_id),
@@ -555,6 +590,8 @@ struct NativeSetHeader {
     sample_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     root_summary: Option<NativeRootSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_storage_policy: Option<Value>,
 }
 
 struct CachedSetHeader {
@@ -1114,6 +1151,7 @@ impl FrozenNativePlanStore {
                 plan.plan_set_id == id
                     && plan.provider_id == provider_id
                     && plan.provider_digest == provider_digest
+                    && plan.retry_storage_policy == plans[0].retry_storage_policy
                     && instances.insert(&plan.software_id)
                     && native_ids.insert(plan.native_plan_id),
                 "Duplicate or cross-provider native batch scope"
@@ -1204,6 +1242,9 @@ impl FrozenNativePlanStore {
                 .take(16)
                 .map(|plan| plan.name.clone())
                 .collect(),
+            retry_storage_policy: plans
+                .first()
+                .and_then(|plan| plan.retry_storage_policy.clone()),
             root_summary: Some(NativeRootSummary {
                 count: root_count,
                 roles: root_roles,
@@ -1272,6 +1313,7 @@ impl FrozenNativePlanStore {
             "createdAt":header.created_at,"selection":header.intent,"sampleNames":header.sample_names,
             "fileCount":Value::Null,"logicalBytes":Value::Null,"keepsLocalData":true,
             "fileCapture":"at_each_child_first_execution",
+            "retryStorage":header.retry_storage_policy,
             "selectionFrozen":"software_instances_source_identities_and_exact_approved_roots",
         }))
     }

@@ -3,11 +3,10 @@
 //! Child of native_capture, declared there with:
 //! `#[path = "native_capture_resume.rs"] pub mod resume;`
 //!
-//! Resume reconstructs a native capability from ORIGINAL, independently
-//! device-authenticated Tracker evidence plus the original source AEAD envelope
-//! and encrypted capture proof. A repository key alone is never sufficient.
-//! There is no call to install(), full_snapshot(), verify_full_inventory(), or
-//! check_node(): those prepare today's files, not the frozen original capture.
+//! Resume reconstructs a native capability from independently authenticated
+//! original Tracker evidence and the source's retained preparation. Only a
+//! separately proved never-prepared retry can install from the original pages
+//! and validate their metadata again. A repository key alone is insufficient.
 
 use super::*;
 use crate::native_host::NativeSelection;
@@ -71,7 +70,7 @@ pub fn reattach_original_capture(
         || NativeSelection::parse(&operation_record.detail_json["native_selection"])? != *selection
         || manifest.environment["quicksave_native"]["selection"] != json!(selection)
         || manifest.environment["quicksave_native"]["software_instance_id"] != instance
-        || manifest.consistency == ConsistencyKind::BestEffort
+        || !has_stable_file_consistency(manifest)
     {
         return Err(StateError::Conflict(
             "original source operation/manifest differs from its frozen native capture".into(),
@@ -218,7 +217,7 @@ pub fn reattach_original_capture(
         selection,
         sink.as_ref(),
         &approved,
-        &proof,
+        Some(&proof),
         counters.clone(),
     )?;
     let full = original_full_snapshot(scope, app, instance, sink.as_ref(), &approved, &proof)?;
@@ -246,6 +245,13 @@ pub fn reattach_original_capture(
                 .map(|file| (file.key.clone(), file))
                 .collect(),
         ),
+        recovered_final_proof: None,
+        #[cfg(unix)]
+        frozen_retry_parent: Mutex::new(None),
+        #[cfg(unix)]
+        never_prepared_retry: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(unix)]
+        first_repository_retry: std::sync::atomic::AtomicBool::new(false),
         accepted: Mutex::new(None),
         accepting: std::sync::atomic::AtomicBool::new(false),
         counters,
@@ -298,12 +304,594 @@ pub fn reattach_original_capture(
     Ok(receipt)
 }
 
+/// Reattach metadata ownership BEFORE the first receipt. No receipt is minted,
+/// no regular-file proof is fabricated and no application node is opened here.
+/// The trusted caller authenticates the original submission and prepared AEAD;
+/// the installed device owner independently binds its environment and revision.
+/// Actual v4 execution must still verify the complete job/range header, journal,
+/// completed receipts and partial references before it can seal a first proof.
+#[cfg(unix)]
+pub fn reattach_pending_capture(
+    agent: &StateAgent,
+    operation: Uuid,
+    selection: &NativeSelection,
+    manifest: &BundleManifest,
+    sink: Arc<dyn NativeCaptureSink>,
+) -> Result<()> {
+    use noland_storage::retry_storage as rs;
+    #[derive(Deserialize)]
+    struct CheckpointHeader {
+        header: rs::Header,
+        prepared_boundary_v1: Option<serde::de::IgnoredAny>,
+    }
+    let owner = agent.native_retry_authority(operation)?;
+    let bytes = owner.load()?.ok_or_else(|| {
+        StateError::Conflict(
+            "pending capture has no authoritative v4 checkpoint; no recapture performed".into(),
+        )
+    })?;
+    if bytes.len() > 16 << 20 {
+        return Err(StateError::Integrity(
+            "pending checkpoint exceeds its bound".into(),
+        ));
+    }
+    let checkpoint: CheckpointHeader = serde_json::from_slice(&bytes)?;
+    if checkpoint.prepared_boundary_v1.is_some() {
+        return Err(StateError::Integrity(
+            "use device-bound final preparation recovery".into(),
+        ));
+    }
+    reattach_pending(
+        agent,
+        operation,
+        selection,
+        manifest,
+        sink,
+        PendingEvidence::Streaming(&checkpoint.header),
+    )
+}
+
+#[cfg(unix)]
+fn never_prepared_record(
+    agent: &StateAgent,
+    operation: Uuid,
+    selection: &NativeSelection,
+) -> Result<noland_state_core::OperationRecord> {
+    if !agent.config.native_host || operation.is_nil() || agent.operations.is_running(operation) {
+        return Err(StateError::Conflict(
+            "original native operation is not drained".into(),
+        ));
+    }
+    let record = agent
+        .db
+        .get_operation(operation)?
+        .ok_or_else(|| StateError::NotFound("original pending capture is missing".into()))?;
+    let canonical = serde_json::to_value(selection)?;
+    if record.kind != "backup"
+        || record.state != "FAILED"
+        || record.app_id.is_none()
+        || record.detail_json["client_operation_id"] != json!(operation)
+        || record.detail_json["native_selection"] != canonical
+        || NativeSelection::parse(&canonical)? != *selection
+        || selection.capture_scope.is_none()
+        || selection.file_keys.is_none()
+        || selection.destination.is_some()
+        || selection.destination_identity.is_some()
+        || selection.expected_files.is_some()
+        || selection.software_instance_id.is_none()
+    {
+        return Err(StateError::Integrity(
+            "original never-prepared submission changed".into(),
+        ));
+    }
+    Ok(record)
+}
+
+/// Call only after authenticating the original submission and reattaching its
+/// original device retry owner. This does not install, queue, or promote files.
+#[cfg(unix)]
+pub fn pending_capture_never_prepared(
+    agent: &StateAgent,
+    operation: Uuid,
+    selection: &NativeSelection,
+) -> Result<bool> {
+    if is_installed(agent, operation) {
+        return Err(StateError::Conflict(
+            "original operation already has a capture owner".into(),
+        ));
+    }
+    // Keep the ordinary prepared path (including cancelled/interrupted jobs)
+    // unchanged; it still validates its own operation/selection on reattach.
+    if agent
+        .db
+        .get_operation(operation)?
+        .is_some_and(|record| record.state != "FAILED")
+    {
+        return Ok(false);
+    }
+    let record = never_prepared_record(agent, operation, selection)?;
+    crate::backup::prove_never_prepared(agent, &record, true)
+}
+
+/// Arm the installed original coordinator after the caller has verified its
+/// exact Tracker pages. The worker consumes this capability once and rechecks
+/// durable absence before performing any preparation work.
+#[cfg(unix)]
+pub fn arm_never_prepared_retry(
+    agent: &StateAgent,
+    operation: Uuid,
+    selection: &NativeSelection,
+) -> Result<()> {
+    let record = never_prepared_record(agent, operation, selection)?;
+    let owner = session(agent, operation)?.ok_or_else(|| {
+        StateError::Conflict("original frozen capture coordinator is missing".into())
+    })?;
+    agent.native_selection_for_operation(operation)?;
+    if record.app_id.as_ref() != Some(&owner.app)
+        || !crate::backup::prove_never_prepared(agent, &record, true)?
+    {
+        return Err(StateError::Integrity(
+            "original preparation evidence changed".into(),
+        ));
+    }
+    owner.never_prepared_retry.store(true, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn take_never_prepared_paths(
+    agent: &StateAgent,
+    record: &noland_state_core::OperationRecord,
+) -> Result<Option<Vec<PathBuf>>> {
+    let operation = record.operation_id;
+    let Some(owner) = session(agent, operation)? else {
+        return Ok(None);
+    };
+    if !owner.never_prepared_retry.swap(false, Ordering::AcqRel) {
+        return Ok(None);
+    }
+    if record.state != "QUEUED"
+        || record.detail_json["retry_count"].as_u64().unwrap_or(0) == 0
+        || record.app_id.as_ref() != Some(&owner.app)
+        || !crate::backup::prove_never_prepared(agent, record, false)?
+    {
+        return Err(StateError::Conflict(
+            "before-preparation retry evidence changed".into(),
+        ));
+    }
+    agent.native_selection_for_operation(operation)?;
+    let mut path_bytes = 0usize;
+    let paths = owner
+        .nodes
+        .values()
+        .map(|node| {
+            let path = owner.roots[&node.logical_root].path.join(&node.path);
+            path_bytes = path_bytes.saturating_add(path.as_os_str().len());
+            if path_bytes > MAX_CAPTURE_PATH_BYTES.saturating_mul(2) {
+                return Err(StateError::Invalid(
+                    "frozen absolute paths exceed their memory bound".into(),
+                ));
+            }
+            Ok(path)
+        })
+        .collect::<Result<_>>()?;
+    Ok(Some(paths))
+}
+
+/// Recover the original pending capture from the source-owned prepared boundary.
+/// The caller must already have verified the exact original submission/selection,
+/// installed the device retry owner under current original-work approval, and
+/// provided the cache key of the actual authorized storage identity (not a UI ID).
+/// No worker is queued, no staged file is promoted, and no receipt is accepted.
+#[cfg(unix)]
+pub fn reattach_pending_prepared_capture(
+    agent: &StateAgent,
+    operation: Uuid,
+    selection: &NativeSelection,
+    storage_id: &str,
+    master: &MasterKey,
+    sink: Arc<dyn NativeCaptureSink>,
+) -> Result<()> {
+    use crate::backup::PendingPrepared;
+    match crate::backup::pending(agent, operation, storage_id, master)? {
+        PendingPrepared::Legacy(manifest) => {
+            reattach_pending_capture(agent, operation, selection, &manifest, sink)
+        }
+        PendingPrepared::BeforeCheckpoint(manifest, parent) => reattach_pending(
+            agent,
+            operation,
+            selection,
+            &manifest,
+            sink,
+            PendingEvidence::BeforeCheckpoint(parent.as_ref()),
+        ),
+        PendingPrepared::Streaming(manifest, header) => reattach_pending(
+            agent,
+            operation,
+            selection,
+            &manifest,
+            sink,
+            PendingEvidence::Streaming(&header),
+        ),
+        PendingPrepared::Final(manifest, proof_hash) => reattach_pending(
+            agent,
+            operation,
+            selection,
+            &manifest,
+            sink,
+            PendingEvidence::Final {
+                master,
+                proof_hash: &proof_hash,
+            },
+        ),
+    }
+}
+
+/// Arm a single retry of a parentless streaming checkpoint. Identity and
+/// selection must match the original authenticated submission. The worker
+/// will reconcile the actual remote namespace under its exclusive claim.
+#[cfg(unix)]
+pub fn reattach_first_repository_retry(
+    agent: &StateAgent,
+    operation: Uuid,
+    selection: &NativeSelection,
+    storage_id: &str,
+    master: &MasterKey,
+    sink: Arc<dyn NativeCaptureSink>,
+) -> Result<()> {
+    let crate::backup::PendingPrepared::Streaming(manifest, header) =
+        crate::backup::pending(agent, operation, storage_id, master)?
+    else {
+        return Err(StateError::Conflict(
+            "missing-catalog retry requires an original streaming checkpoint".into(),
+        ));
+    };
+    if manifest.parent_bundle_id.is_some() || header.parent.is_some() {
+        return Err(StateError::Conflict(
+            "missing-catalog retry cannot replace existing history".into(),
+        ));
+    }
+    reattach_pending(
+        agent,
+        operation,
+        selection,
+        &manifest,
+        sink,
+        PendingEvidence::Streaming(&header),
+    )?;
+    let owner = session(agent, operation)?
+        .ok_or_else(|| StateError::Conflict("original repository retry owner detached".into()))?;
+    owner.first_repository_retry.store(true, Ordering::Release);
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn take_first_repository_retry(agent: &StateAgent, operation: Uuid) -> Result<bool> {
+    Ok(session(agent, operation)?
+        .is_some_and(|owner| owner.first_repository_retry.swap(false, Ordering::AcqRel)))
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+enum PendingEvidence<'a> {
+    BeforeCheckpoint(Option<&'a noland_storage::retry_storage::ParentBinding>),
+    Streaming(&'a noland_storage::retry_storage::Header),
+    Final {
+        master: &'a MasterKey,
+        proof_hash: &'a str,
+    },
+}
+
+#[cfg(unix)]
+fn reattach_pending(
+    agent: &StateAgent,
+    operation: Uuid,
+    selection: &NativeSelection,
+    manifest: &BundleManifest,
+    sink: Arc<dyn NativeCaptureSink>,
+    evidence: PendingEvidence<'_>,
+) -> Result<()> {
+    if !agent.config.native_host
+        || operation.is_nil()
+        || agent.operations.is_running(operation)
+        || is_installed(agent, operation)
+    {
+        return Err(StateError::Conflict(
+            "pending capture requires an unowned drained operation".into(),
+        ));
+    }
+    if NativeSelection::parse(&serde_json::to_value(selection)?)? != *selection
+        || selection.destination.is_some()
+        || selection.expected_files.is_some()
+    {
+        return Err(StateError::Integrity(
+            "pending capture selection is not canonical".into(),
+        ));
+    }
+    let scope = selection
+        .capture_scope
+        .as_ref()
+        .ok_or_else(|| StateError::Integrity("pending capture scope missing".into()))?;
+    scope.validate()?;
+    let instance = selection
+        .software_instance_id
+        .as_deref()
+        .ok_or_else(|| StateError::Integrity("pending installation identity missing".into()))?;
+    let record = agent
+        .db
+        .get_operation(operation)?
+        .ok_or_else(|| StateError::NotFound("pending source operation missing".into()))?;
+    if record.kind != "backup"
+        || !matches!(
+            record.state.as_str(),
+            "FAILED" | "CANCELLED" | "INTERRUPTED"
+        )
+        || record.app_id.as_ref() != Some(&manifest.app.app_id)
+        || manifest.source.instance_id != agent.config.instance_id
+        || record.detail_json["client_operation_id"] != json!(operation)
+        || record.detail_json["mode"] != json!(manifest.mode.as_str())
+        || NativeSelection::parse(&record.detail_json["native_selection"])? != *selection
+        || manifest.environment["quicksave_native"]["selection"] != json!(selection)
+        || manifest.environment["quicksave_native"]["software_instance_id"] != instance
+        || !has_stable_file_consistency(manifest)
+    {
+        return Err(StateError::Integrity(
+            "pending source submission/prepared binding changed".into(),
+        ));
+    }
+    let owner = agent.native_retry_authority(operation)?;
+    let parent = match evidence {
+        PendingEvidence::Streaming(header) => {
+            let digest = *blake3::hash(&serde_json::to_vec(&(
+                header.scope_digest,
+                manifest.bundle_id,
+                &manifest.app,
+                &manifest.environment,
+            ))?)
+            .as_bytes();
+            if header.operation != operation
+                || header.revision != owner.revision()
+                || header.native_authority_digest != digest
+                || header.parent.as_ref().map(|parent| parent.bundle) != manifest.parent_bundle_id
+            {
+                return Err(StateError::Integrity(
+                    "pending manifest is not the original device checkpoint".into(),
+                ));
+            }
+            owner.authorize(header)?;
+            header.parent.as_ref()
+        }
+        PendingEvidence::BeforeCheckpoint(parent) => parent,
+        PendingEvidence::Final { .. } => None,
+    };
+    let app = &manifest.app.app_id;
+    let fingerprint = agent.native_binding_fingerprint(app)?;
+    if fingerprint != selection.roots_fingerprint {
+        return Err(StateError::Conflict("pending native roots changed".into()));
+    }
+    let approved = agent.native_capture_root_pins(app)?;
+    for pin in &approved {
+        pin.check()?;
+    }
+    let counters = Arc::new(Counters::default());
+    let workspace = Arc::new(RootPin::open(
+        agent.config.paths.packs.clone(),
+        counters.clone(),
+    )?);
+    let final_proof = match evidence {
+        PendingEvidence::Final { master, proof_hash } => {
+            let proof = read_boundary_proof(agent, operation, master, &workspace, proof_hash)?;
+            if proof.app != *app
+                || proof.scope != *scope
+                || proof.roots_fingerprint != fingerprint
+                || proof.software_instance_id.as_deref() != Some(instance)
+            {
+                return Err(StateError::Integrity(
+                    "final native proof belongs to another frozen capture".into(),
+                ));
+            }
+            Some(proof)
+        }
+        _ => None,
+    };
+    let (nodes, roots, path_bytes) = frozen_nodes(
+        scope,
+        selection,
+        sink.as_ref(),
+        &approved,
+        final_proof.as_ref(),
+        counters.clone(),
+    )?;
+    let historical: Vec<RootCapture> = if scope.full_scope.is_some() {
+        serde_json::from_value(
+            manifest.environment["quicksave_native"]["full_scope"]["rootCaptures"].clone(),
+        )?
+    } else {
+        Vec::new()
+    };
+    let (full, history) = if let Some(proof) = &final_proof {
+        let full = original_full_snapshot(scope, app, instance, sink.as_ref(), &approved, proof)?;
+        let history = proof.history.clone().ok_or_else(|| {
+            StateError::Integrity("final native proof lacks its original source history".into())
+        })?;
+        if history.parent_bundle_id != manifest.parent_bundle_id
+            || proof.root_captures != historical
+        {
+            return Err(StateError::Integrity(
+                "final native history differs from the prepared manifest".into(),
+            ));
+        }
+        (full, history)
+    } else {
+        let full =
+            full_snapshot_with_roots(scope, app, sink.as_ref(), &approved, Some(&historical))?;
+        let history = NativeHistory {
+            parent_bundle_id: manifest.parent_bundle_id,
+            parent_manifest_hash: parent
+                .map(|parent| format!("blake3:{}", hex::encode(parent.manifest_digest))),
+            deleted: full
+                .as_ref()
+                .map_or_else(Vec::new, |full| full.deleted.values().cloned().collect()),
+        };
+        (full, history)
+    };
+    let mut captured = BTreeMap::new();
+    let actual = manifest
+        .files
+        .iter()
+        .map(|file| {
+            (
+                NativeFileKey {
+                    logical_root: file.logical_root.clone(),
+                    relative_path: file.relative_path.clone(),
+                },
+                file,
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    if actual.len() != manifest.files.len() {
+        return Err(StateError::Integrity(
+            "pending manifest has duplicate keys".into(),
+        ));
+    }
+    // Metadata entries were captured before PreparedBackup was persisted. Match
+    // them to original authenticated metadata; never restat today's node. Files
+    // remain UNPROVED until the v4 runtime validates their old receipts/replay.
+    for (key, node) in nodes.iter().filter(|(_, node)| node.kind != "file") {
+        let file = actual
+            .get(key)
+            .ok_or_else(|| StateError::Integrity("pending captured metadata missing".into()))?;
+        let proof = CapturedFile {
+            key: key.clone(),
+            stamp: node.stamp.clone(),
+            kind: node.kind.clone(),
+            file_hash: None,
+            size: 0,
+            chunks_hash: None,
+            link_target_hash: node.link_target_hash.clone(),
+        };
+        let mtime = node
+            .stamp
+            .modified_seconds
+            .checked_mul(1_000_000_000)
+            .and_then(|seconds| seconds.checked_add(i64::from(node.stamp.modified_nanoseconds)));
+        if mtime.is_none() || file.mtime_ns != mtime || !manifest_matches_proof(file, &proof)? {
+            return Err(StateError::Integrity(
+                "pending captured metadata differs from original work".into(),
+            ));
+        }
+        captured.insert(key.clone(), proof);
+    }
+    let metadata_binding = &manifest.environment["quicksave_native"]["pending_capture"];
+    let metadata_files = pending_metadata_files(manifest);
+    // A repository key cannot invent earlier native metadata observations. The
+    // first v4 header independently authenticates this producer-issued digest.
+    // Older file-only pending captures need no metadata proof; older captures
+    // containing directories/links without this binding remain fail-closed.
+    if !captured.is_empty() || !metadata_binding.is_null() || !metadata_files.is_empty() {
+        if metadata_binding["version"] != 1
+            || metadata_binding["operation"] != json!(operation)
+            || metadata_binding["scope"] != json!(scope)
+            || metadata_binding["metadataCount"] != captured.len()
+            || metadata_binding["metadataProofHash"]
+                != hash_value(&captured.values().collect::<Vec<_>>())?
+            || metadata_binding["metadataManifestHash"] != hash_value(&metadata_files)?
+        {
+            return Err(StateError::Integrity(
+                "original device-bound pending metadata observations are missing or changed; no recapture performed".into()));
+        }
+    }
+    if let Some(proof) = &final_proof {
+        let selected_roots = nodes
+            .keys()
+            .map(|key| key.logical_root.as_str())
+            .collect::<BTreeSet<_>>();
+        let layouts = root_layouts_from_pins(
+            app,
+            instance,
+            &approved,
+            if full.is_some() {
+                None
+            } else {
+                Some(&selected_roots)
+            },
+        )?;
+        if actual.len() != proof.files.len()
+            || proof.root_layouts.as_ref() != Some(&layouts)
+            || manifest.environment["quicksave_native_root_layouts"] != layouts
+        {
+            return Err(StateError::Integrity(
+                "final native captured layout or node count changed".into(),
+            ));
+        }
+        for file in &proof.files {
+            let entry = actual.get(&file.key).ok_or_else(|| {
+                StateError::Integrity("final native captured node missing".into())
+            })?;
+            if !manifest_matches_proof(entry, file)? {
+                return Err(StateError::Integrity(
+                    "final manifest differs from the captured proof".into(),
+                ));
+            }
+        }
+    }
+    let history_proof = CaptureProof {
+        version: 1,
+        operation,
+        app: app.clone(),
+        scope: scope.clone(),
+        roots_fingerprint: fingerprint.clone(),
+        software_instance_id: Some(instance.into()),
+        root_layouts: None,
+        reuse_epoch: None,
+        source_loss_generation: 0,
+        files: Vec::new(),
+        full_scope_evidence: full.as_ref().map(|full| full.evidence.clone()),
+        root_captures: historical,
+        history: Some(history.clone()),
+    };
+    let recovered = Arc::new(Session {
+        operation,
+        app: app.clone(),
+        scope: scope.clone(),
+        roots_fingerprint: fingerprint,
+        software_instance_id: Mutex::new(Some(instance.into())),
+        reuse_epoch: None,
+        source_loss_generation: agent.observer.loss_generation(),
+        nodes: Arc::new(nodes),
+        roots,
+        approved,
+        full,
+        history: Mutex::new(Some(history)),
+        workspace,
+        sink,
+        captured: Mutex::new(captured),
+        recovered_final_proof: final_proof,
+        frozen_retry_parent: Mutex::new(crate::backup::native_prepared_parent(manifest)?.flatten()),
+        never_prepared_retry: std::sync::atomic::AtomicBool::new(false),
+        first_repository_retry: std::sync::atomic::AtomicBool::new(false),
+        accepted: Mutex::new(None),
+        accepting: std::sync::atomic::AtomicBool::new(false),
+        counters,
+    });
+    validate_history(
+        &recovered,
+        manifest,
+        recovered
+            .recovered_final_proof
+            .as_ref()
+            .unwrap_or(&history_proof),
+    )?;
+    owner.directory()?.check()?;
+    install_recovered_session(agent, operation, recovered, path_bytes)
+}
+
 fn frozen_nodes(
     scope: &NativeCaptureScope,
     selection: &NativeSelection,
     sink: &dyn NativeCaptureSink,
     approved: &[Arc<NativeApprovedPin>],
-    proof: &CaptureProof,
+    proof: Option<&CaptureProof>,
     counters: Arc<Counters>,
 ) -> Result<(
     BTreeMap<NativeFileKey, NativeCaptureNode>,
@@ -314,13 +902,15 @@ fn frozen_nodes(
         .file_keys
         .as_ref()
         .ok_or_else(|| StateError::Integrity("original exact native selection is absent".into()))?;
-    if proof.files.len() != scope.node_count
-        || expected_keys.len() != scope.node_count
-        || !proof
-            .files
-            .iter()
-            .map(|file| &file.key)
-            .eq(expected_keys.iter())
+    if expected_keys.len() != scope.node_count
+        || proof.is_some_and(|proof| {
+            proof.files.len() != scope.node_count
+                || !proof
+                    .files
+                    .iter()
+                    .map(|file| &file.key)
+                    .eq(expected_keys.iter())
+        })
     {
         return Err(StateError::Integrity(
             "original native captured proof has another exact selection".into(),
@@ -366,13 +956,19 @@ fn frozen_nodes(
                 relative_path: node.path.clone(),
             };
             let file = proof
-                .files
-                .binary_search_by(|file| file.key.cmp(&key))
-                .ok()
-                .map(|index| &proof.files[index])
-                .ok_or_else(|| {
-                    StateError::Integrity("original frozen node was not actually captured".into())
-                })?;
+                .map(|proof| {
+                    proof
+                        .files
+                        .binary_search_by(|file| file.key.cmp(&key))
+                        .ok()
+                        .map(|index| &proof.files[index])
+                        .ok_or_else(|| {
+                            StateError::Integrity(
+                                "original frozen node was not actually captured".into(),
+                            )
+                        })
+                })
+                .transpose()?;
             let valid_kind = match node.kind.as_str() {
                 "file" => node.size == node.stamp.size && node.link_target_hash.is_none(),
                 "directory" => node.size == 0 && node.link_target_hash.is_none(),
@@ -389,10 +985,12 @@ fn frozen_nodes(
                 || !valid_kind
                 || node.root_id != pin.id
                 || node.id != native_file_id(&node.logical_root, &node.path)
-                || file.stamp != node.stamp
-                || file.size != node.size
-                || file.kind != node.kind
-                || file.link_target_hash != node.link_target_hash
+                || file.is_some_and(|file| {
+                    file.stamp != node.stamp
+                        || file.size != node.size
+                        || file.kind != node.kind
+                        || file.link_target_hash != node.link_target_hash
+                })
                 || node.stamp.modified_nanoseconds >= 1_000_000_000
                 || node.stamp.changed_nanoseconds >= 1_000_000_000
             {
@@ -415,6 +1013,11 @@ fn frozen_nodes(
                 );
             }
         }
+    }
+    if !nodes.keys().eq(expected_keys.iter()) {
+        return Err(StateError::Integrity(
+            "original frozen node keys changed".into(),
+        ));
     }
     hash_value(&nodes.values().collect::<Vec<_>>())?;
     Ok((nodes, roots, path_bytes))
@@ -806,6 +1409,7 @@ mod tests {
     #[tokio::test]
     async fn actual_source_receipt_resumes_after_reboot_without_reading_newer_application_files() {
         let fixture = fixture().await;
+        assert_eq!(fixture.manifest.consistency, ConsistencyKind::BestEffort);
         let receipt = reattach_original_capture(
             &fixture.agent,
             fixture.operation,

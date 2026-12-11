@@ -8,6 +8,8 @@ use noland_storage::{
 use std::io::Write;
 
 mod small_files;
+#[cfg(unix)]
+mod native_parity;
 
 #[derive(Debug)]
 enum Event {
@@ -1760,7 +1762,12 @@ async fn independent_slots_resume_frozen_ciphertext_and_restore_exact_files() {
     assert_eq!(pipeline["active_readers"], 0);
     assert_eq!(pipeline["active_codecs"], 0);
     assert_eq!(pipeline["selected_files"], 2);
-    assert_eq!(pipeline["read_bytes"], 144 << 20);
+    assert_eq!(
+        pipeline["read_bytes"].as_u64().unwrap()
+            + pipeline["replay_read_bytes"].as_u64().unwrap()
+            + pipeline["completed_receipt_bytes"].as_u64().unwrap(),
+        144 << 20,
+    );
     assert_eq!(pipeline["durable_bytes"], 144 << 20);
     assert_eq!(pipeline["reserved_bytes"], 0);
     assert_eq!(pipeline["ready_packs"], 0);

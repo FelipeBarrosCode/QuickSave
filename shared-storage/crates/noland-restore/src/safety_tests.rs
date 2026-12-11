@@ -10,6 +10,40 @@ fn file(path: &str, bytes: &[u8]) -> ManifestFile {
     )
 }
 
+// Regression for No Land 6054cdf4d6223488f19a9a07ad10557b0b102b9f,
+// state-agent/crates/noland-restore/src/lib.rs::resolve_destination.
+// QuickSave already rejects aliases for ALL logical roots via SourcePath;
+// preserve that stronger native behavior rather than add a legacy-only branch.
+#[test]
+fn custom_root_binding_rejects_linked_root_and_linked_existing_ancestor() {
+    for missing_child in [false, true] {
+        let root = test_dir("custom-root-no-redirect");
+        fs::create_dir_all(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let approved = root.join("approved");
+        fs::create_dir(&approved).unwrap();
+        let mapped = if missing_child {
+            approved.join("not-created")
+        } else {
+            approved.clone()
+        };
+        let mut roots = LogicalRootMap::default();
+        roots
+            .custom_roots
+            .insert("approved-id".into(), mapped.clone());
+        let mut entry = file("save", b"save");
+        entry.logical_root = "$NOLAND_CUSTOM_ROOT:approved-id".into();
+        assert_eq!(resolve_destination(&roots, &entry).unwrap().0, mapped);
+        let moved = root.join("moved");
+        fs::rename(&approved, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &approved).unwrap();
+        assert!(resolve_destination(&roots, &entry).is_err());
+        assert!(!moved.join("save").exists());
+        assert!(!moved.join("not-created").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 fn deleted_manifest() -> BundleManifest {
     let mut manifest = test_manifest(Vec::new());
     manifest.tombstones.push(ManifestTombstone {

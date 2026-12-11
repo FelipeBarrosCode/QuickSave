@@ -32,6 +32,10 @@ pub struct TrackingPolicy {
     /// Set only when the native writer and publication guard support directory
     /// and confined link evidence, including genuinely empty full-root captures.
     pub supports_metadata_snapshots: bool,
+    /// Keep authenticated indices browseable without a live idle census. Only
+    /// an authorized Autosave event, explicit native refresh, or upload can
+    /// start a live census of an already-indexed scope.
+    pub defer_idle_rescans: bool,
     pub max_file_bytes: u64,
     pub(crate) clock: Option<Arc<dyn TrackingClock>>,
     #[cfg(test)]
@@ -47,6 +51,7 @@ impl TrackingPolicy {
 
             supports_deletion_snapshots: false,
             supports_metadata_snapshots: false,
+            defer_idle_rescans: false,
             max_file_bytes: 1024 * 1024 * 1024 * 1024,
             clock: None,
             #[cfg(test)]
@@ -936,6 +941,13 @@ impl TrackedSoftware {
         Ok(())
     }
 
+    pub(crate) fn is_unassigned_source(&self) -> bool {
+        is_unassigned_source(
+            self.app_id.as_deref(),
+            self.source_identity.is_some() || self.auto_enrollment.is_some(),
+        )
+    }
+
     pub(crate) fn tracking_scope(&self) -> Value {
         let mut scope = json!({
             "version": 1, "softwareId": self.id, "appId": self.app_id,
@@ -1017,11 +1029,55 @@ impl TrackedSoftware {
             "lastConfirmedUploadedGeneration": self.last_confirmed_uploaded_generation,
             "appRunning": self.app_running,
             "payloadReadability": "not_established",
-            "fullScopeCaptureBlocked": self.auto_enrollment.as_ref()
+            "fullScopeCaptureBlocked": self.is_unassigned_source() || self.auto_enrollment.as_ref()
                 .is_some_and(crate::bundle::AutoEnrollment::has_failed_roots),
             "bundle": self.bundle_index_source.as_ref().map(|source| source.sanitized())
         })
     }
+}
+
+/// Classify native source fields, not a display attribution. This does not verify a grant.
+pub fn is_unassigned_source(app_id: Option<&str>, has_app_evidence: bool) -> bool {
+    !has_app_evidence && app_id.is_some_and(is_manual_source_key)
+}
+
+fn is_manual_source_key(key: &str) -> bool {
+    let Some(suffix) = key.strip_prefix("quicksave.manual.") else {
+        return false;
+    };
+    let lowercase_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+    match suffix.len() {
+        64 => suffix.bytes().all(lowercase_hex),
+        36 => suffix.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                lowercase_hex(byte)
+            }
+        }),
+        _ => false,
+    }
+}
+
+/// Resolve a capture storage namespace from already-approved record fields.
+/// This validates the key, not the tracking grant. A manual key is not app evidence.
+pub fn capture_storage_key<'a>(
+    instance: &'a str,
+    source_identity: Option<&'a Value>,
+) -> Result<&'a str> {
+    validate_id(instance)?;
+    if let Some(identity) = source_identity.filter(|identity| !identity.is_null()) {
+        let canonical = identity["app_id"]
+            .as_str()
+            .context("native canonical source app identity is missing")?;
+        validate_id(canonical)?;
+        return Ok(canonical);
+    }
+    ensure!(
+        is_manual_source_key(instance),
+        "native capture requires canonical app evidence or a QuickSave manual source key"
+    );
+    Ok(instance)
 }
 
 pub fn file_id(root_id: &str, relative_path: &str) -> String {

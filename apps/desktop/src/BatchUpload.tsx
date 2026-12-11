@@ -88,7 +88,7 @@ export function UploadBatchControls({ model, selected, inventoryBlock, onUploade
   const disabled = !usable(model) || !provider || provider.readOnly
   return <section className="card batch-controls" aria-label="Batch upload">
     <div className="section-heading"><div className="min-width-zero"><h2>Upload apps</h2>
-      <p className="muted">All apps means the native approved inventory bound to this provider, not only the visible or filtered rows.</p></div>
+      <p className="muted">All apps covers approved app sources for this provider, across all pages and filters. Back up Unassigned files separately.</p></div>
       <label className="field batch-provider">Batch provider
         <select value={provider?.id ?? ''} disabled={!usable(model) || !providers.length}
           onChange={(event) => setChosenProviderId(event.target.value)}>

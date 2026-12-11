@@ -10,8 +10,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "tauri": "tauri",
-    "dev:native": "tauri dev",
-    "build:native": "tauri build"
+    "dev:native": "node native-build.cjs dev",
+    "build:native": "node native-build.cjs build",
+    "build:native:local": "node native-build.cjs build-local"
   },
   "dependencies": {
     "@tauri-apps/api": "2.12.5",

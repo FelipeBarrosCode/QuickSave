@@ -235,7 +235,10 @@ impl Connection {
             ffi::dbus_connection_set_max_message_size(raw, MAX_MESSAGE_BYTES as _);
             ffi::dbus_connection_set_max_received_size(raw, (2 * MAX_MESSAGE_BYTES) as _);
             ffi::dbus_connection_set_max_message_unix_fds(raw, 0);
-            ffi::dbus_connection_set_max_received_unix_fds(raw, 0);
+            // libdbus pauses reads when the queued FD count reaches this
+            // watermark. Zero pauses even FD-free replies, including Hello.
+            // The per-message limit above still rejects every received FD.
+            ffi::dbus_connection_set_max_received_unix_fds(raw, 1);
         }
         // Register via the bounded, finite-time Hello call, not the library's
         // registration helper (which chooses its own timeout).
@@ -494,6 +497,31 @@ impl<'a> Cursor<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_inventory_registers_on_private_bus() {
+        const CHILD: &str = "QUICKSAVE_TEST_PRIVATE_INVENTORY_BUS";
+        if std::env::var_os(CHILD).is_some() {
+            // Only the bus handshake is needed; no Secret Service is contacted.
+            Connection::open().expect("bounded connection must receive its Hello reply");
+            return;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::bounded_inventory_registers_on_private_bus");
+        let output = std::process::Command::new("dbus-run-session")
+            .arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", &test])
+            .env(CHILD, "1")
+            .output()
+            .expect("Linux inventory tests require dbus-run-session");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     #[test]
     fn account_validation_is_byte_bounded_and_rejects_controls() {

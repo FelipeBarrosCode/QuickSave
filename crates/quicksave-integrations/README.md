@@ -143,9 +143,57 @@ macOS planning uses bounded plist metadata, `CFBundleExecutable`'s real native
 file identity, exact bundle-ID Application Support/preferences paths, container
 metadata's `MCMMetadataIdentifier`, and validated signed application-group
 entitlements via read-only Security APIs. Linux uses desktop IDs, literal
-absolute executable metadata and exact XDG/Flatpak IDs; a launcher never grants
-ownership of its executable's parent directory. Windows consent-free discovery remains unsupported. The approved-bases backend
-provides bounded native Win32 uninstall inventory and handle-based inspection;
+executable metadata and exact XDG/Flatpak IDs. A visible launcher under
+`/usr/share/applications` or `/usr/local/share/applications` can identify a bare
+command in the corresponding approved `bin` directory. QuickSave opens only the
+exact regular executable, not its parent directory. It never searches `PATH`,
+runs the command, or follows executable symlinks. Reviewed exceptions map
+Zed’s standard local installation and Debian/Ubuntu LibreOffice’s system launcher
+to known installation and settings paths, only after verifying the real
+executable through an approved base. A launcher alone never grants ownership of
+its executable's parent directory. For Debian/Ubuntu LibreOffice, QuickSave indexes
+`program` and `presets` instead of walking the linked `share` tree. It checks
+known theme-archive and system print-config links without following them, then
+proposes only the corresponding regular files under separately approved bases.
+On Debian/Ubuntu, the exact system launchers for GNOME Text Editor, Shotwell
+and Rhythmbox can also identify their pinned `/usr/bin` executable, without
+consulting `PATH`. These mappings propose exact package resource subdirectories
+and helper files below separately approved anchors, including reviewed x86-64
+plugin directories where applicable.
+App state is limited to Text Editor’s drafts and session (upstream 46.3
+`src/editor-session.c`), Shotwell’s `shotwell/data`
+catalog and sidecars (0.32.6 `src/AppDirs.vala` and `src/main.vala`), and Rhythmbox’s
+library XML and playlists (3.4.7 `shell/rb-shell.c` and `lib/rb-file-helpers.c`).
+External documents and media, shared GNOME settings and editor styles, and
+unverified runtime dependencies are not part of these mappings. Shut down database-backed apps
+before capture when possible: stable files do not prove a consistent live database.
+
+Linux also recognizes the system Snap desktop exports for Firefox and Thunderbird
+when their exact runtime bases are approved. It validates the launcher and reads
+`current` only as a stable numeric revision, then opens the reviewed executable
+independently. This is a runtime-only bundle: it does not copy the Snap shim,
+mount tree, package image, or account/profile data. Other Snap layouts remain
+unverified. Use **Include installation and runtime files and rescan** to approve
+the new bases; ordinary refresh cannot add them.
+
+The approved Linux Steam inventory includes the standard per-user and Debian
+libraries, the Flatpak Steam library, and `/usr/share/steam` when present and
+separately approved. External VDF paths still need their own approved base. On
+Debian/Ubuntu the exact generated `steam.desktop` link can identify the pinned
+client executable; QuickSave compares the link text to the independently
+approved launcher and never traverses the link or backs up the client’s account
+folders. Games include the verified installation directory and its exact
+`appmanifest_<id>.acf` when installation is selected. That Steam manifest can
+contain a last-owner ID. The app-ID-specific userdata rule remains separate;
+shared Proton/Steam Linux Runtime tools and whole compatibility prefixes are
+not game backup roots.
+
+Previously approved policies are not expanded by refresh. Other linked content
+is unresolved; cross-root links are not restored. Installation and runtime roots
+still require explicit role approval, and these mappings do not claim external
+saves or a runnable restore. Windows consent-free discovery remains unsupported.
+The approved-bases backend provides bounded native Win32 uninstall inventory
+and handle-based inspection;
 package enumeration remains unsupported. The service supplies native Known Folder
 anchors; this crate does not resolve ambient data paths. Portable Windows fixture
 coverage is not Windows-native acceptance.

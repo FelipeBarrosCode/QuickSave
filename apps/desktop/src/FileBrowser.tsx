@@ -5,6 +5,9 @@ import { bytes, number } from './format'
 import { Icon } from './Icon'
 import { Button, InlineError } from './ui'
 
+const isDirectory = (file: FileItem) => file.directory || file.kind === 'directory'
+const isSelectable = (file: FileItem) => !isDirectory(file) && file.kind !== 'symlink'
+
 export function FileBrowser({ load, label, transferLabel, onTransfer, disabled, roots }: {
   load: (cursor?: string) => Promise<PageResult<FileItem>>
   label: string; transferLabel: 'Upload' | 'Download'; disabled: boolean
@@ -29,7 +32,15 @@ export function FileBrowser({ load, label, transferLabel, onTransfer, disabled, 
     setError(null)
     setPage(null)
     void loader.current(cursor).then((next) => {
-      if (!disposed) setPage(next)
+      if (disposed) return
+      setPage(next)
+      const excluded = next.items.filter((file) => !isSelectable(file)).map((file) => file.id)
+      if (excluded.length) setSelected((previous) => {
+        if (!excluded.some((id) => previous.has(id))) return previous
+        const valid = new Set(previous)
+        for (const id of excluded) valid.delete(id)
+        return valid
+      })
     }).catch((reason) => {
       if (!disposed) setError(safeError(reason))
     }).finally(() => { if (!disposed) setLoading(false) })
@@ -58,12 +69,18 @@ export function FileBrowser({ load, label, transferLabel, onTransfer, disabled, 
       {page.items.length === 0 ? <p className="empty-line">No files reported.</p>
         : <ul className="file-list">{page.items.map((file) => <li key={file.id} className="file-row">
           <input type="checkbox" aria-label={`Select ${file.path}`} checked={selected.has(file.id)}
-            disabled={disabled || file.directory || (!selected.has(file.id) && selected.size >= MAX_SELECTION)}
-            onChange={(event) => toggle(file.id, event.target.checked)} />
-          <Icon name={file.directory ? 'folder' : 'file'} size={18} />
-          <span className="file-path truncate" title={file.path}>{file.path}</span>
+            disabled={disabled || !isSelectable(file) || (!selected.has(file.id) && selected.size >= MAX_SELECTION)}
+            onChange={(event) => { if (!disabled && isSelectable(file)) toggle(file.id, event.target.checked) }} />
+          <Icon name={isDirectory(file) ? 'folder' : 'file'} size={18} />
+          <span className="file-path min-width-zero">
+            <span className="truncate" title={file.path}>{file.path}</span>
+            {transferLabel === 'Upload' && file.softwareOwner !== undefined &&
+              <span className="muted truncate" title={file.softwareOwner?.name}>
+                {file.softwareOwner ? `Software: ${file.softwareOwner.name}` : 'Unassigned'}
+              </span>}
+          </span>
           {role(file) && <span className="file-role muted" title={role(file)}>{role(file)}</span>}
-          <span className="file-size">{file.directory ? 'Folder' : bytes(file.size)}</span>
+          <span className="file-size">{file.kind === 'symlink' ? 'Symbolic link' : isDirectory(file) ? 'Folder' : bytes(file.size)}</span>
         </li>)}</ul>}
       <div className="pagination"><span className="muted">Page {cursors.length}</span>
         <Button variant="ghost" disabled={loading || cursors.length === 1}

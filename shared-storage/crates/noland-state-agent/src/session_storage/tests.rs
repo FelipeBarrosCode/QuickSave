@@ -1,6 +1,47 @@
 use super::*;
 use crate::index_test_support::{root, session, write_catalog, TestProvider};
 use crate::AgentConfig;
+use std::sync::Arc;
+
+#[test]
+fn upload_diagnostics_are_allowlisted_and_bounded_by_step() {
+    let trace = UploadDiagnostics {
+        operation: Uuid::from_u128(1),
+        provider: ProviderKind::BackblazeB2,
+        reported: 0.into(),
+    };
+    let mut log = Vec::new();
+    let secret = "private/token https://fixture.invalid/signed file";
+    trace.report(
+        &mut log,
+        UploadIo::ReadRepository,
+        &StateError::NotFound(secret.into()),
+    );
+    assert!(log.is_empty(), "expected absence is not a failed read");
+    trace.report(
+        &mut log,
+        UploadIo::VerifyDestination,
+        &StateError::NotFound(secret.into()),
+    );
+    let claim = UploadIo::write(&RemoteKey::new(format!(
+        "maintenance/activity/{secret}.enc"
+    )));
+    trace.report(&mut log, claim, &StateError::Storage(secret.into()));
+    trace.report(&mut log, claim, &StateError::Storage(secret.into()));
+    trace.report(
+        &mut log,
+        UploadIo::UploadPacks,
+        &StateError::Storage("rclone failed (Permanent); private provider output withheld".into()),
+    );
+    let log = String::from_utf8(log).unwrap();
+    assert_eq!(log.lines().count(), 3);
+    assert!(log.contains("stage=VerifyDestination outcome=failed reason=not_found"));
+    assert!(log.contains("stage=WriteClaim outcome=failed reason=storage_failure"));
+    assert!(log.contains("stage=UploadPacks outcome=failed reason=permanent_failure"));
+    assert!(!log.contains(secret));
+    assert!(!log.contains("fixture.invalid"));
+    assert!(!log.contains("private/token"));
+}
 
 #[tokio::test]
 async fn native_session_rechecks_after_metadata_io_before_visibility_marker_and_latest() {

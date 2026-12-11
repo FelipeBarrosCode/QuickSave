@@ -291,7 +291,15 @@ fn main() {
             #[cfg(debug_assertions)]
             if std::env::var_os("QUICKSAVE_DEV_WORKSPACE").is_some() {
                 if let Some(window) = app.get_webview_window("main") {
-                    window.set_title("QuickSave — isolated development")?;
+                    #[cfg(target_os = "linux")]
+                    let title = if workspace::host_discovery_preview() {
+                        "QuickSave — host app inspection (temporary state)"
+                    } else {
+                        "QuickSave — isolated development"
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let title = "QuickSave — isolated development";
+                    window.set_title(title)?;
                 }
             }
             Ok(())

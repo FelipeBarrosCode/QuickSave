@@ -534,10 +534,17 @@ impl Root {
     }
 
     pub(crate) fn metadata_entries(&self) -> Result<Vec<MetadataEntry>> {
+        self.metadata_entries_with_directory_visitor(&mut |_, _| Ok(()))
+    }
+
+    pub(crate) fn metadata_entries_with_directory_visitor(
+        &self,
+        before_enumeration: &mut dyn FnMut(&str, &File) -> Result<()>,
+    ) -> Result<Vec<MetadataEntry>> {
         self.check()?;
         let mut entries = Vec::new();
         let mut budget = Budget::default();
-        self.walk_metadata(self.file(), "", 0, &mut entries, &mut budget)?;
+        self.walk_metadata(self.file(), "", 0, &mut entries, &mut budget, before_enumeration)?;
         self.check()?;
         entries.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
         Ok(entries)
@@ -550,8 +557,12 @@ impl Root {
         depth: usize,
         output: &mut Vec<MetadataEntry>,
         budget: &mut Budget,
+        before_enumeration: &mut dyn FnMut(&str, &File) -> Result<()>,
     ) -> Result<()> {
+        ensure!(depth <= MAX_DEPTH, "tree exceeds maximum depth");
         let before = metadata(directory, true)?;
+        before_enumeration(prefix, directory)?;
+        self.check()?;
         for record in directory_records(
             &open_dot(directory)?,
             prefix,
@@ -584,7 +595,7 @@ impl Root {
                     EntryKind::File
                 };
                 if is_directory {
-                    self.walk_metadata(&child, &relative, depth + 1, output, budget)?;
+                    self.walk_metadata(&child, &relative, depth + 1, output, budget, before_enumeration)?;
                     ensure!(
                         metadata(&child, true)? == stamp,
                         "directory changed during metadata walk"

@@ -7,6 +7,7 @@ import {
   normalizeFiles, normalizeNoLandDiscovery, normalizePendingDeletions, normalizeProviderTypes, normalizeRestorePreview,
   normalizeUploadBatchPreview, normalizeVaultReadiness, type ActionParams, type RestorePlan,
 } from './api'
+import { retryStorageCounters, retryStorageLimitCounters, retryWaitingStages } from './operationDiagnostics'
 import { activity, appTracking, batchPreview, batchStatus, dashboard, files, importDiscovery, paths, preview, provider, providerTypes, respond, restorePreview, type Call } from './test/fixtures'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(() => true) }))
@@ -81,6 +82,31 @@ describe('workspace gateway and native consent', () => {
       } } },
       { command: 'workspace_execute', args: { ticketId: 'native-one-use-ticket' } },
     ])
+  })
+  it('prepares exactly one picked folder with an optional provider and executes only the native ticket', async () => {
+    const requests: ActionParams['add_folder'][] = [
+      { roots: [{ path: paths.root }] },
+      { roots: [{ path: 'C:\\test-only\\Selected Folder' }], providerId: provider.id },
+    ]
+    for (const params of requests) {
+      calls = []
+      await api.action('add_folder', params)
+      expect(calls).toEqual([
+        { command: 'workspace_prepare', args: { action: 'add_folder', params } },
+        { command: 'workspace_execute', args: { ticketId: 'test-ticket' } },
+      ])
+    }
+  })
+  it('rejects identities, names, permissions or extra roots in a folder request before native IPC', async () => {
+    const roots = [{ path: paths.root }]
+    for (const params of [
+      { roots, appId: 'app-test' }, { roots, softwareId: 'source-test' }, { roots, name: 'Test folder' },
+      { roots: [{ path: paths.root, role: 'save' }] }, { roots: [{ path: paths.root, allowedFiles: [] }] },
+      { roots: [] }, { roots: [...roots, { path: paths.destination }] }, { roots: [{ path: '' }] },
+    ]) {
+      await expect(api.action('add_folder', params as ActionParams['add_folder'])).rejects.toThrow('exact folder path')
+    }
+    expect(calls).toEqual([])
   })
   it('does not execute when native preparation is cancelled or unauthorized', async () => {
     vi.mocked(invoke).mockRejectedValueOnce(new Error('Native approval cancelled'))
@@ -292,6 +318,28 @@ describe('bounded, sanitized workspace DTOs', () => {
       ...dashboard, software: [{ ...dashboard.software[0], roots: [{ id: 'test', role: 'config' }] }],
     })).toThrow()
   })
+  it('projects only declared source attribution without inventing an app identity or readiness', () => {
+    const [row] = dashboard.software
+    const unassigned = { ...row, id: 'native-manual-source', appId: undefined, attribution: 'unassigned' }
+    const parsed = normalizeDashboard({ ...dashboard, software: [{ ...row, attribution: 'software' }, unassigned] })
+    expect(parsed.software[0].attribution).toBe('software')
+    expect(parsed.software[1]).toMatchObject({ id: unassigned.id, attribution: 'unassigned', tracked: true })
+    expect(parsed.software[1].appId).toBeUndefined()
+    expect(normalizeDashboard(dashboard).software[0].attribution).toBeUndefined()
+    expect(normalizeDashboard({ ...dashboard, software: [{ ...row, attribution: 'other' }] }).software[0].attribution).toBeUndefined()
+    const pending = normalizeDashboard({ ...dashboard, software: [{ ...unassigned, verificationPending: true, manualUploadReady: true }] }).software[0]
+    expect(pending).toMatchObject({ attribution: 'unassigned', tracked: false, verificationPending: true })
+    expect(pending.manualUploadReady).toBeUndefined()
+    expect(pending.roots).toBeUndefined()
+  })
+  it('accepts optional native file kinds without replacing the legacy directory flag', () => {
+    const parsed = normalizeFiles({ files: [files[0], { ...files[1], directory: true, kind: 'file' },
+      { ...files[1], id: 'folder', kind: 'directory' }, { ...files[1], id: 'link', kind: 'symlink' }] }).items
+    expect(parsed.map(({ kind }) => kind)).toEqual([undefined, 'file', 'directory', 'symlink'])
+    expect(parsed[1].directory).toBe(true)
+    expect(() => normalizeFiles({ files: [{ ...files[0], kind: 'special' }] })).toThrow('unsupported state')
+    expect(() => normalizeFiles({ files: [{ ...files[0], directory: undefined, kind: 'file' }] })).toThrow('invalid setting')
+  })
   it('preserves the native browse-only flag without promoting pending rows', () => {
     const ready = { ...dashboard.software[0], startupReadOnly: true }
     const pending = { ...ready, id: 'pending', verificationPending: true }
@@ -349,6 +397,41 @@ describe('bounded, sanitized workspace DTOs', () => {
     expect(() => normalizeAppTracking({ ...appTracking, completedApps: 2, totalApps: 1 })).toThrow()
     expect(() => normalizeAppTracking({ ...appTracking, scanning: 'clock-progress' })).toThrow()
     expect(() => normalizeAppTracking({ ...appTracking, diagnostics: Array.from({ length: 257 }, () => ({ message: 'test' })) })).toThrow('bounded')
+  })
+  it('safely projects optional detected app metadata without blocking normal scan status', () => {
+    const scanning = { ...appTracking, scanning: true, completedApps: 0 }
+    const checking = { id: 'checking-app', name: '<b>Checking app</b>', status: 'checking' }
+    const indexed = { id: 'indexed-app', name: 'Indexed app', status: 'indexed' }
+    const unavailable = { id: 'unavailable-app', name: 'Unavailable app', status: 'unavailable', reason: 'No verified roots.' }
+    const parsed = normalizeAppTracking({ ...scanning, detectedApps: [
+      { ...checking, privateGrant: 'discard', reason: 'unsafe\nreason' }, indexed, unavailable,
+      { ...checking, name: 'Duplicate detected identity' },
+      { ...indexed, id: 'invalid-status', status: 'private native diagnostic' },
+      { ...unavailable, id: 'invalid-name', name: 'x'.repeat(4_097) }, null,
+    ], omittedDetectedApps: 4 })
+    expect(parsed).toMatchObject({ scanning: true, completedApps: 0, omittedDetectedApps: 4 })
+    expect(parsed.detectedApps).toEqual([checking, indexed, unavailable])
+    expect(normalizeAppTracking(scanning)).toEqual(scanning)
+    expect(normalizeAppTracking({ ...scanning, detectedApps: {}, omittedDetectedApps: '4' })).toEqual(scanning)
+    expect(normalizeAppTracking({ ...scanning, omittedDetectedApps: 5 })).toEqual({ ...scanning, omittedDetectedApps: 5 })
+  })
+  it('projects at most 256 detected apps and keeps the native omission count separate', () => {
+    const detectedApps = Array.from({ length: 257 }, (_, index) => ({
+      id: `detected-${index}`, name: `Fixture app ${index}`, status: 'checking',
+    }))
+    const parsed = normalizeAppTracking({ ...appTracking, detectedApps, omittedDetectedApps: 12 })
+    expect(parsed.detectedApps).toEqual(detectedApps.slice(0, 256))
+    expect(parsed.omittedDetectedApps).toBe(12)
+  })
+  it('allowlists the optional refresh recommendation as a strict boolean', () => {
+    expect(normalizeAppTracking(appTracking)).toEqual(appTracking)
+    for (const refreshRecommended of [true, false]) {
+      expect(normalizeAppTracking({ ...appTracking, refreshRecommended, refreshReason: 'private detail' }))
+        .toEqual({ ...appTracking, refreshRecommended })
+    }
+    for (const refreshRecommended of ['true', 1, null, {}]) {
+      expect(() => normalizeAppTracking({ ...appTracking, refreshRecommended })).toThrow('invalid setting')
+    }
   })
   it('preserves public scan failure fields and rejects malformed or unbounded status', () => {
     const status = { ...appTracking, state: 'error', phase: 'reconciliation_required',
@@ -413,6 +496,131 @@ describe('bounded, sanitized workspace DTOs', () => {
       expect(() => normalizeRestorePreview({ ...restorePreview, [key]: 'changed-scope' }, plan)).toThrow('different restore plan')
     }
     expect(() => normalizeRestorePreview({ ...restorePreview, fileIds: [files[1].id] }, plan)).toThrow('different file selection')
+  })
+  it('preserves only fixed retry-storage fields through repeated activity and dashboard normalization', () => {
+    const retry_storage = { format: 'retry_storage_v5', replay_policy: 'verified_remote_prefix',
+      replay_local_bytes: 0, replay_remote_bytes: 512, remote_reserved_bytes: 1024 }
+    const input = { ...activity, diagnostics: { retry_storage: { ...retry_storage,
+      path: '/private/path', error: 'private error', provider_id: 'private identity',
+      blocked_on: 'disk', quota_blocked: true, disk_limit: 1024, capture_complete: 'true' }, secret: 'private' },
+      detail_json: { retry_storage: { policy: 'private', downloads: 99 } } }
+    const parsed = normalizeActivity(input)
+    expect(parsed.diagnostics).toEqual({ retry_storage })
+    expect(normalizeActivity(parsed).diagnostics).toEqual({ retry_storage })
+    expect(normalizeDashboard({ ...dashboard, activity: [input] }).activity[0].diagnostics).toEqual({ retry_storage })
+    expect(JSON.stringify(parsed)).not.toContain('private')
+  })
+  it('bounds every retry numeric key and preserves zero and the exact integer ceiling', () => {
+    for (const key of Object.keys(retryStorageCounters)) {
+      for (const count of [0, Number.MAX_SAFE_INTEGER]) {
+        const diagnostics = { retry_storage: { [key]: count } }
+        expect(normalizeActivity({ ...activity, diagnostics }).diagnostics).toEqual(diagnostics)
+      }
+      for (const count of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, '3', true, null, [], {}]) {
+        expect(normalizeActivity({ ...activity, diagnostics: { retry_storage: { [key]: count } } }).diagnostics).toBeUndefined()
+      }
+    }
+  })
+  it('projects periodic Unix counters and Windows nested limits without aliases or private fields', () => {
+    const unix = { policy: 'verified_remote_prefix', disk_limit_bytes: 4096, cache_limit_bytes: 1024,
+      replay_headroom_bytes: 1024, working_disk_limit_bytes: 3072, working_disk_reserved_bytes: 512,
+      cache_pack_limit: 2, remote_limit_bytes: 8192, core_memory_limit_bytes: 2048,
+      replay_worker_limit: 1, replay_queue_limit: 1, remote_reserved: 0, reserved_unwritten_bytes: 0,
+      retained_disk_allocated_bytes: 512, download_bytes: 64, download_reservations: 2,
+      resource_waiting: false, capture_complete: false, checkpoint_healthy: true, waiting_on: 'remote_replay' }
+    const limits = { disk_bytes: 4096, memory_bytes: 2048, cache_bytes: 1024, cache_packs: 2,
+      workers: 1, queued_requests: 1, max_references: 256, max_artifacts: 32, remote_bytes: 8192 }
+    const windows = { format: 'retry_storage_v5', replay_policy: 'verified_remote_prefix',
+      fresh_source_bytes: 100, remote_reserved_bytes: 0, limits }
+    for (const retry_storage of [unix, windows]) {
+      const dirty = { ...retry_storage, path: '/private/path', error: 'private error', operation_id: 'private id',
+        ...('limits' in retry_storage && { limits: { ...limits, path: 'private', header: { secret: 'private' },
+          disk_limit_bytes: 99, resource_waiting: true } }) }
+      const parsed = normalizeActivity({ ...activity, diagnostics: { retry_storage: dirty } })
+      expect(parsed.diagnostics).toEqual({ retry_storage })
+      expect(normalizeActivity(parsed).diagnostics).toEqual({ retry_storage })
+      expect(JSON.stringify(parsed)).not.toContain('private')
+    }
+    expect(normalizeActivity({ ...activity, diagnostics: { retry_storage: {
+      remote_reserved: null, checkpoint_healthy: false, limits: {}, resource_waiting: null,
+    } } }).diagnostics).toEqual({ retry_storage: { checkpoint_healthy: false } })
+  })
+  it('bounds every nested frozen limit independently and omits empty or malformed limits', () => {
+    for (const key of Object.keys(retryStorageLimitCounters)) {
+      for (const count of [0, Number.MAX_SAFE_INTEGER]) {
+        const diagnostics = { retry_storage: { limits: { [key]: count } } }
+        expect(normalizeActivity({ ...activity, diagnostics }).diagnostics).toEqual(diagnostics)
+      }
+      for (const count of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, NaN, Infinity, '3', true, false, null, [], {}]) {
+        expect(normalizeActivity({ ...activity, diagnostics: {
+          retry_storage: { limits: { [key]: count } },
+        } }).diagnostics).toBeUndefined()
+      }
+    }
+    for (const limits of [null, [], {}, true, 0, 'private', { header: { disk_bytes: 1 } }]) {
+      expect(normalizeActivity({ ...activity, diagnostics: { retry_storage: { limits } } }).diagnostics).toBeUndefined()
+    }
+  })
+  it('keeps boolean tokens distinct from integers and admits only exact scheduler stages', () => {
+    for (const key of ['resource_waiting', 'capture_complete', 'checkpoint_healthy']) {
+      for (const value of [false, true]) {
+        const diagnostics = { retry_storage: { [key]: value } }
+        expect(normalizeActivity({ ...activity, diagnostics }).diagnostics).toEqual(diagnostics)
+      }
+      for (const value of [0, 1, -1, 1.5, 'true', 'false', null, [], {}]) {
+        expect(normalizeActivity({ ...activity, diagnostics: { retry_storage: { [key]: value } } }).diagnostics).toBeUndefined()
+      }
+    }
+    for (const waiting_on of Object.keys(retryWaitingStages)) {
+      const diagnostics = { retry_storage: { waiting_on } }
+      expect(normalizeActivity({ ...activity, diagnostics }).diagnostics).toEqual(diagnostics)
+    }
+    for (const waiting_on of [true, false, 0, 1, null, [], {}, 'disk_full', 'network_starved',
+      'provider_revoked', 'retained_disk/private', ' upload_capacity', 'UPLOAD_CAPACITY', '__proto__', 'constructor']) {
+      expect(normalizeActivity({ ...activity, diagnostics: { retry_storage: { waiting_on } } }).diagnostics).toBeUndefined()
+    }
+  })
+  it('accepts only exact retry policy/format literals and never promotes private engine documents', () => {
+    for (const key of ['policy', 'replay_policy']) {
+      const diagnostics = { retry_storage: { [key]: 'verified_remote_prefix' } }
+      expect(normalizeActivity({ ...activity, diagnostics }).diagnostics).toEqual(diagnostics)
+    }
+    for (const format of ['quicksave-unix-capture-v4', 'retry_storage_v4', 'retry_storage_v5']) {
+      const diagnostics = { retry_storage: { format } }
+      expect(normalizeActivity({ ...activity, diagnostics }).diagnostics).toEqual(diagnostics)
+    }
+    for (const invalid of [null, true, 0, [], {}, 'legacy_fixed_v1', 'retry_storage_v6',
+      'verified_remote_prefix/private', ' verified_remote_prefix', 'VERIFIED_REMOTE_PREFIX']) {
+      expect(normalizeActivity({ ...activity, diagnostics: { retry_storage: {
+        policy: invalid, replay_policy: invalid, format: invalid,
+      } } }).diagnostics).toBeUndefined()
+    }
+    for (const diagnostics of [{ retry_storage: [] }, { retry_storage: {} },
+      { detail_json: { retry_storage: { replay_remote_bytes: 3 } } },
+      { retry_storage: { detail_json: { replay_remote_bytes: 3 }, waiting_on: 'private' } }]) {
+      expect(normalizeActivity({ ...activity, diagnostics }).diagnostics).toBeUndefined()
+    }
+    expect(normalizeActivity({ ...activity, detail_json: { retry_storage: {
+      policy: 'verified_remote_prefix', replay_remote_bytes: 3,
+    } } }).diagnostics).toBeUndefined()
+  })
+  it('allowlists completion-only activity only for a completed retryable backup', () => {
+    const completed = { ...activity, kind: 'upload', state: 'completed', canRetry: true, completionOnly: true }
+    for (const kind of ['upload', 'autosave']) {
+      const row = { ...completed, kind }
+      const normalized = normalizeActivity(row)
+      expect(normalized.completionOnly).toBe(true)
+      expect(normalizeActivity(normalized)).toEqual(normalized)
+      expect(normalizeDashboard({ ...dashboard, activity: [row] }).activity[0].completionOnly).toBe(true)
+    }
+    for (const patch of [
+      { kind: 'download' }, { kind: 'delete' }, { kind: 'connect' },
+      { state: 'running' }, { state: 'failed' }, { state: 'cancelled' }, { state: 'interrupted' },
+      { canRetry: false }, { canRetry: 'true' },
+      ...[false, 'true', 1, null, {}, undefined].map((completionOnly) => ({ completionOnly })),
+      { completionOnly: undefined, phase: 'reconciling', completedBytes: 4096, totalBytes: 4096,
+        diagnostics: { completionOnly: true } },
+    ]) expect(normalizeActivity({ ...completed, ...patch }).completionOnly).toBeUndefined()
   })
   it('does not infer recovery or retry capability from operation kind, failure, or truthy text', () => {
     expect(normalizeActivity({ ...activity, kind: 'download', state: 'interrupted' }).canRecover).toBe(false)
@@ -571,6 +779,9 @@ describe('native file pickers', () => {
     expect(await chooseFiles()).toEqual([paths.file])
     expect(open).toHaveBeenNthCalledWith(1, { title: 'Test folder', directory: true, multiple: false })
     expect(open).toHaveBeenNthCalledWith(2, { title: 'Add files to QuickSave', directory: false, multiple: true })
+    vi.mocked(open).mockResolvedValueOnce(null)
+    expect(await chooseFolder()).toBeNull()
+    expect(open).toHaveBeenNthCalledWith(3, { directory: true, multiple: false })
     vi.mocked(open).mockResolvedValueOnce(Array.from({ length: 513 }, () => paths.file))
     await expect(chooseFiles()).rejects.toThrow('512')
   })

@@ -453,7 +453,7 @@ impl NativeBatchRuntime {
             .as_array()
             .context("Native software snapshot missing")?
         {
-            if record["tracked"] == true && record["providerId"] == provider {
+            if FrozenNativePlan::is_app_candidate(record, &provider) {
                 let id = dto::id(record, "id")?.to_owned();
                 ensure!(
                     available.insert(id, record.clone()).is_none(),
@@ -463,15 +463,17 @@ impl NativeBatchRuntime {
         }
         let ids = match selected {
             Some(ids) => {
-                ensure!(ids.iter().all(|id|available.contains_key(id)),
-                    "Every selected software instance must already be tracked for this exact provider");
+                ensure!(
+                    ids.iter().all(|id| available.contains_key(id)),
+                    "Select tracked applications bound to this provider. Back up Unassigned sources separately by selecting their files."
+                );
                 ids
             }
             None => available.keys().cloned().collect(),
         };
         ensure!(
             !ids.is_empty() && ids.len() <= MAX_APPS_PER_PLAN,
-            "Select 1–4096 genuinely tracked software instances"
+            "Select 1–4096 tracked applications bound to this provider"
         );
         let id = Uuid::new_v4();
         let mut plans = Vec::with_capacity(ids.len());
@@ -507,7 +509,7 @@ impl NativeBatchRuntime {
                 .as_array()
                 .context("Native software snapshot missing")?
                 .iter()
-                .filter(|record| record["tracked"] == true && record["providerId"] == provider)
+                .filter(|record| FrozenNativePlan::is_app_candidate(record, &provider))
                 .map(|record| dto::id(record, "id"))
                 .collect::<Result<BTreeSet<_>>>()?;
             ensure!(
@@ -1579,6 +1581,7 @@ impl WorkingNativeBatchBackend {
         let params = json!({
             "softwareId":plan.software_id,"providerId":plan.provider_id,
             "_nativeBatchPlanId":plan.native_plan_id.to_string(),
+            "_nativeRetryPolicy":plan.retry_storage_policy,
         });
         let scope = service.source_scope(&params)?;
         let retry_plan = RetryPlan {

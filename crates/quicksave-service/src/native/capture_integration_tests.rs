@@ -58,10 +58,14 @@ use uuid::Uuid;
 const SOFTWARE: &str = "fixture-steam-software";
 const INSTANCE: &str = "steam:480@fixture-installation";
 const CANONICAL: &str = "steam:480";
+const MANUAL: &str = "quicksave.manual.1e1051d9-7681-4d0d-b0a9-af76a20bc887";
 const MAX_APP_FILES: usize = 64;
 const MAX_APP_BYTES: usize = 1024 * 1024;
 const MAX_DOCUMENT_BYTES: u64 = 1024 * 1024;
 const MAX_IO_KEYS: usize = 1024;
+
+#[path = "pending_restart_tests.rs"]
+mod pending_restart_tests;
 type SourceFuture<'a, T> = Pin<Box<dyn Future<Output = SourceResult<T>> + Send + 'a>>;
 
 #[derive(Clone, Default)]
@@ -334,6 +338,16 @@ struct PreparedWork {
     full_evidence: Option<Value>,
     controller: Arc<crate::capture::CaptureController>,
     publication_checks: Arc<AtomicUsize>,
+    retry_attempt: crate::retry_authority::Attempt,
+    retry_owner: Arc<dyn noland_state_agent::native_retry::NativeRetryAuthority>,
+    retry_scope: quicksave_noland::retry_control::RetryScope,
+}
+
+#[derive(Clone, Copy)]
+enum FixtureSource {
+    App { session_leaf: bool },
+    PendingRestart,
+    Unassigned { leaf: bool },
 }
 
 struct Fixture {
@@ -345,6 +359,7 @@ struct Fixture {
     master: MasterKey,
     provider_id: String,
     app: AppId,
+    instance: &'static str,
     source: PathBuf,
     data: PathBuf,
     initial_files: BTreeMap<String, Vec<u8>>,
@@ -354,6 +369,17 @@ struct Fixture {
 
 impl Fixture {
     fn create() -> Result<Self> {
+        Self::create_with_session_leaf(false)
+    }
+
+    fn create_with_session_leaf(session_leaf: bool) -> Result<Self> {
+        Self::create_with_source(FixtureSource::App { session_leaf })
+    }
+
+    fn create_with_source(kind: FixtureSource) -> Result<Self> {
+        let session_leaf = matches!(kind, FixtureSource::App { session_leaf: true });
+        let unassigned = matches!(kind, FixtureSource::Unassigned { .. });
+        let manual_leaf = matches!(kind, FixtureSource::Unassigned { leaf: true });
         let temporary_parent = std::env::temp_dir().canonicalize()?;
         let approved = temporary_parent.join("opencode");
         let temporary = tempfile::Builder::new()
@@ -367,20 +393,33 @@ impl Fixture {
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
         let data = base.join("workspace");
         let source_data = base.join("source-native-state");
-        let source = base.join("Isolated Fixture.app");
+        let source = if session_leaf {
+            base.join("editor-data/drafts")
+        } else {
+            base.join("Isolated Fixture.app")
+        };
         let home = base.join("synthetic-home");
         let remote = base.join("isolated-local-provider");
         for path in [&source, &home, &remote, &source_data] {
-            fs::create_dir(path)?;
+            fs::create_dir_all(path)?;
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
+        let restart = matches!(kind, FixtureSource::PendingRestart);
+        let byte_bound = if restart {
+            16 * 1024 * 1024
+        } else {
+            MAX_APP_BYTES
+        };
         let initial_files = BTreeMap::from([
-            ("save.dat".to_owned(), vec![0x51; 8 * 1024]),
+            (
+                "save.dat".to_owned(),
+                vec![0x51; if restart { 9 * 1024 * 1024 } else { 8 * 1024 }],
+            ),
             ("profile/slot.dat".to_owned(), vec![0x62; 4 * 1024]),
         ]);
         ensure!(
             initial_files.len() <= MAX_APP_FILES
-                && initial_files.values().map(Vec::len).sum::<usize>() <= MAX_APP_BYTES,
+                && initial_files.values().map(Vec::len).sum::<usize>() <= byte_bound,
             "bounded synthetic application fixture"
         );
         fs::create_dir(source.join("profile"))?;
@@ -442,11 +481,12 @@ impl Fixture {
         let mut policy = TrackingPolicy::new(&data);
         policy.supports_metadata_snapshots = true;
         policy.supports_deletion_snapshots = true;
-        policy.max_file_bytes = MAX_APP_BYTES as u64;
+        policy.max_file_bytes = byte_bound as u64;
 
         policy.excluded_paths = vec![source_data.clone(), home.clone(), remote.clone()];
         let tracking = Arc::new(TrackingAdapter {
             tracker: Mutex::new(None),
+            saved_index_startup: Default::default(),
             store: store.clone(),
             engine: None,
             observation: Mutex::new(None),
@@ -466,27 +506,63 @@ impl Fixture {
         assert!(tracking.engine.is_none());
         assert!(tracking.observation.lock().unwrap().is_none());
 
-        let app = AppId::steam(480);
-        let mut identity = AppIdentity::new(app.clone(), "Synthetic native capture fixture");
-        identity.steam_app_id = Some(480);
-        identity.launcher = Some(LauncherKind::Steam);
-        identity.identity_confidence = 1.0;
+        let name = "Synthetic native capture fixture";
+        let instance = if unassigned { MANUAL } else { INSTANCE };
+        let app = if unassigned {
+            AppId(instance.into())
+        } else {
+            AppId::steam(480)
+        };
+        let identity = (!unassigned).then(|| {
+            let mut identity = AppIdentity::new(app.clone(), name);
+            identity.steam_app_id = Some(480);
+            identity.launcher = Some(LauncherKind::Steam);
+            identity.identity_confidence = 1.0;
+            identity
+        });
         let root =
             SafeRoot::open(&source).context("fixture creation: open actual native consent root")?;
         let root_identity = root
             .identity()
             .context("fixture creation: obtain actual native root identity")?;
-        // Both the installation identity and its canonical source identity are
-        // signed by actual Tracker approval, not patched into state afterwards.
-        tracking.call(
-            "approve_software",
-            &json!({
-                "softwareId":SOFTWARE,"appId":INSTANCE,"name":identity.display_name,
-                "sourceIdentity":identity,"providerId":provider_id,
-                "roots":[{"path":source,"role":"save"}],
-                "_approvedPaths":[{"path":source,"kind":"directory","identity":root_identity}],
-            }),
-        ).context("fixture creation: real Tracker approval of distinct workspace, installation, and canonical IDs")?;
+        let (mut roots, mut proofs) = if manual_leaf {
+            let stamp = root.file_metadata("save.dat")?;
+            (
+                vec![json!({"path":source,"role":"manual","allowedFiles":["save.dat"]})],
+                vec![json!({"path":source.join("save.dat"),"kind":"file",
+                    "identity":quicksave_state::NativeFileStampID::from(&stamp),
+                    "parentIdentity":root_identity,"stamp":stamp})],
+            )
+        } else {
+            let role = if unassigned { "manual" } else { "save" };
+            (
+                vec![json!({"path":source,"role":role})],
+                vec![json!({"path":source,"kind":"directory","identity":root_identity})],
+            )
+        };
+        if session_leaf {
+            let parent = source.parent().context("fixture drafts parent")?;
+            fs::write(parent.join("session.gvariant"), b"synthetic saved session")?;
+            fs::write(parent.join("unrelated.txt"), b"not approved")?;
+            let handle = SafeRoot::open(parent)?;
+            let stamp = handle.file_metadata("session.gvariant")?;
+            roots.push(json!({"path":parent,"role":"save","allowedFiles":["session.gvariant"]}));
+            proofs.push(json!({"path":parent.join("session.gvariant"),"kind":"file",
+                "identity":quicksave_state::NativeFileStampID::from(&stamp),
+                "parentIdentity":handle.identity()?,"stamp":stamp}));
+        }
+        // The actual Tracker signs the instance and exact roots. Evidence is
+        // included only for the app fixture, never added to an Unassigned record.
+        tracking
+            .call(
+                "approve_software",
+                &json!({
+                    "softwareId":SOFTWARE,"appId":instance,"name":name,
+                    "sourceIdentity":identity,"providerId":provider_id,
+                    "roots":roots,"_approvedPaths":proofs,
+                }),
+            )
+            .context("fixture creation: real Tracker approval of source identity and roots")?;
         assert!(store
             .verify_tracking_grant(SOFTWARE)
             .context("fixture creation: verify real Tracker-issued device grant")?);
@@ -494,11 +570,15 @@ impl Fixture {
             .software_record(SOFTWARE)
             .context("fixture creation: read approved workspace software row")?;
         assert_eq!(record["id"], SOFTWARE);
-        assert_eq!(record["appId"], INSTANCE);
-        assert_eq!(record["sourceIdentity"]["app_id"], CANONICAL);
-        assert_ne!(SOFTWARE, INSTANCE);
-        assert_ne!(SOFTWARE, CANONICAL);
-        assert_ne!(INSTANCE, CANONICAL);
+        assert_eq!(record["appId"], instance);
+        assert_ne!(SOFTWARE, instance);
+        if unassigned {
+            assert!(record["sourceIdentity"].is_null());
+        } else {
+            assert_eq!(record["sourceIdentity"]["app_id"], CANONICAL);
+            assert_ne!(SOFTWARE, CANONICAL);
+            assert_ne!(instance, CANONICAL);
+        }
 
         // Explicit fixture-only native boot; do not use AgentConfig::from_env,
         // Harness::exec, recover(), observer.start(), or source host discovery.
@@ -529,8 +609,15 @@ impl Fixture {
             })
             .context("fixture creation: boot explicit native-only source StateAgent")?,
         );
-        let source_identity: AppIdentity =
-            serde_json::from_value(record["sourceIdentity"].clone())?;
+        // The source adapter requires a catalog ID/label even for a manual
+        // namespace. This transport value is not evidence in the signed record.
+        let source_identity: AppIdentity = if unassigned {
+            let key =
+                quicksave_tracking::capture_storage_key(instance, record.get("sourceIdentity"))?;
+            AppIdentity::new(AppId(key.into()), name)
+        } else {
+            serde_json::from_value(record["sourceIdentity"].clone())?
+        };
         let approved_roots = record["roots"]
             .as_array()
             .context("actual signed Tracker roots are unavailable")?
@@ -573,6 +660,7 @@ impl Fixture {
             master,
             provider_id,
             app,
+            instance,
             source,
             data,
             initial_files,
@@ -581,6 +669,14 @@ impl Fixture {
     }
 
     fn prepare(&self, selected: Option<&[String]>) -> Result<PreparedWork> {
+        self.prepare_with_publication_hook(selected, None)
+    }
+
+    fn prepare_with_publication_hook(
+        &self,
+        selected: Option<&[String]>,
+        publication_hook: Option<Arc<dyn Fn() -> SourceResult<()> + Send + Sync>>,
+    ) -> Result<PreparedWork> {
         let input = json!({
             "softwareId":SOFTWARE,"providerId":self.provider_id,"fileIds":selected,
         });
@@ -589,17 +685,17 @@ impl Fixture {
             .call("prepare_upload_scope", &input)
             .context("fixture prepare: freeze actual Tracker metadata work")?;
         assert_eq!(work["softwareId"], SOFTWARE);
-        assert_eq!(work["appId"], INSTANCE);
-        assert_eq!(work["sourceIdentity"]["app_id"], CANONICAL);
-        assert_eq!(
-            work["authorization"]["trackingScope"]["softwareId"],
-            SOFTWARE
-        );
-        assert_eq!(work["authorization"]["trackingScope"]["appId"], INSTANCE);
-        assert_eq!(
-            work["authorization"]["trackingScope"]["sourceIdentity"]["app_id"],
-            CANONICAL
-        );
+        assert_eq!(work["appId"], self.instance);
+        let tracking_scope = &work["authorization"]["trackingScope"];
+        assert_eq!(tracking_scope["softwareId"], SOFTWARE);
+        assert_eq!(tracking_scope["appId"], self.instance);
+        if self.instance == MANUAL {
+            assert!(work["sourceIdentity"].is_null());
+            assert!(tracking_scope.get("sourceIdentity").is_none());
+        } else {
+            assert_eq!(work["sourceIdentity"]["app_id"], CANONICAL);
+            assert_eq!(tracking_scope["sourceIdentity"]["app_id"], CANONICAL);
+        }
         let frozen = self
             .store
             .software_record(SOFTWARE)
@@ -609,7 +705,7 @@ impl Fixture {
             "real frozen work must have a durable pointer"
         );
         assert_eq!(frozen["pendingWork"]["scope"]["softwareId"], SOFTWARE);
-        assert_eq!(frozen["pendingWork"]["scope"]["appId"], INSTANCE);
+        assert_eq!(frozen["pendingWork"]["scope"]["appId"], self.instance);
         assert_eq!(frozen["pendingWork"]["scope"]["workId"], work["workId"]);
         assert_eq!(
             work["captureSource"]["stage"],
@@ -633,6 +729,7 @@ impl Fixture {
         assert!(scope.node_count <= MAX_APP_FILES);
         let full_evidence = match controller.full_scope_authority(&scope)? {
             Some(authority) => {
+                assert_ne!(self.instance, MANUAL);
                 authority.revalidate()?;
                 let evidence = authority.evidence()?;
                 let untouched = evidence.clone();
@@ -698,13 +795,15 @@ impl Fixture {
                     .context("actual source key must retain its approved Tracker root ID")?;
             assert_eq!(
                 key.logical_root,
-                quicksave_noland::native_capture_root_token(CANONICAL, &root_id)?
+                quicksave_noland::native_capture_root_token(self.app.as_str(), &root_id)?
             );
-            assert_ne!(
-                key.logical_root,
-                quicksave_noland::native_capture_root_token(INSTANCE, &root_id)?,
-                "source logical roots bind the canonical app, not the installation ID"
-            );
+            if self.instance != MANUAL {
+                assert_ne!(
+                    key.logical_root,
+                    quicksave_noland::native_capture_root_token(self.instance, &root_id)?,
+                    "source logical roots bind the canonical app, not the installation ID"
+                );
+            }
         }
         let selection = NativeSelection {
             version: 1,
@@ -720,7 +819,7 @@ impl Fixture {
             } else {
                 NativeCoverage::SelectedNodes
             },
-            software_instance_id: Some(INSTANCE.into()),
+            software_instance_id: Some(self.instance.into()),
         };
         let selection = NativeSelection::parse(&serde_json::to_value(selection)?).context(
             "fixture prepare: validate typed source selection with installation binding",
@@ -735,6 +834,72 @@ impl Fixture {
             !access.read_only && access.repository_key == self.master.0,
             "native synthetic provider key/write authority changed"
         );
+        // Actual production approval and device persistence, with only the
+        // provider replaced by the fixture's real isolated LocalStorage owner.
+        let original = self.tracking.original_work(
+            &record,
+            dto::id(&work, "workId")?,
+            work["generation"].as_u64().context("original generation")?,
+        )?;
+        let identity = self
+            .storage
+            .storage_identity()
+            .context("fixture provider identity")?;
+        let identity_bytes = serde_json::to_vec(&identity)?;
+        let mut repository = blake3::Hasher::new_keyed(&self.master.0);
+        repository.update(b"noland-repository-cache-v2\0");
+        repository.update(&identity_bytes);
+        let binding = quicksave_noland::retry_control::RetryProviderBinding {
+            repository: *blake3::hash(repository.finalize().to_hex().as_bytes()).as_bytes(),
+            provider_identity: *blake3::hash(&identity_bytes).as_bytes(),
+            key_binding: noland_storage::retry_storage::replay_key_binding(&self.master),
+        };
+        let policy = quicksave_noland::retry_control::native_retry_policy();
+        let approval = Arc::new(crate::retry_authority::from_original(
+            &original,
+            operation,
+            selection.roots_fingerprint.clone(),
+            binding,
+            policy.clone(),
+            pin.clone(),
+        )?);
+        let retry_tracking = self.tracking.clone();
+        let retry_store = self.store.clone();
+        let retry_work = work.clone();
+        let retry_provider = self.provider_id.clone();
+        let retry_pin = pin.clone();
+        let retry_guard: PublishGuard = Arc::new(move || {
+            retry_pin.verify()?;
+            ensure!(
+                retry_store.provider_writable(&retry_provider)?,
+                "Original provider grant revoked"
+            );
+            retry_tracking.verify_upload_authority(SOFTWARE, &retry_provider, false, &retry_work)
+        });
+        retry_guard()?;
+        let retry_attempt = crate::retry_authority::Attempt::new(approval.clone(), original);
+        let retry_scope = quicksave_noland::retry_control::RetryScope {
+            operation,
+            app: self.app.as_str().into(),
+            provider: self.provider_id.clone(),
+            native_selection: serde_json::to_value(&selection)?,
+            repository: binding.repository,
+            provider_identity: binding.provider_identity,
+            key_binding: binding.key_binding,
+            replay_policy: noland_storage::retry_storage::ReplayPolicy::VerifiedRemotePrefix,
+            limits: serde_json::from_value(policy["limits"].clone())?,
+        };
+        let retry_root = quicksave_noland::retry_control::RetryAuthorityRoot::create(
+            &self.data.join("retry-authority-fixture"),
+        )?;
+        let retry_owner = quicksave_noland::retry_control::open_device_retry_authority(
+            &retry_root,
+            self.store.clone(),
+            retry_scope.clone(),
+            approval,
+            true,
+        )?;
+        self.agent.native_set_retry_authority(retry_owner.clone())?;
         // Direct LocalStorage execution still gets the exact source SDK
         // submission MAC. A restart must pass the REAL SDK's read-only replay
         // verifier before reattachment; the test cannot authorize itself using
@@ -780,7 +945,11 @@ impl Fixture {
                     StateError::Conflict(
                         "real service capture/root/provider authority refused publication".into(),
                     )
-                })
+                })?;
+                if let Some(hook) = &publication_hook {
+                    hook()?;
+                }
+                Ok(())
             }),
         )?;
         let now = Utc::now();
@@ -802,6 +971,9 @@ impl Fixture {
             full_evidence,
             controller,
             publication_checks,
+            retry_attempt,
+            retry_owner,
+            retry_scope,
         })
     }
 
@@ -964,8 +1136,8 @@ impl Fixture {
             )
             .context("fixture receipt: verify actual Tracker completion binding and device MAC")?;
         assert_eq!(completion["softwareId"], SOFTWARE);
-        assert_eq!(completion["appId"], CANONICAL);
-        assert_eq!(completion["softwareInstanceId"], INSTANCE);
+        assert_eq!(completion["appId"], self.app.as_str());
+        assert_eq!(completion["softwareInstanceId"], self.instance);
         assert_eq!(completion["captureReceipt"]["scope"], sealed["scope"]);
         assert_eq!(completion["captureReceipt"]["grant"], sealed["grant"]);
         assert_eq!(
@@ -1018,6 +1190,17 @@ impl Fixture {
     }
 
     async fn read_payload(&self, manifest: &BundleManifest, relative: &str) -> Result<Vec<u8>> {
+        self.read_payload_bounded(manifest, relative, MAX_APP_BYTES)
+            .await
+    }
+
+    async fn read_payload_bounded(
+        &self,
+        manifest: &BundleManifest,
+        relative: &str,
+        limit: usize,
+    ) -> Result<Vec<u8>> {
+        ensure!(limit <= 16 * 1024 * 1024, "bounded restart fixture payload");
         // Independent actual source pack AEAD/decompression/hash verification,
         // not a read from the live source or QuickSave's other storage engine.
         let file = manifest
@@ -1026,7 +1209,7 @@ impl Fixture {
             .find(|file| file.relative_path == relative)
             .context("authenticated manifest omitted requested fixture file")?;
         ensure!(
-            file.file_type == "file" && file.size <= MAX_APP_BYTES as u64,
+            file.file_type == "file" && file.size <= limit as u64,
             "bounded regular fixture payload"
         );
         let index = noland_storage::read_pack_index(
@@ -1055,8 +1238,7 @@ impl Fixture {
                 &self.master,
             )?;
             ensure!(
-                plaintext.len() as u64 == chunk.size
-                    && bytes.len() + plaintext.len() <= MAX_APP_BYTES,
+                plaintext.len() as u64 == chunk.size && bytes.len() + plaintext.len() <= limit,
                 "bounded authenticated chunk assembly"
             );
             bytes.extend_from_slice(&plaintext);
@@ -1154,9 +1336,206 @@ fn assert_marker_order(io: &FixtureIo) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actual_retry_authority_hot_lease_binds_original_scope_without_vault_reads() -> Result<()> {
+    use quicksave_noland::retry_control::NativeRetryApproval;
+    let fixture = Fixture::create()?;
+    let prepared = fixture.prepare(None)?;
+    let lease = prepared
+        .retry_attempt
+        .approval
+        .approve(&prepared.retry_scope)?;
+    assert_eq!(
+        lease.revision(),
+        prepared.work["generation"].as_u64().unwrap()
+    );
+    let before = fixture.vault.access_log()?;
+    for _ in 0..10 {
+        lease.revalidate()?;
+    }
+    assert_eq!(fixture.vault.access_log()?, before);
+    for field in 0..8 {
+        let mut changed = prepared.retry_scope.clone();
+        match field {
+            0 => changed.operation = Uuid::new_v4(),
+            1 => changed.provider.push_str("-different"),
+            2 => changed.repository[0] ^= 1,
+            3 => changed.provider_identity[0] ^= 1,
+            4 => changed.key_binding[0] ^= 1,
+            5 => changed.native_selection["roots_fingerprint"] = json!("different"),
+            6 => changed.native_selection["software_instance_id"] = json!("different"),
+            _ => changed.limits.disk_bytes += 1,
+        }
+        assert!(prepared.retry_attempt.approval.approve(&changed).is_err());
+    }
+    let registry = crate::retry_authority::Registry::default();
+    let epoch = registry.epoch()?;
+    registry.register(epoch, &prepared.retry_attempt.approval)?;
+    let guard_calls = Arc::new(AtomicUsize::new(0));
+    let guard = prepared.retry_attempt.guard({
+        let registry = registry.clone();
+        let guard_calls = guard_calls.clone();
+        Arc::new(move || {
+            guard_calls.fetch_add(1, Ordering::AcqRel);
+            let _changing = registry.changing(Some(SOFTWARE), None)?;
+            assert!(registry.epoch().is_err());
+            Ok(())
+        })
+    });
+    // Reject an event arriving during publication, then reject before invoking
+    // the checked callback on any later use of that same operation lease.
+    assert!(guard().is_err());
+    assert!(guard().is_err());
+    assert_eq!(guard_calls.load(Ordering::Acquire), 1);
+    assert!(lease.revalidate().is_err());
+    assert!(registry
+        .register(epoch, &prepared.retry_attempt.approval)
+        .is_err());
+    assert!(prepared.retry_owner.load().is_err());
+    assert!(prepared.retry_owner.directory().is_err());
+    assert!(prepared.retry_owner.journal_key().is_err());
+    assert!(fixture
+        .data
+        .join("retry-authority-fixture")
+        .join(prepared.operation.to_string())
+        .join(".cas.lock")
+        .exists());
+    assert!(!prepared.retry_attempt.stop());
+    fixture
+        .agent
+        .native_clear_retry_authority(prepared.operation);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_lease_has_no_elapsed_timeout_and_still_checks_publication_authority() -> Result<()> {
+    let fixture = Fixture::create()?;
+    let prepared = fixture.prepare(None)?;
+    let original = prepared.retry_attempt.original.clone();
+    let guard = prepared.retry_attempt.guard(Arc::new(move || original.revalidate()));
+    guard()?;
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    assert!(!prepared.retry_attempt.is_revoked());
+    guard()?;
+    // This bypasses service mutation events; the fresh boundary check still
+    // catches a real protected provider revocation before publication.
+    fixture.store.disconnect_provider(&fixture.provider_id)?;
+    assert!(!prepared.retry_attempt.is_revoked());
+    assert!(guard().is_err());
+    prepared.retry_attempt.stop();
+    fixture.agent.native_clear_retry_authority(prepared.operation);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actual_retry_approval_preserves_frozen_v4_budget_and_pack_target_matrix() -> Result<()> {
+    use quicksave_noland::retry_control::{NativeRetryApproval, RetryProviderBinding};
+    let fixture = Fixture::create()?;
+    let prepared = fixture.prepare(None)?;
+    let record = fixture.store.software_record(SOFTWARE)?;
+    let original = fixture.tracking.original_work(
+        &record,
+        dto::id(&prepared.work, "workId")?,
+        prepared.work["generation"].as_u64().unwrap(),
+    )?;
+    assert_eq!(prepared.retry_scope.limits.disk_bytes, 4_u64 << 30);
+    assert_eq!(prepared.retry_scope.limits.cache_bytes, 2_147_614_720);
+    for readers in [1, 10] {
+        for target in [32_u64 << 20, 512_u64 << 20] {
+            let mut scope = prepared.retry_scope.clone();
+            scope.limits.disk_bytes = 384 << 20;
+            scope.limits.cache_bytes = 128 << 20;
+            scope.limits.workers = readers;
+            scope.limits.queued_requests = readers;
+            let policy = scope.policy_for_pack_target(target);
+            let frozen = serde_json::to_vec(&policy)?;
+            let scope_bytes = serde_json::to_vec(&scope)?;
+            let approval = crate::retry_authority::from_original(
+                &original,
+                prepared.operation,
+                prepared.selection.roots_fingerprint.clone(),
+                RetryProviderBinding {
+                    repository: scope.repository,
+                    provider_identity: scope.provider_identity,
+                    key_binding: scope.key_binding,
+                },
+                policy,
+                fixture.tracking.pin_scope(&record)?,
+            )?;
+            assert_eq!(approval.approved_limits()?, scope.limits);
+            let lease = approval.approve(&scope)?;
+            assert_eq!(lease.pack_target_bytes(), target);
+            assert_eq!(
+                lease.revision(),
+                prepared.work["generation"].as_u64().unwrap()
+            );
+            assert_eq!(
+                serde_json::to_vec(&scope.policy_for_pack_target(lease.pack_target_bytes()))?,
+                frozen
+            );
+            assert_eq!(serde_json::to_vec(&scope)?, scope_bytes);
+            assert_eq!(original.work()?, prepared.work);
+            let mut changed = scope.clone();
+            changed.limits.workers += 1;
+            assert!(approval.approve(&changed).is_err());
+            changed = scope;
+            changed.limits.disk_bytes = prepared.retry_scope.limits.disk_bytes;
+            changed.limits.cache_bytes = prepared.retry_scope.limits.cache_bytes;
+            assert!(approval.approve(&changed).is_err());
+        }
+    }
+    prepared.retry_attempt.stop();
+    fixture
+        .agent
+        .native_clear_retry_authority(prepared.operation);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn actual_retry_authority_capture_commit_and_download() -> Result<()> {
+    let fixture = Fixture::create()?;
+    let prepared = fixture.prepare(None)?;
+    let committed = fixture.execute(&prepared).await?;
+    assert!(prepared.retry_owner.load()?.is_some());
+    for (relative, bytes) in &fixture.initial_files {
+        assert_eq!(fixture.read_payload(&committed, relative).await?, *bytes);
+    }
+    // Source execution has returned and joined its workers; only now revoke
+    // the lease and release the source registry's persistent owner.
+    assert!(prepared.retry_attempt.stop());
+    fixture
+        .agent
+        .native_clear_retry_authority(prepared.operation);
+    assert_eq!(fixture.complete(&prepared)?["sourceConfirmed"], true);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_tracker_source_capture_confirms_original_work_and_additive_empty_history(
 ) -> Result<()> {
     actual_full_capture_history(false).await
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn linux_split_state_capture_commits_a_leaf_and_tree_without_unapproved_siblings(
+) -> Result<()> {
+    let fixture = Fixture::create_with_session_leaf(true)?;
+    let prepared = fixture.prepare(None)?;
+    let bundle = fixture.execute(&prepared).await?;
+    assert_eq!(bundle.mode, BackupMode::CompleteApplication);
+    assert_eq!(
+        fixture.read_payload(&bundle, "session.gvariant").await?,
+        b"synthetic saved session"
+    );
+    for (relative, bytes) in &fixture.initial_files {
+        assert_eq!(fixture.read_payload(&bundle, relative).await?, *bytes);
+    }
+    assert!(!bundle
+        .files
+        .iter()
+        .any(|file| file.relative_path == "unrelated.txt"));
+    assert_eq!(fixture.complete(&prepared)?["sourceConfirmed"], true);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1397,6 +1776,49 @@ async fn actual_full_capture_history(encrypted_state: bool) -> Result<()> {
         fixture.initial_files[removed]
     );
     assert_marker_order(&fixture.storage.snapshot());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unassigned_native_selections_commit_without_synthetic_app_evidence() -> Result<()> {
+    for leaf in [true, false] {
+        let fixture = Fixture::create_with_source(FixtureSource::Unassigned { leaf })?;
+        let indexed = fixture
+            .tracking
+            .call("scan_metadata", &json!({"softwareId":SOFTWARE}))?;
+        assert_eq!(indexed["software"]["fullScopeCaptureBlocked"], true);
+        assert!(fixture.prepare(None).is_err());
+        let relative = if leaf { "save.dat" } else { "profile/slot.dat" };
+        let prepared = fixture.prepare(Some(&[fixture.file_id(relative)?]))?;
+        assert!(prepared.scope.full_scope.is_none());
+        let committed = fixture.execute(&prepared).await?;
+        assert_eq!(committed.app.app_id.as_str(), MANUAL);
+        assert!(committed.app.steam_app_id.is_none());
+        assert!(committed.app.canonical_executable.is_none());
+        assert_eq!(committed.mode, BackupMode::Custom);
+        assert_eq!(
+            committed.environment["quicksave_native"]["coverage"],
+            "selected_nodes"
+        );
+        assert_eq!(committed.files.len(), 1);
+        assert_eq!(committed.files[0].relative_path, relative);
+        assert!(committed.tombstones.is_empty());
+        assert_eq!(
+            fixture.read_payload(&committed, relative).await?,
+            fixture.initial_files[relative]
+        );
+        if leaf {
+            assert!(fixture.file_id("profile/slot.dat").is_err());
+        }
+        let catalog = noland_storage::load_catalog(&fixture.storage, &fixture.master).await?;
+        assert_eq!(catalog.apps[0].latest_complete_bundle_id, None);
+        let done = fixture.complete(&prepared)?;
+        assert_eq!(done["sourceConfirmed"], true);
+        assert_ne!(done["software"]["status"], "saved");
+        assert_eq!(done["software"]["lastConfirmedUploadedGeneration"], 0);
+        fixture.assert_baseline(&prepared, false)?;
+        assert!(fixture.store.software_record(SOFTWARE)?["sourceIdentity"].is_null());
+    }
     Ok(())
 }
 
@@ -1718,16 +2140,20 @@ impl LocalCommitWitness {
                 .as_str()
                 .context("actual source snapshot UUID")?,
         )?;
-        let manifest = noland_storage::read_committed_manifest(
-            &fixture.storage,
-            &fixture.master,
-            &fixture.app,
-            bundle,
-        )
-        .await
-        .context("restart commit witness: actual source COMMITTED + manifest AEAD reader")?;
-        let root = Arc::new(SafeRoot::open(&fixture.storage.inner.root)?);
-        let prefix = bundle_dir(&fixture.app, bundle);
+        ensure!(
+            record["captureReceipt"]["scope"]["workId"] == prepared.work["workId"]
+                && record["captureReceipt"]["scope"]["generation"] == prepared.work["generation"],
+            "commit witness must use the actual original accepted work"
+        );
+        Self::open_actual(&fixture.storage, &fixture.master, &fixture.app, bundle, prepared.operation).await
+    }
+
+    async fn open_actual(storage: &FixtureStorage, master: &MasterKey, app: &AppId,
+        bundle: Uuid, operation: Uuid) -> Result<Arc<Self>> {
+        let manifest = noland_storage::read_committed_manifest(storage, master, app, bundle)
+            .await.context("restart commit witness: actual source COMMITTED + manifest AEAD reader")?;
+        let root = Arc::new(SafeRoot::open(&storage.inner.root)?);
+        let prefix = bundle_dir(app, bundle);
         let marker = PinnedArtifact::open(root.clone(), &format!("{prefix}/COMMITTED"))?;
         ensure!(
             marker.bytes.as_slice() == manifest.commit_id.to_string().as_bytes(),
@@ -1735,7 +2161,7 @@ impl LocalCommitWitness {
         );
         let ciphertext = PinnedArtifact::open(root.clone(), &format!("{prefix}/manifest.enc"))?;
         let decoded: BundleManifest = noland_storage::open_metadata_with_limit(
-            &noland_crypto::derive_keys(&fixture.master).manifest,
+            &noland_crypto::derive_keys(master).manifest,
             b"manifest",
             ciphertext.bytes.clone(),
             MAX_DOCUMENT_BYTES,
@@ -1750,15 +2176,10 @@ impl LocalCommitWitness {
             hash_file.bytes.as_slice() == manifest_hash.as_bytes(),
             "stored source manifest hash differs from its actual authenticated bytes"
         );
-        ensure!(
-            record["captureReceipt"]["scope"]["workId"] == prepared.work["workId"]
-                && record["captureReceipt"]["scope"]["generation"] == prepared.work["generation"],
-            "commit witness must use the actual original accepted work"
-        );
         let witness = Arc::new(Self {
             manifest,
             manifest_hash,
-            operation: prepared.operation,
+            operation,
             marker,
             ciphertext,
             hash_file,
@@ -1892,6 +2313,7 @@ impl Fixture {
             .context("restart: reopen same private workspace with the SAME MemoryVault")?;
         let tracking = Arc::new(TrackingAdapter {
             tracker: Mutex::new(None),
+            saved_index_startup: Default::default(),
             store: store.clone(),
             engine: None,
             observation: Mutex::new(None),
@@ -2029,6 +2451,10 @@ struct OriginalDeviceAuthority {
 
 impl OriginalDeviceAuthority {
     fn open(fixture: &Fixture, original: Arc<NativeFrozenWork>) -> Result<Arc<Self>> {
+        Self::open_in(&fixture.store, &fixture.data, original)
+    }
+
+    fn open_in(store: &WorkspaceStore, data: &Path, original: Arc<NativeFrozenWork>) -> Result<Arc<Self>> {
         original.revalidate()?;
         let work = original.work()?;
         let header = original.header()?;
@@ -2068,11 +2494,11 @@ impl OriginalDeviceAuthority {
         }
         for (kind, scope, grant) in &grants {
             ensure!(
-                fixture.store.verify_grant(kind, scope, grant)?,
+                store.verify_grant(kind, scope, grant)?,
                 "original device grant is invalid or revoked"
             );
         }
-        let root = Arc::new(SafeRoot::open(&fixture.data.join("tracking-bundles"))?);
+        let root = Arc::new(SafeRoot::open(&data.join("tracking-bundles"))?);
         let (frame_pin, frame) = PinnedArtifact::reference(root.clone(), &reference, "work-")?;
         ensure!(
             frame["request"] == work
@@ -2119,7 +2545,7 @@ impl OriginalDeviceAuthority {
         );
         let authority = Arc::new(Self {
             original,
-            store: fixture.store.clone(),
+            store: store.clone(),
             reference,
             receipt,
             evidence: Arc::new(evidence),

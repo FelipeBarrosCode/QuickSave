@@ -23,6 +23,18 @@ pub(crate) struct AgentRepositoryGuard<'a> {
 }
 
 impl AgentRepositoryGuard<'_> {
+    pub(crate) fn active_exclusive_claim_key(&self) -> Result<noland_storage::RemoteKey> {
+        self.remote
+            .as_ref()
+            .filter(|_| self.access == RepositoryAccess::Exclusive)
+            .map(RepositoryGuard::claim_key)
+            .ok_or_else(|| {
+                StateError::Conflict(
+                    "recovery requires an active exclusive repository claim".into(),
+                )
+            })
+    }
+
     pub(crate) async fn release(mut self) -> Result<()> {
         // Keep self (and its OS lock) alive across the awaited remote release.
         // Dropping this future is uncertain cleanup, not a successful release.

@@ -15,8 +15,15 @@ pub type PublishGuard = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 pub trait ServiceStore: Send + Sync + 'static {
     fn snapshot(&self) -> Result<Value>;
     fn provider_types(&self) -> Value;
+    fn allows_live_provider_connections(&self) -> bool {
+        true
+    }
     fn connect_provider(&self, input: &Value) -> Result<Value>;
-    fn disconnect_provider(&self, id: &str) -> Result<()>;
+    /// Durable disconnect receipt: sanitized provider row and affected software IDs.
+    fn disconnect_provider(&self, id: &str) -> Result<Value>;
+    fn provider_profile(&self, id: &str) -> Result<Value> {
+        Ok(crate::boundary::provider_record(&self.snapshot()?, id)?.clone())
+    }
     fn import_noland(&self, input: &Value) -> Result<Value>;
     /// Explicit consent precedes discovery. This must not parse source contents
     /// or access any source/native credential vault.
@@ -29,6 +36,18 @@ pub trait ServiceStore: Send + Sync + 'static {
         anyhow::bail!("Native No Land source proof is unavailable")
     }
     fn provider_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess>;
+    fn provider_setup_access(
+        &self,
+        id: &str,
+        operation_id: &str,
+        profile: &Value,
+    ) -> Result<ProviderAccess> {
+        anyhow::ensure!(
+            self.provider_profile(id)? == *profile,
+            "The approved provider profile changed before opening access"
+        );
+        self.provider_access(id, operation_id)
+    }
     fn record_provider_health(&self, id: &str, report: &Value) -> Result<()>;
     fn record_provider_health_for_profile(
         &self,
@@ -37,19 +56,12 @@ pub trait ServiceStore: Send + Sync + 'static {
         report: &Value,
     ) -> Result<()> {
         anyhow::ensure!(
-            crate::boundary::provider_record(&self.snapshot()?, id)? == profile,
+            self.provider_profile(id)? == *profile,
             "The provider profile changed before health readback"
         );
         self.record_provider_health(id, report)
     }
-    fn record_drive_folder_health(
-        &self,
-        _id: &str,
-        _profile: &Value,
-        _report: &Value,
-    ) -> Result<()> {
-        anyhow::bail!("Bound native folder health persistence is unavailable")
-    }
+
     fn grant_provider_write(&self, id: &str) -> Result<()>;
     fn provider_writable(&self, id: &str) -> Result<bool>;
     fn oauth_reauthorization_profile(
@@ -79,6 +91,89 @@ pub trait ServiceStore: Send + Sync + 'static {
 /// A submission error must mean definitive admission failure. Ambiguous
 /// acceptance must return an operation ID with a retained native journal.
 pub trait ServiceEngine: Send + Sync + 'static {
+    #[cfg(unix)]
+    fn retry_storage_supported(&self) -> bool { false }
+    #[cfg(unix)]
+    fn retry_provider_binding(&self, access: &ProviderAccess) -> Result<quicksave_noland::retry_control::RetryProviderBinding> {
+        quicksave_noland::retry_control::retry_provider_binding(access)
+    }
+    #[cfg(unix)]
+    fn retry_roots_fingerprint(&self, _app: &str) -> Result<String> {
+        anyhow::bail!("Native retry root authority unavailable")
+    }
+    #[cfg(unix)]
+    fn bind_retry_operation(&self, _operation: uuid::Uuid,
+        _approval: Arc<dyn quicksave_noland::retry_control::NativeRetryApproval>) -> Result<()> {
+        anyhow::bail!("Native retry operation authority unavailable")
+    }
+    #[cfg(unix)]
+    fn release_retry_operation(&self, _operation: uuid::Uuid) -> Result<()> {
+        anyhow::bail!("Native retry operation drain proof unavailable")
+    }
+    #[cfg(any(unix, windows))]
+    fn original_capture_retryable(&self, _operation: uuid::Uuid) -> NativeFuture<'_, bool> {
+        Box::pin(async { anyhow::bail!("Exact native capture status unavailable") })
+    }
+    #[cfg(unix)]
+    fn retry_recovered_ordinary_capture(
+        &self,
+        _access: ProviderAccess,
+        _binding: Value,
+        _original: Arc<quicksave_tracking::NativeFrozenWork>,
+        _tracking: Arc<dyn ServiceTracking>,
+        _guard: PublishGuard,
+        _reconcile_missing_catalog: bool,
+    ) -> NativeFuture<'_, Value> {
+        Box::pin(async { anyhow::bail!("Original ordinary capture recovery unavailable") })
+    }
+    #[cfg(unix)]
+    fn verify_ordinary_retry_commit<'a>(&'a self, _binding: &'a Value) -> NativeFuture<'a, ()> {
+        Box::pin(async { anyhow::bail!("Original ordinary capture commit verification unavailable") })
+    }
+    #[cfg(windows)]
+    fn retry_windows_capture(
+        &self,
+        _access: ProviderAccess,
+        _operation: uuid::Uuid,
+        _original: Arc<quicksave_tracking::NativeFrozenWork>,
+        _guard: PublishGuard,
+        _controller: Arc<dyn quicksave_noland::capture_control::NativeCaptureController>,
+    ) -> NativeFuture<'_, Value> {
+        Box::pin(async { anyhow::bail!("Original Windows capture recovery unavailable") })
+    }
+    #[cfg(unix)]
+    fn original_unix_completion_ready(&self, _operation: uuid::Uuid) -> NativeFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    /// Authenticate and reattach the already accepted source receipt. This
+    /// method may read publication metadata but must not dispatch a worker.
+    #[cfg(unix)]
+    fn recover_completed_ordinary_capture(
+        &self,
+        _access: ProviderAccess,
+        _binding: Value,
+        _original: Arc<quicksave_tracking::NativeFrozenWork>,
+        _tracking: Arc<dyn ServiceTracking>,
+        _guard: PublishGuard,
+    ) -> NativeFuture<'_, ()> {
+        Box::pin(async { anyhow::bail!("Ordinary Unix completion recovery unavailable") })
+    }
+    #[cfg(windows)]
+    fn original_windows_completion_ready(&self, _operation: uuid::Uuid) -> NativeFuture<'_, bool> {
+        Box::pin(async { Ok(false) })
+    }
+    /// Completion-only: no scheduling, publication or provider writes. The
+    /// returned typed receipt has already passed the Windows COMMITTED barrier.
+    #[cfg(windows)]
+    fn recover_completed_windows_capture(
+        &self,
+        _access: ProviderAccess,
+        _operation: uuid::Uuid,
+        _original: Arc<quicksave_tracking::NativeFrozenWork>,
+        _guard: PublishGuard,
+    ) -> NativeFuture<'_, Arc<dyn quicksave_tracking::NativeCaptureReceipt>> {
+        Box::pin(async { anyhow::bail!("Windows completion recovery unavailable") })
+    }
     fn shutdown<'a>(&'a self) -> NativeFuture<'a, ()>;
     /// Once at successful native upload finalization, never on status polling.
     /// Prepared bytes alone do not prove that COMMITTED was durably published.
@@ -113,7 +208,22 @@ pub trait ServiceEngine: Send + Sync + 'static {
         access: Option<ProviderAccess>,
         input: Value,
     ) -> NativeFuture<'a, Value>;
-    /// Create only the missing folder of an exact, native-approved Drive profile.
+    /// Probe and prepare only the destination bound to this native approval.
+    fn prepare_provider_destination<'a>(
+        &'a self,
+        access: ProviderAccess,
+        guard: PublishGuard,
+    ) -> NativeFuture<'a, Value> {
+        if access.session["provider"] == "google_drive" {
+            return self.create_drive_folder(access, guard);
+        }
+        Box::pin(async {
+            anyhow::bail!(quicksave_noland::ProviderRootCreationFailure::UnsupportedPlatform)
+        })
+    }
+
+    /// Compatibility for existing injectable Drive engines. The production
+    /// adapter implements `prepare_provider_destination` directly.
     fn create_drive_folder<'a>(
         &'a self,
         _access: ProviderAccess,
@@ -163,7 +273,7 @@ pub trait ServiceEngine: Send + Sync + 'static {
     }
 }
 
-/// Private source DB acknowledgement for a manually requested transfer during a scan.
+/// Private binding to an exact source DB revision for indexed manual capture.
 pub struct ManualUploadRevision {
     pub fingerprint: String,
     pub snapshot_identity: String,
@@ -173,6 +283,11 @@ pub struct ManualUploadRevision {
 /// revalidate native identities, and finalize exact captured generations.
 pub trait ServiceTracking: Send + Sync + 'static {
     fn call(&self, method: &str, input: &Value) -> Result<Value>;
+    /// Hold native Tracker ownership through the durable provider update, then
+    /// invalidate affected in-memory autosave entries without saving them again.
+    fn disconnect_provider(&self, _provider: &str, commit: Box<dyn FnOnce() -> Result<Value> + '_>) -> Result<Value> {
+        commit()
+    }
     fn materialize_with_progress(
         &self,
         input: &Value,
@@ -181,7 +296,29 @@ pub trait ServiceTracking: Send + Sync + 'static {
         self.call("materialize_bundles", input)
     }
     fn pin_scope(&self, record: &Value) -> Result<Arc<dyn SourceGuard>>;
-    /// A native-only binding to a current source DB acknowledgement, not upload authority.
+    /// Verify this source's local index for review, independently of other scans.
+    /// An exact source DB acknowledgement, when available, selects indexed
+    /// capture; otherwise the worker uses the ordinary rooted reconciliation.
+    fn review_manual_upload(
+        &self,
+        _software: &str,
+        _provider: &str,
+    ) -> Result<Option<ManualUploadRevision>> {
+        Ok(None)
+    }
+    fn check_manual_upload_revision(
+        &self,
+        software: &str,
+        provider: &str,
+        expected: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.manual_upload_revision(software, provider)?.fingerprint == expected,
+            "The acknowledged native source revision changed"
+        );
+        Ok(())
+    }
+    /// Exact indexed-mode admission; not required by rooted capture.
     fn manual_upload_revision(
         &self,
         _software: &str,
@@ -194,9 +331,7 @@ pub trait ServiceTracking: Send + Sync + 'static {
     fn manual_upload_progress(&self) -> Option<u64> {
         None
     }
-    fn reset_manual_upload_readiness(&self) -> Result<()> {
-        Ok(())
-    }
+
     fn shutdown(&self) -> Result<()>;
     fn accept_capture_receipt(
         &self,
@@ -286,6 +421,10 @@ pub struct NativeDiscovery {
     isolated: bool,
 }
 impl NativeDiscovery {
+    pub(crate) fn protect_paths(&mut self, paths: &[std::path::PathBuf]) {
+        self.scope.protected_roots.extend_from_slice(paths);
+    }
+
     pub fn new(home: &std::path::Path, data: &std::path::Path, isolated: bool) -> Result<Self> {
         use std::path::{Path, PathBuf};
         let mut scope = quicksave_integrations::bundles::BundleInventoryScope {
@@ -356,6 +495,7 @@ impl NativeDiscovery {
                 scope.desktop_directories.extend([
                     PathBuf::from("/usr/local/share/applications"),
                     PathBuf::from("/usr/share/applications"),
+                    PathBuf::from(quicksave_integrations::bundles::LINUX_SNAP_DESKTOP_DIRECTORY),
                 ]);
                 bases.extend(scope.desktop_directories.iter().cloned());
                 bases.extend([
@@ -365,18 +505,35 @@ impl NativeDiscovery {
                     PathBuf::from("/usr/local/lib"),
                     PathBuf::from("/opt"),
                 ]);
+                bases.extend(
+                    quicksave_integrations::bundles::LINUX_REVIEWED_LINK_BASES
+                        .iter()
+                        .chain(quicksave_integrations::bundles::LINUX_REVIEWED_RESOURCE_BASES)
+                        .chain(quicksave_integrations::bundles::LINUX_REVIEWED_SNAP_RUNTIME_BASES)
+                        .map(PathBuf::from),
+                );
             }
             bases.extend([
                 data_home.clone(),
                 config_home.clone(),
                 home.join(".var/app"),
                 home.join("Applications"),
+                // The reviewed Zed layout needs only its dedicated install
+                // base; do not authorize the enclosing ~/.local directory.
+                home.join(".local/zed.app"),
             ]);
             scope.xdg_data_home = Some(data_home);
             scope.xdg_config_home = Some(config_home);
-            scope
-                .steam_roots
-                .extend([home.join(".local/share/Steam"), home.join(".steam/steam")]);
+            scope.steam_roots.extend(
+                quicksave_integrations::bundles::LINUX_STEAM_HOME_BASES
+                    .iter()
+                    .map(|base| home.join(base)),
+            );
+            if !isolated {
+                scope.steam_roots.push(PathBuf::from(
+                    quicksave_integrations::bundles::LINUX_STEAM_SYSTEM_BASE,
+                ));
+            }
         }
         if cfg!(windows) {
             super::windows_discovery::configure(&mut scope, &mut bases, home, isolated)?;
@@ -466,6 +623,16 @@ impl ServiceDiscovery for NativeDiscovery {
             caps.push(ApprovedDiscoveryBase::from_pinned(path, root, identity)?);
         }
         let mut scope = self.scope.clone();
+        if cfg!(target_os = "linux") {
+            // Snap is optional and older policies do not include its launcher directory.
+            let snap = std::path::Path::new(quicksave_integrations::bundles::LINUX_SNAP_DESKTOP_DIRECTORY);
+            if !caps.iter().any(|base| base.path() == snap) {
+                scope.desktop_directories.retain(|path| path != snap);
+            }
+            // An optional Steam base must have its own consent pin. In
+            // particular, don't reopen alias paths through a broader XDG base.
+            scope.steam_roots.retain(|path| caps.iter().any(|base| base.path() == path));
+        }
         let exclusions = authority["excludedPaths"]
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("Native discovery exclusions are missing"))?;
@@ -508,7 +675,7 @@ impl ServiceDiscovery for NativeDiscovery {
         Ok(serde_json::json!({
             "baseDirectories":self.bases, "excludedPaths":self.scope.protected_roots,
             "installationDirectories": if cfg!(windows) { &self.scope.application_directories } else { &self.bases },
-            "summary":"Allow future verified applications only inside these pinned native bases and exact product/container/Steam ownership rules. Installation, save, configuration and runtime roots are indexed without following links. Unknown app names never authorize data roots. This does not enable uploads or autosave.",
+            "summary":"Allow future verified applications only inside these pinned native bases and exact product/container/Steam ownership rules. Installation, save, configuration and runtime roots are indexed without following links. Reviewed Linux package links can suggest exact targets under separately approved bases. Unknown app names never authorize data roots. This does not enable uploads or autosave.",
         }))
     }
 }

@@ -23,9 +23,13 @@ use noland_state_agent::native_capture::{
 use noland_state_agent::native_host::{
     native_file_id, native_root_token, validate_native_relative, NativeCoverage, NativeSelection,
 };
+use noland_state_core::{AppId, BundleManifest, OperationRecord};
+use noland_storage::{
+    load_catalog_with_evidence, read_committed_manifest_exact, write_guarded_ephemeral_session,
+    CatalogEvidence, RcloneStorage, SharedStorageProvider,
+};
 #[cfg(test)]
-use noland_state_core::BackupMode;
-use noland_state_core::{AppId, BundleManifest, ConsistencyKind, OperationRecord};
+use noland_state_core::{BackupMode, ConsistencyKind};
 use quicksave_platform::{FileStamp, SafeRoot};
 use quicksave_state::ProviderAccess;
 use serde::{Deserialize, Serialize};
@@ -100,10 +104,205 @@ struct ExpectedBinding<'a> {
     native_roots_fingerprint: String,
     capture: Option<&'a Value>,
     capture_digest: Option<&'a str>,
+    ordinary: bool,
     digest: String,
 }
 
 impl NativeEngine {
+    /// Exact-ID, credential-free availability check. This is only a drain
+    /// condition; neither the SQLite state nor this result grants recovery.
+    pub fn original_capture_retryable(&self, id: Uuid) -> Result<bool> {
+        let status = self.agent.db.operation_monitoring_snapshot(id).map_err(public_source_error)?;
+        Ok(status.is_some_and(|status| status.operation.kind == "backup"
+            && matches!(status.operation.state.as_str(), "FAILED" | "CANCELLED" | "INTERRUPTED"))
+            && !self.agent.operations.is_running(id))
+    }
+
+    /// Credential-free hint only; the accepted frozen capture and live
+    /// repository proofs are still required before Tracker can acknowledge.
+    pub fn original_unix_completion_ready(&self, id: Uuid) -> Result<bool> {
+        let status = self
+            .agent
+            .db
+            .operation_monitoring_snapshot(id)
+            .map_err(public_source_error)?;
+        Ok(status.is_some_and(|status| {
+            status.operation.kind == "backup" && status.operation.state == "COMPLETED"
+        }) && !self.agent.operations.is_running(id))
+    }
+
+    /// Complete only an accepted ordinary capture. Reuse the exact batch
+    /// recovery authenticator and original source proof, but require live
+    /// published catalog/COMMITTED readback, even when a manifest is cached.
+    pub async fn recover_completed_ordinary_capture(
+        &self,
+        access: ProviderAccess,
+        signed_frozen_work: Value,
+        guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+        controller: Arc<dyn crate::capture_control::NativeCaptureController>,
+    ) -> Result<Value> {
+        ensure!(
+            access.read_only,
+            "Completion-only recovery requires a read-only provider session"
+        );
+        self.recover_original_capture_inner(access, signed_frozen_work, guard, controller, true)
+            .await
+    }
+
+    /// Read exact published metadata without issuing any write, claim, pack
+    /// transfer or worker RPC. A recovered bundle projection alone is not a
+    /// published catalog. Reading this does not install a source commit proof.
+    pub async fn read_published_ordinary_commit(
+        provider: &dyn SharedStorageProvider,
+        master: &MasterKey,
+        app: &AppId,
+        bundle: Uuid,
+        commit: Uuid,
+        guard: &(dyn Fn() -> Result<()> + Send + Sync),
+    ) -> Result<BundleManifest> {
+        guard()?;
+        let (catalog, evidence) = load_catalog_with_evidence(provider, master)
+            .await
+            .map_err(public_source_error)?
+            .context("Original published catalog is unavailable")?;
+        ensure!(
+            evidence == CatalogEvidence::Published
+                && catalog
+                    .apps
+                    .iter()
+                    .filter(|entry| &entry.app_id == app)
+                    .flat_map(|entry| &entry.bundles)
+                    .any(|entry| entry.bundle_id == bundle && entry.commit_id == commit),
+            "The exact original revision is not in the authenticated published catalog"
+        );
+        guard()?;
+        let manifest = read_committed_manifest_exact(provider, master, app, bundle, commit)
+            .await
+            .map_err(public_source_error)?;
+        guard()?;
+        Ok(manifest)
+    }
+
+    /// Dispatch the same pending/accepted recovery primitives used by signed
+    /// batches after ordinary service authority has been authenticated.
+    pub async fn retry_recovered_ordinary_capture(
+        &self,
+        access: ProviderAccess,
+        request: Value,
+        guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+        controller: Arc<dyn crate::capture_control::NativeCaptureController>,
+        reconcile_missing_catalog: bool,
+    ) -> Result<Value> {
+        let expected = ExpectedBinding::parse(&request["binding"])?;
+        ensure!(expected.ordinary && self.original_capture_retryable(expected.id)?,
+            "Original ordinary capture is not a drained retryable operation");
+        let id = expected.id;
+        let pending = request["captureReceipt"].is_null();
+        ensure!(!reconcile_missing_catalog || pending, "Missing-catalog reconciliation requires the original pending capture");
+        let result = self.recover_original_capture(access, request, guard.clone(), controller).await?;
+        ensure!(result["sourceOperationId"] == id.to_string()
+            && result["sourceAlreadyCompleted"] == false,
+            "Source did not reattach the original ordinary capture");
+        if pending {
+            ensure!(result["pendingCaptureReattached"] == true, "Original pending source owner was not reattached");
+            return self.retry_retained_capture_guarded(id, guard, reconcile_missing_catalog).await?
+                .context("Original pending source controller disappeared before retry");
+        }
+        ensure!(result["originalReceiptReattached"] == true, "Original accepted source owner was not reattached");
+        self.retry_original_capture_guarded(&id.to_string(), guard).await
+    }
+
+    /// After the restarted worker drains, verify its real post-COMMITTED cache
+    /// against the original device receipt. This installs the proof needed by
+    /// Tracker's recovered acknowledgement, not an independent success flag.
+    pub async fn verify_ordinary_retry_commit(&self, binding: &Value) -> Result<()> {
+        let expected = ExpectedBinding::parse(binding)?;
+        ensure!(expected.ordinary, "Expected an ordinary capture binding");
+        let _submission = self.submission.lock().await;
+        let authenticated = self.batch.lock().map_err(|_| anyhow::anyhow!("Native source binding lock failed"))?
+            .authenticated.get(&expected.id).cloned().context("Original capture recovery binding missing")?;
+        ensure!(authenticated.expected_digest == expected.digest
+            && authenticated.completion.lock().map_err(|_| anyhow::anyhow!("Native capture memo lock failed"))?
+                .original_capture.is_some(), "Original accepted capture receipt is unavailable");
+        let private = self.access.lock().map_err(|_| anyhow::anyhow!("Native provider access lock failed"))?
+            .get(&expected.id).cloned().context("Original operation provider access is unavailable")?;
+        self.authenticate_batch_completion(&expected, &authenticated, Some(&private), false).await?;
+        Ok(())
+    }
+
+    pub(super) fn has_staged_accepted_capture(&self, operation: Uuid) -> bool {
+        self.batch.lock().map_or(true, |state| state.resumed.get(&operation)
+            .is_some_and(|owner| owner.authority.strong_count() != 0))
+    }
+
+    /// Cache only the first REAL receipt accepted by Tracker after resumed v4
+    /// capture. Authenticate its newly persisted frame and sidecar just as the
+    /// accepted-receipt restart path does; this is not a completion receipt.
+    pub fn bind_first_recovered_receipt(
+        &self,
+        binding: &Value,
+        work: &Value,
+        frozen: &Value,
+        receipt: &Value,
+    ) -> Result<()> {
+        let expected = ExpectedBinding::parse(binding)?;
+        verify_original_work(&expected, work)?;
+        let path = self
+            .agent
+            .config
+            .paths
+            .state_root
+            .parent()
+            .and_then(Path::parent)
+            .context("Original native workspace missing")?;
+        let root = SafeRoot::open(path)?;
+        ensure!(
+            root.identity()? == self._data.identity()?,
+            "Original native workspace changed"
+        );
+        let authority = DeviceOriginalCaptureAuthority::open(
+            self.workspace
+                .clone()
+                .context("Original native device authority unavailable")?,
+            root,
+            &expected,
+            work,
+            frozen,
+            receipt,
+        )?;
+        authority.revalidate_native()?;
+        let authenticated = self
+            .batch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Original source binding lock failed"))?
+            .authenticated
+            .get(&expected.id)
+            .cloned()
+            .context("Original authenticated source binding missing")?;
+        ensure!(
+            authenticated.expected_digest == expected.digest,
+            "Original signed source binding changed"
+        );
+        let mut memo = authenticated
+            .completion
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Original receipt binding lock failed"))?;
+        let first = OriginalCommitBinding {
+            receipt: receipt.clone(),
+            expected_manifest_auth: authority.expected_manifest_auth.clone(),
+        };
+        if let Some(previous) = &memo.original_capture {
+            ensure!(
+                previous.receipt == first.receipt
+                    && previous.expected_manifest_auth == first.expected_manifest_auth,
+                "Original capture receipt cannot be replaced"
+            );
+        } else {
+            memo.original_capture = Some(Arc::new(first));
+        }
+        Ok(())
+    }
+
     /// Synchronous finalization barrier for a recovered native receipt. The
     /// private caller retains the original device-MAC-verified source binding.
     /// Only authenticate_batch_completion can mint the required in-memory proof;
@@ -224,13 +423,12 @@ impl NativeEngine {
             .context("Native completion workspace is missing")?;
         let document = store.document()?;
         let software = text(binding, "softwareId", 512)?;
-        let record = serde_json::to_value(
-            document
-                .software
-                .iter()
-                .find(|record| record.id == software)
-                .context("Original native software is missing")?,
-        )?;
+        let record = if expected.ordinary {
+            store.software_record_for_backup_destination(software, expected.provider)?
+        } else {
+            serde_json::to_value(document.software.iter().find(|record| record.id == software)
+                .context("Original native software is missing")?)?
+        };
         let provider = document
             .providers
             .iter()
@@ -632,7 +830,7 @@ impl NativeEngine {
             manifest.app.app_id == app && manifest.bundle_id == bundle && manifest.commit_id == commit
                 && manifest.source.instance_id == self.agent.config.instance_id
                 && manifest.mode.as_str() == operation_record.detail_json["mode"].as_str().unwrap_or("")
-                && manifest.consistency != ConsistencyKind::BestEffort
+                && native_capture::has_stable_file_consistency(&manifest)
                 && format!("blake3:{}",hash_serialized(&manifest,MAX_SOURCE_DOCUMENT)?) == envelope.manifest_hash
                 && manifest.environment["quicksave_native"]["selection"] == serde_json::to_value(&selection)?
                 && manifest.environment["quicksave_native"]["software_instance_id"] == instance
@@ -671,10 +869,30 @@ impl NativeEngine {
         guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
         controller: Arc<dyn crate::capture_control::NativeCaptureController>,
     ) -> Result<Value> {
+        self.recover_original_capture_inner(access, signed_frozen_work, guard, controller, false)
+            .await
+    }
+
+    async fn recover_original_capture_inner(
+        &self,
+        access: ProviderAccess,
+        signed_frozen_work: Value,
+        guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+        controller: Arc<dyn crate::capture_control::NativeCaptureController>,
+        ordinary_completion_only: bool,
+    ) -> Result<Value> {
         self.batch_source_verification_supported()?;
         bounded(&signed_frozen_work, MAX_SOURCE_DOCUMENT)?;
         let binding = &signed_frozen_work["binding"];
         let expected = ExpectedBinding::parse(binding)?;
+        if ordinary_completion_only {
+            ensure!(
+                expected.ordinary
+                    && !signed_frozen_work["captureReceipt"].is_null()
+                    && self.original_unix_completion_ready(expected.id)?,
+                "The original ordinary capture must be completed, drained and previously accepted"
+            );
+        }
         let work = &signed_frozen_work["work"];
         verify_original_work(&expected, work)?;
         ensure!(
@@ -696,6 +914,14 @@ impl NativeEngine {
             .get_operation(expected.id)
             .map_err(public_source_error)?
             .context("Original source operation is missing")?;
+        if ordinary_completion_only {
+            ensure!(
+                record.state == "COMPLETED"
+                    && record.detail_json["completion"]["durable"] == true
+                    && access.read_only,
+                "The original capture lost its completed read-only binding"
+            );
+        }
         let private = Arc::new(self.private_access(&access, Some(expected.id))?);
         let current = Arc::new(authenticate_record(&expected, &record, &private)?);
         let authenticated = {
@@ -737,6 +963,28 @@ impl NativeEngine {
             completed || !private.read_only,
             "Retrying original captured bytes requires the current exact provider write grant"
         );
+        if expected.ordinary && !completed {
+            // Drop any failed in-process coordinator after exact source and
+            // drain checks; this does not remove persistent capture artifacts.
+            native_capture::remove(&self.agent, expected.id).map_err(public_source_error)?;
+        }
+        if signed_frozen_work["captureReceipt"].is_null() {
+            ensure!(
+                !completed,
+                "A completed source requires its accepted receipt recovery path"
+            );
+            controller.revalidate_pending()?;
+            self.reserve_private(expected.id, private)?;
+            // Staging schedules nothing. Only after the original device owner
+            // is installed may the source select and authenticate the exact
+            // prepared boundary (including recoverable staged envelopes).
+            self.stage_pending_capture(expected.id, &native, controller)?;
+            guard()?;
+            return Ok(
+                json!({"workId":work["workId"],"sourceOperationId":expected.id,
+                "pendingCaptureReattached":true,"sourceAlreadyCompleted":false}),
+            );
+        }
         let data_path = self
             .agent
             .config
@@ -781,7 +1029,52 @@ impl NativeEngine {
                 memo.original_capture = Some(original_commit);
             }
         }
-        let (manifest, checkpoint) = if completed {
+        let (manifest, checkpoint) = if ordinary_completion_only {
+            self.preflight().await?;
+            let bundle = uuid_field(&record.detail_json, "bundle_id")?;
+            let commit = uuid_field(&record.detail_json, "commit_id")?;
+            let (config, session) = write_guarded_ephemeral_session(
+                &self.agent.config.paths.run_root,
+                &private.session,
+            )
+            .map_err(public_source_error)?;
+            // This read-only session is confined to the two metadata readers.
+            // No catalog publication, repository claim, upload or SDK replay.
+            let read = async {
+                let provider = RcloneStorage::try_from_session(&private.session, &config)
+                    .map_err(public_source_error)?;
+                Self::read_published_ordinary_commit(
+                    &provider,
+                    &private.master,
+                    &expected.app,
+                    bundle,
+                    commit,
+                    guard.as_ref(),
+                )
+                .await
+            }
+            .await;
+            let finalized = session.finish().map_err(public_source_error);
+            let invalidated = private
+                .lifecycle
+                .as_ref()
+                .map(|lifecycle| lifecycle.invalidate())
+                .transpose();
+            finalized?;
+            invalidated?;
+            let manifest = read?;
+            guard()?;
+            authority.revalidate_native()?;
+            self.authenticate_batch_completion_observed(
+                &expected,
+                &authenticated,
+                Some(&private),
+                false,
+                Some(&manifest),
+            )
+            .await?;
+            (manifest, None)
+        } else if completed {
             // Actual completion proof, not COMPLETED JSON. Verification is
             // explicit here, so a missing local cache may use the source's
             // immutable COMMITTED + repository-key AEAD reader.
@@ -844,6 +1137,8 @@ impl NativeEngine {
         let manifest_hash = hash_serialized(&manifest, MAX_SOURCE_DOCUMENT)?;
         self.reserve_private(expected.id, private.clone())?;
         if !completed {
+            // Reattachment schedules no work. The execution service installs the
+            // original retry-policy lease before retry_original_capture_guarded.
             let lifecycle = private.lifecycle.clone();
             let weak_controller = Arc::downgrade(&controller);
             let weak_authority = Arc::downgrade(&authority);
@@ -911,6 +1206,7 @@ impl NativeEngine {
             // The reconstructed native receipt is now owned by original Tracker
             // Pending. A completed source must never retain retry authority.
             native_capture::remove(&self.agent, expected.id).map_err(public_source_error)?;
+            self.clear_native_retry(expected.id)?;
         }
         guard()?;
         Ok(json!({
@@ -1048,6 +1344,16 @@ impl NativeEngine {
         );
         authority.revalidate_native()?;
         controller.verify_publication()?;
+        self.install_native_retry(
+            operation,
+            record
+                .app_id
+                .as_ref()
+                .context("Original retry application missing")?,
+            &native,
+            &private,
+            false,
+        )?;
         let lifecycle = private.lifecycle.clone();
         let weak_authority = Arc::downgrade(&authority);
         let weak_controller = Arc::downgrade(&controller);
@@ -1131,8 +1437,8 @@ impl NativeEngine {
         );
         let expected = ExpectedBinding::parse(&binding)?;
         ensure!(
-            purpose != "cancellation" || access.is_none(),
-            "Cancellation must not acquire provider credentials"
+            !expected.ordinary && (purpose != "cancellation" || access.is_none()),
+            "Expected a signed batch binding; cancellation must not acquire provider credentials"
         );
         // The same native bridge gate protects StartBackup's creation. No
         // database lookup/replay can race this method into spawning work.
@@ -1348,6 +1654,24 @@ impl NativeEngine {
         private: Option<&PrivateAccess>,
         allow_remote: bool,
     ) -> Result<String> {
+        self.authenticate_batch_completion_observed(
+            expected,
+            authenticated,
+            private,
+            allow_remote,
+            None,
+        )
+        .await
+    }
+
+    async fn authenticate_batch_completion_observed(
+        &self,
+        expected: &ExpectedBinding<'_>,
+        authenticated: &AuthenticatedSource,
+        private: Option<&PrivateAccess>,
+        allow_remote: bool,
+        published: Option<&BundleManifest>,
+    ) -> Result<String> {
         let private =
             private.context("Original private source completion access is unavailable")?;
         let record = self
@@ -1369,29 +1693,35 @@ impl NativeEngine {
         );
         let bundle = uuid_field(&record.detail_json, "bundle_id")?;
         let commit = uuid_field(&record.detail_json, "commit_id")?;
-        let manifest = match read_cached_manifest(
-            &self.agent.config.paths.cache,
-            &expected.app,
-            bundle,
-            &authenticated.repository_binding,
-            &private.master,
-        )? {
-            Some(manifest) => manifest,
-            None => {
-                ensure!(
+        let resolved;
+        let manifest = if let Some(manifest) = published {
+            manifest
+        } else {
+            resolved = match read_cached_manifest(
+                &self.agent.config.paths.cache,
+                &expected.app,
+                bundle,
+                &authenticated.repository_binding,
+                &private.master,
+            )? {
+                Some(manifest) => manifest,
+                None => {
+                    ensure!(
                     allow_remote,
                     "Authenticated source metadata is not retained locally; explicit native completion reconciliation is required"
                 );
-                // Only explicit reattachment/finalization can take this path.
-                // The actual source reader checks immutable COMMITTED plus the
-                // repository-key AEAD manifest; raw COMPLETED JSON is no proof.
-                self.preflight().await?;
-                self.manifest(
-                    private,
-                    &json!({"appId":expected.app.as_str(),"bundleId":bundle}),
-                )
-                .await?
-            }
+                    // Only explicit reattachment/finalization can take this path.
+                    // The actual source reader checks immutable COMMITTED plus the
+                    // repository-key AEAD manifest; raw COMPLETED JSON is no proof.
+                    self.preflight().await?;
+                    self.manifest(
+                        private,
+                        &json!({"appId":expected.app.as_str(),"bundleId":bundle}),
+                    )
+                    .await?
+                }
+            };
+            &resolved
         };
         ensure!(
             manifest.bundle_id == bundle
@@ -1399,7 +1729,7 @@ impl NativeEngine {
                 && manifest.app.app_id == expected.app
                 && manifest.source.instance_id == self.agent.config.instance_id
                 && manifest.mode.as_str() == expected.mode
-                && manifest.consistency != ConsistencyKind::BestEffort
+                && native_capture::has_stable_file_consistency(&manifest)
                 && manifest.environment["quicksave_native"]["coverage"]
                     == if expected.mode == "complete_application" {
                         "full_approved_scope"
@@ -1565,7 +1895,7 @@ fn repository_cache_digest(
 
 /// Exact non-secret provider projection used by native_plans::provider_scope.
 /// No credentials are read: references/revision/routing must still be unchanged.
-fn batch_provider_digest(provider: &Value) -> Result<String> {
+pub(super) fn batch_provider_digest(provider: &Value) -> Result<String> {
     let mut scope = serde_json::Map::new();
     for key in [
         "id",
@@ -1968,6 +2298,11 @@ impl DeviceOriginalCaptureAuthority {
                     == hash_serialized(&work["captureSource"]["expectedFullScope"],MAX_BINDING_BYTES)?,
             "Original frozen frame and post-capture receipt do not bind this exact native source work"
         );
+        if expected.ordinary {
+            ensure!(frozen_scope["originalReferenceHash"] == capture["metadataFrameDigest"]
+                && frozen_scope["trackingScopeHash"] == expected.root_authority,
+                "Accepted receipt did not descend from the exact original ordinary Tracker frame");
+        }
         if let Some(source) = frozen_scope.get("sourceOperationId") {
             ensure!(
                 source.as_str() == Some(expected.id.to_string().as_str()),
@@ -2161,6 +2496,18 @@ fn verify_original_work(expected: &ExpectedBinding<'_>, work: &Value) -> Result<
         .capture
         .context("Original signed batch capture is missing")?;
     let registration = expected.registration;
+    let selection_digest = if expected.ordinary {
+        ensure!(hash_serialized(work, MAX_SOURCE_DOCUMENT)? == text(capture, "workDigest", 64)?,
+            "Original ordinary capture work changed");
+        let ids = work["fileIds"].as_array().context("Original native node IDs missing")?;
+        ensure!(ids.len() <= MAX_NODES, "Original native selection exceeds its bound");
+        let sorted = ids.iter().map(|id| id.as_str().context("Original native node ID is not text"))
+            .collect::<Result<BTreeSet<_>>>()?;
+        ensure!(sorted.len() == ids.len(), "Original native selection contains duplicate IDs");
+        hash_serialized(&sorted, MAX_SOURCE_DOCUMENT)?
+    } else {
+        digest(&work["fileIds"], MAX_SOURCE_DOCUMENT)?
+    };
     ensure!(
         work["workId"] == capture["workId"]
             && work["softwareId"] == registration["id"]
@@ -2182,8 +2529,7 @@ fn verify_original_work(expected: &ExpectedBinding<'_>, work: &Value) -> Result<
             && work["fileIds"].as_array().is_some_and(
                 |ids| ids.len() as u64 == capture["fileCount"].as_u64().unwrap_or(u64::MAX)
             )
-            && digest(&work["fileIds"], MAX_SOURCE_DOCUMENT)?
-                == text(capture, "selectionDigest", 64)?,
+            && selection_digest == text(capture, "selectionDigest", 64)?,
         "Recovery widened or recaptured the original signed Tracker work"
     );
     let tracking = &work["authorization"]["trackingScope"];
@@ -2308,26 +2654,7 @@ fn original_prepared_manifest(
 ) -> Result<(BundleManifest, FileStamp)> {
     let root = SafeRoot::open(path)?;
     let name = format!("resume/{operation}.enc");
-    let (file, stamp) = root.read_file(&name)?;
-    ensure!(
-        stamp.size <= MAX_SOURCE_DOCUMENT as u64 + 1024 * 1024,
-        "Original prepared backup metadata exceeds its encrypted source bound"
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_SOURCE_DOCUMENT as u64 + 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= MAX_SOURCE_DOCUMENT + 1024 * 1024,
-        "Original prepared backup metadata exceeds its source bound"
-    );
-    root.verify_file(&name, &stamp)?;
-    let prepared: OriginalPrepared = noland_storage::open_metadata_with_limit(
-        &noland_crypto::derive_keys(master).manifest,
-        format!("backup-resume:{operation}").as_bytes(),
-        bytes,
-        MAX_SOURCE_DOCUMENT as u64,
-    )
-    .map_err(public_source_error)?;
+    let (prepared, stamp) = read_original_prepared(path, operation, master)?;
     let repository = bound_session_identity(session, master)?;
     ensure!(
         matches!(prepared.version, 2 | 3)
@@ -2369,6 +2696,38 @@ fn original_prepared_manifest(
     Ok((prepared.manifest, stamp))
 }
 
+
+fn read_original_prepared(
+    path: &Path,
+    operation: Uuid,
+    master: &MasterKey,
+) -> Result<(OriginalPrepared, FileStamp)> {
+    let root = SafeRoot::open(path)?;
+    let name = format!("resume/{operation}.enc");
+    let (file, stamp) = root.read_file(&name)?;
+    ensure!(
+        stamp.size <= MAX_SOURCE_DOCUMENT as u64 + 1024 * 1024,
+        "Original prepared backup metadata exceeds its encrypted source bound"
+    );
+    let mut bytes = Vec::new();
+    file.take(MAX_SOURCE_DOCUMENT as u64 + 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= MAX_SOURCE_DOCUMENT + 1024 * 1024,
+        "Original prepared backup metadata exceeds its source bound"
+    );
+    root.verify_file(&name, &stamp)?;
+    let prepared: OriginalPrepared = noland_storage::open_metadata_with_limit(
+        &noland_crypto::derive_keys(master).manifest,
+        format!("backup-resume:{operation}").as_bytes(),
+        bytes,
+        MAX_SOURCE_DOCUMENT as u64,
+    )
+    .map_err(public_source_error)?;
+    root.verify_file(&name, &stamp)?;
+    Ok((prepared, stamp))
+}
+
 fn resume_error(message: &'static str) -> noland_state_core::StateError {
     noland_state_core::StateError::Conflict(message.into())
 }
@@ -2376,10 +2735,8 @@ fn resume_error(message: &'static str) -> noland_state_core::StateError {
 impl<'a> ExpectedBinding<'a> {
     fn parse(value: &'a Value) -> Result<Self> {
         bounded(value, MAX_BINDING_BYTES)?;
-        ensure!(
-            value["version"] == 1,
-            "Unsupported native source binding version"
-        );
+        let ordinary = value["version"] == 2;
+        ensure!(ordinary || value["version"] == 1, "Unsupported native source binding version");
         let id = uuid_field(value, "sourceId")?;
         let app = AppId(text(value, "canonicalAppId", 512)?.into());
         let instance = text(value, "trackerAppId", 512)?;
@@ -2393,15 +2750,17 @@ impl<'a> ExpectedBinding<'a> {
             "Unsupported original native capture mode"
         );
         let root_authority = text(value, "rootAuthorityRevision", 64)?;
-        for field in [
-            "nativePlanDigest",
-            "providerDigest",
-            "rootAuthorityRevision",
-        ] {
+        for field in ["providerDigest", "rootAuthorityRevision"] {
             valid_digest(text(value, field, 64)?)?;
         }
-        let _ = uuid_field(value, "planSetId")?;
-        let _ = uuid_field(value, "nativePlanId")?;
+        if ordinary {
+            ensure!(!id.is_nil() && value["sourceId"] == id.to_string()
+                && value["automatic"].as_bool().is_some(), "Original ordinary capture authority is missing or noncanonical");
+        } else {
+            valid_digest(text(value, "nativePlanDigest", 64)?)?;
+            let _ = uuid_field(value, "planSetId")?;
+            let _ = uuid_field(value, "nativePlanId")?;
+        }
         if let Some(root_digest) = value.get("rootDigest") {
             valid_digest(
                 root_digest
@@ -2413,7 +2772,7 @@ impl<'a> ExpectedBinding<'a> {
         ensure!(
             registration["id"] == value["softwareId"]
                 && registration["appId"] == instance
-                && registration["providerId"] == provider
+                && (ordinary && value["automatic"] == false || registration["providerId"] == provider)
                 && registration["tracked"] == true,
             "Frozen native registration identity changed"
         );
@@ -2433,6 +2792,10 @@ impl<'a> ExpectedBinding<'a> {
             "Frozen native root count is outside its bound"
         );
         let native_roots_fingerprint = frozen_native_roots_fingerprint(&app, roots)?;
+        if ordinary {
+            ensure!(value["nativeRootsFingerprint"] == native_roots_fingerprint,
+                "Original ordinary native root fingerprint changed");
+        }
         let capture = value.get("capture").filter(|capture| !capture.is_null());
         let capture_digest = value.get("captureDigest").and_then(Value::as_str);
         match capture {
@@ -2442,11 +2805,19 @@ impl<'a> ExpectedBinding<'a> {
                 ensure!(
                     capture["version"] == 1
                         && capture["sourceId"] == id.to_string()
-                        && capture["nativePlanDigest"] == value["nativePlanDigest"]
-                        && digest(capture, MAX_BINDING_BYTES)? == declared,
+                        && if ordinary {
+                            hash_serialized(capture, MAX_BINDING_BYTES)? == declared
+                        } else {
+                            capture["nativePlanDigest"] == value["nativePlanDigest"]
+                                && digest(capture, MAX_BINDING_BYTES)? == declared
+                        },
                     "Original signed native capture binding changed"
                 );
                 valid_digest(text(capture, "selectionDigest", 64)?)?;
+                if ordinary {
+                    valid_digest(text(capture, "workDigest", 64)?)?;
+                    valid_digest(text(capture, "metadataFrameDigest", 64)?)?;
+                }
                 let count = capture["fileCount"]
                     .as_u64()
                     .context("Frozen exact native node count is missing")?;
@@ -2479,6 +2850,7 @@ impl<'a> ExpectedBinding<'a> {
             native_roots_fingerprint,
             capture,
             capture_digest,
+            ordinary,
             digest: digest(value, MAX_BINDING_BYTES)?,
         })
     }
@@ -2852,7 +3224,7 @@ fn read_cached_manifest(
 // This is the active fork's exact stable account/endpoint identity allowlist.
 // Unknown fields/accounts deliberately use the private exact-config fallback.
 // No config, account identifier, root path or private hash is exposed to the UI.
-fn bound_session_identity(
+pub(super) fn bound_session_identity(
     session: &EphemeralRcloneSession,
     master: &MasterKey,
 ) -> Result<ProviderRootIdentity> {
@@ -3059,7 +3431,7 @@ fn bounded(value: &impl Serialize, max: usize) -> Result<()> {
     hash_serialized(value, max).map(|_| ())
 }
 
-fn hash_serialized(value: &impl Serialize, max: usize) -> Result<String> {
+pub(super) fn hash_serialized(value: &impl Serialize, max: usize) -> Result<String> {
     struct Writer {
         hash: blake3::Hasher,
         bytes: usize,
@@ -3941,6 +4313,15 @@ mod tests {
             .native_set_publication_guard(operation, Arc::new(|| Ok(())))
             .unwrap();
         let local = noland_storage::LocalStorage::new(PathBuf::from(&fixture.private.session.root));
+        super::super::retry_control::install_local_fixture(
+            &fixture.engine,
+            operation,
+            &app,
+            &fixture.native,
+            &local,
+            &fixture.private.master,
+        )
+        .unwrap();
         let captured = noland_state_agent::backup::run_backup(
             &fixture.engine.agent,
             &app,
@@ -4052,6 +4433,8 @@ mod tests {
     #[tokio::test]
     async fn single_capture_completion_requires_actual_post_committed_cache_not_a_completed_row() {
         let (fixture, binding, manifest) = committed_selected_capture_fixture().await;
+        assert_eq!(manifest.consistency, ConsistencyKind::BestEffort);
+        assert!(native_capture::has_stable_file_consistency(&manifest));
         let store = fixture.engine.workspace.as_ref().unwrap();
         let operation = uuid_field(&fixture.binding, "sourceId").unwrap();
         let software_id = text(&binding, "softwareId", 512).unwrap();

@@ -2,6 +2,7 @@
 //! Bounded input validation and allowlisted, non-secret UI projections.
 
 use anyhow::{bail, ensure, Result};
+use quicksave_noland::NativeUploadFailure;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 
@@ -12,18 +13,62 @@ pub const MAX_PAGE: usize = 500;
 pub const MAX_ACTIVITY: usize = 128;
 pub const MAX_SELECTION: usize = 4096;
 pub const MISSING_RCLONE: &str =
-    "The required rclone executable is missing; install rclone >=1.76 before connecting storage.";
+    "QuickSave’s bundled rclone is missing. Reinstall QuickSave or rebuild it with the bundled helper; a separate rclone install is not required.";
 pub const UNSUPPORTED_PLATFORM: &str =
     "Native storage operations are unsupported on this platform.";
 pub const READ_ONLY_PROVIDER: &str =
     "This provider is read-only; explicitly enable uploads with native consent first.";
 pub const NATIVE_FAILURE: &str =
     "The requested native engine operation is unavailable or failed safely.";
+pub const UNVERIFIED_CAPTURE_COMPLETION: &str = "The native worker reported completion, but QuickSave could not verify the capture receipt. No saved baseline was acknowledged.";
 pub const OAUTH_STORAGE_UNAVAILABLE: &str = "Native OAuth storage is unavailable until refreshed tokens can be durably persisted; no browser was opened and no credentials were stored.";
 #[cfg(windows)]
 pub const WINDOWS_RCLONE_PACKAGE_UNAVAILABLE: &str = "This Windows build cannot verify its packaged rclone. Use a QuickSave build with the verified rclone resource before connecting storage.";
 pub const OAUTH_SIGN_IN_FAILED: &str = "OAuth sign-in did not complete. Check the browser result and the registered client credentials. For Google Drive, use a Desktop app client and an account allowed by its consent settings.";
 pub const OAUTH_REFRESH_TOKEN_REQUIRED: &str = "The provider did not issue a refresh token. Approve offline access in a new sign-in; QuickSave has not saved the connection.";
+pub const OAUTH_BROWSER_UNAVAILABLE: &str = "QuickSave could not open the default browser. Check your desktop's default browser and try again. No new credentials were saved.";
+
+fn approved_oauth_message(error: &str) -> Option<&'static str> {
+    [
+        OAUTH_REFRESH_TOKEN_REQUIRED,
+        OAUTH_BROWSER_UNAVAILABLE,
+        "OneDrive drive IDs and types must be discovered by QuickSave, not supplied manually.",
+        "No accessible OneDrive drive was found; no provider was connected.",
+        "Multiple OneDrive drives are available; native sign-in requires exactly one drive. No provider was connected.",
+        "OneDrive returned an unsupported drive type.",
+        "QuickSave could not verify the available OneDrive drives. No provider was connected.",
+        "The signed-in OneDrive drive does not match this saved connection. No credentials were replaced.",
+    ]
+    .into_iter()
+    .find(|message| *message == error)
+}
+
+pub fn oauth_connect_error(error: &anyhow::Error) -> &'static str {
+    select_oauth_message(error).unwrap_or(OAUTH_SIGN_IN_FAILED)
+}
+
+fn select_oauth_message(error: &anyhow::Error) -> Option<&'static str> {
+    // The exact allowlist is small. Bound formatting even for arbitrary errors.
+    let mut text = BoundedError(String::new());
+    std::fmt::write(&mut text, format_args!("{error}")).ok()?;
+    approved_oauth_message(&text.0)
+}
+
+struct BoundedError(String);
+impl std::fmt::Write for BoundedError {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let remaining = 4096usize.saturating_sub(self.0.len());
+        let mut end = text.len().min(remaining);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.0.push_str(&text[..end]);
+        if end != text.len() {
+            return Err(std::fmt::Error);
+        }
+        Ok(())
+    }
+}
 
 /// Inspect a bounded prefix only to select a fixed category. Source error text
 /// is never returned, logged, attached to errors or retained in operation DTOs.
@@ -34,24 +79,26 @@ pub fn engine_error(error: &anyhow::Error) -> &'static str {
     if let Some(failure) = error.downcast_ref::<quicksave_tracking::UploadPreparationFailure>() {
         return failure.message();
     }
+    if let Some(failure) = error.downcast_ref::<NativeUploadFailure>() {
+        return failure.message();
+    }
     #[cfg(windows)]
     if error.is::<quicksave_noland::WindowsRclonePackageUnavailable>() {
         return WINDOWS_RCLONE_PACKAGE_UNAVAILABLE;
     }
-    struct Prefix(String);
-    impl std::fmt::Write for Prefix {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            let remaining = 4096usize.saturating_sub(self.0.len());
-            let mut end = text.len().min(remaining);
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.0.push_str(&text[..end]);
-            Ok(())
+    let mut prefix = BoundedError(String::new());
+    let complete = std::fmt::write(&mut prefix, format_args!("{error}")).is_ok();
+    if complete {
+        if prefix.0 == MISSING_RCLONE {
+            return MISSING_RCLONE;
+        }
+        if prefix.0 == UNVERIFIED_CAPTURE_COMPLETION {
+            return UNVERIFIED_CAPTURE_COMPLETION;
+        }
+        if let Some(message) = approved_oauth_message(&prefix.0) {
+            return message;
         }
     }
-    let mut prefix = Prefix(String::new());
-    let _ = std::fmt::write(&mut prefix, format_args!("{error}"));
     #[cfg(windows)]
     if prefix.0 == WINDOWS_RCLONE_PACKAGE_UNAVAILABLE {
         return WINDOWS_RCLONE_PACKAGE_UNAVAILABLE;
@@ -72,13 +119,32 @@ pub fn engine_error(error: &anyhow::Error) -> &'static str {
 }
 
 fn public_activity_error(error: &str) -> &'static str {
+    use quicksave_noland::ProviderRootCreationFailure as Creation;
     if let Some(message) = quicksave_noland::ProviderProbeFailure::approved_message(error)
+        .or_else(|| NativeUploadFailure::from_message(error).map(NativeUploadFailure::message))
         .or_else(|| quicksave_tracking::UploadPreparationFailure::approved_message(error))
+        .or_else(|| approved_oauth_message(error))
+        .or_else(|| {
+            [
+                Creation::InvalidScope,
+                Creation::AuthorityChanged,
+                Creation::Mkdir,
+                Creation::RegionRequired,
+                Creation::ProjectNumberRequired,
+                Creation::UnsupportedCreation,
+                Creation::UnsupportedPlatform,
+            ]
+            .into_iter()
+            .map(Creation::message)
+            .find(|message| *message == error)
+        })
     {
         return message;
     }
     match error {
         MISSING_RCLONE => MISSING_RCLONE,
+        NATIVE_FAILURE => NATIVE_FAILURE,
+        UNVERIFIED_CAPTURE_COMPLETION => UNVERIFIED_CAPTURE_COMPLETION,
         UNSUPPORTED_PLATFORM => UNSUPPORTED_PLATFORM,
         READ_ONLY_PROVIDER => READ_ONLY_PROVIDER,
         OAUTH_STORAGE_UNAVAILABLE => OAUTH_STORAGE_UNAVAILABLE,
@@ -172,6 +238,16 @@ pub fn id<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
     Ok(value)
 }
 
+pub(crate) fn canonical_operation_uuid(value: &str) -> Result<uuid::Uuid> {
+    let id = uuid::Uuid::parse_str(value)
+        .map_err(|_| anyhow::anyhow!("A canonical operation UUID is required"))?;
+    ensure!(
+        !id.is_nil() && id.hyphenated().to_string() == value,
+        "A canonical operation UUID is required"
+    );
+    Ok(id)
+}
+
 pub fn boolean(value: &Value, field: &str) -> Result<bool> {
     value
         .get(field)
@@ -235,6 +311,7 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
         "enable_app_tracking" => &["enabled", "defaultProviderId", "roles"],
         "track_software" => &["softwareId", "appId", "name", "roots", "providerId"],
         "add_files" => &["softwareId", "name", "paths", "providerId"],
+        "add_folder" => &["roots", "providerId"],
         "set_provider" => &["softwareId", "providerId"],
         "set_autosave" => &["softwareId", "providerId", "enabled"],
         "upload" => &["softwareId", "providerId", "fileIds"],
@@ -260,7 +337,7 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
     ensure!(
         object.keys().all(|key| fields.contains(&key.as_str())
             || key == "_scopeFingerprint"
-            || key == "_approvedPaths"),
+            || (key == "_approvedPaths" && action != "retry")),
         "An unexpected action parameter was supplied"
     );
     if let Some(fingerprint) = object.get("_scopeFingerprint") {
@@ -358,6 +435,33 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
                 )?;
             }
         }
+        "add_folder" => {
+            let roots = input["roots"]
+                .as_array()
+                .filter(|roots| roots.len() == 1)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Folder tracking requires exactly one approved folder")
+                })?;
+            let root = &roots[0];
+            ensure!(
+                root.as_object()
+                    .is_some_and(|root| root.len() == 1 && root.contains_key("path")),
+                "Folder tracking accepts only a path in its root"
+            );
+            let path = text(root, "path", 4096)?;
+            absolute(path)?;
+            if input.get("providerId").is_some() {
+                id(input, "providerId")?;
+            }
+            if let Some(proofs) = input["_approvedPaths"].as_array() {
+                ensure!(
+                    matches!(proofs.as_slice(), [proof] if proof["kind"] == "directory"
+                        && proof["path"].as_str().is_some_and(|approved|
+                            std::path::Path::new(approved) == std::path::Path::new(path))),
+                    "Native folder approval must match the exact selected directory"
+                );
+            }
+        }
         "set_provider" | "set_autosave" | "upload" => {
             id(input, "softwareId")?;
             id(input, "providerId")?;
@@ -442,7 +546,10 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
             id(input, "previewId")?;
             boolean(input, "acknowledgeDependencies")?;
         }
-        "cancel" | "retry" | "recover_restore" => {
+        "cancel" | "retry" => {
+            canonical_operation_uuid(id(input, "operationId")?)?;
+        }
+        "recover_restore" => {
             id(input, "operationId")?;
         }
         "import_noland" => {
@@ -574,11 +681,19 @@ pub fn software(value: &Value) -> Result<Value> {
         "dirty":tracked && value["dirty"].as_bool().unwrap_or(true),
         "error":if value.get("error").is_some_and(|v| !v.is_null()) { json!("Source reconciliation or new native approval is required.") } else { Value::Null },
     });
+    // Only the tracker can provide attribution; an appId is also used as a
+    // storage key for manually approved scopes and does not establish ownership.
+    if tracked && matches!(value["attribution"].as_str(), Some("software" | "unassigned")) {
+        output["attribution"] = value["attribution"].clone();
+    }
     if tracked && value["startupReadOnly"] == true {
         output["startupReadOnly"] = json!(true);
     }
     if tracked && value["localIndexReady"] == true {
         output["localIndexReady"] = json!(true);
+        if value["startupReadOnly"] != true && value["refreshRecommended"] == true {
+            output["refreshRecommended"] = json!(true);
+        }
     }
     if let Some(blocked) = value["fullScopeCaptureBlocked"]
         .as_bool()
@@ -631,6 +746,15 @@ pub fn software(value: &Value) -> Result<Value> {
 }
 
 pub fn activity(value: &Value) -> Result<Value> {
+    project_activity(value, true)
+}
+
+pub fn engine_activity(value: &Value) -> Result<Value> {
+    // Only the service's ordinary retry projection can supply this hint.
+    project_activity(value, false)
+}
+
+fn project_activity(value: &Value, allow_completion_only: bool) -> Result<Value> {
     id(value, "id")?;
     let kind = match value["kind"].as_str() {
         Some("upload" | "download" | "delete" | "connect" | "autosave") => value["kind"].clone(),
@@ -649,6 +773,14 @@ pub fn activity(value: &Value) -> Result<Value> {
         "canRetry":value["canRetry"].as_bool().unwrap_or(false), "error":Value::Null,
         "canRecover":value["canRecover"].as_bool().unwrap_or(false),
     });
+    if allow_completion_only
+        && matches!(value["kind"].as_str(), Some("upload" | "autosave"))
+        && value["state"] == "completed"
+        && value["canRetry"] == true
+        && value["completionOnly"] == true
+    {
+        output["completionOnly"] = json!(true);
+    }
     for field in [
         "providerId",
         "softwareId",
@@ -675,6 +807,13 @@ pub fn activity(value: &Value) -> Result<Value> {
             "uploading",
             "downloading",
             "capture_and_upload",
+            "capturing_and_uploading",
+            "snapshotting",
+            "packing_and_uploading",
+            "verifying_packs",
+            "publishing_manifest",
+            "publishing_catalog",
+            "syncing",
             "committing",
             "releasing_repository",
             "deleting_packs",
@@ -707,6 +846,11 @@ pub fn activity(value: &Value) -> Result<Value> {
         if value[field].as_u64().is_some() {
             output[field] = value[field].clone();
         }
+    }
+    if let Some(diagnostics) =
+        quicksave_noland::operation_control::sanitize_operation_diagnostics(&value["diagnostics"])
+    {
+        output["diagnostics"] = diagnostics;
     }
     if value.get("error").is_some_and(|value| !value.is_null()) {
         output["error"] = json!(public_activity_error(value["error"].as_str().unwrap_or("")));
@@ -804,6 +948,26 @@ pub fn terminal(value: &Value) -> bool {
     )
 }
 
+fn display_file_owner(owner: &Value) -> Option<Value> {
+    let name = text(owner, "name", 512).ok()?;
+    if let Ok(id) = id(owner, "id") {
+        return Some(json!({"id": id, "name": name}));
+    }
+    // Windows registry identities are legitimate native IDs but not public
+    // action keys. Preserve the display label without exposing the registry path.
+    let raw = text(owner, "id", 512).ok()?;
+    let (hive, key) = raw.strip_prefix("windows-registry:")?.split_once(':')?;
+    let registry = quicksave_integrations::bundles::WindowsProductIdentity::UninstallRegistry {
+        hive: hive.to_owned(),
+        key: key.to_owned(),
+    };
+    if registry.stable_key().ok()?.as_str() != raw {
+        return None;
+    }
+    let id = format!("registry-owner-{}", blake3::hash(raw.as_bytes()).to_hex());
+    Some(json!({"id": id, "name": name}))
+}
+
 pub fn files(value: &Value, requested_limit: usize) -> Result<Value> {
     bounded(value, MAX_OUTPUT_BYTES)?;
     let entries = value["files"]
@@ -836,6 +1000,12 @@ pub fn files(value: &Value, requested_limit: usize) -> Result<Value> {
             .as_u64()
             .ok_or_else(|| anyhow::anyhow!("Invalid native file size"))?;
         let mut item = json!({"id":entry["id"],"name":entry["name"],"path":path,"directory":directory,"size":size});
+        if matches!(
+            (directory, entry["kind"].as_str()),
+            (true, Some("directory")) | (false, Some("file" | "symlink"))
+        ) {
+            item["kind"] = entry["kind"].clone();
+        }
         if let Some(root) = clean_text(entry.get("rootId"), 512) {
             item["rootId"] = root;
         }
@@ -856,6 +1026,17 @@ pub fn files(value: &Value, requested_limit: usize) -> Result<Value> {
             .contains(s)
         }) {
             item["status"] = json!(status);
+        }
+        if item["kind"] == "file"
+            && matches!(item["status"].as_str(), Some("new" | "changed" | "saved"))
+        {
+            if let Some(owner) = entry.get("softwareOwner") {
+                if owner.is_null() {
+                    item["softwareOwner"] = Value::Null;
+                } else if let Some(owner) = display_file_owner(owner) {
+                    item["softwareOwner"] = owner;
+                }
+            }
         }
         output.push(item);
     }
@@ -971,14 +1152,244 @@ mod tests {
     use super::*;
 
     #[test]
+    fn activity_preserves_only_projected_pipeline_counters_and_is_idempotent() {
+        let input = json!({
+            "id":"synthetic-upload", "kind":"upload", "state":"running",
+            "phase":"capturing_and_uploading",
+            "detail_json":{"local_capture":{"read_bytes":999,"path":"private"}},
+            "diagnostics":{
+                "capture":{"read_bytes":0,"replay_read_bytes":128,"reader_limit":4,
+                    "retained_bytes":-1,"hash_reuse_bytes":1.5,"path":"private",
+                    "active_codecs":9007199254740992u64},
+                "restore":{"file_syncs":2,"readback_bytes":0,"file_sync_max_us":"secret",
+                    "publication_batches":true,"errors":["private"]},
+                "credentials":{"token":"private"}
+            }
+        });
+        let projected = activity(&input).unwrap();
+        assert_eq!(projected["phase"], "capturing_and_uploading");
+        assert_eq!(projected["diagnostics"], json!({
+            "capture":{"read_bytes":0,"replay_read_bytes":128,"reader_limit":4},
+            "restore":{"file_syncs":2,"readback_bytes":0}
+        }));
+        assert!(projected.get("detail_json").is_none());
+        assert_eq!(activity(&projected).unwrap(), projected);
+        let mut empty = input.clone();
+        empty["diagnostics"] = json!({"capture":{"read_bytes":"0"},"secret":"private"});
+        assert!(activity(&empty).unwrap().get("diagnostics").is_none());
+        empty["phase"] = json!("private provider error");
+        assert!(activity(&empty).unwrap().get("phase").is_none());
+        for phase in ["snapshotting", "packing_and_uploading", "verifying_packs",
+            "publishing_manifest", "publishing_catalog", "syncing"] {
+            empty["phase"] = json!(phase);
+            assert_eq!(activity(&empty).unwrap()["phase"], phase);
+        }
+    }
+
+    #[test]
+    fn activity_accepts_completion_only_from_service_for_retryable_completed_backups() -> Result<()> {
+        let mut row = json!({"id":"synthetic-upload","kind":"upload","state":"completed",
+            "canRetry":true,"completionOnly":true});
+        for kind in ["upload", "autosave"] {
+            row["kind"] = json!(kind);
+            let projected = activity(&row)?;
+            assert_eq!(projected["completionOnly"], true);
+            assert_eq!(activity(&projected)?, projected);
+            assert!(engine_activity(&row)?.get("completionOnly").is_none());
+        }
+        for (field, invalid) in [
+            ("kind", json!("download")),
+            ("state", json!("running")),
+            ("state", json!("failed")),
+            ("canRetry", json!(false)),
+            ("canRetry", json!("true")),
+            ("completionOnly", json!(false)),
+            ("completionOnly", json!("true")),
+            ("completionOnly", json!(1)),
+        ] {
+            let mut invalid_row = row.clone();
+            invalid_row[field] = invalid;
+            assert!(activity(&invalid_row)?.get("completionOnly").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn add_folder_validates_one_root_and_its_native_proof() -> Result<()> {
+        let (path, other) = if cfg!(windows) {
+            (r"C:\approved\project", r"C:\approved\other")
+        } else {
+            ("/approved/project", "/approved/other")
+        };
+        let params = json!({"roots":[{"path":path}]});
+        validate_action("add_folder", &params)?;
+        for invalid in [
+            json!({}),
+            json!({"roots":[]}),
+            json!({"roots":[{"path":path},{"path":other}]}),
+            json!({"roots":[{"path":"../outside"}]}),
+            json!({"roots":[{"path":path,"role":"manual"}]}),
+            json!({"roots":[{"path":path,"allowedFiles":["save.dat"]}]}),
+            json!({"roots":[{"path":path}],"appId":"unapproved-app"}),
+            json!({"roots":[{"path":path}],"softwareId":"other-scope"}),
+            json!({"roots":[{"path":path}],"attribution":"software"}),
+            json!({"roots":[{"path":path}],"providerId":null}),
+        ] {
+            assert!(validate_action("add_folder", &invalid).is_err(), "{invalid}");
+        }
+
+        let mut params = params;
+        params["providerId"] = json!("provider-test");
+        params["_scopeFingerprint"] = json!("a".repeat(64));
+        let proof = json!({"path":path,"kind":"directory","identity":{"device":1,"fileId":[2,0]}});
+        params["_approvedPaths"] = json!([proof]);
+        validate_action("add_folder", &params)?;
+        params["_approvedPaths"] = json!([proof, proof]);
+        assert!(validate_action("add_folder", &params).is_err());
+        params["_approvedPaths"] = json!([proof]);
+        params["_approvedPaths"][0]["path"] = json!(other);
+        assert!(validate_action("add_folder", &params).is_err());
+        params["_approvedPaths"] = json!([{
+            "path":path, "kind":"file", "identity":{"device":1,"fileId":[2,0]},
+            "stamp":quicksave_platform::FileStamp {
+                device: 1,
+                file_id: [2, 0],
+                size: 0,
+                modified_seconds: 0,
+                modified_nanoseconds: 0,
+                changed_seconds: 0,
+                changed_nanoseconds: 0,
+            },
+            "parentIdentity":{"device":1,"fileId":[3,0]},
+        }]);
+        assert!(validate_action("add_folder", &params)
+            .unwrap_err()
+            .to_string()
+            .contains("exact selected directory"));
+        Ok(())
+    }
+
+    #[test]
+    fn software_copies_only_explicit_native_attribution() -> Result<()> {
+        let mut native = json!({
+            "id":"manual-test", "appId":"quicksave.manual.test", "name":"Folder", "tracked":true,
+            "sourceIdentity":{"app_id":"private-app-id"},
+        });
+        assert!(software(&native)?.get("attribution").is_none());
+        for classification in ["software", "unassigned"] {
+            native["attribution"] = json!(classification);
+            let projected = software(&native)?;
+            assert_eq!(projected["attribution"], classification);
+            assert!(projected.get("sourceIdentity").is_none());
+        }
+        native["attribution"] = json!("guessed-owner");
+        assert!(software(&native)?.get("attribution").is_none());
+        native["attribution"] = json!("software");
+        native["verificationPending"] = json!(true);
+        assert!(software(&native)?.get("attribution").is_none());
+        native["verificationPending"] = json!(false);
+        native["tracked"] = json!(false);
+        assert!(software(&native)?.get("attribution").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn files_preserves_only_consistent_native_entry_kinds() -> Result<()> {
+        let mut listing = json!({"files":[{
+            "id":"fixture-node", "name":"save.dat", "path":"save.dat", "size":0,
+            "directory":false, "linkTarget":"private-target",
+        }]});
+        assert!(files(&listing, 1)?["files"][0].get("kind").is_none());
+        for (directory, kind) in [(false, "file"), (false, "symlink"), (true, "directory")] {
+            listing["files"][0]["directory"] = json!(directory);
+            listing["files"][0]["kind"] = json!(kind);
+            let projected = files(&listing, 1)?;
+            assert_eq!(projected["files"][0]["kind"], kind);
+            assert!(projected["files"][0].get("linkTarget").is_none());
+        }
+        for kind in ["file", "unknown"] {
+            listing["files"][0]["kind"] = json!(kind);
+            assert!(files(&listing, 1)?["files"][0].get("kind").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn files_projects_only_explicit_display_owners_for_current_regular_files() -> Result<()> {
+        let mut listing = json!({"files":[{
+            "id":"fixture-node", "name":"save.dat", "path":"save.dat", "size":10,
+            "directory":false, "kind":"file", "status":"new", "appId":"storage-key-only",
+        }]});
+        assert!(files(&listing, 1)?["files"][0].get("softwareOwner").is_none());
+        listing["files"][0]["softwareOwner"] = Value::Null;
+        assert_eq!(
+            files(&listing, 1)?["files"][0].get("softwareOwner"),
+            Some(&Value::Null)
+        );
+
+        let owner = json!({"id":"desktop:fixture", "name":"Fixture editor"});
+        listing["files"][0]["softwareOwner"] = owner.clone();
+        listing["files"][0]["softwareOwner"]["privateEvidence"] = json!("not a DTO field");
+        assert_eq!(files(&listing, 1)?["files"][0]["softwareOwner"], owner);
+        for (directory, kind, status) in [
+            (true, "directory", "new"),
+            (false, "symlink", "changed"),
+            (false, "file", "deleted"),
+            (false, "file", "unknown"),
+            (false, "missing", "saved"),
+        ] {
+            listing["files"][0]["directory"] = json!(directory);
+            listing["files"][0]["kind"] = json!(kind);
+            listing["files"][0]["status"] = json!(status);
+            assert!(files(&listing, 1)?["files"][0].get("softwareOwner").is_none());
+        }
+        listing["files"][0]["kind"] = json!("file");
+        for malformed in [
+            json!("Fixture editor"),
+            json!({"name":"Fixture editor"}),
+            json!({"id":"/private/path", "name":"Fixture editor"}),
+            json!({"id":"desktop:fixture", "name":"\n"}),
+            json!({"id":"desktop:fixture", "name":"x".repeat(513)}),
+        ] {
+            listing["files"][0]["softwareOwner"] = malformed;
+            assert!(files(&listing, 1)?["files"][0].get("softwareOwner").is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn files_project_registry_attribution_without_exposing_its_registry_id() -> Result<()> {
+        let registry_id = r"windows-registry:HKEY_LOCAL_MACHINE:software\microsoft\windows\currentversion\uninstall\fixture";
+        let mut listing = json!({"files":[{
+            "id":"fixture-node", "name":"save.dat", "path":"save.dat", "size":10,
+            "directory":false, "kind":"file", "status":"new",
+            "softwareOwner":{"id":registry_id,"name":"Registry fixture"},
+        }]});
+        let page = files(&listing, 1)?;
+        let owner = &page["files"][0]["softwareOwner"];
+        assert_eq!(owner["name"], "Registry fixture");
+        let display_id = id(owner, "id")?;
+        assert_ne!(display_id, registry_id);
+        assert!(!page.to_string().contains("HKEY_LOCAL_MACHINE"));
+        assert_eq!(files(&listing, 1)?, page, "display ID must be stable");
+        listing["files"][0]["softwareOwner"]["id"] = json!(r"windows-registry:HKEY_LOCAL_MACHINE:software\private\fixture");
+        assert!(files(&listing, 1)?["files"][0].get("softwareOwner").is_none());
+        Ok(())
+    }
+
+    #[test]
     fn software_projects_index_history_only_while_verification_is_pending() -> Result<()> {
         let mut native = json!({
             "id": "app-test", "name": "Test app", "status": "saved", "previouslyIndexed": true,
             "tracked": true, "autosave": true, "dirty": true, "localIndexReady": true,
             "manualUploadReady": true, "providerId": "provider-test", "fileCount": 25,
-            "logicalBytes": 4096,
+            "logicalBytes": 4096, "refreshRecommended": true,
         });
         assert!(software(&native)?.get("previouslyIndexed").is_none());
+        assert_eq!(software(&native)?["refreshRecommended"], true);
+        native["refreshRecommended"] = json!("true");
+        assert!(software(&native)?.get("refreshRecommended").is_none());
+        native["refreshRecommended"] = json!(true);
 
         native["verificationPending"] = json!(true);
         native["startupReadOnly"] = json!(true);

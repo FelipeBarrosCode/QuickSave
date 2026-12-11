@@ -281,6 +281,7 @@ fn small_hash_job_needs_no_snapshot_artifact_and_survives_source_removal() {
             source: source.clone(),
             snapshot_root,
             staged: None,
+            native_direct: false,
             record,
             association,
             shared_app_ids: Vec::new(),

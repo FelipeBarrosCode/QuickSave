@@ -97,6 +97,7 @@ async fn native_windows_file_pages_use_actual_cached_metadata_not_poll_time_tree
         NativeEngine::open(&fixture.root.join("data"), &fixture.root.join("home")).unwrap();
     let software = json!({
         "id":"fixture","appId":"quicksave:fixture","name":"Fixture",
+        "sourceIdentity":AppIdentity::new(AppId("quicksave:fixture".into()), "Fixture"),
         "roots":[{"id":"save","path":source_path,"role":"save","identity":identity}],
     });
     engine.register(&software).await.unwrap();

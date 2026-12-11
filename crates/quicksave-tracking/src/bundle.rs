@@ -662,6 +662,7 @@ fn known_evidence(kind: &str) -> bool {
             | "exact_windows_package_family"
             | "reviewed_exact_windows_product_mapping"
             | "reviewed_exact_product_mapping"
+            | "reviewed_linux_package_link"
     )
 }
 
@@ -2276,7 +2277,7 @@ mod saved_index_tests {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 type EventFence = (Arc<AtomicU64>, u64);
 
 /// Only these durable materialization paths can construct the mint input.
@@ -2350,7 +2351,7 @@ struct MaterializedCandidate {
 }
 
 struct PreviousMaterialization {
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", windows))]
     events: EventFence,
     record: TrackedSoftware,
     dirty_generation: u64,
@@ -2394,7 +2395,7 @@ fn previous_materialization(
     uncertainty_epoch: u64,
 ) -> Result<PreviousMaterialization> {
     Ok(PreviousMaterialization {
-        #[cfg(windows)]
+        #[cfg(any(target_os = "linux", windows))]
         events: (
             app.event_epoch.clone(),
             app.event_epoch.load(Ordering::Acquire),
@@ -2476,10 +2477,11 @@ fn capture_materialization_root(
     policy: &TrackingPolicy,
     shared: &crate::Shared,
     census: scan::MetadataCensus,
-) -> Result<Snapshot> {
+    #[cfg(target_os = "linux")] watch_budget: &crate::scan_watch::WatchBudget,
+) -> Result<(Snapshot, crate::scan_watch::ScanFence)> {
     RootContext::approved(root, None, "index_complete_root")
         .run(policy, || {
-            scan::capture_index_mode_with_pin(
+            scan::capture_index_observed_with_pin(
                 std::slice::from_ref(root),
                 None,
                 true,
@@ -2488,16 +2490,18 @@ fn capture_materialization_root(
                 &shared.stop,
                 &shared.io,
                 Some(pin),
+                #[cfg(target_os = "linux")]
+                Some(watch_budget),
             )
         })
-        .and_then(|index| {
+        .and_then(|(index, fence)| {
             ensure!(
                 root.allowed_files.as_ref().is_none_or(|leaves| leaves
                     .iter()
                     .all(|leaf| index.nodes.contains_key(&crate::file_id(&root.id, leaf)))),
                 "new verified source file disappeared during initial metadata indexing"
             );
-            Ok(index)
+            Ok((index, fence))
         })
 }
 
@@ -2948,7 +2952,24 @@ impl Tracker {
         );
         let id = format!("software-{}", blake3::hash(app_id.as_bytes()).to_hex());
         let candidate_hash = digest(candidate)?;
+        let source_identity = candidate
+            .get("sourceIdentity")
+            .filter(|value| !value.is_null());
+        #[cfg(target_os = "linux")]
+        let linux_candidate = candidate["platform"] == "linux";
+        let renewal_for = |old: &Runtime, error: &anyhow::Error| -> Result<Option<MetadataRenewal>> {
+            #[cfg(target_os = "linux")]
+            if linux_candidate
+                && error.is::<EnrollmentGrantDenied>()
+                && can_renew_linux_policy(old, template, self.shared.store.as_ref())?
+            {
+                return Ok(Some(MetadataRenewal::LinuxPolicyExpansion));
+            }
+            Ok(metadata_renewal(old, error))
+        };
         let mut renewal = None;
+        #[cfg(target_os = "linux")]
+        let mut linux_renewal = None;
         #[cfg(windows)]
         let mut projection = WindowsProjection::default();
         let refreshing = {
@@ -3016,7 +3037,7 @@ impl Tracker {
                         let _ = self.shared.pause_authorization(old);
                     }
                     if let Err(error) = result {
-                        renewal = metadata_renewal(old, &error);
+                        renewal = renewal_for(old, &error)?;
                         #[cfg(windows)]
                         if renewal.is_none() && projection.begin(self, old, &error)? {
                             renewal = Some(MetadataRenewal::StaleEnrollment);
@@ -3031,11 +3052,44 @@ impl Tracker {
                         if !explicit_recheck {
                             return Err(error);
                         }
-                        renewal = metadata_renewal(old, &error);
+                        renewal = renewal_for(old, &error)?;
                         if renewal.is_none() {
                             return Err(error);
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    if renewal.is_none()
+                        && linux_candidate
+                        && !old.record.tracked
+                        && old.record.auto_enrollment.as_ref().is_some_and(|enrollment| {
+                            enrollment.policy_scope != template.policy_scope
+                        })
+                    {
+                        // A raw grant denial can leave validate_tracking() Ok
+                        // but mark the row untracked. Never issue over it here.
+                        self.shared.pause_authorization(old)?;
+                        bail!("original tracking approval is unavailable; approve the roots again");
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if renewal == Some(MetadataRenewal::LinuxPolicyExpansion) {
+                    ensure!(
+                        old.record.app_id.as_deref() == Some(app_id)
+                            && source_identity == old.record.source_identity.as_ref(),
+                        "metadata reapproval cannot change source identity"
+                    );
+                    let expected = self
+                        .shared
+                        .store
+                        .read_record(&id)?
+                        .context("paused durable tracking row disappeared")?;
+                    ensure!(
+                        expected["authorizationPending"] == true
+                            && expected["trackingGrant"] == old.record.tracking_grant,
+                        "paused durable tracking authority changed during reapproval"
+                    );
+                    let uncertainty = self.shared.uncertainty_epoch.load(Ordering::Acquire);
+                    linux_renewal = Some((materialization_revision(old, uncertainty)?, expected));
                 }
                 let same_policy_candidate =
                     old.record.auto_enrollment.as_ref().is_some_and(|old| {
@@ -3141,6 +3195,7 @@ impl Tracker {
                 false
             }
         };
+        let guarded_renewal = renewal.is_some_and(|kind| kind != MetadataRenewal::DeferredLegacy);
         let roots_input = candidate["sourceRoots"]
             .as_array()
             .context("candidate has no verified source roots")?;
@@ -3507,6 +3562,15 @@ impl Tracker {
             #[cfg(windows)]
             projection
                 .check_previous(old, self.shared.uncertainty_epoch.load(Ordering::Acquire))?;
+            #[cfg(target_os = "linux")]
+            if let Some((revision, _)) = &linux_renewal {
+                let old = old.context("software disappeared during root approval")?;
+                let uncertainty = self.shared.uncertainty_epoch.load(Ordering::Acquire);
+                ensure!(
+                    materialization_revision(old, uncertainty)? == *revision,
+                    "software changed during root approval"
+                );
+            }
             if let Some(old) = old {
                 ensure!(
                     old.pending.is_none() && old.record.pending_references().next().is_none(),
@@ -3516,15 +3580,19 @@ impl Tracker {
                     old.record.auto_enrollment.is_some(),
                     "automatic discovery cannot replace manual software authority"
                 );
-                if renewal.is_some() {
-                    ensure!(pristine_metadata_enrollment(old)
+                match renewal {
+                    #[cfg(target_os = "linux")]
+                    Some(MetadataRenewal::LinuxPolicyExpansion) => ensure!(
+                        linux_policy_preserves_roots(&old.record.roots, &roots),
+                        "Linux policy reapproval must retain exact old roots and add only installation/runtime roots"
+                    ),
+                    Some(_) => ensure!(pristine_metadata_enrollment(old)
                         && roots.len() == old.record.roots.len()
-                        && candidate.get("sourceIdentity").filter(|value| !value.is_null())
-                            == old.record.source_identity.as_ref(),
-                        "metadata reapproval cannot replace history or widen/change source identity");
+                        && source_identity == old.record.source_identity.as_ref(),
+                        "metadata reapproval cannot replace history or widen/change source identity"),
+                    None => {}
                 }
-                let guarded = renewal == Some(MetadataRenewal::StaleEnrollment);
-                if !guarded {
+                if !guarded_renewal {
                     for old_root in &old.record.roots {
                         ensure!(roots.iter().any(|root| root.id == old_root.id
                             && root.identity == old_root.identity && root.allowed_files == old_root.allowed_files),
@@ -3552,7 +3620,8 @@ impl Tracker {
             }
         }
         let old_record = previous_state.as_ref().map(|old| &old.record);
-        let guarded_renewal = renewal == Some(MetadataRenewal::StaleEnrollment);
+        #[cfg(target_os = "linux")]
+        let expected_renewal = linux_renewal.map(|(_, expected)| expected);
         #[cfg(windows)]
         let expected_renewal = if guarded_renewal {
             Some(
@@ -3575,10 +3644,7 @@ impl Tracker {
             authorization_pending: false,
             id: id.clone(),
             app_id: Some(app_id.into()),
-            source_identity: candidate
-                .get("sourceIdentity")
-                .filter(|value| !value.is_null())
-                .cloned(),
+            source_identity: source_identity.cloned(),
             name: name.into(),
             tracked: false,
             provider_id: if guarded_renewal {
@@ -3623,14 +3689,20 @@ impl Tracker {
         // Only native metadata is read here. App installations are not hashed to
         // paint a dashboard; the engine's actual capture supplies content later.
         let mut snapshot = Snapshot::default();
+        let mut scan_fence = crate::scan_watch::ScanFence::default();
+        #[cfg(target_os = "linux")]
+        let watch_budget = crate::scan_watch::WatchBudget::default();
         let mut readable_roots = Vec::new();
         let mut total_path_bytes = 0_usize;
         let capture_roots = record.roots.clone();
-        let prepare_root = |root: &ApprovedRoot| -> Result<(ApprovedRoot, Snapshot)> {
+        let prepare_root = |root: &ApprovedRoot| -> Result<(ApprovedRoot, Snapshot, crate::scan_watch::ScanFence)> {
             let pin = approved_pins
                 .get(&root.id)
                 .context("capture root has no native pin")?;
-            let index = capture_materialization_root(root, pin, &effective, &self.shared, census);
+            let index = capture_materialization_root(root, pin, &effective, &self.shared, census,
+                #[cfg(target_os = "linux")]
+                &watch_budget,
+            );
             #[cfg(windows)]
             if let Err(error) = &index {
                 if allow_projection
@@ -3648,10 +3720,11 @@ impl Tracker {
                         &self.shared,
                         census,
                     )?;
-                    return Ok((narrower, index));
+                    return Ok((narrower, index.0, index.1));
                 }
             }
-            Ok((root.clone(), index?))
+            let (index, fence) = index?;
+            Ok((root.clone(), index, fence))
         };
         let mut root_index = 0usize;
         while root_index < capture_roots.len() {
@@ -3679,7 +3752,8 @@ impl Tracker {
             let prepared_count = captures.len();
             for (offset, capture) in captures.into_iter().enumerate() {
                 match capture {
-                    Ok((root, index)) => {
+                    Ok((root, index, fence)) => {
+                        scan_fence.append(fence)?;
                         #[cfg(windows)]
                         if capture_roots[root_index + offset].allowed_files.is_none()
                             && root.allowed_files.is_some()
@@ -3729,6 +3803,8 @@ impl Tracker {
         if readable_roots.is_empty() || (!root_errors.is_empty() && snapshot.nodes.is_empty()) {
             return Err(RootFailures(root_errors).into());
         }
+        #[cfg(target_os = "linux")]
+        audit_linux_selected_leaf_aliases(&readable_roots, &snapshot)?;
         record.roots = readable_roots;
         let enrollment = record
             .auto_enrollment
@@ -3762,6 +3838,7 @@ impl Tracker {
         // Reject revisions and quotas already invalid before touching storage.
         // Re-check them after staging because this does not reserve publication.
         let checked_totals = |apps: &BTreeMap<String, Runtime>| {
+            scan_fence.verify()?;
             let old = apps.get(&id);
             ensure_materialization_revision(
                 old,
@@ -3811,7 +3888,7 @@ impl Tracker {
         );
         let (total, total_paths) = checked_totals(&apps)?;
         let store = self.shared.store.as_ref();
-        if !guarded_renewal {
+        if !guarded_renewal || cfg!(target_os = "linux") {
             template.verify(store)?;
         }
         let tracking_scope = record.tracking_scope();
@@ -3822,6 +3899,7 @@ impl Tracker {
             .filter_map(|note| note["rootId"].as_str())
             .collect();
         let check_publication_roots = |roots: &[ApprovedRoot]| -> Result<()> {
+            scan_fence.verify()?;
             for root in roots {
                 RootContext::approved(root, None, "verify_persisted_root_identity").run(
                     &effective,
@@ -3845,11 +3923,11 @@ impl Tracker {
                     },
                 )?;
             }
-            Ok(())
+            scan_fence.verify()
         };
-        #[cfg(windows)]
-        let issued =
-            if let Some(expected) = &expected_renewal {
+        #[cfg(any(target_os = "linux", windows))]
+        let issued = match &expected_renewal {
+            Some(expected) => {
                 let previous = previous_state
                     .as_ref()
                     .context("paused tracking revision disappeared")?;
@@ -3857,28 +3935,32 @@ impl Tracker {
                     self.shared.uncertainty_epoch.load(Ordering::Acquire)
                         == prepared_uncertainty_epoch
                         && previous.events.0.load(Ordering::Acquire) == previous.events.1
+                        && scan_fence.verify().is_ok()
                 };
-                Some(store.commit_metadata_reenrollment(
-                expected,
-                &serde_json::to_value(&record)?,
-                &is_current,
-                &mut |seal| {
-                    let source = staged.finish(&record, seal)?;
-                    check_publication_roots(&record.roots)?;
-                    Ok(serde_json::to_value(source)?)
-                },
-            )?.context("saved index reapproval no longer matches its durable tracking authority")?)
-            } else if old_record.is_none() && staged.staging.is_some() {
+                let issued = store.commit_metadata_reenrollment(
+                    expected,
+                    &serde_json::to_value(&record)?,
+                    &is_current,
+                    &mut |seal| {
+                        let source = staged.finish(&record, seal)?;
+                        check_publication_roots(&record.roots)?;
+                        Ok(serde_json::to_value(source)?)
+                    },
+                )?.context("saved index reapproval no longer matches its durable tracking authority")?;
+                Some(issued)
+            }
+            #[cfg(windows)]
+            None if old_record.is_none() && staged.staging.is_some() => {
                 if !projected_ids.is_empty() {
                     check_publication_roots(&record.roots)?;
                 }
                 store.issue_new_tracking_bundle_grants(&tracking_scope, &mut |seal| {
                     Ok(serde_json::to_value(staged.finish(&record, seal)?)?)
                 })?
-            } else {
-                None
-            };
-        #[cfg(windows)]
+            }
+            None => None,
+        };
+        #[cfg(any(target_os = "linux", windows))]
         let bundled = issued
             .map(|issued| {
                 Ok::<_, anyhow::Error>((
@@ -3887,7 +3969,7 @@ impl Tracker {
                 ))
             })
             .transpose()?;
-        #[cfg(not(windows))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let bundled: Option<(Value, BundleIndexSource)> = None;
         let source = if let Some((tracking_grant, source)) = bundled {
             let index = source.scope(
@@ -3922,6 +4004,10 @@ impl Tracker {
             record.tracking_grant = tracking_grant;
             source
         } else {
+            ensure!(
+                !guarded_renewal,
+                "guarded reapproval requires durable admission"
+            );
             record.tracking_grant = store.issue_grant("tracking", &tracking_scope)?;
             ensure!(
                 store.verify_grant("tracking", &tracking_scope, &record.tracking_grant)?,
@@ -3943,6 +4029,16 @@ impl Tracker {
             check_publication_roots(&record.roots)?;
             store.save_record(&serde_json::to_value(&record)?)?;
         }
+        // The store cannot lock arbitrary native writers. A change during its
+        // durable write leaves valid HISTORICAL metadata, not a fresh census.
+        // Keep the record/runtime (never roll back a successful commit), but
+        // fence freshness and require reconciliation, including after restart.
+        let publication_changed = !scan_fence.covered() || scan_fence.verify().is_err();
+        if publication_changed {
+            record.error = Some("Source changed or observation was unavailable during index publication; metadata is historical and reconciliation is required.".into());
+            record.dirty = true;
+            record.status = "checking".into();
+        }
         // Publish only after every sidecar, grant and final record is durable.
         let value = record.sanitized();
         let generation = record.dirty_generation;
@@ -3954,7 +4050,8 @@ impl Tracker {
             baseline: None,
             current: Some(snapshot.clone()),
             pending: None,
-            event_epoch: Arc::new(AtomicU64::new(0)),
+            event_epoch: Arc::new(AtomicU64::new(u64::from(publication_changed))),
+            routed_events: Arc::default(),
             force_hash: true,
             watch_ok: false,
             index_identity: Some(
@@ -3987,7 +4084,7 @@ impl Tracker {
             .store(total_paths, Ordering::Release);
         self.shared.reconfigure.store(true, Ordering::Release);
         #[cfg(windows)]
-        let fresh = if new_source_revision {
+        let fresh = if new_source_revision && !publication_changed {
             self.handoff_windows_source_census(PublishedWindowsSourceCensus {
                 app: &apps[&id],
                 event_epoch: 0,
@@ -4279,6 +4376,8 @@ impl Tracker {
 enum MetadataRenewal {
     DeferredLegacy,
     StaleEnrollment,
+    #[cfg(target_os = "linux")]
+    LinuxPolicyExpansion,
 }
 
 fn metadata_renewal(app: &Runtime, error: &anyhow::Error) -> Option<MetadataRenewal> {
@@ -4297,6 +4396,84 @@ fn metadata_renewal(app: &Runtime, error: &anyhow::Error) -> Option<MetadataRene
     } else {
         None
     }
+}
+
+#[cfg(target_os = "linux")]
+fn can_renew_linux_policy(
+    app: &Runtime,
+    template: &AutoEnrollment,
+    store: &dyn TrackingStore,
+) -> Result<bool> {
+    let old = &app.record;
+    let Some(enrollment) = &old.auto_enrollment else {
+        return Ok(false);
+    };
+    if enrollment.policy_scope == template.policy_scope
+        || !app.authorization_paused
+        || !app.scheduler.paused
+        || !old.authorization_pending
+        || !old.tracked
+        || old.autosave
+        || old.autosave_grant.is_some()
+        || !pristine_metadata_enrollment(app)
+        || app.scheduler.last_confirmed_uploaded_generation != 0
+        || old
+            .backup_destinations
+            .values()
+            .any(|history| history != &model::BackupDestination::default())
+        || !old.bundle_index_source.as_ref().is_some_and(|source| {
+            source.version == 1
+                && source.content_state == "metadata_indexed"
+                && source.capture_receipt_hash.is_none()
+        })
+    {
+        return Ok(false);
+    }
+    // A superseded policy is not a revocation of the exact native roots. The
+    // previous policy must actually be denied, and the raw tracking MAC must
+    // still authenticate the old enrollment independently of that policy.
+    let tracking_scope = old.tracking_scope();
+    if verify_exact_grant_batch(
+        store,
+        [
+            crate::tracking_grant_check(old, &tracking_scope),
+            (
+                "app_tracking_policy",
+                &enrollment.policy_scope,
+                &enrollment.policy_grant,
+            ),
+        ],
+    )? != [true, false]
+    {
+        return Ok(false);
+    }
+    enrollment.verify_record_evidence(old)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_policy_preserves_roots(old_roots: &[ApprovedRoot], roots: &[ApprovedRoot]) -> bool {
+    // Root order and signed provenance can change under fresh discovery, but
+    // the old IDs, paths, roles, native identities and leaf scopes cannot.
+    old_roots.iter().all(|old| {
+        roots
+            .iter()
+            .find(|root| root.id == old.id)
+            .is_some_and(|root| root.authority() == old.authority())
+    }) && roots.iter().all(|root| {
+        old_roots.iter().any(|old| old.id == root.id)
+            || (matches!(root.role.as_str(), "installation" | "runtime")
+                && root
+                    .source
+                    .as_ref()
+                    .and_then(|source| source["roles"].as_array())
+                    .is_some_and(|roles| {
+                        !roles.is_empty()
+                            && roles.iter().all(|role| {
+                                matches!(role.as_str(), Some("installation" | "runtime"))
+                            })
+                    }))
+    })
 }
 
 fn pristine_metadata_enrollment(app: &crate::Runtime) -> bool {
@@ -4473,7 +4650,14 @@ fn audit_normalized_root_aliases(
                         _ => true,
                     });
                 }
-                if left.allowed_files.is_some() && right.allowed_files.is_some() {
+                // On Linux a leaf's parent handle is not a whole-tree grant.
+                // Audit its real file IDs against the bounded metadata index
+                // before publication, without walking unselected siblings.
+                let left_leaves = left.allowed_files.is_some();
+                let right_leaves = right.allowed_files.is_some();
+                if (cfg!(target_os = "linux") && (left_leaves || right_leaves))
+                    || (left_leaves && right_leaves)
+                {
                     return Ok(());
                 }
                 let a = pins
@@ -4531,6 +4715,51 @@ fn audit_normalized_root_aliases(
                 .map_err(|error| context(right).attach(error))?,
         )
         .map_err(|error| context(right).attach(error))?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn audit_linux_selected_leaf_aliases(roots: &[ApprovedRoot], snapshot: &Snapshot) -> Result<()> {
+    let leaf_roots: BTreeMap<_, _> = roots
+        .iter()
+        .filter(|root| root.allowed_files.is_some())
+        .map(|root| (root.id.as_str(), root))
+        .collect();
+    if leaf_roots.is_empty() || roots.len() < 2 {
+        return Ok(());
+    }
+    let mut selected = BTreeMap::new();
+    let alias_error = |root: &ApprovedRoot| {
+        RootContext::approved(root, None, "audit_normalized_root_aliases").attach(
+            diagnostics::ScopeGrantViolation("a selected native file aliases another bundle root")
+                .into(),
+        )
+    };
+    for node in snapshot.nodes.values() {
+        if let Some(&root) = leaf_roots.get(node.root_id.as_str()) {
+            let stamp = node
+                .stamp
+                .as_ref()
+                .context("indexed leaf lacks a file stamp")?;
+            if selected
+                .insert((stamp.device, stamp.file_id), root)
+                .is_some()
+            {
+                return Err(alias_error(root));
+            }
+        }
+    }
+    for node in snapshot.nodes.values() {
+        if !leaf_roots.contains_key(node.root_id.as_str()) {
+            if let Some(root) = node
+                .stamp
+                .as_ref()
+                .and_then(|stamp| selected.get(&(stamp.device, stamp.file_id)))
+            {
+                return Err(alias_error(root));
+            }
+        }
     }
     Ok(())
 }

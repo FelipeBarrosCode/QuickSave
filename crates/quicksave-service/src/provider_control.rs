@@ -14,6 +14,7 @@ use std::{
 use zeroize::Zeroize;
 
 use quicksave_noland::{ProviderProbeFailure, ProviderRootCreationFailure};
+use quicksave_state::ProviderSetup;
 use uuid::Uuid;
 
 /// A connection trace only accepts fixed categories and a generated operation
@@ -49,14 +50,7 @@ impl ProviderTrace {
         if let Some(failure) = error.downcast_ref::<ProviderProbeFailure>() {
             self.event(failure.stage(), "failed", failure.reason());
         } else if let Some(failure) = error.downcast_ref::<ProviderRootCreationFailure>() {
-            let reason = match failure {
-                ProviderRootCreationFailure::InvalidScope => "invalid_drive_profile",
-                ProviderRootCreationFailure::AuthorityChanged => "authority_changed",
-
-                ProviderRootCreationFailure::Mkdir => "folder_creation_unconfirmed",
-                ProviderRootCreationFailure::UnsupportedPlatform => "unsupported_platform",
-            };
-            self.event("drive_folder", "failed", reason);
+            self.event("provider_setup", "failed", failure.reason());
         } else {
             let reason = match dto::engine_error(error) {
                 dto::MISSING_RCLONE => "rclone_missing",
@@ -112,87 +106,97 @@ impl Drop for PrivateInput {
     }
 }
 
-pub(super) fn validate_drive_folder_profile(profile: &Value) -> Result<()> {
-    ensure!(
-        profile["kind"] == "google_drive"
-            && profile["origin"] == "quicksave"
-            && profile["readOnly"] == false
-            && matches!(profile["status"].as_str(), Some("error" | "connecting"))
-            && profile["prefix"].as_str().is_some_and(|prefix| !prefix
-                .trim_matches(|c: char| c == '/' || c.is_whitespace())
-                .is_empty()),
-        ProviderRootCreationFailure::InvalidScope
-    );
-    Ok(())
+pub(super) fn bind_provider_setup(summary: &mut Value, authority: &mut Value, setup: &ProviderSetup) {
+    let setup = json!(setup);
+    summary["providerSetup"] = setup.clone();
+    authority["providerSetup"] = setup;
 }
 
-pub(super) fn verify_drive_folder_approval(
+pub(super) fn verify_provider_check_approval(
     profile: &Value,
     id: &str,
     expected: &str,
+    approved_setup: Option<&ProviderSetup>,
 ) -> Result<()> {
-    validate_drive_folder_profile(profile)?;
-    let consent = dto::fingerprint(
-        &json!({"action":"verify_provider", "params":{"providerId":id},
-        "provider":profile,"driveFolder":profile["prefix"]}),
-    )?;
+    let setup = ProviderSetup::from_saved_profile(profile)?;
+    let mut consent = json!({"action":"verify_provider", "params":{"providerId":id},
+        "provider":profile});
+    if let Some(setup) = &setup {
+        consent["providerSetup"] = json!(setup);
+    }
     ensure!(
-        consent == expected,
+        profile["id"] == id && setup.as_ref() == approved_setup
+            && dto::fingerprint(&consent)? == expected,
         ProviderRootCreationFailure::AuthorityChanged
     );
     Ok(())
 }
 
 impl WorkspaceService {
-    pub(super) async fn verify_or_create_drive_folder(
+    pub(super) async fn prepare_provider_setup(
         &self,
         provider_id: &str,
         profile: Value,
+        setup: &ProviderSetup,
         operation: &str,
         trace: &ProviderTrace,
     ) -> Result<()> {
-        // Separate saved profiles can refer to the same Drive path. Serialize
-        // the absence check and mkdir across those aliases in this workspace.
-        let _creation = self
-            .drive_folder_creation
-            .try_lock()
-            .map_err(|_| anyhow!("Another Drive folder creation is already active"))?;
+        // Several independently connected profiles can name the same remote
+        // destination. Serialize probing and setup across aliases here.
+        let _creation = self.provider_setup_gate.lock().await;
         let result = async {
-            validate_drive_folder_profile(&profile)?;
+            ensure!(
+                profile["id"] == provider_id
+                    && ProviderSetup::from_saved_profile(&profile)?.as_ref() == Some(setup),
+                ProviderRootCreationFailure::AuthorityChanged
+            );
             let expected = dto::fingerprint(&profile)?;
             let scope = provider_health_scope(&profile)?;
             let store = self.store.clone();
             let id = provider_id.to_owned();
             let guard: PublishGuard = Arc::new(move || {
-                let current = store.snapshot()?;
-                let profile = dto::provider_record(&current, &id)?;
+                let profile = store.provider_profile(&id)?;
                 ensure!(
-                    dto::fingerprint(profile)? == expected,
+                    dto::fingerprint(&profile)? == expected,
                     ProviderRootCreationFailure::AuthorityChanged
                 );
                 Ok(())
             });
             guard().map_err(|_| ProviderRootCreationFailure::AuthorityChanged)?;
-            let access = self
-                .access(provider_id, operation, true)
-                .await
-                .map_err(|_| ProviderProbeFailure::VaultAccess)?;
-            trace.event("drive_folder", "started", "none");
-            let report = self
-                .engine
-                .create_drive_folder(access, guard.clone())
-                .await
-                .map_err(|error| {
-                    if let Some(failure) = error.downcast_ref::<ProviderProbeFailure>() {
-                        anyhow!(*failure)
-                    } else if let Some(failure) =
-                        error.downcast_ref::<ProviderRootCreationFailure>()
-                    {
-                        anyhow!(*failure)
-                    } else {
-                        anyhow!(dto::engine_error(&error))
-                    }
-                })?;
+            let store = self.store.clone();
+            let id = provider_id.to_owned();
+            let op = operation.to_owned();
+            let expected_profile = profile.clone();
+            let access = tokio::task::spawn_blocking(move || {
+                store.provider_setup_access(&id, &op, &expected_profile)
+            })
+            .await
+            .map_err(|_| ProviderProbeFailure::VaultAccess)?
+            .map_err(|_| ProviderProbeFailure::VaultAccess)?;
+            ensure!(
+                access.provider_id == provider_id && setup.matches_access(&access),
+                ProviderRootCreationFailure::AuthorityChanged
+            );
+            guard().map_err(|_| ProviderRootCreationFailure::AuthorityChanged)?;
+            trace.event("provider_setup", "started", "none");
+            // An unnamed folder root (including the absolute SFTP root) may
+            // be checked, but consent cannot turn it into a setup directory.
+            let folder_root = setup.bucket.is_none()
+                && (setup.prefix.is_empty() || (setup.kind == "sftp" && setup.prefix == "/"));
+            let report = if folder_root {
+                self.engine_call("health_check", Some(access), json!({})).await
+            } else {
+                self.engine.prepare_provider_destination(access, guard.clone()).await
+            }
+            .map_err(|error| {
+                if let Some(failure) = error.downcast_ref::<ProviderProbeFailure>() {
+                    anyhow!(*failure)
+                } else if let Some(failure) = error.downcast_ref::<ProviderRootCreationFailure>() {
+                    anyhow!(*failure)
+                } else {
+                    anyhow!(dto::engine_error(&error))
+                }
+            })?;
             dto::bounded(&report, 16 * 1024)?;
             ensure!(
                 report["providerId"] == provider_id
@@ -201,18 +205,10 @@ impl WorkspaceService {
                 unverified_report(&report)
             );
             guard().map_err(|_| ProviderRootCreationFailure::AuthorityChanged)?;
-            let store = self.store.clone();
-            let id = provider_id.to_owned();
-            tokio::task::spawn_blocking(move || {
-                store.record_drive_folder_health(&id, &profile, &report)
-            })
-            .await
-            .map_err(|_| ProviderProbeFailure::PersistHealth)?
-            .map_err(|_| ProviderProbeFailure::PersistHealth)?;
-            let current = self.snapshot()?;
-            let provider = dto::provider_record(&current, provider_id)?;
+            self.persist_provider_health(provider_id, &profile, report).await?;
+            let provider = self.store.provider_profile(provider_id)?;
             ensure!(
-                provider["status"] == "connected" && provider_health_scope(provider)? == scope,
+                provider["status"] == "connected" && provider_health_scope(&provider)? == scope,
                 ProviderProbeFailure::PersistHealth
             );
             self.remember_provider_health(provider_id, scope, None)
@@ -224,7 +220,7 @@ impl WorkspaceService {
             trace.failure(&error);
             return Err(error);
         }
-        trace.event("drive_folder", "ok", "verified");
+        trace.event("provider_setup", "ok", "verified");
         Ok(())
     }
 
@@ -267,6 +263,15 @@ impl WorkspaceService {
                     "clientId":std::mem::take(&mut profile.client_id),
                     "clientSecret":profile.client_secret.take()});
                 let result = PrivateInput(self.oauth.authorize(private).await?);
+                if matches!(kind.as_str(), "microsoft_onedrive" | "microsoft_one_drive") {
+                    ensure!(
+                        ["drive_id", "drive_type"].into_iter().all(|field| {
+                            let discovered = result["fields"][field].as_str();
+                            discovered.is_some() && discovered == provider["publicScope"][field].as_str()
+                        }),
+                        "The signed-in OneDrive drive does not match this saved connection. No credentials were replaced."
+                    );
+                }
                 (profile.credential_generation,PrivateInput(result["credentials"].clone()))
             } else {
                 let store = self.store.clone();
@@ -281,8 +286,13 @@ impl WorkspaceService {
                 "The provider changed during native reauthorization");
             let store = self.store.clone();
             let selected = provider_id.clone();
-            tokio::task::spawn_blocking(move ||
-                store.complete_provider_reauthorization(&selected,expected,&credentials)).await
+            #[cfg(unix)]
+            let change = self.retry_authorities.changing(None, Some(&provider_id))?;
+            tokio::task::spawn_blocking(move || {
+                #[cfg(unix)]
+                let _change = change;
+                store.complete_provider_reauthorization(&selected,expected,&credentials)
+            }).await
                 .map_err(|_| anyhow!("Native credential persistence worker failed"))??;
             // Explicit sign-in changes authority and revokes old autosave grants.
             // A token alone is not proof of the original provider account.

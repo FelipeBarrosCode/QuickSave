@@ -52,6 +52,10 @@ Additional service/tracker APIs:
   `canRead:true,keyVerified:true` for a nonempty repository. No `authenticated`
   field is required or fabricated. Configuration/import alone returns
   `connecting`, never fake health. UI errors are deliberately opaque.
+- `ProviderSetup` derives the effective bucket/folder from the same path mapping
+  as the private adapter. It is a non-secret consent projection, not a write
+  grant. `provider_setup_access` compares the entire approved profile under the
+  native state lock before opening an operation-bound session for setup.
 - `grant_provider_write(id)` is a **separate native-consented** grant, stored in
   QuickSave's vault; editing `readOnly` in JSON cannot grant write access.
   `grant_provider_writes(id)` and `authorize_provider_writes(id)` are aliases.

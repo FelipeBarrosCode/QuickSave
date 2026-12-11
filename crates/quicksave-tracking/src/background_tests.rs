@@ -103,6 +103,218 @@ impl TrackingStore for Store {
     }
 }
 
+#[test]
+fn retained_scan_session_replaces_duplicate_notify_registration() {
+    let (_temp, shared, _store, _clock, _receiver) = fixture();
+    let roots = shared.apps().unwrap()["fixture-app"].record.roots.clone();
+    let mut registrations = BTreeMap::new();
+    rebuild_with(&shared, &mut registrations, &mut |_, _| Ok(())).unwrap();
+    assert_eq!(registrations.len(), 1);
+    scan::capture_index_mode(
+        &roots,
+        None,
+        true,
+        scan::CaptureMode::Metadata(scan::MetadataCensus::Tracking),
+        &shared.policy,
+        &shared.stop,
+        &shared.io,
+    )
+    .unwrap();
+    let epoch = shared.apps().unwrap()["fixture-app"].event_epoch.clone();
+    let prepared_fence = ReconcileFence::read(&shared, &epoch);
+    let mut removed = 0;
+    rebuild_with(&shared, &mut registrations, &mut |_, mode| {
+        assert!(
+            mode.is_none(),
+            "retained scope must not be registered twice"
+        );
+        removed += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(removed, 1);
+    assert!(
+        ReconcileFence::read(&shared, &epoch) == prepared_fence,
+        "overlapping notify retirement must not invalidate a prepared capture receipt"
+    );
+    assert!(registrations.is_empty());
+    assert!(shared.apps().unwrap()["fixture-app"].watch_ok);
+    rebuild_with(&shared, &mut registrations, &mut |_, _| {
+        panic!("healthy session reused")
+    })
+    .unwrap();
+    std::fs::write(roots[0].path.join("data"), b"changed!").unwrap();
+    let _deferred = shared.background.defer(&shared.wake).unwrap();
+    let apps = shared.apps().unwrap();
+    let before = apps["fixture-app"].event_epoch.load(Ordering::Acquire);
+    let mut pending = PendingTick::default();
+    poll_sessions(&shared, &mut pending);
+    assert_eq!(
+        apps["fixture-app"].event_epoch.load(Ordering::Acquire),
+        before + 1
+    );
+    assert!(pending.hints.contains("fixture-app"));
+    assert!(shared.io.sessions.contains(&roots[0]));
+    assert_eq!(shared.io.watch_directories.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn retained_events_before_reconciliation_are_not_replayed_after_capture_freeze() {
+    let (_temp, shared, _store, _clock, _receiver) = fixture();
+    let mut registrations = BTreeMap::new();
+    rebuild_with(&shared, &mut registrations, &mut |_, _| Ok(())).unwrap();
+    {
+        let mut apps = shared.apps().unwrap();
+        shared
+            .reconcile_mode(apps.get_mut("fixture-app").unwrap(), true, false)
+            .unwrap();
+    }
+    rebuild_with(&shared, &mut registrations, &mut |_, _| Ok(())).unwrap();
+    let path = shared.apps().unwrap()["fixture-app"].record.roots[0]
+        .path
+        .join("data");
+    std::fs::write(&path, b"new bytes").unwrap();
+    let mut apps = shared.apps().unwrap();
+    let app = apps.get_mut("fixture-app").unwrap();
+    shared.reconcile_mode(app, true, false).unwrap();
+    let frozen = app.observation_event_epoch;
+    assert!(frozen > 0);
+    poll_sessions(&shared, &mut PendingTick::default());
+    assert_eq!(
+        app.event_epoch.load(Ordering::Acquire),
+        frozen,
+        "the worker must not redeliver a pre-scan revision after freezing capture"
+    );
+    std::fs::write(&path, b"later bytes").unwrap();
+    poll_sessions(&shared, &mut PendingTick::default());
+    assert!(
+        app.event_epoch.load(Ordering::Acquire) > frozen,
+        "a real post-freeze mutation must still invalidate receipt admission"
+    );
+}
+
+#[test]
+fn retained_handoff_with_replaced_scope_still_invalidates_capture_fence() {
+    let (_temp, shared, _store, _clock, _receiver) = fixture();
+    let mut registrations = BTreeMap::new();
+    rebuild_with(&shared, &mut registrations, &mut |_, _| Ok(())).unwrap();
+    let epoch = shared.apps().unwrap()["fixture-app"].event_epoch.clone();
+    let prepared_fence = ReconcileFence::read(&shared, &epoch);
+    let roots = {
+        let mut apps = shared.apps().unwrap();
+        let app = apps.get_mut("fixture-app").unwrap();
+        app.record.roots[0].allowed_files = Some(["data".into()].into());
+        app.record.roots.clone()
+    };
+    scan::capture_index_mode(
+        &roots,
+        None,
+        true,
+        scan::CaptureMode::Metadata(scan::MetadataCensus::Tracking),
+        &shared.policy,
+        &shared.stop,
+        &shared.io,
+    )
+    .unwrap();
+    rebuild_with(&shared, &mut registrations, &mut |_, _| Ok(())).unwrap();
+    assert!(registrations.is_empty());
+    assert!(
+        ReconcileFence::read(&shared, &epoch) != prepared_fence,
+        "a retained replacement scope is not continuity for an old capture"
+    );
+}
+
+#[test]
+fn registration_callbacks_are_routed_before_the_first_scan() {
+    let (_temp, shared, _store, _clock, _receiver) = fixture();
+    let epoch = shared.apps().unwrap()["fixture-app"].event_epoch.clone();
+    let mut registrations = BTreeMap::new();
+    let before = epoch.load(Ordering::Acquire);
+    rebuild_with(&shared, &mut registrations, &mut |path, mode| {
+        if mode.is_some() {
+            deliver(
+                &shared,
+                Ok(
+                    Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+                        .add_path(path.join("data")),
+                ),
+            );
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert!(epoch.load(Ordering::Acquire) > before);
+    assert_eq!(registrations.len(), 1);
+}
+
+#[test]
+fn rescan_on_access_and_subtree_moves_request_a_real_watch_restart() {
+    let (_temp, shared, _store, _clock, _receiver) = fixture();
+    rebuild_with(&shared, &mut BTreeMap::new(), &mut |_, _| Ok(())).unwrap();
+    let event = Event::new(EventKind::Access(notify::event::AccessKind::Any))
+        .set_flag(notify::event::Flag::Rescan);
+    deliver(&shared, Ok(event));
+    let first = shared.watch_reset_requested.load(Ordering::Acquire);
+    assert!(first > shared.watch_reset_confirmed.load(Ordering::Acquire));
+    assert!(shared.reconfigure.load(Ordering::Acquire));
+    let root = shared.apps().unwrap()["fixture-app"].record.roots[0]
+        .path
+        .clone();
+    deliver(
+        &shared,
+        Ok(
+            Event::new(EventKind::Create(notify::event::CreateKind::Folder))
+                .add_path(root.join("new-subtree")),
+        ),
+    );
+    assert!(shared.watch_reset_requested.load(Ordering::Acquire) > first);
+}
+
+#[test]
+fn failed_registration_is_not_coverage_and_is_retried() {
+    let (_temp, shared, _store, _clock, _receiver) = fixture();
+    shared.reconfigure.store(false, Ordering::Release);
+    rebuild_with(&shared, &mut BTreeMap::new(), &mut |_, _| {
+        Err(anyhow!("fixture watch limit"))
+    })
+    .unwrap();
+    let apps = shared.apps().unwrap();
+    assert!(!apps["fixture-app"].watch_ok);
+    assert!(apps["fixture-app"].force_hash);
+    assert!(shared.reconfigure.load(Ordering::Acquire));
+}
+
+#[test]
+fn close_write_is_a_mutation_but_read_only_handle_events_are_not() {
+    let (_temp, shared, _store, _clock, _receiver) = fixture();
+    rebuild_with(&shared, &mut BTreeMap::new(), &mut |_, _| Ok(())).unwrap();
+    let (path, epoch) = {
+        let apps = shared.apps().unwrap();
+        let app = &apps["fixture-app"];
+        (
+            app.record.roots[0].path.join("data"),
+            app.event_epoch.clone(),
+        )
+    };
+    let before = epoch.load(Ordering::Acquire);
+    for mode in [
+        notify::event::AccessMode::Read,
+        notify::event::AccessMode::Write,
+    ] {
+        deliver(
+            &shared,
+            Ok(
+                Event::new(EventKind::Access(notify::event::AccessKind::Close(mode)))
+                    .add_path(path.clone()),
+            ),
+        );
+        assert_eq!(
+            epoch.load(Ordering::Acquire),
+            before + u64::from(mode == notify::event::AccessMode::Write)
+        );
+    }
+}
+
 fn fixture() -> (
     tempfile::TempDir,
     Arc<Shared>,
@@ -169,6 +381,7 @@ fn fixture() -> (
         current: None,
         pending: None,
         event_epoch: Arc::new(AtomicU64::new(0)),
+        routed_events: Arc::default(),
         force_hash: true,
         watch_ok: false,
         index_identity: None,
@@ -394,6 +607,7 @@ fn add_fixture_app(shared: &Shared, store: &Store, id: &str) {
             current: None,
             pending: None,
             event_epoch: Arc::new(AtomicU64::new(0)),
+            routed_events: Arc::default(),
             force_hash: true,
             watch_ok: true,
             index_identity: None,
@@ -623,11 +837,7 @@ fn compare_and_swap_rejects_changed_record_watch_epochs_revocation_and_stop() {
             }
             "event" | "overflow" => {
                 let app = &shared.apps().unwrap()["fixture-app"];
-                *shared.routes.write().unwrap() = vec![WatchRoute {
-                    software_id: app.record.id.clone(),
-                    root: app.record.roots[0].clone(),
-                    epoch: app.event_epoch.clone(),
-                }];
+                *shared.routes.write().unwrap() = vec![WatchRoute::new(app, &app.record.roots[0])];
                 if change == "overflow" {
                     for _ in 0..QUEUE_CAPACITY {
                         shared.wake.try_send(Hint::Wake).unwrap();
@@ -793,11 +1003,7 @@ fn guarded_merge_rejects_late_event_and_newer_durable_record_without_rollback() 
             "event" => {
                 let apps = shared.apps().unwrap();
                 let app = &apps["fixture-app"];
-                *shared.routes.write().unwrap() = vec![WatchRoute {
-                    software_id: app.record.id.clone(),
-                    root: app.record.roots[0].clone(),
-                    epoch: app.event_epoch.clone(),
-                }];
+                *shared.routes.write().unwrap() = vec![WatchRoute::new(app, &app.record.roots[0])];
                 let path = app.record.roots[0].path.join("data");
                 let callback = shared.clone();
                 let events = app.event_epoch.clone();

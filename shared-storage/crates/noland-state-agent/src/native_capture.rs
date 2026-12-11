@@ -340,8 +340,8 @@ pub trait NativeCaptureSink: Send + Sync + 'static {
         offset: usize,
         limit: usize,
     ) -> Result<Vec<NativeCaptureNode>>;
-    /// Native-only restart/uncertainty-generation binding. None disables reuse.
-    /// This token must change after observer loss, overflow or tracker restart.
+    /// Native-only restart/uncertainty-generation tag retained in capture proofs.
+    /// This is NOT a content or writer-exclusion proof, even when unchanged.
     fn reuse_epoch(&self, _scope: &NativeCaptureScope) -> Result<Option<String>> {
         Ok(None)
     }
@@ -443,9 +443,26 @@ fn full_snapshot(
     sink: &dyn NativeCaptureSink,
     pins: &[Arc<NativeApprovedPin>],
 ) -> Result<Option<FullSnapshot>> {
+    full_snapshot_with_roots(scope, app, sink, pins, None)
+}
+
+// Restart uses the original prepared root captures, independently bound by the
+// device checkpoint. Admission still checks today's complete root metadata.
+fn full_snapshot_with_roots(
+    scope: &NativeCaptureScope,
+    app: &AppId,
+    sink: &dyn NativeCaptureSink,
+    pins: &[Arc<NativeApprovedPin>],
+    historical: Option<&[RootCapture]>,
+) -> Result<Option<FullSnapshot>> {
     let Some(binding) = &scope.full_scope else {
         return Ok(None);
     };
+    if historical.is_some_and(|roots| roots.len() != pins.len()) {
+        return Err(StateError::Integrity(
+            "original root capture count changed".into(),
+        ));
+    }
     let authority = sink.full_scope_authority(scope)?.ok_or_else(|| {
         StateError::Conflict("full/empty/deleted capture has no installed native authority".into())
     })?;
@@ -533,7 +550,24 @@ fn full_snapshot(
             .ok_or_else(|| {
                 StateError::Conflict("approved root omitted from full snapshot".into())
             })?;
-        let actual = root_capture(pin)?;
+        let actual = if let Some(roots) = historical {
+            pin.check()?;
+            let original = roots
+                .iter()
+                .find(|root| root.id == pin.id)
+                .ok_or_else(|| StateError::Integrity("original root capture missing".into()))?;
+            if original.logical_root != pin.logical_root
+                || (original.stamp.device, original.stamp.file_id)
+                    != (pin.identity.0, [pin.identity.1, 0])
+            {
+                return Err(StateError::Integrity(
+                    "original root identity changed".into(),
+                ));
+            }
+            original.clone()
+        } else {
+            root_capture(pin)?
+        };
         if root["path"] != json!(pin.path)
             || root["role"] != pin.role.as_str()
             || root["identity"] != json!({"device":pin.identity.0,"fileId":[pin.identity.1,0]})
@@ -1048,19 +1082,17 @@ struct Session {
     workspace: Arc<RootPin>,
     sink: Arc<dyn NativeCaptureSink>,
     captured: Mutex<BTreeMap<NativeFileKey, CapturedFile>>,
+    // Only populated from a device-authenticated final prepared boundary.
+    recovered_final_proof: Option<CaptureProof>,
+    #[cfg(unix)]
+    frozen_retry_parent: Mutex<Option<noland_storage::retry_storage::ParentBinding>>,
+    #[cfg(unix)]
+    never_prepared_retry: std::sync::atomic::AtomicBool,
+    #[cfg(unix)]
+    first_repository_retry: std::sync::atomic::AtomicBool,
     accepted: Mutex<Option<Arc<NativeCaptureReceipt>>>,
     accepting: std::sync::atomic::AtomicBool,
     counters: Arc<Counters>,
-}
-
-#[derive(Clone)]
-struct ReuseProof {
-    stamp: NativeCaptureStamp,
-    file_hash: String,
-    size: u64,
-    epoch: String,
-    source_loss_generation: u64,
-    chunks_hash: String,
 }
 
 /// Add one `captures: NativeCaptures` field to NativeBindings. All mutation is
@@ -1068,7 +1100,6 @@ struct ReuseProof {
 #[derive(Default)]
 pub struct NativeCaptures {
     sessions: BTreeMap<Uuid, Arc<Session>>,
-    reuse: BTreeMap<(AppId, String, String, NativeFileKey), ReuseProof>,
 }
 
 impl NativeCaptures {
@@ -1239,6 +1270,13 @@ pub fn install(
         workspace,
         sink,
         captured: Mutex::new(BTreeMap::new()),
+        recovered_final_proof: None,
+        #[cfg(unix)]
+        frozen_retry_parent: Mutex::new(None),
+        #[cfg(unix)]
+        never_prepared_retry: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(unix)]
+        first_repository_retry: std::sync::atomic::AtomicBool::new(false),
         accepted: Mutex::new(None),
         accepting: std::sync::atomic::AtomicBool::new(false),
         counters,
@@ -1503,6 +1541,105 @@ pub(crate) fn bind_manifest_history(
         "keepsVersionHistory":true,
     });
     Ok(())
+}
+
+/// Bind ALREADY observed metadata captures into the prepared environment, which
+/// the v4 device checkpoint authenticates independently of the repository key.
+/// Call after the metadata loop and before persisting a new streaming capture.
+/// This does not create a final proof or receipt and never opens source nodes.
+pub(crate) fn bind_pending_capture(
+    agent: &StateAgent,
+    operation: Uuid,
+    manifest: &mut BundleManifest,
+) -> Result<()> {
+    let Some(session) = session(agent, operation)? else {
+        return Ok(());
+    };
+    let captured = session
+        .captured
+        .lock()
+        .map_err(|_| StateError::Invalid("native metadata proof lock failed".into()))?;
+    let proofs = captured
+        .values()
+        .filter(|file| file.kind != "file")
+        .collect::<Vec<_>>();
+    let expected = session
+        .nodes
+        .values()
+        .filter(|node| node.kind != "file")
+        .count();
+    let files = pending_metadata_files(manifest);
+    if proofs.len() != expected || files.len() != expected {
+        return Err(StateError::Integrity(
+            "pending metadata observations are incomplete".into(),
+        ));
+    }
+    for (file, proof) in files.iter().zip(&proofs) {
+        if file.logical_root != proof.key.logical_root
+            || file.relative_path != proof.key.relative_path
+            || !manifest_matches_proof(file, proof)?
+        {
+            return Err(StateError::Integrity(
+                "pending metadata observations changed".into(),
+            ));
+        }
+    }
+    manifest.environment["quicksave_native"]["pending_capture"] = json!({
+        "version":1, "operation":operation, "scope":session.scope,
+        "metadataCount":expected, "metadataProofHash":hash_value(&proofs)?,
+        "metadataManifestHash":hash_value(&files)?,
+    });
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn set_frozen_retry_parent(
+    agent: &StateAgent,
+    operation: Uuid,
+    parent: Option<noland_storage::retry_storage::ParentBinding>,
+) -> Result<()> {
+    let owner = session(agent, operation)?.ok_or_else(|| {
+        StateError::Conflict("native capture owner missing before parent freeze".into())
+    })?;
+    let mut value = owner
+        .frozen_retry_parent
+        .lock()
+        .map_err(|_| StateError::Conflict("native parent binding lock failed".into()))?;
+    if value.is_some() && *value != parent {
+        return Err(StateError::Conflict(
+            "native retry parent already frozen".into(),
+        ));
+    }
+    *value = parent;
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn frozen_retry_parent(
+    agent: &StateAgent,
+    operation: Uuid,
+) -> Result<Option<noland_storage::retry_storage::ParentBinding>> {
+    let Some(owner) = session(agent, operation)? else {
+        return Ok(None);
+    };
+    let value = owner
+        .frozen_retry_parent
+        .lock()
+        .map_err(|_| StateError::Conflict("native parent binding lock failed".into()))?
+        .clone();
+    Ok(value)
+}
+
+fn pending_metadata_files(manifest: &BundleManifest) -> Vec<&ManifestFile> {
+    let mut files = manifest
+        .files
+        .iter()
+        .filter(|file| file.file_type != "file")
+        .collect::<Vec<_>>();
+    files.sort_by(|left, right| {
+        (&left.logical_root, &left.relative_path).cmp(&(&right.logical_root, &right.relative_path))
+    });
+    files
 }
 
 fn validate_history(
@@ -1781,67 +1918,32 @@ fn manifest_matches_proof(file: &ManifestFile, proof: &CapturedFile) -> Result<b
     })
 }
 
-/// Safe optimization for a parent-authenticated inherited ManifestFile. The
-/// reusable hash was minted by a previous actual source capture in this process,
-/// not by event silence or the DB's size/mtime-only fast-identity row.
-pub fn prove_reuse(agent: &StateAgent, operation: Uuid, file: &ManifestFile) -> Result<bool> {
-    let Some(session) = session(agent, operation)? else {
-        return Ok(false);
-    };
-    let key = NativeFileKey {
-        logical_root: file.logical_root.clone(),
-        relative_path: file.relative_path.clone(),
-    };
-    let Some(node) = session.nodes.get(&key) else {
-        return Ok(false);
-    };
-    if node.kind != "file" {
-        return Ok(false);
+/// Cross-operation metadata-only reuse is unavailable. A prior content receipt,
+/// matching ctime/mtime and an unchanged notify epoch do not exclude mmap writes.
+/// Unlike Docker's launch lock/write audit, no writer-proof capability is passed
+/// here. Fresh captures must read/hash; deduplication happens after that read.
+/// Same-operation authenticated checkpoint/replay uses its separate exact proof
+/// path and is deliberately unaffected by this gate.
+pub fn prove_reuse(_agent: &StateAgent, _operation: Uuid, _file: &ManifestFile) -> Result<bool> {
+    Ok(false)
+}
+
+/// Wire-declaration compatibility for native stable-file captures, NOT receipt
+/// authentication. Callers must still verify the exact operation, manifest MAC,
+/// selected nodes and actual capture proof. Snapshot is accepted only for legacy
+/// receipts without the new explicit non-atomic declaration; never rewrite a
+/// frozen legacy manifest just to change this label.
+pub fn has_stable_file_consistency(manifest: &BundleManifest) -> bool {
+    if manifest.environment["quicksave_native"]["consistency"] != "validated_stable_files" {
+        return false;
     }
-    // An independently observed source overflow/loss also fences reuse. A stale
-    // controller token must not override the source engine's own uncertainty.
-    // This does not revoke already completed stable captures or old payloads.
-    if session.source_loss_generation != agent.observer.loss_generation() {
-        return Ok(false);
+    match manifest.consistency {
+        ConsistencyKind::BestEffort => {
+            manifest.environment["capture_consistency"]
+                == "validated_stable_files_not_application_atomic"
+        }
+        ConsistencyKind::Snapshot => manifest.environment.get("capture_consistency").is_none(),
     }
-    let instance = session
-        .software_instance_id
-        .lock()
-        .map_err(|_| StateError::Invalid("native instance binding lock failed".into()))?
-        .clone()
-        .ok_or_else(|| StateError::Conflict("native capture instance is not bound".into()))?;
-    let previous = agent
-        .native_bindings
-        .lock()
-        .captures
-        .reuse
-        .get(&(
-            session.app.clone(),
-            session.roots_fingerprint.clone(),
-            instance,
-            key,
-        ))
-        .cloned();
-    let Some(previous) = previous else {
-        return Ok(false);
-    };
-    if session.reuse_epoch.as_deref() != Some(previous.epoch.as_str())
-        || previous.source_loss_generation != session.source_loss_generation
-        || previous.stamp != node.stamp
-        || previous.file_hash != file.file_hash
-        || previous.size != file.size
-        || previous.chunks_hash != hash_value(&file.chunks)?
-        || file.file_type != "file"
-    {
-        return Ok(false);
-    }
-    session.roots[&node.logical_root].check_node(node)?;
-    record_file(agent, operation, file, Some(&previous.stamp), true)?;
-    session
-        .counters
-        .reused_file_proofs
-        .fetch_add(1, Ordering::Relaxed);
-    Ok(true)
 }
 
 fn make_proof(session: &Session) -> Result<CaptureProof> {
@@ -1926,13 +2028,106 @@ pub(crate) fn seal_captured(agent: &StateAgent, operation: Uuid, master: &Master
     let Some(session) = session(agent, operation)? else {
         return Ok(());
     };
+    persist_capture_proof(agent, operation, master, &session, &make_proof(&session)?)
+}
+
+fn persist_capture_proof(
+    agent: &StateAgent,
+    operation: Uuid,
+    master: &MasterKey,
+    session: &Session,
+    proof: &CaptureProof,
+) -> Result<()> {
     write_proof(
         &session.workspace,
         &checkpoint(agent, operation),
         operation,
         master,
-        &make_proof(&session)?,
+        proof,
     )
+}
+
+#[cfg(unix)]
+pub(crate) fn seal_prepared_boundary_proof(
+    agent: &StateAgent,
+    operation: Uuid,
+    master: &MasterKey,
+) -> Result<String> {
+    let session = session(agent, operation)?.ok_or_else(|| {
+        StateError::Conflict("final native preparation lacks its original capture owner".into())
+    })?;
+    let proof = make_proof(&session)?;
+    persist_capture_proof(agent, operation, master, &session, &proof)?;
+    // A prior attempt could have published the exact proof but failed its
+    // directory barrier. Establish durability before the final native CAS.
+    let path = SourcePath::new_beneath(
+        &checkpoint(agent, operation),
+        &session.workspace.path,
+        session.workspace.identity,
+    )?;
+    let file = path.open_regular()?;
+    noland_snapshot::native_metadata::verify_private_file(&file)?;
+    file.sync_all()?;
+    path.flush_parent()?;
+    session.workspace.check()?;
+    hash_value(&proof)
+}
+
+#[cfg(unix)]
+pub(crate) fn require_no_precheckpoint_proof(agent: &StateAgent, operation: Uuid) -> Result<()> {
+    let workspace = RootPin::open(
+        agent.config.paths.packs.clone(),
+        Arc::new(Counters::default()),
+    )?;
+    let path = SourcePath::new_beneath(
+        &checkpoint(agent, operation),
+        &workspace.path,
+        workspace.identity,
+    )?;
+    match path.metadata() {
+        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            workspace.check()
+        }
+        Err(error) => Err(error),
+        Ok(_) => Err(StateError::Integrity(
+            "capture proof exists without an authoritative streaming checkpoint".into(),
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn read_boundary_proof(
+    agent: &StateAgent,
+    operation: Uuid,
+    master: &MasterKey,
+    workspace: &RootPin,
+    expected: &str,
+) -> Result<CaptureProof> {
+    let proof = read_proof(workspace, &checkpoint(agent, operation), operation, master)?
+        .ok_or_else(|| {
+            StateError::Conflict("device-bound final capture proof is missing".into())
+        })?;
+    if hash_value(&proof)? != expected {
+        return Err(StateError::Integrity(
+            "device-bound final capture proof changed".into(),
+        ));
+    }
+    Ok(proof)
+}
+
+#[cfg(unix)]
+pub(crate) fn verify_prepared_boundary_proof(
+    agent: &StateAgent,
+    operation: Uuid,
+    master: &MasterKey,
+    expected: &str,
+) -> Result<()> {
+    let workspace = RootPin::open(
+        agent.config.paths.packs.clone(),
+        Arc::new(Counters::default()),
+    )?;
+    read_boundary_proof(agent, operation, master, &workspace, expected)?;
+    Ok(())
 }
 
 fn read_proof(
@@ -1952,8 +2147,22 @@ fn read_proof(
         Err(error) => return Err(error),
     };
     let mut bytes = Vec::new();
-    file.take((MAX_CAPTURE_DOCUMENT + 1024) as u64 + 1)
+    #[cfg(unix)]
+    let before = {
+        noland_snapshot::native_metadata::verify_private_file(&file)?;
+        SourceMetadata::from_file(&file)?
+    };
+    (&file)
+        .take((MAX_CAPTURE_DOCUMENT + 1024) as u64 + 1)
         .read_to_end(&mut bytes)?;
+    #[cfg(unix)]
+    if SourceMetadata::from_file(&file)? != before
+        || SourcePath::new_beneath(path, &workspace.path, workspace.identity)?.metadata()? != before
+    {
+        return Err(StateError::Integrity(
+            "native capture proof changed while reading".into(),
+        ));
+    }
     workspace
         .counters
         .checkpoint_read_bytes
@@ -2186,30 +2395,35 @@ pub fn accept_prepared(
         ));
     }
     let result = (|| {
-        let current = make_proof(&session);
-        let proof = match current {
-            Ok(proof) => {
-                write_proof(
+        let proof = if let Some(proof) = &session.recovered_final_proof {
+            // Do not remake provenance with a new observer epoch or present-day
+            // metadata. Only Tracker's first acceptance runs after this point.
+            proof.clone()
+        } else {
+            match make_proof(&session) {
+                Ok(proof) => {
+                    write_proof(
+                        &session.workspace,
+                        &checkpoint(agent, operation),
+                        operation,
+                        master,
+                        &proof,
+                    )?;
+                    proof
+                }
+                Err(StateError::Conflict(_)) => read_proof(
                     &session.workspace,
                     &checkpoint(agent, operation),
                     operation,
                     master,
-                    &proof,
-                )?;
-                proof
+                )?
+                .ok_or_else(|| {
+                    StateError::Conflict(
+                        "prepared native revision lacks actual captured-stamp provenance".into(),
+                    )
+                })?,
+                Err(error) => return Err(error),
             }
-            Err(StateError::Conflict(_)) => read_proof(
-                &session.workspace,
-                &checkpoint(agent, operation),
-                operation,
-                master,
-            )?
-            .ok_or_else(|| {
-                StateError::Conflict(
-                    "prepared native revision lacks actual captured-stamp provenance".into(),
-                )
-            })?,
-            Err(error) => return Err(error),
         };
         if proof.scope != session.scope
             || proof.app != session.app
@@ -2220,7 +2434,7 @@ pub fn accept_prepared(
             || proof.roots_fingerprint != session.roots_fingerprint
             || proof.roots_fingerprint != agent.native_binding_fingerprint(&session.app)?
             || manifest.app.app_id != session.app
-            || manifest.consistency == ConsistencyKind::BestEffort
+            || !has_stable_file_consistency(manifest)
             || manifest.files.len() != session.nodes.len()
             || proof.files.len() != session.nodes.len()
             || !proof
@@ -2335,46 +2549,7 @@ pub fn accept_prepared(
             .counters
             .accepted_receipts
             .fetch_add(1, Ordering::Relaxed);
-        {
-            let mut bindings = agent.native_bindings.lock();
-            if let (Some(epoch), Some(instance)) = (
-                session
-                    .reuse_epoch
-                    .as_ref()
-                    .filter(|epoch| receipt.proof.reuse_epoch.as_ref() == Some(*epoch)),
-                receipt.proof.software_instance_id.as_ref(),
-            ) {
-                for file in receipt
-                    .proof
-                    .files
-                    .iter()
-                    .filter(|file| file.kind == "file")
-                {
-                    bindings.captures.reuse.insert(
-                        (
-                            session.app.clone(),
-                            session.roots_fingerprint.clone(),
-                            instance.clone(),
-                            file.key.clone(),
-                        ),
-                        ReuseProof {
-                            stamp: file.stamp.clone(),
-                            file_hash: file.file_hash.clone().expect("validated regular hash"),
-                            size: file.size,
-                            epoch: epoch.clone(),
-                            source_loss_generation: receipt.proof.source_loss_generation,
-                            chunks_hash: file
-                                .chunks_hash
-                                .clone()
-                                .expect("validated regular chunks"),
-                        },
-                    );
-                }
-            }
-            while bindings.captures.reuse.len() > MAX_CAPTURE_NODES {
-                bindings.captures.reuse.pop_first();
-            }
-        }
+
         *session
             .accepted
             .lock()
@@ -2480,6 +2655,9 @@ fn metadata_digest<T: Serialize + ?Sized>(value: &T) -> Result<String> {
     Ok(writer.hash.finalize().to_hex().to_string())
 }
 
+#[cfg(all(test, unix))]
+#[path = "native_capture_parity_tests.rs"]
+mod parity_tests;
 #[cfg(all(test, unix))]
 #[path = "native_capture_tests.rs"]
 mod tests;

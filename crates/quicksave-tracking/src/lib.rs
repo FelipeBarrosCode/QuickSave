@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod approval;
+mod attribution;
 mod bundle;
 mod diagnostics;
 mod metadata_index;
@@ -13,6 +14,7 @@ mod model;
 mod native;
 mod receipt;
 mod scan;
+mod scan_watch;
 pub mod scheduler;
 mod sidecar;
 mod trackingresume;
@@ -27,7 +29,8 @@ pub use metadata_index::{
     NativeNodeMetadata,
 };
 pub use model::{
-    file_id, ApprovedRoot, RootIdentity, TrackedSoftware, TrackingClock, TrackingPolicy,
+    capture_storage_key, file_id, is_unassigned_source, ApprovedRoot, RootIdentity,
+    TrackedSoftware, TrackingClock, TrackingPolicy,
 };
 use model::{
     validate_id, validate_name, ApprovedRoot as Root, Snapshot, MAX_FILES, MAX_PAGE, MAX_ROOTS,
@@ -85,6 +88,16 @@ use std::{
     thread::JoinHandle,
     time::Instant,
 };
+
+fn check_native_manual_selection(record: &TrackedSoftware, files: Option<&[String]>) -> Result<()> {
+    // The native full-scope format uses a complete-application manifest. A
+    // signed standalone source can authorize exact nodes, not that app head.
+    ensure!(
+        files.is_some() || !record.is_unassigned_source(),
+        "Unassigned native backups require an explicit selection of files or folders from the approved source"
+    );
+    Ok(())
+}
 
 fn check_backup_available(app: &Runtime, provider: &str, full_scope: bool) -> Result<()> {
     ensure!(app.pending.is_none(), UploadPreparationFailure::WorkPending);
@@ -291,9 +304,12 @@ pub trait TrackingStore: Send + Sync + 'static {
     ) -> Result<Option<NewTrackingBundleGrants>> {
         Ok(None)
     }
-    /// Guarded publication of an explicitly renewed, unchanged Windows root
-    /// scope. A declined admission must not revoke or rotate prior authority.
-    #[cfg(windows)]
+    /// Guarded publication of an explicitly renewed metadata enrollment:
+    /// Windows root reapproval/projection or Linux installation/runtime additions
+    /// under a superseding policy. Recheck the old raw tracking grant and fresh
+    /// enrollment authority under the publication lock. A declined admission
+    /// must not revoke or rotate prior authority, or trigger fallback issuance.
+    #[cfg(any(target_os = "linux", windows))]
     fn commit_metadata_reenrollment(
         &self,
         _expected: &Value,
@@ -371,7 +387,7 @@ fn preserve_grant_batch_denial(
     Err(error)
 }
 
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 pub struct NewTrackingBundleGrants {
     pub tracking_grant: Value,
     pub bundle_index_source: Value,
@@ -425,12 +441,19 @@ struct Runtime {
     current: Option<Arc<Snapshot>>,
     pending: Option<Pending>,
     event_epoch: Arc<AtomicU64>,
+    routed_events: Arc<native::RoutedEvents>,
     force_hash: bool,
     watch_ok: bool,
     index_identity: Option<String>,
     observation_event_epoch: u64,
     observation_uncertainty_epoch: u64,
     policy_pending: bool,
+}
+
+impl Runtime {
+    fn has_autosave_event(&self, event: u64, uncertainty: u64) -> bool {
+        self.record.autosave && self.watch_ok && self.scheduler.has_autosave_event(event, uncertainty)
+    }
 }
 
 struct Pending {
@@ -962,6 +985,7 @@ impl Tracker {
                     current,
                     pending: None,
                     event_epoch: Arc::new(AtomicU64::new(0)),
+                    routed_events: Arc::default(),
                     force_hash: true,
                     watch_ok: false,
                     index_identity,
@@ -976,7 +1000,9 @@ impl Tracker {
                     && runtime.current.is_some();
                 let outcome = suspend_worker.then(|| {
                     if eligible {
-                        RestoredIndex::Verified(runtime.record.sanitized())
+                        let mut row = runtime.record.sanitized();
+                        shared.project_refresh_recommendation(&runtime, &mut row);
+                        RestoredIndex::Verified(row)
                     } else {
                         let reason = if runtime.policy_pending {
                             "An approved application root is unavailable, changed, or excluded."
@@ -1060,7 +1086,8 @@ impl Tracker {
             }
             sync_record(app);
             let mut value = app.record.sanitized();
-            if app.record.status == "checking"
+            self.shared.project_refresh_recommendation(app, &mut value);
+            if value["status"] == "checking"
                 && self.shared.uncertainty_epoch.load(Ordering::Acquire)
                     != app.observation_uncertainty_epoch
                 && app.event_epoch.load(Ordering::Acquire) == app.observation_event_epoch
@@ -1070,13 +1097,17 @@ impl Tracker {
                     "File watcher coverage was interrupted; explicit reconciliation is required."
                 );
             }
-            #[cfg(windows)]
-            if !app.authorization_paused
-                && !app.scheduler.paused
-                && !app.policy_pending
-                && app.current.is_some()
+            if app.record.tracked && !app.authorization_paused && !app.scheduler.paused
+                && !app.policy_pending && app.current.is_some()
+                && app.record.bundle_index_source.is_some()
             {
                 value["localIndexReady"] = json!(true);
+                value["manualUploadReady"] = json!(app.pending.is_none());
+                value["attribution"] = json!(if app.record.source_identity.is_some() {
+                    "software"
+                } else {
+                    "unassigned"
+                });
             }
             value["metadataStale"] = json!(app.authorization_paused || app.scheduler.paused);
             value["authorizationPending"] = json!(app.authorization_paused);
@@ -1351,6 +1382,7 @@ impl Tracker {
             current: None,
             pending: None,
             event_epoch: Arc::new(AtomicU64::new(0)),
+            routed_events: Arc::default(),
             force_hash: true,
             watch_ok: false,
             index_identity: None,
@@ -1570,6 +1602,24 @@ impl Tracker {
         Ok(app.record.sanitized())
     }
 
+    /// Commit the provider's durable revocation while holding the app map so a
+    /// Tracker worker cannot persist obsolete autosave fields over it. The lock
+    /// order is Tracker -> workspace. `commit` must not reenter Tracker.
+    pub fn disconnect_provider<R>(&self, provider_id: &str, commit: impl FnOnce() -> Result<R>) -> Result<R> {
+        validate_id(provider_id)?;
+        let mut apps = self.shared.apps()?;
+        let result = commit()?;
+        for app in apps.values_mut().filter(|app| app.record.provider_id.as_deref() == Some(provider_id)) {
+            if app.record.autosave || app.record.autosave_grant.is_some() {
+                self.shared.clear_autosave_event(app);
+                app.record.autosave = false;
+                app.record.autosave_grant = None;
+                sync_record(app);
+            }
+        }
+        Ok(result)
+    }
+
     /// Backend-only: `enabled` is a request, NEVER the source of write authority.
     pub fn configure_autosave(
         &self,
@@ -1588,6 +1638,10 @@ impl Tracker {
         ensure!(
             app.record.provider_id.as_deref() == Some(provider_id),
             "provider selection changed; select and approve the provider first"
+        );
+        ensure!(
+            !enabled || !app.record.is_unassigned_source(),
+            "Unassigned sources require a manual file selection; Autosave is unavailable."
         );
         ensure!(
             !enabled || app.record.auto_enrollment.as_ref().is_none_or(|enrollment| !enrollment.has_installation_projection()),
@@ -1610,6 +1664,11 @@ impl Tracker {
             );
             app.record.autosave_grant = Some(grant);
             app.record.autosave = true;
+            if self.shared.policy.defer_idle_rescans {
+                app.scheduler
+                    .reset_autosave_event(app.event_epoch.load(Ordering::Acquire));
+                self.shared.reconfigure.store(true, Ordering::Release);
+            }
             app.scheduler.resume(self.shared.now());
             app.force_hash = true;
         }
@@ -1646,7 +1705,9 @@ impl Tracker {
             .get_mut(software_id)
             .context("unknown tracked software")?;
         self.shared.verify_paused_authority(app)?;
-        let result = self.shared.reconcile_mode(app, false, false);
+        let result = self
+            .shared
+            .reconcile_mode(app, self.shared.policy.defer_idle_rescans, false);
         if result.is_err() && app.record.authorization_pending {
             let _ = self.shared.pause_authorization(app);
         }
@@ -1690,8 +1751,9 @@ impl Tracker {
             .context("native unknown generation exhausted")?;
         let scope_hash = bundle::digest(&scope)?;
         let grant_hash = bundle::digest(&app.record.tracking_grant)?;
-        increment_epoch(&app.event_epoch)
+        let previous_event = increment_epoch(&app.event_epoch)
             .map_err(|_| anyhow::anyhow!("native source event epoch exhausted"))?;
+        app.scheduler.reset_autosave_event(previous_event + 1);
         app.scheduler.hint(self.shared.now())?;
         ensure!(
             app.scheduler.dirty_generation == dirty,
@@ -1767,6 +1829,7 @@ impl Tracker {
             !app.policy_pending,
             "Approved roots are awaiting policy verification"
         );
+        let app = &apps[software_id];
         let current = app
             .current
             .as_ref()
@@ -1788,7 +1851,7 @@ impl Tracker {
         } else {
             0
         };
-        let mut files = Vec::with_capacity(limit);
+        let mut page = Vec::with_capacity(limit);
         let empty = Snapshot::default();
         let baseline = app.baseline.as_deref().unwrap_or(&empty);
         // Merge current and baseline iterators without constructing a second
@@ -1817,15 +1880,16 @@ impl Tracker {
                 (_, Some(_)) => (right.next().unwrap().1, "deleted"),
             };
             if index >= offset {
-                if files.len() == limit {
+                if page.len() == limit {
                     has_more = true;
                     break;
                 }
-                files.push(item.0.item(item.1));
+                page.push(item);
             }
             index = index.checked_add(1).context("file index overflow")?;
         }
         ensure!(offset <= index, "file cursor exceeds this snapshot");
+        let files = attribution::project_page(&self.shared, &apps, app, &page);
         Ok(json!({
             "files": files,
             "nextCursor": if has_more { Some(format!("{identity}:{}", offset + limit)) } else { None }
@@ -1867,8 +1931,9 @@ impl Tracker {
             .get_mut(software_id)
             .context("unknown tracked software")?;
         check_backup_available(app, provider_id, file_ids.is_none())?;
+        check_native_manual_selection(&app.record, file_ids)?;
         self.shared
-            .reconcile_mode(app, false, false)
+            .reconcile_mode(app, self.shared.policy.defer_idle_rescans, false)
             .map_err(|error| {
                 if error.is::<scan::AuthorityChanged>() {
                     error.context(UploadPreparationFailure::TrackingApproval)
@@ -2078,11 +2143,39 @@ impl Shared {
                 if reset_watch {
                     self.watch_reset_requested
                         .fetch_max(previous + 1, Ordering::AcqRel);
+                    self.reconfigure.store(true, Ordering::Release);
                 }
             }
             Err(_) => self.stop.store(true, Ordering::Release),
         }
         self.wake();
+    }
+
+    fn defers_idle_rescans(&self, app: &Runtime) -> bool {
+        self.policy.defer_idle_rescans && app.current.is_some()
+    }
+
+    fn project_refresh_recommendation(&self, app: &Runtime, row: &mut Value) {
+        if !self.defers_idle_rescans(app)
+            || !app.record.tracked
+            || app.record.bundle_index_source.is_none()
+            || app.authorization_paused
+            || app.scheduler.paused
+            || app.policy_pending
+            || !app.scheduler.needs_reconcile
+        {
+            return;
+        }
+        let uncertainty = self.uncertainty_epoch.load(Ordering::Acquire);
+        let event = app.event_epoch.load(Ordering::Acquire);
+        let unrouted_gap = uncertainty != app.observation_uncertainty_epoch
+            && event == app.observation_event_epoch;
+        if !app.has_autosave_event(event, uncertainty) || unrouted_gap {
+            row["refreshRecommended"] = json!(true);
+            if row["status"] == "checking" {
+                row["status"] = json!("needs_backup");
+            }
+        }
     }
 
     fn validate_tracking(&self, app: &mut Runtime) -> Result<()> {
@@ -2298,6 +2391,7 @@ impl Shared {
             }
         };
         if !valid {
+            self.clear_autosave_event(app);
             app.record.autosave = false;
             app.record.autosave_grant = None;
             app.record.error =
@@ -2313,9 +2407,18 @@ impl Shared {
             self.store
                 .revoke_grant("autosave", &app.record.autosave_scope())?;
         }
+        self.clear_autosave_event(app);
         app.record.autosave = false;
         app.record.autosave_grant = None;
         Ok(())
+    }
+
+    fn clear_autosave_event(&self, app: &mut Runtime) {
+        app.scheduler.reset_autosave_event(app.event_epoch.load(Ordering::Acquire));
+        if self.policy.defer_idle_rescans && app.record.autosave {
+            self.reconfigure.store(true, Ordering::Release);
+            self.wake();
+        }
     }
 
     fn persist(&self, app: &mut Runtime) -> Result<()> {
@@ -2361,6 +2464,9 @@ impl Shared {
             !app.scheduler.paused,
             "tracking approval is paused or revoked"
         );
+        // Deliver retained events which precede this scan before freezing its
+        // observation epoch; they must not arrive later as new capture changes.
+        native::drain_sessions(self);
         let event_before = app.event_epoch.load(Ordering::Acquire);
         let uncertainty_before = self.uncertainty_epoch.load(Ordering::Acquire);
         let capture: Result<Snapshot> = (|| {
@@ -2376,7 +2482,8 @@ impl Shared {
                     && app.watch_ok
                     && self.watch_reset_requested.load(Ordering::Acquire)
                         <= self.watch_reset_confirmed.load(Ordering::Acquire)
-                    && uncertainty_before == app.observation_uncertainty_epoch,
+                    && uncertainty_before == app.observation_uncertainty_epoch
+                    && event_before == app.observation_event_epoch,
                 mode,
             )
         })();
@@ -2537,7 +2644,7 @@ impl Shared {
                 "content_verified"
             } else { "metadata_indexed_unknown_content" },
             "payloadReadability": "not_established",
-            "fullScopeCaptureBlocked": app.record.auto_enrollment.as_ref()
+            "fullScopeCaptureBlocked": app.record.is_unassigned_source() || app.record.auto_enrollment.as_ref()
                 .is_some_and(bundle::AutoEnrollment::has_failed_roots)
         })
     }
@@ -2670,6 +2777,9 @@ impl Shared {
         }
         let full_scope = file_ids.is_none();
         check_backup_available(app, provider_id, full_scope)?;
+        if awaiting_receipt {
+            check_native_manual_selection(&app.record, file_ids)?;
+        }
         let destination = app.record.for_destination(provider_id);
         let alternate = app.record.provider_id != destination.provider_id;
         let destination_baseline = if alternate {
@@ -2942,6 +3052,7 @@ impl Shared {
         let provider = pending.provider().to_owned();
         let default = app.record.provider_id.as_deref() == Some(&provider);
         let same_scope = pending.matches_source(&app.record);
+        let completed_event = pending.event_epoch;
         let mut confirmed = false;
         let mut fully_confirmed = false;
         let receipt_backed = pending.receipt.is_some();
@@ -3101,6 +3212,9 @@ impl Shared {
         app.pending = None;
         app.force_hash = !(confirmed && receipt_backed);
         if default && confirmed && fully_confirmed {
+            // A successful exact capture spends its routed Autosave trigger.
+            // Later events remain eligible; a confirmation is not a new hint.
+            app.scheduler.reset_autosave_event(completed_event);
             app.record.last_saved_at = Some(chrono::Utc::now().to_rfc3339());
         }
         if default && success && !confirmed {

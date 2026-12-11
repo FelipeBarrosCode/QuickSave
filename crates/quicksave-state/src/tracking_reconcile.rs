@@ -149,10 +149,11 @@ impl WorkspaceStore {
     /// report. The caller fences the pinned roots and source epochs. `expected`
     /// is the full durable row and `replacement` is Tracker's proposed record
     /// before signing. Windows install trees may narrow to explicit file leaves
-    /// with partial coverage; all other root authority stays exact. The builder
-    /// must stage immutable sidecars and must not reenter Tracker or workspace
-    /// state. Its signatures are provisional. A declined publication leaves the
-    /// durable row and authority slots alone.
+    /// with partial coverage. A replaced Linux policy may retain its exact old
+    /// roots and add installation/runtime roots to a metadata-only enrollment.
+    /// The builder must stage immutable sidecars and must not reenter Tracker
+    /// or workspace state. Its signatures are provisional. A declined
+    /// publication leaves the durable row and authority slots alone.
     pub fn commit_metadata_reenrollment(
         &self,
         expected: &Value,
@@ -183,8 +184,9 @@ impl WorkspaceStore {
                 {
                     return Ok(None);
                 }
-                let (Some(old_grant), Some(enrollment), Some(policy)) = (
+                let (Some(old_grant), Some(old_enrollment), Some(enrollment), Some(policy)) = (
                     &row.tracking_grant,
+                    &row.auto_enrollment,
                     &replacement.auto_enrollment,
                     &document.settings.app_tracking,
                 ) else {
@@ -192,9 +194,10 @@ impl WorkspaceStore {
                 };
                 let old_tracking = grant::tracking_scope(row)?;
                 let tracking = grant::tracking_scope(&replacement)?;
-                let narrows_roots = tracking["roots"] != old_tracking["roots"];
+                let roots_changed = tracking["roots"] != old_tracking["roots"];
+                let projects_installation = cfg!(windows) && roots_changed;
                 if tracking == old_tracking
-                    || (narrows_roots && !cfg!(windows))
+                    || (roots_changed && !cfg!(any(target_os = "linux", windows)))
                     || !policy.policy_scope.enabled
                     || serde_json::to_value(&policy.policy_scope)? != enrollment.policy_scope
                     || policy.policy_grant != enrollment.policy_grant
@@ -218,7 +221,7 @@ impl WorkspaceStore {
                         &enrollment.discovery_grant,
                     )?
                     || !is_current()
-                    || (narrows_roots
+                    || (projects_installation
                         && !admits_installation_projection(
                             &row.roots,
                             &replacement.roots,
@@ -227,6 +230,37 @@ impl WorkspaceStore {
                 {
                     return Ok(None);
                 }
+                let linux_roots = if cfg!(target_os = "linux") {
+                    // Superseded enrollment grants may fail, but the old index
+                    // and manifest must still authenticate under the old scope.
+                    let Some(old_source) = &row.bundle_index_source else {
+                        return Ok(None);
+                    };
+                    if old_enrollment.policy_scope == enrollment.policy_scope
+                        || row
+                            .backup_destinations
+                            .values()
+                            .any(|history| history != &BackupDestinationState::default())
+                        || !self.verify_reconcile_sidecars(
+                            vault,
+                            document,
+                            &old_tracking,
+                            old_source,
+                        )?
+                    {
+                        return Ok(None);
+                    }
+                    let Some(roots) = retain_linux_policy_roots(
+                        &row.roots,
+                        &replacement.roots,
+                        &policy.policy_scope,
+                    ) else {
+                        return Ok(None);
+                    };
+                    Some(roots)
+                } else {
+                    None
+                };
                 let account = authority_account("tracking", &tracking)?;
                 ensure!(
                     old_grant["authorityRef"] == account,
@@ -284,18 +318,22 @@ impl WorkspaceStore {
                 if !is_current()
                     || issued.get() != 3
                     || !metadata_only_source(&source)
-                    || (narrows_roots && source["coverage"] != "partial")
+                    || (projects_installation && source["coverage"] != "partial")
                     || !self.verify_reconcile_sidecars(vault, document, &tracking, &source)?
                 {
                     return Ok(None);
                 }
                 let mut next = row.clone();
-                for (root, replacement_root) in next.roots.iter_mut().zip(&replacement.roots) {
-                    root.allowed_files
-                        .clone_from(&replacement_root.allowed_files);
-                    // The new enrollment authenticates this provenance, including
-                    // refreshed evidence for roots whose capture scope did not change.
-                    root.source.clone_from(&replacement_root.source);
+                if let Some(roots) = linux_roots {
+                    next.roots = roots;
+                } else {
+                    for (root, replacement_root) in next.roots.iter_mut().zip(&replacement.roots) {
+                        root.allowed_files
+                            .clone_from(&replacement_root.allowed_files);
+                        // The new enrollment authenticates this provenance, including
+                        // refreshed evidence for roots whose capture scope did not change.
+                        root.source.clone_from(&replacement_root.source);
+                    }
                 }
                 next.auto_enrollment = Some(enrollment.clone());
                 next.tracking_grant = Some(tracking_grant.clone());
@@ -383,6 +421,50 @@ impl WorkspaceStore {
         // can be invalidated if a later admission or state write fails.
         self.issue_bound(vault, document, kind, scope)
     }
+}
+
+fn retain_linux_policy_roots(
+    old_roots: &[StateRoot],
+    proposed_roots: &[StateRoot],
+    policy: &AppTrackingPolicyScope,
+) -> Option<Vec<StateRoot>> {
+    // IDs are unique in both validated rows. Follow the proposed signing
+    // order, but retain the old authority and stamp for every existing ID.
+    let mut roots = Vec::with_capacity(proposed_roots.len());
+    let mut retained = 0;
+    for proposed in proposed_roots {
+        if let Some(old) = old_roots.iter().find(|old| old.id == proposed.id) {
+            if old.path != proposed.path
+                || old.identity != proposed.identity
+                || old.role != proposed.role
+                || old.directory != proposed.directory
+                || old.allowed_files != proposed.allowed_files
+            {
+                return None;
+            }
+            let mut root = old.clone();
+            root.source.clone_from(&proposed.source);
+            roots.push(root);
+            retained += 1;
+        } else {
+            let role @ ("installation" | "runtime") = proposed.role.as_deref()? else {
+                return None;
+            };
+            // Only Tracker's pinned root checks establish native containment
+            // and ownership; this rejects additions outside the policy routing.
+            let path = Path::new(&proposed.path);
+            if !policy.base_directories.iter().any(|base| {
+                let base_path = Path::new(&base.path);
+                path.starts_with(base_path)
+                    && (path != base_path || proposed.allowed_files.is_some())
+                    && base.allowed_roles.iter().any(|allowed| allowed == role)
+            }) {
+                return None;
+            }
+            roots.push(proposed.clone());
+        }
+    }
+    (retained == old_roots.len()).then_some(roots)
 }
 
 fn admits_installation_projection(
@@ -693,6 +775,10 @@ mod tests {
         }
 
         fn with_installation(encrypted: bool, installation: bool) -> Result<Self> {
+            Self::with_policy(encrypted, installation, cfg!(target_os = "linux"))
+        }
+
+        fn with_policy(encrypted: bool, installation: bool, replace_policy: bool) -> Result<Self> {
             let temp = tempfile::tempdir()?;
             let root = temp.path().canonicalize()?;
             let vault = MemoryVault::default();
@@ -703,11 +789,16 @@ mod tests {
                 device: root_id.device,
                 file_id: root_id.file_id,
             };
+            let roles = if replace_policy {
+                json!(["config", "save"])
+            } else {
+                json!(["installation", "save"])
+            };
             let policy_scope = json!({
                 "version":1, "policyId":"fixture-policy", "rolePolicyVersion":1,
                 "source":"verified_native_discovery", "enabled":true,
                 "baseDirectories":[{"id":"base", "path":root, "identity":identity,
-                    "allowedRoles":["installation", "save"], "ownershipRules":["native_installation_handle"]}],
+                    "allowedRoles":roles, "ownershipRules":["native_installation_handle"]}],
                 "appIdentityPolicy":{"allowedAppIds":["synthetic.app"], "allowNewVerifiedApps":false,
                     "allowedEvidenceKinds":["native_installation_handle"], "allowNativeInstallationOnly":true},
                 "excludedPaths":[],
@@ -722,7 +813,7 @@ mod tests {
             let old_report = json!({"version":1, "source":"verified_native_discovery",
                 "policyHash":policy_hash, "reportHash":"ab".repeat(32)});
             let old_discovery = store.issue_grant("bundle_discovery", &old_report)?;
-            let (save_path, save_identity) = if installation {
+            let (save_path, save_identity) = if installation || replace_policy {
                 let save = root.join("save");
                 std::fs::create_dir(&save)?;
                 std::fs::write(save.join("save.dat"), b"fixture")?;
@@ -773,10 +864,31 @@ mod tests {
             })?;
             store.update_software(&json!({"id":"isolated-app", "bundleIndexSource":old_source}))?;
 
+            let (new_policy_scope, new_policy_grant) = if replace_policy {
+                let mut scope = policy_scope.clone();
+                scope["policyId"] = json!("expanded-fixture-policy");
+                scope["baseDirectories"][0]["allowedRoles"] =
+                    json!(["config", "installation", "runtime", "save"]);
+                let grant = store.issue_grant("app_tracking_policy", &scope)?;
+                store.set_app_tracking_policy(&json!({"policyScope":scope,"policyGrant":grant}))?;
+                assert!(!store.verify_grant(
+                    "app_tracking_policy",
+                    &policy_scope,
+                    &policy_grant
+                )?);
+                (scope, grant)
+            } else {
+                (policy_scope, policy_grant)
+            };
             let mut new_report = old_report.clone();
+            new_report["policyHash"] = json!(blake3::hash(&serde_json::to_vec(&new_policy_scope)?)
+                .to_hex()
+                .to_string());
             new_report["reportHash"] = json!("de".repeat(32));
             let new_discovery = store.issue_grant("bundle_discovery", &new_report)?;
-            store.revoke_grant("bundle_discovery", &old_report)?;
+            if !replace_policy {
+                store.revoke_grant("bundle_discovery", &old_report)?;
+            }
             assert!(!store.verify_tracking_grant("isolated-app")?);
             store.pause_tracking_authorization(&json!({"id":"isolated-app"}))?;
             if encrypted {
@@ -806,6 +918,8 @@ mod tests {
                     "preventsFullScopeCapture":true,
                 }]);
             }
+            replacement["autoEnrollment"]["policyScope"] = new_policy_scope;
+            replacement["autoEnrollment"]["policyGrant"] = new_policy_grant;
             replacement["autoEnrollment"]["discoveryScope"] = new_report;
             replacement["autoEnrollment"]["discoveryGrant"] = new_discovery;
             Ok(Self {
@@ -816,6 +930,27 @@ mod tests {
                 expected,
                 replacement,
             })
+        }
+
+        #[cfg(target_os = "linux")]
+        fn add_linux_roots(&mut self) -> Result<()> {
+            let roots = self.replacement["roots"].as_array_mut().unwrap();
+            for (index, role, allowed_files) in [
+                (0, "installation", Value::Null),
+                (2, "runtime", json!(["launcher"])),
+            ] {
+                let path = self._temp.path().canonicalize()?.join(role);
+                std::fs::create_dir(&path)?;
+                std::fs::write(path.join("launcher"), b"synthetic")?;
+                let identity = quicksave_platform::SafeRoot::open(&path)?.identity()?;
+                roots.insert(
+                    index,
+                    json!({"id":role, "path":path, "role":role,
+                    "identity":{"device":identity.device, "fileId":identity.file_id},
+                    "allowedFiles":allowed_files}),
+                );
+            }
+            Ok(())
         }
     }
 
@@ -960,11 +1095,15 @@ mod tests {
             store.commit_metadata_reenrollment(&expected, &replacement, &|| true, &mut |seal| {
                 metadata_source(&new_scope, "missing-slot", seal)
             });
-        assert!(result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("slot is missing"));
+        if cfg!(target_os = "linux") {
+            assert!(result?.is_none(), "the old source no longer verifies");
+        } else {
+            assert!(result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("slot is missing"));
+        }
         assert!(vault.read(QUICKSAVE_VAULT_SERVICE, &account)?.is_none());
         assert_eq!(vault.access_log()?["writes"], writes);
         assert_eq!(store.software_record("isolated-app")?, expected);
@@ -972,6 +1111,168 @@ mod tests {
         assert!(store
             .commit_metadata_reenrollment(&expected, &replacement, &|| true, no_build)?
             .is_none());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_policy_reenrollment_expands_metadata_without_rotating_slots() -> Result<()> {
+        for encrypted in [false, true] {
+            let mut fixture = ReenrollmentFixture::new(encrypted)?;
+            fixture.add_linux_roots()?;
+            let ReenrollmentFixture {
+                store,
+                vault,
+                old_scope,
+                expected,
+                mut replacement,
+                _temp,
+            } = fixture;
+            replacement["autoEnrollment"]["rootsComplete"] = json!(true);
+            let new_scope = grant::tracking_scope(&serde_json::from_value(replacement.clone())?)?;
+            let before = store.document()?;
+            let writes = vault.access_log()?["writes"].clone();
+            assert!(store
+                .commit_metadata_reenrollment(&expected, &replacement, &|| true, &mut |seal| {
+                    let mut source = metadata_source(&new_scope, "capture", seal)?;
+                    source["captureReceiptHash"] = json!("ab".repeat(32));
+                    Ok(source)
+                })?
+                .is_none());
+            assert_eq!(store.document()?, before);
+
+            let published = store
+                .commit_metadata_reenrollment(&expected, &replacement, &|| true, &mut |seal| {
+                    let mut source = metadata_source(&new_scope, "expanded", seal)?;
+                    source["coverage"] = json!("full");
+                    Ok(source)
+                })?
+                .context("different signed policy should admit installation and runtime roots")?;
+            let mut want = expected.clone();
+            want["roots"] = replacement["roots"].clone();
+            want["autoEnrollment"] = replacement["autoEnrollment"].clone();
+            want["trackingGrant"] = published.tracking_grant.clone();
+            want["bundleIndexSource"] = published.bundle_index_source.clone();
+            want["fileCount"] = json!(7);
+            want["logicalBytes"] = json!(42);
+            want["dirty"] = json!(true);
+            want["dirtyGeneration"] = json!(6);
+            want["status"] = json!("needs_backup");
+            want["error"] = Value::Null;
+            want["authorizationPending"] = json!(false);
+            assert_eq!(store.software_record("isolated-app")?, want);
+            assert_eq!(store.document()?.generation, before.generation + 1);
+            assert!(store.verify_tracking_grant("isolated-app")?);
+            assert_eq!(
+                published.tracking_grant["nonce"],
+                expected["trackingGrant"]["nonce"]
+            );
+            assert_eq!(
+                published.tracking_grant["authorityRef"],
+                expected["trackingGrant"]["authorityRef"]
+            );
+            assert!(store.verify_grant("tracking", &old_scope, &expected["trackingGrant"])?);
+            assert!(!store.verify_grant("tracking", &new_scope, &expected["trackingGrant"])?);
+            for (kind, label) in [("bundle_index", "index"), ("bundle_manifest", "manifest")] {
+                let old_grant = &expected["bundleIndexSource"][label]["grant"];
+                let new_grant = &published.bundle_index_source[label]["grant"];
+                assert_eq!(new_grant["nonce"], old_grant["nonce"]);
+                assert!(store.verify_grant(kind, &scope(&old_scope, "old", label), old_grant)?);
+                assert!(store.verify_grant(
+                    kind,
+                    &scope(&new_scope, "expanded", label),
+                    new_grant
+                )?);
+            }
+            assert_eq!(vault.access_log()?["writes"], writes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_policy_reenrollment_refuses_root_changes_and_capture_history() -> Result<()> {
+        let mut fixture = ReenrollmentFixture::new(false)?;
+        fixture.add_linux_roots()?;
+        let ReenrollmentFixture {
+            store,
+            vault,
+            expected,
+            replacement,
+            ..
+        } = &fixture;
+        let before = store.document()?;
+        let writes = vault.access_log()?["writes"].clone();
+        let deny = |expected: &Value, candidate: &Value| -> Result<bool> {
+            Ok(store
+                .commit_metadata_reenrollment(expected, candidate, &|| true, &mut |_| {
+                    panic!("must reject before signing")
+                })?
+                .is_none())
+        };
+        for (field, value) in [
+            ("id", json!("replacement-save")),
+            ("path", replacement["roots"][0]["path"].clone()),
+            ("identity", replacement["roots"][0]["identity"].clone()),
+            ("directory", json!(false)),
+            ("role", json!("runtime")),
+            ("allowedFiles", Value::Null),
+        ] {
+            let mut changed = replacement.clone();
+            changed["roots"][1][field] = value;
+            assert!(deny(expected, &changed)?, "unexpectedly admitted {field}");
+        }
+        let mut removed = replacement.clone();
+        removed["roots"].as_array_mut().unwrap().remove(1);
+        assert!(deny(expected, &removed)?);
+        for role in ["save", "config"] {
+            let mut added_data = replacement.clone();
+            added_data["roots"][0]["role"] = json!(role);
+            assert!(deny(expected, &added_data)?, "unexpectedly added {role}");
+        }
+        let outside = tempfile::tempdir()?;
+        let mut wrong_base = replacement.clone();
+        wrong_base["roots"][0]["path"] = json!(outside.path().canonicalize()?);
+        assert!(deny(expected, &wrong_base)?);
+        for (field, value) in [
+            ("appId", json!("other.app")),
+            ("sourceIdentity", json!({"app_id":"other.app"})),
+            ("providerId", json!("other-provider")),
+        ] {
+            let mut changed = replacement.clone();
+            changed[field] = value;
+            assert!(deny(expected, &changed)?, "unexpectedly admitted {field}");
+        }
+        assert_eq!(store.document()?, before);
+
+        let history = store.update_software(&json!({"id":"isolated-app",
+            "backupDestinations":{"other-provider":{"captureReceipt":{"synthetic":true}}}
+        }))?;
+        assert!(deny(&history, replacement)?);
+        assert_eq!(store.software_record("isolated-app")?, history);
+        assert_eq!(vault.access_log()?["writes"], writes);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_reenrollment_requires_a_different_active_policy_even_for_exact_roots() -> Result<()> {
+        let ReenrollmentFixture {
+            store,
+            vault,
+            expected,
+            replacement,
+            _temp,
+            ..
+        } = ReenrollmentFixture::with_policy(false, false, false)?;
+        let writes = vault.access_log()?["writes"].clone();
+        assert!(store
+            .commit_metadata_reenrollment(&expected, &replacement, &|| true, &mut |_| {
+                panic!("fresh discovery under the same Linux policy is not a policy replacement")
+            })?
+            .is_none());
+        assert_eq!(store.software_record("isolated-app")?, expected);
+        assert_eq!(vault.access_log()?["writes"], writes);
         Ok(())
     }
 

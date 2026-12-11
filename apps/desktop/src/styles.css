@@ -100,8 +100,13 @@ ul { list-style: none; margin: 0; padding: 0; }
 .error-text { font-size: 14px; overflow-wrap: anywhere; }
 .backup-heading { align-items: flex-start; }
 .backup-heading > p { max-width: 410px; }
+.source-list-heading { flex-wrap: wrap; }
+.source-list-heading p { margin-top: 4px; }
+.detected-apps li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 4px 16px; padding: 10px 22px; border-top: 1px solid var(--line); }
+.detected-apps li > p { grid-column: 1 / -1; overflow-wrap: anywhere; }
+.detected-apps-omitted { padding: 12px 22px; border-top: 1px solid var(--line); }
 .software-columns, .software-row { display: grid; grid-template-columns: minmax(100px, 1fr) 102px minmax(110px, 168px) 76px 100px; gap: 14px; align-items: center; padding: 20px; min-width: 0; }
-.software-columns { padding-block: 15px; color: var(--muted); font-size: 14px; background: #f3f6ed; border-radius: 10px 10px 0 0; }
+.software-columns { padding-block: 15px; color: var(--muted); font-size: 14px; background: #f3f6ed; border-top: 1px solid var(--line); }
 .software-item { border-top: 1px solid var(--line); min-width: 0; }
 .software-name { display: flex; align-items: center; gap: 9px; min-width: 0; width: 100%; border: 0; background: none; color: var(--ink); padding: 8px 0; text-align: left; }
 .software-name strong { font-size: 15px; font-weight: 550; }

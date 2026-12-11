@@ -73,18 +73,18 @@ fn source_db_failure_is_visible_when_discovery_fills_all_diagnostic_slots() {
 }
 
 #[test]
-fn startup_reservation_releases_after_registration_failure() -> Result<()> {
+fn startup_reservation_releases_after_hydration_failure() -> Result<()> {
     let startup = Arc::new(SavedIndexStartup::default());
     startup.ensure_available()?;
     let work = || -> Result<()> {
         let _reservation = startup.reserve()?;
         assert!(startup.reserve().is_err());
         assert!(startup.ensure_available().is_err());
-        bail!("synthetic registration failure");
+        bail!("synthetic hydration failure");
     };
     assert_eq!(
         work().unwrap_err().to_string(),
-        "synthetic registration failure"
+        "synthetic hydration failure"
     );
     startup.ensure_available()
 }
@@ -242,13 +242,13 @@ impl SoftwareBundleBackend for SyntheticRegistry {
 
 #[test]
 #[ignore = "requires Windows volume-flush privilege for synthetic durable workspace and source DB"]
-fn windows_saved_index_startup_registers_metadata_and_revalidates_reuse() -> Result<()> {
+fn windows_startup_defers_source_walk_until_explicit_registration() -> Result<()> {
     saved_index_startup(true, false, false, false, false)
 }
 
 #[test]
 #[ignore = "requires Windows volume-flush privilege for synthetic encrypted workspace and source DB"]
-fn windows_encrypted_saved_index_startup_registers_metadata_and_revalidates_reuse() -> Result<()> {
+fn windows_encrypted_startup_defers_source_walk_until_explicit_registration() -> Result<()> {
     saved_index_startup(true, false, true, false, false)
 }
 
@@ -272,7 +272,7 @@ fn windows_isolated_saved_index_startup_verifies_without_importing() -> Result<(
 
 #[test]
 #[ignore = "requires Windows volume-flush privilege for synthetic durable workspace and source DB"]
-fn windows_fresh_index_enables_manual_upload_only_after_its_own_db_ack() -> Result<()> {
+fn windows_fresh_index_can_review_before_its_own_db_ack_and_then_use_indexed_capture() -> Result<()> {
     saved_index_startup(true, true, true, false, false)
 }
 
@@ -1020,7 +1020,12 @@ fn saved_index_startup(
             assert_ne!(record["name"], next_name);
             assert_eq!(engine.native_index_import_metrics()?["transactions"], 0);
             let params = json!({"softwareId":first,"providerId":provider});
-            assert!(service.approval_scope("upload", &params).await.is_err());
+            // The first source already has an authenticated Tracker index.
+            // A slow source DB writer for this or another app is not a gate for review.
+            assert!(adapter.review_manual_upload(&first, &provider)?.is_none());
+            let rooted = service.approval_scope("upload", &params).await?;
+            assert_eq!(rooted["provider"]["id"], provider);
+            assert!(probe.submissions.lock().unwrap().is_empty());
             resume_preparation.send(())?;
             tokio::time::timeout(FIXTURE_WAIT, async {
                 loop {
@@ -1118,9 +1123,10 @@ fn saved_index_startup(
                 b"new unacknowledged fixture revision",
             )?;
             adapter.call("scan_metadata", &json!({"softwareId":first}))?;
-            assert!(service.approval_scope("upload", &params).await.is_err());
-            let rows = service.query("software", json!({})).await?;
-            assert_ne!(rows["software"][0]["manualUploadReady"], true, "{rows}");
+            // The new browse revision cannot use the old indexed admission.
+            // It may still use rooted capture after a fresh native approval.
+            assert!(adapter.review_manual_upload(&first, &provider)?.is_none());
+            assert!(service.approval_scope("upload", &params).await.is_ok());
             resume_next.send(())?;
             let imported = tokio::time::timeout(FIXTURE_WAIT, scan).await???;
             assert_eq!(
@@ -1201,18 +1207,23 @@ fn saved_index_startup(
     tokio::runtime::Runtime::new()?.block_on(async {
         let queue = Queue::new();
         let records = TrackingStore::load_records(&StoreAdapter(store.clone(), None))?;
-        let (preparing, source_started, resume_preparation) = Pause::new();
         let (next, next_started, resume_next) = Pause::new();
         let exercise_partial_progress = synthetic_source_opt_in && !paused;
+        let source_preparations = Arc::new(AtomicUsize::new(0));
+        let count_preparations = source_preparations.clone();
+        let mut policy = TrackingPolicy::new(&data);
+        policy.defer_idle_rescans = true;
         let tracking = Arc::new(TrackingAdapter {
             tracker: Mutex::new(None),
             saved_index_startup: Default::default(),
-            source_prepare_hook: exercise_partial_progress.then(|| preparing.preparation_hook()),
+            source_prepare_hook: Some(Arc::new(move |_| {
+                count_preparations.fetch_add(1, Ordering::SeqCst);
+            })),
             store: store.clone(),
             engine: Some(engine.clone()),
             observation: Mutex::new(None),
-            // Explicitly exercise the normal source gate with synthetic inventory,
-            // isolated discovery and a MemoryVault, never a real Windows account.
+            // Enable the same source capability as production, while using
+            // synthetic inventory and an in-memory vault.
             observation_enabled: synthetic_source_opt_in,
             bootstrap: Some(TrackingBootstrap {
                 store: Arc::new(BlockNextStartupApp {
@@ -1221,7 +1232,7 @@ fn saved_index_startup(
                     gate: exercise_partial_progress.then_some(next),
                 }),
                 enqueue: queue.enqueue(),
-                policy: TrackingPolicy::new(&data),
+                policy,
             }),
         });
         let service = WorkspaceService::assemble(
@@ -1233,7 +1244,7 @@ fn saved_index_startup(
             queue,
         )?;
         let blocked = tracking.tracker.lock().unwrap();
-        service.resume_saved_windows_indices(tracking.clone(), true)?;
+        service.resume_saved_tracking(tracking.clone(), true, true)?;
         let dashboard = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             service.query("dashboard", json!({})),
@@ -1252,31 +1263,17 @@ fn saved_index_startup(
         assert_eq!(joined["appTracking"]["phase"], "verifying_saved_indices");
         drop(blocked);
         if exercise_partial_progress {
-            let first = entered(source_started).await?;
             let second = entered(next_started).await?;
-            assert_eq!(first, records[0]["id"].as_str().unwrap());
             assert_eq!(second, records[1]["id"].as_str().unwrap());
-            assert_eq!(engine.native_index_import_metrics()?["transactions"], 0);
-            resume_preparation.send(())?;
-            let startup = tokio::time::timeout(FIXTURE_WAIT, async {
-                loop {
-                    let status = service.app_tracking_status()?;
-                    if status["observation"]["sourceGraph"]["sourceIndexedInstances"] == 1 {
-                        break Ok::<_, anyhow::Error>(status);
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await??;
+            let startup = service.query("app_tracking", json!({})).await?;
             assert_eq!(startup["scanning"], true);
+            assert_eq!(startup["refreshRecommended"], false);
             assert_eq!(startup["completedApps"], 1, "{startup}");
-            assert_eq!(
-                startup["observation"]["sourceGraph"]["sourceIndexedInstances"], 1,
-                "{startup}"
-            );
-            assert_first_app_rows(&data, &store.software_record(&first)?)?;
+            assert_eq!(startup["indexedApplications"], 1, "{startup}");
             assert_eq!(startup["softwareRevision"], 1);
-            assert_eq!(startup["manualUploadRevision"], 1);
+            assert_eq!(startup["manualUploadRevision"], 0);
+            assert_eq!(source_preparations.load(Ordering::SeqCst), 0);
+            assert_eq!(engine.native_index_import_metrics()?["transactions"], 0);
             let partial = service.query("dashboard", json!({})).await?;
             let rows = partial["software"].as_array().unwrap();
             let ready = rows.iter().find(|row| row["tracked"] == true).unwrap();
@@ -1323,11 +1320,16 @@ fn saved_index_startup(
         })
         .await??;
         assert_eq!(checked["completedApps"], 2);
+        assert!(checked.get("observation").is_none(), "{checked}");
+        assert_eq!(source_preparations.load(Ordering::SeqCst), 0);
+        assert_eq!(engine.native_index_import_metrics()?["transactions"], 0);
         if paused {
             assert_eq!(checked["phase"], "reconciliation_required", "{checked}");
             assert_eq!(checked["diagnostics"].as_array().unwrap().len(), 2);
             assert_eq!(checked["indexedApplications"], 0);
             assert_eq!(checked["canRefresh"], true);
+            assert_eq!(checked["state"], "error");
+            assert_eq!(checked["refreshRecommended"], false);
             assert_eq!(engine.native_index_import_metrics()?["transactions"], 0);
             for row in &records {
                 let id = dto::id(row, "id")?;
@@ -1363,6 +1365,7 @@ fn saved_index_startup(
         assert_eq!(checked["phase"], "saved_index_check_complete", "{checked}");
         assert_eq!(checked["diagnostics"], json!([]), "{checked}");
         assert_eq!(checked["indexedApplications"], 2);
+        assert_eq!(checked["refreshRecommended"], true);
         assert!(tracking.observation.lock().unwrap().is_none());
         let metrics = engine.native_index_import_metrics()?;
         assert_eq!(
@@ -1404,7 +1407,10 @@ fn saved_index_startup(
             "{rows:?}"
         );
 
-        let imported = &checked["observation"];
+        // Registration is still available when deliberately requested, not
+        // implicitly on startup or by app_tracking/software polling.
+        let imported = tracking.refresh_observation()?;
+        let metrics = engine.native_index_import_metrics()?;
         assert_eq!(imported["state"], "unsupported");
         assert_eq!(imported["running"], false);
         assert_eq!(imported["sourceIndexMaterialized"], true, "{imported}");

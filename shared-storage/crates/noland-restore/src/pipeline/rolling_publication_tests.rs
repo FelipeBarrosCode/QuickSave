@@ -154,6 +154,16 @@ fn ready_subset_publishes_and_refills_workers_before_a_slow_peer_finishes() {
     transaction.commit().unwrap();
     assert_eq!(report.restore.published_entries, payloads.len());
     assert_eq!(report.io.file_syncs, payloads.len() as u64);
+    assert_eq!(
+        report.io.file_sync_latency_buckets.iter().sum::<u64>(),
+        report.io.file_syncs
+    );
+    assert!(report.io.file_sync_syscall_us <= report.io.file_sync_us);
+    assert!(report.io.file_sync_max_us <= report.io.file_sync_syscall_us);
+    assert_eq!(
+        report.io.publication_wait_us,
+        report.io.publication_capacity_wait_us + report.io.publication_drain_wait_us
+    );
     let total_bytes = payloads.iter().map(|bytes| bytes.len() as u64).sum::<u64>();
     assert_eq!(final_bytes, (total_bytes, total_bytes, total_bytes));
     assert!(report.io.peak_unpublished_files <= MAX_UNPUBLISHED_FILES as u64);
@@ -531,7 +541,18 @@ fn a_file_changed_while_its_sync_is_paused_cannot_publish() {
             .wait_for_paused_syncs(1, Duration::from_secs(5)));
         let partial = destination_partial_path(&destination, plan.restore_id).unwrap();
         match mutation {
-            "contents" => fs::write(&partial, b"edit").unwrap(),
+            "contents" => {
+                fs::write(&partial, b"edit").unwrap();
+                // No Land 6054cdf4, state-agent/crates/noland-restore/src/
+                // pipeline/rolling_publication_tests.rs: force a distinct stamp
+                // on coarse-clock filesystems; this tests identity rejection.
+                fs::File::options()
+                    .write(true)
+                    .open(&partial)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+                    .unwrap();
+            }
             "mode" => fs::set_permissions(&partial, fs::Permissions::from_mode(0o644)).unwrap(),
             "inode" => {
                 fs::rename(&partial, root.join("old-partial")).unwrap();

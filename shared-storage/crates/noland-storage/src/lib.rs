@@ -19,6 +19,7 @@ mod native_windows;
 mod rclone;
 mod reclamation;
 pub mod repository_recovery;
+pub mod retry_storage;
 mod rolling;
 mod stream;
 pub mod streaming_upload;
@@ -70,7 +71,8 @@ pub use rclone::upload::UploadTransferDiagnostics;
 pub use rclone::{
     retained_credential_sessions, shred_all_ephemeral_sessions, shred_ephemeral_session,
     write_ephemeral_session, write_guarded_ephemeral_session, EphemeralSessionGuard,
-    RcloneCommandBuilder, RcloneStorage, RetainedCredentialSession,
+    DestinationSetupError, DestinationSetupOptions, RcloneCommandBuilder, RcloneStorage,
+    RetainedCredentialSession,
 };
 pub use reclamation::{
     converge_application, execute_full_deletion, execute_full_deletion_observed,
@@ -299,6 +301,9 @@ pub trait SharedStorageProvider: Send + Sync {
         }
         Ok(())
     }
+    /// List recursively, with keys relative to the configured root. An empty
+    /// prefix requests the exact root inventory, not an account-wide listing.
+    /// Providers that cannot inventory the root must return an error.
     async fn list_prefix(&self, prefix: &RemoteKey) -> Result<Vec<RemoteEntry>>;
     async fn put_small_versioned(&self, bytes: Bytes, key: &RemoteKey) -> Result<RemoteMeta>;
 

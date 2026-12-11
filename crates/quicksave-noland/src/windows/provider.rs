@@ -18,8 +18,8 @@ use std::{
 
 pub(super) type Check = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
-pub(super) struct CheckedProvider {
-    pub inner: RcloneStorage,
+pub(super) struct CheckedProvider<T = RcloneStorage> {
+    pub inner: T,
     pub check: Check,
     pub read_only: bool,
     pub stream_stop: Arc<AtomicBool>,
@@ -242,7 +242,7 @@ mod metadata_diagnostic_tests {
     }
 }
 
-impl CheckedProvider {
+impl<T> CheckedProvider<T> {
     fn metadata_trace(&self, key: &RemoteKey, verb: &'static str) -> MetadataTrace {
         MetadataTrace(self.upload.0.and_then(|id| {
             metadata_object(key.as_str()).map(|object| (id, object, verb, Instant::now()))
@@ -281,7 +281,7 @@ impl CheckedProvider {
 }
 
 #[async_trait]
-impl SharedStorageProvider for CheckedProvider {
+impl<T: SharedStorageProvider> SharedStorageProvider for CheckedProvider<T> {
     async fn health_check(&self) -> Result<Health> {
         self.read()?;
         let value = self.inner.health_check().await?;

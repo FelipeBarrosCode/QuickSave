@@ -43,6 +43,7 @@ pub use model::{
     ScopeProviderId, StateAutoEnrollment, StateRoot, StateSoftware, WorkspaceDocument,
     WorkspaceSettings,
 };
+pub use provider::ProviderSetup;
 pub use tracking_reconcile::{TrackingReconcileBuilder, TrackingReconcileSigner};
 pub use vault::{
     CredentialVault, MemoryVault, NativeVault, DEVICE_KEY_ACCOUNT, QUICKSAVE_VAULT_SERVICE,
@@ -469,6 +470,14 @@ impl WorkspaceStore {
         decode_document(&locked.read()?.context("workspace state disappeared")?)
     }
 
+    /// Native service metadata only. Keep the encrypted vault envelope out of
+    /// serialization rather than allocating its JSON and removing it afterward.
+    pub fn metadata_document(&self) -> Result<WorkspaceDocument> {
+        let mut document = self.document()?;
+        document.encrypted_secrets = None;
+        Ok(document)
+    }
+
     pub fn read_snapshot(&self) -> Result<WorkspaceReadSnapshot> {
         let document = self.document()?;
         let secret_access = if document.encrypted_secrets.is_some() {
@@ -716,6 +725,13 @@ impl WorkspaceStore {
     /// Caller has native-approved this exact transient credential/profile input.
     /// This configures a profile; the bridge must perform real health checks.
     pub fn connect_provider(&self, input: &Value) -> Result<Value> {
+        self.connect_provider_id(input)?;
+        self.sanitized()
+    }
+
+    /// Return the profile created by this exact commit, not a snapshot diff
+    /// that can confuse concurrent connections or imports with one another.
+    pub fn connect_provider_id(&self, input: &Value) -> Result<String> {
         bounded_json(input, 2 * 1024 * 1024)?;
         let kind = parse_kind(required_str(input, "kind")?)?;
         let name = required_str(input, "name")?.to_owned();
@@ -730,23 +746,7 @@ impl WorkspaceStore {
             ensure!(credentials["value"]["refresh_token"].as_str().is_some_and(|token| !token.trim().is_empty()),
                 "Durable shared-storage OAuth requires an actual refresh token; authorize the registered client with offline access");
         }
-        let bucket = optional_str(input, "bucket")?
-            .or_else(|| fields.get("bucket").cloned())
-            .or_else(|| fields.get("space_name").cloned())
-            .or_else(|| fields.get("container").cloned());
-        if kind.uses_bucket_root() {
-            ensure!(
-                bucket
-                    .as_ref()
-                    .is_some_and(|value| !value.trim().is_empty()),
-                "provider bucket/container is required"
-            );
-        }
-        let prefix = optional_str(input, "prefix")?
-            .or_else(|| fields.get("folder").cloned())
-            .or_else(|| fields.get("remote_path").cloned())
-            .or_else(|| (!kind.uses_bucket_root()).then(|| "QuickSave".into()));
-        validate_provider_root(bucket.as_deref(), prefix.as_deref())?;
+        let (bucket, prefix) = provider::connection_root(input, kind, &fields)?;
         let read_only = match input.get("readOnly") {
             None => false,
             Some(value) => value.as_bool().context("readOnly must be a boolean")?,
@@ -794,7 +794,7 @@ impl WorkspaceStore {
             document.providers.push(record);
             Ok(())
         })?;
-        self.sanitized()
+        Ok(id)
     }
 
     /// Native-completed OAuth result only, never an IPC endpoint that accepts
@@ -963,6 +963,12 @@ impl WorkspaceStore {
     /// Removes only this application's credential item, never any encryption key
     /// or cloud data. The app-wide master key survives all disconnections.
     pub fn disconnect_provider(&self, id: &str) -> Result<()> {
+        self.disconnect_provider_with_result(id).map(|_| ())
+    }
+
+    /// Return only the provider row and exact affected app IDs after revocation
+    /// is durable, without reopening state.json or projecting the dashboard.
+    pub fn disconnect_provider_with_result(&self, id: &str) -> Result<Value> {
         validate_id(id)?;
         self.transaction_with_secrets(|document, vault| {
             let provider = document
@@ -970,18 +976,36 @@ impl WorkspaceStore {
                 .iter_mut()
                 .find(|provider| provider.id == id)
                 .context("provider not found")?;
-            vault.delete(QUICKSAVE_VAULT_SERVICE, &provider.credential_ref)?;
-            provider.status = "disconnected".into();
-            provider.error = None;
+            let mut affected = Vec::new();
+            let mut grants = Vec::new();
             for software in &mut document.software {
                 if software.provider_id.as_deref() == Some(id) {
-                    self.revoke_bound(vault, "autosave", &json!({"softwareId":software.id}))?;
+                    grants.push(authority_account("autosave", &json!({"softwareId":software.id}))?);
+                    affected.push(software.id.clone());
                     software.autosave = false;
                     software.autosave_grant = None;
                 }
             }
-            Ok(())
+            if !grants.is_empty() {
+                let accounts = grants.iter().collect::<std::collections::BTreeSet<_>>();
+                self.inner.verified_grants.lock()
+                    .map_err(|_| anyhow::anyhow!("authority cache poisoned"))?
+                    .retain(|_, (account, _)| !accounts.contains(account));
+            }
+            vault.revoke_provider_and_autosave(&provider.credential_ref, &grants)?;
+            provider.status = "disconnected".into();
+            provider.error = None;
+            Ok(json!({"provider":provider.sanitized(),"affectedSoftwareIds":affected}))
         })
+    }
+
+    /// Select one native provider row without serializing the entire workspace.
+    pub fn provider_record(&self, id: &str) -> Result<Value> {
+        validate_id(id)?;
+        let document = self.document()?;
+        let provider = document.providers.iter().find(|provider| provider.id == id)
+            .context("provider not found")?;
+        Ok(serde_json::to_value(provider)?)
     }
 
     pub fn noland_import_preview(&self, input: &Value) -> Result<Value> {
@@ -1064,6 +1088,26 @@ impl WorkspaceStore {
 
     /// Native bridge only. Includes guarded No Land session JSON, never a UI DTO.
     pub fn provider_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess> {
+        self.provider_access_inner(id, operation_id, None)
+    }
+
+    /// Compare the approved profile under the same lock as the private session
+    /// read. A snapshot check on either side alone cannot bind the session to it.
+    pub fn provider_setup_access(
+        &self,
+        id: &str,
+        operation_id: &str,
+        profile: &Value,
+    ) -> Result<ProviderAccess> {
+        self.provider_access_inner(id, operation_id, Some(profile))
+    }
+
+    fn provider_access_inner(
+        &self,
+        id: &str,
+        operation_id: &str,
+        expected_setup_profile: Option<&Value>,
+    ) -> Result<ProviderAccess> {
         validate_id(id)?;
         validate_id(operation_id)?;
         // Keep state snapshot, routing validation, and vault read under one lock.
@@ -1077,6 +1121,14 @@ impl WorkspaceStore {
                 provider.status != "disconnected",
                 "provider is disconnected"
             );
+            if let Some(expected) = expected_setup_profile {
+                ensure!(
+                    &serde_json::to_value(provider)? == expected
+                        && provider.repository_key_ref == REPOSITORY_KEY_ACCOUNT
+                        && ProviderSetup::from_saved_profile(expected)?.is_some(),
+                    "The approved native setup profile changed"
+                );
+            }
             let secret = self.read_secret_with_access(vault, provider)?;
             let encoded = vault
                 .read(QUICKSAVE_VAULT_SERVICE, &provider.repository_key_ref)?

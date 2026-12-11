@@ -387,7 +387,8 @@ impl NativeApprovedBundleBackend {
                 .scope
                 .desktop_directories
                 .iter()
-                .any(|root| parent == root);
+                .any(|root| parent == root)
+                || (cfg!(target_os = "linux") && debian_steam_launcher(&self.scope).as_deref() == Some(path));
         }
         if name == ".com.apple.containermanagerd.metadata.plist" {
             return self.scope.home.as_ref().is_some_and(|home| {
@@ -418,6 +419,9 @@ impl NativeApprovedBundleBackend {
     }
 
     fn listing_allowed(&self, path: &Path) -> bool {
+        if cfg!(target_os = "linux") && path == Path::new(LIBREOFFICE_THEME_LINKS) {
+            return true;
+        }
         if self
             .scope
             .desktop_directories
@@ -495,6 +499,29 @@ impl SoftwareBundleBackend for NativeApprovedBundleBackend {
         let base = self.select(path)?;
         let relative = base.relative(path)?;
         let result = super::backend::inspect_pinned_node(&base.root, relative);
+        base.check_current()?;
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn matches_reviewed_linux_link(&mut self, path: &Path, expected: &Path) -> Result<bool> {
+        let base = self.select(path)?;
+        // Select, but do not traverse, the independently approved target base.
+        // An old policy has no access to newly introduced dependency bases.
+        self.select(expected)?;
+        let relative = base
+            .relative(path)?
+            .context("link is not below its retained base")?;
+        let result = base.root.matches_reviewed_linux_link(relative, expected);
+        base.check_current()?;
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    fn read_linux_snap_current(&mut self, path: &Path) -> Result<quicksave_platform::NativeLinkStamp> {
+        let base = self.select(path)?;
+        ensure!(base.path() == path, "Snap revision requires its exact approved runtime base");
+        let result = base.root.read_link("current");
         base.check_current()?;
         result
     }

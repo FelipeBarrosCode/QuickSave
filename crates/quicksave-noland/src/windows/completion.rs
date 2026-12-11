@@ -207,6 +207,32 @@ fn current_tracking(record: &Value) -> Result<Value> {
     Ok(scope)
 }
 
+pub(super) fn verify_manual_registration(
+    store: &WorkspaceStore,
+    requested: &Value,
+    software: &str,
+) -> Result<()> {
+    let view = store.read_snapshot()?;
+    let current = view
+        .software_records()
+        .iter()
+        .find(|record| record.id == software)
+        .context("approved manual source is absent from the native workspace")?;
+    let current = serde_json::to_value(current)?;
+    ensure!(
+        current["tracked"] == true
+            && current["authorizationPending"] != true
+            && current["sourceIdentity"].is_null()
+            && current["autoEnrollment"].is_null()
+            && current["trackingGrant"] == requested["trackingGrant"]
+            && current_tracking(&current)? == current_tracking(requested)?
+            && view.verify_tracking_grant(software)?
+            && view.is_current()?,
+        "manual registration requires the current signed native root and leaf scope"
+    );
+    Ok(())
+}
+
 fn verify_scope(
     plan: &FrozenPlan,
     source_auth: &Value,
@@ -279,12 +305,18 @@ fn check_current(
         .find(|provider| provider.id == plan.provider)
         .context("original native provider is unavailable")?;
     let tracking = current_tracking(&record)?;
+    let source = record
+        .get("sourceIdentity")
+        .filter(|identity| !identity.is_null());
+    let current_key = quicksave_tracking::capture_storage_key(instance, source)?;
     ensure!(
         record["id"] == software
             && record["appId"] == instance
-            && record["sourceIdentity"]["app_id"] == app.as_str()
+            && current_key == app.as_str()
+            && (source.is_some() || record["autoEnrollment"].is_null())
             && record["providerId"] == plan.provider
             && record["tracked"] == true
+            && record["authorizationPending"] != true
             && provider.status == "connected"
             && !provider.read_only
             && !access.read_only

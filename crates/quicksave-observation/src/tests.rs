@@ -1117,6 +1117,54 @@ impl EvidenceSource for BlockingFixtureSource {
 }
 
 #[test]
+fn native_watch_is_active_before_the_first_injected_process_scan() {
+    let fixture = Fixture::new();
+    let (entered_tx, entered_rx) = channel();
+    let (release_tx, release_rx) = channel();
+    let observer = ObservationEngine::new(
+        fixture.scope(),
+        Box::new(BlockingFixtureSource {
+            entered: Some(entered_tx),
+            release: Arc::new(Mutex::new(release_rx)),
+        }),
+        ObservationLimits::default(),
+    )
+    .unwrap();
+    let worker = ObservationWorker::start(
+        observer,
+        WorkerConfig {
+            poll_interval: Duration::from_millis(10),
+            idle_poll_interval: Duration::from_millis(20),
+            ..WorkerConfig::default()
+        },
+        Arc::new(|_| Ok(())),
+    )
+    .unwrap();
+    let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+    let before = worker.watermark();
+    let write = fs::write(&fixture.file, b"mutated during injected first scan");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while worker.watermark().event_epoch == before.event_epoch
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let after = worker.watermark();
+    release_tx.send(()).unwrap();
+    worker.shutdown().unwrap();
+    entered.unwrap();
+    write.unwrap();
+    assert!(
+        !before.pending_loss,
+        "native watch installation must precede source polling"
+    );
+    assert!(
+        after.event_epoch > before.event_epoch,
+        "the first scan must not lose concurrent root events"
+    );
+}
+
+#[test]
 fn bounded_worker_queue_reports_overflow_and_shutdown_joins_without_native_probes() {
     let fixture = Fixture::new();
     let (entered_tx, entered_rx) = channel();
@@ -1146,6 +1194,10 @@ fn bounded_worker_queue_reports_overflow_and_shutdown_joins_without_native_probe
     )
     .unwrap();
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        worker.watermark().pending_loss,
+        "disabled watchers are never ready coverage"
+    );
     worker.root_hint("data").unwrap();
     assert!(worker.request_reconcile().is_err());
     assert!(worker.watermark().pending_loss);

@@ -3,6 +3,73 @@
 
 use super::*;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn cold_publication_reuses_retained_scan_watch_in_later_reconciliation() {
+    let h = full_harness();
+    let base = h.root("retained-apps");
+    let path = h.root("retained-apps/Fixture.app");
+    fs::create_dir(path.join("nested")).unwrap();
+    fs::write(path.join("nested/file"), b"before").unwrap();
+    let plan = candidate("synthetic.continuous-watch", &path);
+    let sealed = authority(&h, &base, std::slice::from_ref(&plan), true);
+    let report = h.tracker.materialize_bundles(&[plan], &sealed).unwrap();
+    let id = id_from(&report);
+    let root = h.tracker.shared.apps().unwrap()[&id].record.roots[0].clone();
+    let original = h.tracker.shared.io.sessions.acquire(&root).unwrap();
+    assert_eq!(h.tracker.performance_counters()["watchDirectories"], 2);
+    fs::write(path.join("nested/file"), b"after!").unwrap();
+    h.tracker.scan_metadata(&id).unwrap();
+    let later = h.tracker.shared.io.sessions.acquire(&root).unwrap();
+    assert!(Arc::ptr_eq(&original, &later));
+    assert_eq!(h.tracker.performance_counters()["watchDirectories"], 2);
+    assert_eq!(h.tracker.performance_counters()["bytesRead"], 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cold_publication_retains_scan_watch_until_grant_and_durable_record_admission() {
+    for during_save in [false, true] {
+        let h = full_harness();
+        let base = h.root("publication-apps");
+        let root = h.root("publication-apps/Fixture.app");
+        fs::create_dir(root.join("nested")).unwrap();
+        let file = root.join("nested/file");
+        fs::write(&file, b"before").unwrap();
+        let plan = candidate("synthetic.retained-watch", &root);
+        let sealed = authority(&h, &base, std::slice::from_ref(&plan), true);
+        let mutation: Box<dyn FnOnce() + Send> = Box::new(move || { fs::write(file, b"after!").unwrap(); });
+        if during_save {
+            *h.store.after_save.lock().unwrap() = Some(mutation);
+        } else {
+            *h.store.on_bundle_index_grant.lock().unwrap() = Some(mutation);
+        }
+        let report = h.tracker.materialize_bundles(&[plan], &sealed).unwrap();
+        if during_save {
+            // A completed durable write is not rolled back. Keep historical
+            // metadata dirty and prevent it becoming a fresh source handoff.
+            let id = id_from(&report);
+            let apps = h.tracker.shared.apps().unwrap();
+            let app = &apps[&id];
+            assert!(app.scheduler.needs_reconcile);
+            assert!(!app.watch_ok);
+            assert!(app.event_epoch.load(Ordering::Acquire) > app.observation_event_epoch);
+            assert!(app.record.error.as_deref().unwrap().contains("historical"));
+            assert_eq!(h.store.records.lock().unwrap()[&id]["dirty"], true);
+        } else {
+            assert!(report["bundles"].as_array().unwrap().is_empty(), "{report}");
+            assert!(h.store.records.lock().unwrap().is_empty());
+            assert!(h.tracker.shared.apps().unwrap().is_empty());
+        }
+        let counters = h.tracker.performance_counters();
+        assert_eq!(counters["watchWalks"], 0);
+        assert_eq!(counters["watchDirectories"], 2);
+        assert_eq!(counters["fsWalks"], 2);
+        assert_eq!(counters["bytesRead"], 0);
+        assert_eq!(counters["filesHashed"], 0);
+    }
+}
+
 #[test]
 fn explicit_refresh_can_reapprove_only_pristine_deferred_metadata_scopes() {
     for history in [false, true] {
@@ -2268,9 +2335,10 @@ fn metadata_batch_admission_rejects_stale_members_and_serializes_bookkeeping() {
     let apps = h.tracker.shared.apps().unwrap();
     std::thread::scope(|threads| {
         let (finished, result) = std::sync::mpsc::sync_channel(1);
-        let worker = threads.spawn(|| {
+        let index = first.as_ref();
+        let worker = threads.spawn(move || {
             let duplicate = NativeMetadataIndex::with_metadata_admission_batch(
-                &[first.as_ref(), first.as_ref()],
+                &[index, index],
                 |_| Ok(()),
             );
             finished.send(duplicate).unwrap();
@@ -2786,6 +2854,87 @@ impl NativeCaptureReceipt for CompletionEvidenceOnce {
     fn immutable_prepared_capture(&self) -> bool {
         true
     }
+}
+
+#[test]
+fn capture_storage_key_never_falls_back_from_invalid_or_arbitrary_app_identity() {
+    let manual = format!("quicksave.manual.{}", "a1".repeat(32));
+    let uppercase = format!("quicksave.manual.{}", "A1".repeat(32));
+    let uuid = "quicksave.manual.1e1051d9-7681-4d0d-b0a9-af76a20bc887";
+    assert_eq!(capture_storage_key(&manual, None).unwrap(), manual.as_str());
+    assert_eq!(capture_storage_key(uuid, Some(&Value::Null)).unwrap(), uuid);
+    for invalid in [
+        "steam:480",
+        "arbitrary.app",
+        "quicksave.manual.short",
+        "quicksave.manual.1e1051d9-7681-4d0d-b0a9-af76a20bc88Z",
+        &uppercase,
+    ] {
+        assert!(capture_storage_key(invalid, None).is_err(), "{invalid}");
+    }
+    let canonical = json!({"app_id":r"windows-registry:HKEY_CURRENT_USER:software\microsoft\windows\currentversion\uninstall\fixture"});
+    assert_eq!(
+        capture_storage_key(uuid, Some(&canonical)).unwrap(),
+        canonical["app_id"].as_str().unwrap(),
+    );
+    assert!(capture_storage_key(uuid, Some(&json!({"name":"not app evidence"}))).is_err());
+}
+
+#[test]
+fn unassigned_leaf_completion_uses_its_signed_key_and_never_grants_full_scope() {
+    let h = full_harness();
+    let root = h.root("manual");
+    let chosen = root.join("chosen.dat");
+    fs::write(&chosen, b"approved content").unwrap();
+    fs::write(root.join("sibling.dat"), b"not approved").unwrap();
+    let added = h
+        .tracker
+        .add_files(&json!({"paths":[chosen],"providerId":"provider-a"}))
+        .unwrap();
+    let id = added["id"].as_str().unwrap();
+    let key = added["appId"].as_str().unwrap();
+    assert_ne!(key, id);
+    h.tracker.scan_metadata(id).unwrap();
+    let file = h.tracker.file_listing(id, None, 10).unwrap();
+    assert_eq!(file["files"].as_array().unwrap().len(), 1);
+    let ids = [file["files"][0]["id"].as_str().unwrap().to_owned()];
+    let before = h.tracker.performance_counters();
+    assert!(h
+        .tracker
+        .prepare_upload_scope(id, "provider-a", None)
+        .is_err());
+    assert_eq!(h.tracker.performance_counters(), before);
+    let work = h
+        .tracker
+        .prepare_upload_scope(id, "provider-a", Some(&ids))
+        .unwrap();
+    let scope = &work["authorization"]["trackingScope"];
+    assert!(work["sourceIdentity"].is_null());
+    assert!(scope.get("sourceIdentity").is_none());
+    assert_eq!(scope["appId"], key);
+    assert_eq!(scope["roots"][0]["allowedFiles"], json!(["chosen.dat"]));
+    assert!(h
+        .store
+        .verify_grant("tracking", scope, &work["authorization"]["trackingGrant"])
+        .unwrap());
+    let work_id = work["workId"].as_str().unwrap();
+    assert!(h.tracker.full_scope_evidence(work_id).is_err());
+    assert!(h.tracker.capture_completion_binding(work_id).is_err());
+    let mut receipt = FixtureReceipt::capture(&h, &work);
+    receipt.immutable = true;
+    h.tracker
+        .accept_capture_receipt(work_id, Arc::new(receipt))
+        .unwrap();
+    let binding = h.tracker.capture_completion_binding(work_id).unwrap();
+    assert_eq!(binding["appId"], key);
+    assert_eq!(binding["softwareInstanceId"], key);
+    assert_eq!(binding["softwareId"], id);
+    assert_eq!(
+        binding["captureReceipt"]["scope"]["trackingScopeHash"],
+        bundle::digest(scope).unwrap()
+    );
+    h.store.revoke_grant("tracking", scope).unwrap();
+    assert!(h.tracker.capture_completion_binding(work_id).is_err());
 }
 
 #[test]

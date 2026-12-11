@@ -7,20 +7,41 @@ use crate::{
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt};
 use url::Url;
 
 const FIRST: &str = "https://graph.microsoft.com/v1.0/me/drives?$select=id,name,driveType&$top=100";
 const MAX_DRIVES: usize = 256;
 const MAX_PAGES: usize = 8;
 
-/// Native chooser metadata only. No bearer token, URLs, raw account properties,
-/// or serialization/Debug implementation. Parent retains choices in Rust.
+/// Native drive metadata only: no bearer token, URLs, raw account properties,
+/// or serialization/Debug implementation.
 pub struct OneDriveChoice {
     pub drive_id: String,
     pub drive_type: String,
     pub name: String,
 }
+
+#[derive(Clone, Copy, Debug)]
+enum DriveDiscoveryFailure {
+    Empty,
+    Ambiguous,
+    Unsupported,
+    Unverified,
+}
+
+impl fmt::Display for DriveDiscoveryFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "No accessible OneDrive drive was found; no provider was connected.",
+            Self::Ambiguous => "Multiple OneDrive drives are available; native sign-in requires exactly one drive. No provider was connected.",
+            Self::Unsupported => "OneDrive returned an unsupported drive type.",
+            Self::Unverified => "QuickSave could not verify the available OneDrive drives. No provider was connected.",
+        })
+    }
+}
+
+impl std::error::Error for DriveDiscoveryFailure {}
 
 pub(crate) fn validate_endpoint(endpoint: &str) -> Result<()> {
     ensure!(
@@ -72,15 +93,22 @@ pub async fn discover_onedrive_drives(access_token: &str) -> Result<Vec<OneDrive
     discover_with_transport(access_token, &HttpsTransport::new()?).await
 }
 
-/// Normal one-drive case is automatic. Multiple drives require a native-backed
-/// chooser using discover_onedrive_drives; never ask users to type opaque IDs.
+/// Return a concrete drive only when the full, read-only listing has exactly one.
 pub async fn discover_onedrive_drive(access_token: &str) -> Result<(String, String)> {
-    let mut choices = discover_onedrive_drives(access_token).await?;
-    ensure!(
-        choices.len() == 1,
-        "Multiple OneDrive drives are available; choose the drive in the native chooser."
-    );
-    let choice = choices.remove(0);
+    select_single_drive(discover_onedrive_drives(access_token).await)
+}
+
+fn select_single_drive(discovery: Result<Vec<OneDriveChoice>>) -> Result<(String, String)> {
+    let mut choices = discovery
+        .map_err(|error| {
+            error
+                .downcast_ref::<DriveDiscoveryFailure>()
+                .copied()
+                .unwrap_or(DriveDiscoveryFailure::Unverified)
+        })?
+        .into_iter();
+    let choice = choices.next().ok_or(DriveDiscoveryFailure::Empty)?;
+    ensure!(choices.next().is_none(), DriveDiscoveryFailure::Ambiguous);
     Ok((choice.drive_id, choice.drive_type))
 }
 
@@ -138,7 +166,7 @@ async fn discover_with_transport(
                     drive.drive_type.as_str(),
                     "personal" | "business" | "documentLibrary"
                 ),
-                "OneDrive returned an unsupported drive type."
+                DriveDiscoveryFailure::Unsupported
             );
             ensure!(
                 drive.name.len() <= 512 && !drive.name.chars().any(char::is_control),
@@ -153,10 +181,7 @@ async fn discover_with_transport(
         match page.next {
             Some(next) => endpoint = next,
             None => {
-                ensure!(
-                    !choices.is_empty(),
-                    "No accessible OneDrive drive was found; no provider was connected."
-                );
+                ensure!(!choices.is_empty(), DriveDiscoveryFailure::Empty);
                 return Ok(choices);
             }
         }
@@ -202,35 +227,69 @@ mod tests {
 
     #[tokio::test]
     async fn selects_real_discovered_identity_without_manual_ids_or_account_projection() {
-        let fake = Fake { pages: Mutex::new(vec![r#"{"value":[{"id":"synthetic-drive","driveType":"personal","name":"Drive","owner":{"secret":"not projected"}}]}"#.into()]),
-            requests: Mutex::default() };
-        let choices = discover_with_transport("synthetic-bearer", &fake)
-            .await
-            .unwrap();
-        assert_eq!(choices.len(), 1);
-        assert_eq!(choices[0].drive_id, "synthetic-drive");
-        assert_eq!(choices[0].drive_type, "personal");
-        assert!(fake.requests.lock().unwrap()[0].contains("/me/drives"));
+        let fake = Fake {
+            pages: Mutex::new(vec![
+                r#"{"value":[{"id":"synthetic-drive","driveType":"personal","name":"Drive","owner":{"secret":"not projected"}}]}"#.into(),
+            ]),
+            requests: Mutex::default(),
+        };
+        let (drive_id, drive_type) =
+            select_single_drive(discover_with_transport("synthetic-bearer", &fake).await).unwrap();
+        assert_eq!(drive_id, "synthetic-drive");
+        assert_eq!(drive_type, "personal");
+        assert_eq!(fake.requests.lock().unwrap().as_slice(), [FIRST]);
+    }
+
+    #[tokio::test]
+    async fn a_second_drive_on_a_later_page_refuses_the_entire_selection() {
+        let next = "https://graph.microsoft.com/v1.0/me/drives?$skiptoken=synthetic";
+        let fake = Fake {
+            pages: Mutex::new(vec![
+                serde_json::json!({"value":[{"id":"first","driveType":"personal"}],"@odata.nextLink":next}).to_string(),
+                r#"{"value":[{"id":"second","driveType":"documentLibrary"}]}"#.into(),
+            ]),
+            requests: Mutex::default(),
+        };
+        let error = select_single_drive(discover_with_transport("synthetic-bearer", &fake).await)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Multiple OneDrive drives are available; native sign-in requires exactly one drive. No provider was connected."
+        );
+        assert_eq!(fake.requests.lock().unwrap().as_slice(), [FIRST, next]);
     }
 
     #[tokio::test]
     async fn empty_invalid_duplicates_and_external_continuations_fail_without_partial_success() {
-        for body in [
-            r#"{"value":[]}"#,
-            r#"{"value":[{"id":"x","driveType":"unsupported"}]}"#,
-            r#"{"value":[{"id":"x","driveType":"personal"},{"id":"x","driveType":"personal"}]}"#,
-            r#"{"value":[{"id":"x","driveType":"business"}],"@odata.nextLink":"https://evil.invalid/collect"}"#,
+        let unverified =
+            "QuickSave could not verify the available OneDrive drives. No provider was connected.";
+        for (body, expected) in [
+            (
+                r#"{"value":[]}"#,
+                "No accessible OneDrive drive was found; no provider was connected.",
+            ),
+            (
+                r#"{"value":[{"id":"x","driveType":"unsupported"}]}"#,
+                "OneDrive returned an unsupported drive type.",
+            ),
+            (
+                r#"{"value":[{"id":"x","driveType":"personal"},{"id":"x","driveType":"personal"}]}"#,
+                unverified,
+            ),
+            (
+                r#"{"value":[{"id":"x","driveType":"business"}],"@odata.nextLink":"https://evil.invalid/collect"}"#,
+                unverified,
+            ),
         ] {
             let fake = Fake {
                 pages: Mutex::new(vec![body.into()]),
                 requests: Mutex::default(),
             };
-            let error = discover_with_transport("synthetic-bearer", &fake)
-                .await
-                .err()
-                .unwrap();
-            assert!(!format!("{error:#}").contains("synthetic-bearer"));
-            assert_eq!(fake.requests.lock().unwrap().len(), 1);
+            let error =
+                select_single_drive(discover_with_transport("synthetic-bearer", &fake).await)
+                    .unwrap_err();
+            assert_eq!(format!("{error:#}"), expected);
+            assert_eq!(fake.requests.lock().unwrap().as_slice(), [FIRST]);
         }
     }
 }

@@ -6,10 +6,19 @@ import type { QuickSave } from './useQuickSave'
 type ProviderAction = 'connect_provider' | 'connect_oauth' | 'reauthorize_provider'
 type Attempt = { action: ProviderAction; operationId?: string }
 
+function progressMessage(phase?: string): string | undefined {
+  switch (phase) {
+    case 'checking_native_prerequisites': return 'Checking the native storage helper…'
+    case 'authorizing_oauth': return 'Waiting for sign-in in your browser…'
+    case 'storing_native_credentials': return 'Saving the connection to the native vault…'
+    case 'verifying_provider_access': return 'Checking access to the saved destination…'
+  }
+}
+
 export function useProviderAttempt(model: QuickSave, onCompleted: (action: ProviderAction) => void) {
   const current = useRef<Attempt | null>(null)
   const [attempt, setAttempt] = useState<Attempt | null>(null)
-  const [error, setError] = useState<string | null>(null)
+  const [feedback, setFeedback] = useState<{ error?: string; success?: string } | null>(null)
   useEffect(() => () => { current.current = null }, [])
 
   async function start<A extends ProviderAction>(action: A, params: ActionParams[A]) {
@@ -17,7 +26,7 @@ export function useProviderAttempt(model: QuickSave, onCompleted: (action: Provi
     const requesting = { action }
     current.current = requesting
     setAttempt(requesting)
-    setError(null)
+    setFeedback(null)
     const result = await model.run(action, params)
     if (current.current !== requesting) return
     const operationId = record(result)?.operationId
@@ -33,7 +42,7 @@ export function useProviderAttempt(model: QuickSave, onCompleted: (action: Provi
     current.current = null
     setAttempt(null)
     // A rejected run reports its error through model.notice. A malformed receipt is not success.
-    if (result !== undefined) setError('The native operation ID is unavailable. Check Activity before trying again.')
+    if (result !== undefined) setFeedback({ error: 'The native operation ID is unavailable. Check Activity before trying again.' })
   }
 
   // Consult the current list, including terminal work published before run() returned.
@@ -44,17 +53,24 @@ export function useProviderAttempt(model: QuickSave, onCompleted: (action: Provi
     current.current = null
     setAttempt(null)
     if (operation.state === 'completed') {
+      setFeedback({ success: attempt.action === 'reauthorize_provider'
+        ? 'Credentials updated and read access verified.'
+        : 'Connection saved and read access verified. Connect does not upload backups.' })
       onCompleted(attempt.action)
     } else {
       const label = attempt.action === 'reauthorize_provider' ? 'Reauthorization' : 'Connection'
       // Activity errors are allowlisted by the native workspace boundary, not raw IPC exceptions.
-      setError(operation.state === 'failed' ? operation.error ?? `${label} failed. Review the provider settings and try again.`
-        : `${label} was ${operation.state}.`)
+      const failure = operation.state === 'failed' ? operation.error ?? `${label} failed. Review the provider settings and try again.`
+        : `${label} was ${operation.state}.`
+      const saved = attempt.action !== 'reauthorize_provider' && operation.providerId
+      setFeedback({ error: saved ? `${failure} The profile was saved; use the existing connection rather than adding it again.` : failure })
     }
   }, [attempt, operation, onCompleted])
 
   const unverified = !!attempt?.operationId && (!operation || (!terminal(operation.state) && !!model.pollIssue))
   const notice = unverified ? 'Native provider status could not be verified. Retry checks status without submitting again.'
-    : error ?? model.notice
-  return { start, pending: attempt?.action, notice, unverified, dismissError: () => setError(null) }
+    : feedback?.error ?? model.notice
+  const progress = attempt && operation && !unverified && !terminal(operation.state) ? progressMessage(operation.phase) : undefined
+  const success = notice ? undefined : feedback?.success
+  return { start, pending: attempt?.action, progress, notice, unverified, success, clearFeedback: () => setFeedback(null) }
 }

@@ -21,6 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) const ENCRYPTED_VAULT_ACCOUNT: &str = "QuickSaveEncryptedStateVault.v1";
 const MAX_ANCHOR_BYTES: usize = 4096;
+pub(crate) const INACTIVE_GRANT: &str = r#"{"version":1,"active":false}"#;
 
 /// Request-scoped logical secret operations. Intentionally NOT Send + Sync:
 /// a borrowed OS-lock context must not impersonate a process-global vault.
@@ -28,6 +29,13 @@ pub(crate) trait SecretAccess {
     fn read(&self, service: &str, account: &str) -> Result<Option<Zeroizing<String>>>;
     fn write(&self, service: &str, account: &str, value: &str) -> Result<()>;
     fn delete(&self, service: &str, account: &str) -> Result<()>;
+    fn revoke_provider_and_autosave(&self, credential: &str, grants: &[String]) -> Result<()> {
+        self.delete(QUICKSAVE_VAULT_SERVICE, credential)?;
+        for grant in grants {
+            self.write(QUICKSAVE_VAULT_SERVICE, grant, INACTIVE_GRANT)?;
+        }
+        Ok(())
+    }
 }
 
 /// Explicit compatibility boundary, selected only for an unmigrated document.
@@ -717,6 +725,41 @@ impl SecretAccess for LockedSecretAccess<'_> {
     }
     fn delete(&self, service: &str, account: &str) -> Result<()> {
         LockedSecretAccess::delete(self, service, account)
+    }
+
+    fn revoke_provider_and_autosave(&self, credential: &str, grants: &[String]) -> Result<()> {
+        validate_account(credential)?;
+        ensure!(credential.starts_with("provider.") && grants.len() <= crate::model::MAX_SOFTWARE,
+            "invalid provider revocation batch");
+        for grant in grants {
+            validate_account(grant)?;
+            ensure!(grant.starts_with("authority."), "invalid provider autosave authority account");
+        }
+        // One anchor-selected mutation revokes the credential and all affected
+        // nonces before the outer metadata transaction marks them disconnected.
+        self.mutate(|contents| {
+            let mut changed = remove_pending(contents, credential)?;
+            if let Some(mut previous) = contents.entries.remove(credential) {
+                previous.zeroize();
+                changed = true;
+            }
+            for account in grants {
+                let pending = remove_pending(contents, account)?;
+                match contents.entries.get_mut(account) {
+                    Some(value) if value != INACTIVE_GRANT => {
+                        value.zeroize();
+                        *value = INACTIVE_GRANT.into();
+                        changed = true;
+                    }
+                    None if pending => {
+                        contents.entries.insert(account.clone(), INACTIVE_GRANT.into());
+                    }
+                    _ => {}
+                }
+                changed |= pending;
+            }
+            Ok(changed)
+        })
     }
 }
 

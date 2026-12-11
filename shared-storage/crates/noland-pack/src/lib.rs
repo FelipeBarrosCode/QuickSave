@@ -40,6 +40,21 @@ pub struct PackIndexEntry {
     pub nonce: Vec<u8>,
 }
 
+// From No Land 6054cdf4d6223488f19a9a07ad10557b0b102b9f, noland-pack/src/lib.rs.
+impl PackIndexEntry {
+    pub fn record_end(&self) -> Result<u64> {
+        if self.offset < PACK_HEADER_LEN
+            || self.nonce.len() != NONCE_LEN
+            || u64::from(self.ciphertext_len) < AEAD_TAG_LEN
+        {
+            return Err(StateError::Integrity("Invalid pack record bounds".into()));
+        }
+        self.offset
+            .checked_add(RECORD_HEADER_LEN + u64::from(self.ciphertext_len))
+            .ok_or_else(|| StateError::Integrity("Invalid pack record offset".into()))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuiltPack {
     pub pack_id: String,
@@ -786,6 +801,33 @@ pub fn index_by_hash(entries: &[PackIndexEntry]) -> BTreeMap<String, PackIndexEn
 mod tests {
     use super::*;
     use noland_cas::chunk_bytes;
+
+    #[test]
+    fn record_end_rejects_invalid_format_bounds_and_overflow() {
+        let mut entry = PackIndexEntry {
+            chunk_hash: blake3_hex(b""),
+            pack_id: Uuid::nil().to_string(),
+            offset: PACK_HEADER_LEN,
+            ciphertext_len: AEAD_TAG_LEN as u32,
+            plaintext_len: 0,
+            compression: PackCompression::None,
+            nonce: vec![0; NONCE_LEN],
+        };
+        assert_eq!(
+            entry.record_end().unwrap(),
+            PACK_HEADER_LEN + RECORD_HEADER_LEN + AEAD_TAG_LEN
+        );
+        entry.offset = PACK_HEADER_LEN - 1;
+        assert!(entry.record_end().is_err());
+        entry.offset = u64::MAX;
+        assert!(entry.record_end().is_err());
+        entry.offset = PACK_HEADER_LEN;
+        entry.ciphertext_len -= 1;
+        assert!(entry.record_end().is_err());
+        entry.ciphertext_len += 1;
+        entry.nonce.pop();
+        assert!(entry.record_end().is_err());
+    }
 
     #[test]
     fn owned_decode_moves_raw_allocation_and_reuses_compressed_context() {

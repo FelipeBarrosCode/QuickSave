@@ -21,6 +21,8 @@ use std::{
 
 #[cfg(target_os = "macos")]
 mod apfs_approval;
+#[cfg(target_os = "linux")]
+mod linux_approval;
 mod overlap;
 mod privacy;
 
@@ -327,21 +329,70 @@ impl Root {
 
     pub(crate) fn read_link(&self, relative: &str) -> Result<NativeLinkStamp> {
         let (parent, name) = self.parent(relative)?;
-        let observed = read_link_at(parent.file(), &name, relative)?;
-        parent.check()?;
+        parent.observe_link(&name)?.into_confined(relative)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn matches_reviewed_linux_link(
+        &self,
+        relative: &str,
+        expected: &Path,
+    ) -> Result<bool> {
+        let expected = expected
+            .to_str()
+            .context("reviewed link target path must be UTF-8")?;
         ensure!(
-            read_link_at(parent.file(), &name, relative)? == observed,
-            "symlink changed during namespace validation"
+            expected.len() <= MAX_PATH_BYTES && !expected.chars().any(char::is_control),
+            "invalid reviewed link target path"
         );
-        Ok(observed)
+        // Split the literal spelling; Path::components would discard evidence
+        // such as repeated separators and interior `.` components.
+        let suffix = expected
+            .strip_prefix('/')
+            .context("reviewed link target path must be absolute")?;
+        let components = if suffix.is_empty() {
+            Vec::new()
+        } else {
+            validate_relative(suffix).context("invalid reviewed link target path")?
+        };
+
+        let (parent, name) = self.parent(relative)?;
+        let link = parent.observe_link(&name)?;
+        if link.target.as_slice() == expected.as_bytes() {
+            return Ok(true);
+        }
+        let common = self
+            .ancestors
+            .iter()
+            .skip(1) // The retained filesystem root has no component name.
+            .chain(&parent.descendants)
+            .zip(&components)
+            .take_while(|(dir, part)| dir.name.as_ref().unwrap().as_bytes() == part.as_bytes())
+            .count();
+        let up = self.ancestors.len() - 1 + parent.descendants.len() - common;
+        let suffix = &components[common..];
+        if up == 0 && suffix.is_empty() {
+            return Ok(link.target.as_slice() == b".");
+        }
+        Ok(link.target.split(|&byte| byte == b'/').eq(
+            std::iter::repeat_n(b"..".as_slice(), up)
+                .chain(suffix.iter().map(|part| part.as_bytes())),
+        ))
     }
 
     pub(crate) fn metadata_entries(&self) -> Result<Vec<MetadataEntry>> {
+        self.metadata_entries_with_directory_visitor(&mut |_, _| Ok(()))
+    }
+
+    pub(crate) fn metadata_entries_with_directory_visitor(
+        &self,
+        before_enumeration: &mut dyn FnMut(&str, &File) -> Result<()>,
+    ) -> Result<Vec<MetadataEntry>> {
         self.check()?;
         let mut output = Vec::new();
         let mut discovered = DiscoveryBudget::default();
         let mut bytes = 0;
-        self.walk_metadata(self.file(), "", 0, &mut output, &mut discovered, &mut bytes)?;
+        self.walk_metadata(self.file(), "", 0, &mut output, &mut discovered, &mut bytes, before_enumeration)?;
         self.check()?;
         output.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
         Ok(output)
@@ -355,10 +406,13 @@ impl Root {
         output: &mut Vec<MetadataEntry>,
         discovered: &mut DiscoveryBudget,
         bytes: &mut usize,
+        before_enumeration: &mut dyn FnMut(&str, &File) -> Result<()>,
     ) -> Result<()> {
         ensure!(depth <= MAX_DEPTH, "tree exceeds maximum depth");
         let before = fstat(directory)?;
         require_directory(&before)?;
+        before_enumeration(prefix, directory)?;
+        self.check()?;
         for name in directory_names(directory, prefix, discovered)? {
             let text = name.to_str().context("tree contains a non-UTF8 name")?;
             validate_component(text)?;
@@ -395,7 +449,7 @@ impl Root {
                     let identity = Identity::of(&observed);
                     ensure_edge(directory, &name, identity)?;
                     output.push(entry);
-                    self.walk_metadata(&child, &relative, depth + 1, output, discovered, bytes)?;
+                    self.walk_metadata(&child, &relative, depth + 1, output, discovered, bytes, before_enumeration)?;
                     ensure_edge(directory, &name, identity)?;
                 }
                 libc::S_IFREG => {
@@ -672,6 +726,16 @@ impl Parent<'_> {
             .last()
             .map(|directory| &directory.file)
             .unwrap_or_else(|| self.root.file())
+    }
+
+    fn observe_link(&self, name: &CStr) -> Result<LinkObservation> {
+        let observed = observe_link_at(self.file(), name)?;
+        self.check()?;
+        ensure!(
+            observe_link_at(self.file(), name)? == observed,
+            "symlink changed during namespace validation"
+        );
+        Ok(observed)
     }
 
     fn check(&self) -> Result<()> {
@@ -1058,7 +1122,29 @@ fn statat(parent: &File, name: &CStr) -> io::Result<libc::stat> {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct LinkObservation {
+    stamp: FileStamp,
+    target: Vec<u8>,
+}
+
+impl LinkObservation {
+    fn into_confined(self, relative: &str) -> Result<NativeLinkStamp> {
+        let target = String::from_utf8(self.target).context("symlink target is not UTF-8")?;
+        validate_link_target(relative, &target)?;
+        Ok(NativeLinkStamp {
+            stamp: self.stamp,
+            target,
+            target_is_directory: None,
+        })
+    }
+}
+
 fn read_link_at(parent: &File, name: &CStr, relative: &str) -> Result<NativeLinkStamp> {
+    observe_link_at(parent, name)?.into_confined(relative)
+}
+
+fn observe_link_at(parent: &File, name: &CStr) -> Result<LinkObservation> {
     let before = statat(parent, name)?;
     ensure!(
         before.st_mode & libc::S_IFMT == libc::S_IFLNK,
@@ -1086,17 +1172,14 @@ fn read_link_at(parent: &File, name: &CStr, relative: &str) -> Result<NativeLink
         "symlink target exceeds size limit"
     );
     bytes.truncate(length as usize);
-    let target = String::from_utf8(bytes).context("symlink target is not UTF-8")?;
-    validate_link_target(relative, &target)?;
     let after = statat(parent, name)?;
     ensure!(
         after.st_mode & libc::S_IFMT == libc::S_IFLNK && stamp(&before)? == stamp(&after)?,
         "symlink changed while reading its text"
     );
-    Ok(NativeLinkStamp {
+    Ok(LinkObservation {
         stamp: stamp(&after)?,
-        target,
-        target_is_directory: None,
+        target: bytes,
     })
 }
 

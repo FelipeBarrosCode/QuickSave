@@ -47,9 +47,33 @@ struct Shared {
     stop: AtomicBool,
     overflow: AtomicBool,
     watcher_loss: AtomicBool,
+    watcher_ready: AtomicBool,
     event_epoch: AtomicU64,
     latest: Mutex<Arc<ObservationSnapshot>>,
     sender: SyncSender<Command>,
+}
+
+impl Shared {
+    fn advance_epoch(&self) {
+        if !advance_epoch(&self.event_epoch) {
+            self.overflow.store(true, Ordering::Release);
+            self.watcher_ready.store(false, Ordering::Release);
+            self.stop.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn advance_epoch(epoch: &AtomicU64) -> bool {
+    let mut previous = epoch.load(Ordering::Acquire);
+    loop {
+        let Some(next) = previous.checked_add(1) else {
+            return false;
+        };
+        match epoch.compare_exchange_weak(previous, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => previous = actual,
+        }
+    }
 }
 
 pub struct ObservationWorker {
@@ -77,6 +101,7 @@ impl ObservationWorker {
             stop: AtomicBool::new(false),
             overflow: AtomicBool::new(false),
             watcher_loss: AtomicBool::new(false),
+            watcher_ready: AtomicBool::new(false),
             event_epoch: AtomicU64::new(0),
             latest: Mutex::new(engine.snapshot()),
             sender,
@@ -86,14 +111,16 @@ impl ObservationWorker {
             .name("quicksave-observation".into())
             .spawn(move || {
                 let _exit_fence = ExitFence(owned.clone());
-                let watcher = if config.watch_roots {
+                let mut watcher = if config.watch_roots {
                     install_watcher(&engine, owned.clone()).ok()
                 } else {
                     None
                 };
-                if watcher.is_none() {
-                    engine.persistent_gap(GapReason::WatcherUnavailable, true);
-                }
+                owned
+                    .watcher_ready
+                    .store(watcher.is_some(), Ordering::Release);
+                engine.persistent_gap(GapReason::WatcherUnavailable, watcher.is_none());
+                let mut restart_watcher = false;
                 let origin = Instant::now();
                 let mut backoff = PollBackoff::new(config.poll_interval, config.idle_poll_interval);
                 let mut due = Instant::now();
@@ -130,6 +157,7 @@ impl ObservationWorker {
                     }
                     if owned.watcher_loss.swap(false, Ordering::AcqRel) {
                         engine.signal_gap(GapReason::WatcherOverflow);
+                        restart_watcher = true;
                     }
                     if requested {
                         due = due.min(earliest_poll);
@@ -139,6 +167,20 @@ impl ObservationWorker {
                         continue;
                     }
                     requested = false;
+                    // Retry at the bounded poll cadence, never in the callback.
+                    // Keep the watermark unavailable throughout re-registration.
+                    if config.watch_roots && (restart_watcher || watcher.is_none()) {
+                        owned.watcher_ready.store(false, Ordering::Release);
+                        drop(watcher.take());
+                        watcher = install_watcher(&engine, owned.clone()).ok();
+                        owned.advance_epoch();
+                        owned
+                            .watcher_ready
+                            .store(watcher.is_some(), Ordering::Release);
+                        engine.signal_gap(GapReason::Restart);
+                        engine.persistent_gap(GapReason::WatcherUnavailable, watcher.is_none());
+                        restart_watcher = false;
+                    }
                     let before = owned.event_epoch.load(Ordering::Acquire);
                     let now = origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
                     if engine.reconcile(now).is_err() {
@@ -151,7 +193,7 @@ impl ObservationWorker {
                     // watermarks too, not just notify/queued commands. Idle
                     // incomplete polls do not advance this event fence.
                     if engine.snapshot().activity_observed {
-                        owned.event_epoch.fetch_add(1, Ordering::AcqRel);
+                        owned.advance_epoch();
                     }
                     store_snapshot(&owned, engine.snapshot());
                     // Callback is synchronous and outside every worker/state lock.
@@ -162,7 +204,7 @@ impl ObservationWorker {
                         && callback(engine.snapshot()).is_err()
                     {
                         engine.fence_current(GapReason::CallbackFailed);
-                        owned.event_epoch.fetch_add(1, Ordering::AcqRel);
+                        owned.advance_epoch();
                         store_snapshot(&owned, engine.snapshot());
                     }
                     let finished = Instant::now();
@@ -196,7 +238,8 @@ impl ObservationWorker {
         ObservationWatermark {
             event_epoch: self.shared.event_epoch.load(Ordering::Acquire),
             pending_loss: self.shared.overflow.load(Ordering::Acquire)
-                || self.shared.watcher_loss.load(Ordering::Acquire),
+                || self.shared.watcher_loss.load(Ordering::Acquire)
+                || !self.shared.watcher_ready.load(Ordering::Acquire),
             stopped: self.shared.stop.load(Ordering::Acquire),
         }
     }
@@ -218,7 +261,7 @@ impl ObservationWorker {
             !self.shared.stop.load(Ordering::Acquire),
             "observation worker is stopped"
         );
-        self.shared.event_epoch.fetch_add(1, Ordering::AcqRel);
+        self.shared.advance_epoch();
         if self.shared.sender.try_send(command).is_err() {
             self.shared.overflow.store(true, Ordering::Release);
             anyhow::bail!("observation work queue is full or unavailable; unknown epoch recorded");
@@ -366,13 +409,26 @@ fn install_watcher(engine: &ObservationEngine, shared: Arc<Shared>) -> Result<Re
                     return;
                 }
             };
-            // Metadata-handle opens must not recursively generate our own hints.
-            if matches!(event.kind, EventKind::Access(_)) {
-                return;
-            }
             if event.need_rescan() || event.paths.is_empty() || event.paths.len() > 1024 {
                 watcher_gap(&callback_shared);
                 return;
+            }
+            // Metadata-handle opens must not recursively generate our own hints.
+            if matches!(event.kind, EventKind::Access(kind)
+                if kind != notify::event::AccessKind::Close(notify::event::AccessMode::Write))
+            {
+                return;
+            }
+            if event
+                .paths
+                .iter()
+                .any(|path| routes.iter().any(|root| path == &root.path))
+                && matches!(
+                    event.kind,
+                    EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                )
+            {
+                watcher_gap(&callback_shared);
             }
             for root in &routes {
                 let matches = event.paths.iter().any(|path| {
@@ -397,7 +453,7 @@ fn install_watcher(engine: &ObservationEngine, shared: Arc<Shared>) -> Result<Re
                         })
                 });
                 if matches {
-                    callback_shared.event_epoch.fetch_add(1, Ordering::AcqRel);
+                    callback_shared.advance_epoch();
                     if callback_shared
                         .sender
                         .try_send(Command::Hint(RootHint {
@@ -425,7 +481,8 @@ fn install_watcher(engine: &ObservationEngine, shared: Arc<Shared>) -> Result<Re
 }
 
 fn watcher_gap(shared: &Shared) {
-    shared.event_epoch.fetch_add(1, Ordering::AcqRel);
+    shared.watcher_ready.store(false, Ordering::Release);
+    shared.advance_epoch();
     shared.watcher_loss.store(true, Ordering::Release);
     if shared.sender.try_send(Command::Wake).is_err() {
         shared.overflow.store(true, Ordering::Release);
@@ -435,6 +492,14 @@ fn watcher_gap(shared: &Shared) {
 #[cfg(test)]
 mod scheduling_tests {
     use super::*;
+    #[test]
+    fn exhausted_epoch_cannot_wrap_into_an_old_capture_watermark() {
+        let epoch = AtomicU64::new(u64::MAX - 1);
+        assert!(advance_epoch(&epoch));
+        assert!(!advance_epoch(&epoch));
+        assert_eq!(epoch.load(Ordering::Acquire), u64::MAX);
+    }
+
     #[test]
     fn idle_backoff_is_bounded_and_activity_resets_without_real_processes() {
         let mut backoff = PollBackoff::new(Duration::from_secs(2), Duration::from_secs(30));

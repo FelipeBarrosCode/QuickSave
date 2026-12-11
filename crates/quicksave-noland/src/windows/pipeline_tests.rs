@@ -2,6 +2,7 @@
 //! Actual Windows handles + real No Land CAS/pack fixture. No rclone, provider
 //! account, credential vault or live application state is used.
 use super::*;
+use noland_state_core::ManifestApp;
 
 #[test]
 fn windows_upload_diagnostic_uses_only_fixed_fields_and_numeric_operation() {
@@ -37,19 +38,20 @@ async fn referenced_pack_verification_requires_every_pack_and_the_highest_refere
     let entry = PackIndexEntry {
         chunk_hash: noland_cas::blake3_hex(b"chunk fixture"),
         pack_id,
-        offset: 0,
-        ciphertext_len: 10,
+        offset: 24,
+        ciphertext_len: 24,
         plaintext_len: 1,
         compression: Default::default(),
-        nonce: Vec::new(),
+        nonce: vec![0; noland_crypto::NONCE_LEN],
     };
     let mut last = entry.clone();
-    last.offset = 46;
+    last.offset = 84;
     let entries = [entry, last];
     for (name, bytes, expected) in [
         ("absent", None, false),
-        ("short", Some(46), false),
-        ("complete", Some(92), true),
+        ("short", Some(84), false),
+        ("one-byte-short", Some(143), false),
+        ("complete", Some(144), true),
     ] {
         let storage = noland_storage::LocalStorage::new(temp.path().join(name));
         if let Some(bytes) = bytes {
@@ -66,6 +68,18 @@ async fn referenced_pack_verification_requires_every_pack_and_the_highest_refere
         );
         assert!(matches!(phase, Some(UploadPhase::VerifyReferencedPacks)));
     }
+    let storage = noland_storage::LocalStorage::new(temp.path().join("complete"));
+    let mut missing = entries[0].clone();
+    missing.pack_id = Uuid::new_v4().to_string();
+    let mut phase = None;
+    assert!(verify_referenced_packs(
+        &storage,
+        &[entries[1].clone(), missing],
+        UploadLog(None),
+        &mut phase
+    )
+    .await
+    .is_err());
     Ok(())
 }
 
@@ -230,7 +244,7 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
             software_instance_id: "quicksave:fixture@native-fixture".into(),
             app: app.clone(),
             name: "Fixture".into(),
-            source_identity: AppIdentity::new(app, "Fixture"),
+            source_identity: Some(AppIdentity::new(app, "Fixture")),
             roots: vec![RootSpec {
                 id: "installation".into(),
                 logical: logical.clone(),
@@ -253,7 +267,7 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
             }),
             capture_origin: None,
             full_snapshot: None,
-            reuse_epoch: None,
+            reuse_epoch: metadata_only.then(|| "unchanged-notify-epoch".into()),
             bundle: Uuid::new_v4(),
             commit: Uuid::new_v4(),
         },
@@ -274,7 +288,7 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
     let cas = LocalCas::new(fixture.root.join("cas")).unwrap();
     let (send, mut receive) = mpsc::channel(4);
     let failed = Arc::new(AtomicBool::new(false));
-    let capture = Arc::new(Capture {
+    let mut capture = Capture {
         plan,
         master: master.clone(),
         directory: Arc::clone(&directory),
@@ -287,7 +301,97 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
         stop: Arc::new(AtomicBool::new(false)),
         failed: Arc::clone(&failed),
         check: Arc::new(|| Ok(())), // Synthetic native authority; no real vault.
-    });
+        io: Arc::new(CaptureIo::default()),
+    };
+    if metadata_only && !outside_alias {
+        // Same stamp and notify epoch, but different old content: metadata alone
+        // must not reuse it, even from an old authenticated unchanged.enc hint.
+        let Work::Upload { files, .. } = &capture.plan.work else {
+            unreachable!()
+        };
+        let hash = noland_cas::blake3_hex(&vec![b't'; payload.len()]);
+        let entry = PackIndexEntry {
+            chunk_hash: hash.clone(),
+            pack_id: Uuid::new_v4().to_string(),
+            offset: 24,
+            ciphertext_len: 24,
+            plaintext_len: payload.len() as u32,
+            compression: Default::default(),
+            nonce: vec![0; noland_crypto::NONCE_LEN],
+        };
+        capture.inherited = Arc::new(BTreeMap::from([(hash.clone(), entry)]));
+        for expected in files {
+            let old = capture
+                .manifest_file(
+                    expected,
+                    &expected.stamp,
+                    noland_cas::ChunkStreamResult {
+                        file_hash: hash.clone(),
+                        size: expected.size,
+                        chunks: vec![noland_state_core::ChunkRef {
+                            hash: hash.clone(),
+                            size: expected.size,
+                        }],
+                    },
+                )
+                .unwrap();
+            capture
+                .previous
+                .insert(expected.id.clone(), (expected.stamp.clone(), old));
+        }
+    }
+    assert!(reject_unproven_reuse_journal(&directory, &master, operation).is_ok());
+    if metadata_only && !outside_alias {
+        write_document(
+            &directory,
+            "unchanged.enc",
+            &master,
+            operation,
+            &capture.previous,
+        )
+        .unwrap();
+        assert!(
+            reject_unproven_reuse_journal(&directory, &master, operation)
+                .unwrap_err()
+                .to_string()
+                .contains("unproven reuse hints")
+        );
+        // An old operation with no reuse hints remains eligible for exact replay.
+        write_document(
+            &directory,
+            "unchanged.enc",
+            &master,
+            operation,
+            &BTreeMap::<String, (FileStamp, ManifestFile)>::new(),
+        )
+        .unwrap();
+        assert!(reject_unproven_reuse_journal(&directory, &master, operation).is_ok());
+    }
+    let mut capture = Arc::new(capture);
+    if !outside_alias {
+        let capture = Arc::get_mut(&mut capture).unwrap();
+        let original = Arc::clone(&capture.inherited);
+        let hash = noland_cas::blake3_hex(&payload);
+        capture.inherited = Arc::new(BTreeMap::from([(
+            hash.clone(),
+            PackIndexEntry {
+                chunk_hash: hash.clone(),
+                pack_id: Uuid::new_v4().to_string(),
+                offset: 24,
+                ciphertext_len: 24,
+                plaintext_len: payload.len() as u32 + 1,
+                compression: Default::default(),
+                nonce: vec![0; noland_crypto::NONCE_LEN],
+            },
+        )]));
+        let mut wave = WaveBuilder::new(capture, 0, 0).unwrap();
+        assert!(wave
+            .add(capture, hash, payload.len() as u64, &payload)
+            .is_err());
+        assert!(wave.hashes.is_empty() && wave.sources.is_empty() && wave.lease.is_none());
+        capture.inherited = original;
+    }
+    let io = Arc::clone(&capture.io);
     if outside_alias {
         let mut small = SmallBatch::new();
         let error = capture.file(0, &mut small).unwrap_err();
@@ -305,6 +409,7 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
         ));
         return;
     }
+    let replay_plan = Arc::clone(&capture.plan);
     let producer = OwnedWorker::start("quicksave-win-small-fixture", move || {
         capture.batch(0, file_count)
     })
@@ -342,6 +447,16 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
     }
     producer.finish().await.unwrap();
     assert_eq!(files, file_count);
+    assert_eq!(
+        io.value(),
+        json!({
+            "read_bytes": file_count * payload.len(),
+            "retained_bytes": payload.len(),
+            "inherited_chunk_bytes": 0,
+            "completed_receipt_bytes": 0,
+            "hash_reuse_bytes": 0,
+        })
+    );
     assert_eq!(checkpoints.remaining, [1]);
     assert!(
         read_document::<FileBatch>(&directory, &file_batch_name(0), &master, operation)
@@ -482,6 +597,56 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
             payload
         );
     }
+    // Complete authenticated operation-local receipts still resume without a
+    // source read. This is distinct from cross-operation stamp/epoch reuse.
+    let (send, receive) = mpsc::channel(4);
+    let replay_io = Arc::new(CaptureIo::default());
+    let replay = Capture {
+        plan: replay_plan,
+        master,
+        directory,
+        roots: BTreeMap::new(), // No live source handle is needed for receipt replay.
+        cas: LocalCas::new(fixture.root.join("cas")).unwrap(),
+        inherited: Arc::new(BTreeMap::new()),
+        previous: BTreeMap::new(),
+        file_batches: Mutex::new(BTreeMap::new()),
+        send,
+        stop: Arc::new(AtomicBool::new(false)),
+        failed: Arc::new(AtomicBool::new(false)),
+        check: Arc::new(|| Ok(())),
+        io: Arc::clone(&replay_io),
+    };
+    let replay = Arc::new(replay);
+    let producer = OwnedWorker::start("quicksave-win-receipt-replay", move || {
+        replay.batch(0, file_count)
+    })
+    .unwrap();
+    let mut receive = receive; // Close before joining on fixture failure.
+    let mut replayed = 0;
+    let mut replayed_waves = 0;
+    while let Some(event) = receive.recv().await {
+        match event {
+            Event::File(receipt) => {
+                assert_eq!(receipt.file.file_hash, noland_cas::blake3_hex(&payload));
+                replayed += 1;
+            }
+            Event::Wave(wave) => {
+                assert!(wave.cached.is_some() && wave.sources.is_empty() && wave.lease.is_none());
+                replayed_waves += 1;
+            }
+            Event::Failure(_) => panic!("receipt replay failed"),
+        }
+    }
+    producer.finish().await.unwrap();
+    assert_eq!(replayed, file_count);
+    assert_eq!(replayed_waves, 1);
+    assert_eq!(
+        replay_io.value(),
+        json!({
+            "read_bytes": 0, "retained_bytes": 0, "inherited_chunk_bytes": 0,
+            "completed_receipt_bytes": file_count * payload.len(), "hash_reuse_bytes": 0,
+        })
+    );
 }
 
 #[test]
@@ -518,6 +683,220 @@ fn capture_layout_keeps_old_headers_and_new_ranges_within_receipt_batches() {
     );
     encoded["capture_layout"] = json!("unknown_layout");
     assert!(serde_json::from_value::<Header>(encoded).is_err());
+}
+
+#[test]
+fn direct_ranges_admit_small_apps_without_changing_frozen_retry_boundaries() {
+    let sizes = vec![4096; 16];
+    assert_eq!(
+        CaptureLayout::ByteBoundedV2.ranges(sizes.iter().copied()),
+        [(0, 16)]
+    );
+    let layout = CaptureLayout::direct(sizes.len(), 4);
+    let frozen = serde_json::to_value(layout).unwrap();
+    let restored: CaptureLayout = serde_json::from_value(frozen).unwrap();
+    assert_eq!(
+        restored.ranges(sizes.iter().copied()),
+        [(0, 4), (4, 8), (8, 12), (12, 16)]
+    );
+    // A retry may run these same ranges with one reader, not recompute the layout.
+    assert_ne!(
+        restored.ranges(sizes.iter().copied()),
+        CaptureLayout::direct(16, 1).ranges(sizes.into_iter())
+    );
+    for count in [0, 1, 17, FILE_RECEIPT_BATCH + 19, MAX_FILES] {
+        let ranges = CaptureLayout::direct(count, 8).ranges(std::iter::repeat_n(1, count));
+        let mut next = 0;
+        for (start, end) in ranges {
+            assert_eq!(start, next);
+            assert!(end > start && end - start <= FILE_RECEIPT_BATCH);
+            assert_eq!(start / FILE_RECEIPT_BATCH, (end - 1) / FILE_RECEIPT_BATCH);
+            next = end;
+        }
+        assert_eq!(next, count);
+    }
+}
+
+#[test]
+fn direct_capture_matches_source_fastcdc_and_small_file_hashes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("source");
+    let mut direct = DirectReader::default();
+    for size in [
+        0,
+        1,
+        noland_cas::SMALL_FILE_THRESHOLD as usize,
+        noland_cas::SMALL_FILE_THRESHOLD as usize + 1,
+        FASTCDC_MAX as usize * 2 + 17,
+    ] {
+        let mut state = 7u64;
+        let payload: Vec<u8> = (0..size)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        std::fs::write(&path, &payload)?;
+        let mut file = File::open(&path)?;
+        let reference = ChunkFileReader::default().chunk_open_file(&mut file, |_, _| Ok(()))?;
+        let io = CaptureIo::default();
+        let mut retained = Vec::new();
+        let result = direct.capture(payload.as_slice(), size as u64, &io, |chunk, bytes| {
+            assert_eq!(chunk.hash, noland_cas::blake3_hex(bytes));
+            retained.extend_from_slice(bytes);
+            Ok(())
+        })?;
+        assert_eq!(result.file_hash, reference.file_hash);
+        assert_eq!(result.size, reference.size);
+        assert_eq!(
+            serde_json::to_value(result.chunks)?,
+            serde_json::to_value(reference.chunks)?
+        );
+        assert_eq!(retained, payload);
+        assert_eq!(io.read_bytes.load(Ordering::Relaxed), size as u64);
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_capture_caps_growing_stream_and_never_retains_excess_bytes() {
+    struct Growing {
+        read: u64,
+    }
+    impl Read for Growing {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            buffer.fill(7);
+            self.read += buffer.len() as u64;
+            Ok(buffer.len()) // No EOF: model a writer continually appending.
+        }
+    }
+    for size in [
+        0,
+        1,
+        noland_cas::SMALL_FILE_THRESHOLD,
+        noland_cas::SMALL_FILE_THRESHOLD + 1,
+        FASTCDC_MAX * 2,
+    ] {
+        let mut source = Growing { read: 0 };
+        let io = CaptureIo::default();
+        let mut retained = 0;
+        let error = DirectReader::default()
+            .capture(&mut source, size, &io, |chunk, _| {
+                retained += chunk.size;
+                assert!(
+                    retained <= size,
+                    "growing source escaped frozen CAS admission"
+                );
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            source_error(StateError::Conflict(String::new())).to_string()
+        );
+        assert_eq!(source.read, size + 1);
+        assert_eq!(io.read_bytes.load(Ordering::Relaxed), size + 1);
+        if size <= noland_cas::SMALL_FILE_THRESHOLD {
+            assert_eq!(retained, 0);
+        }
+    }
+    let io = CaptureIo::default();
+    assert!(DirectReader::default()
+        .capture(std::io::empty(), u64::MAX, &io, |_, _| Ok(()))
+        .is_err());
+    assert_eq!(io.read_bytes.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn direct_capture_rejects_truncation_and_callback_failure() {
+    for size in [16, noland_cas::SMALL_FILE_THRESHOLD + 1] {
+        let io = CaptureIo::default();
+        assert!(DirectReader::default()
+            .capture(&b"short"[..], size, &io, |_, _| Ok(()))
+            .is_err());
+        assert_eq!(io.read_bytes.load(Ordering::Relaxed), 5);
+    }
+    let io = CaptureIo::default();
+    let result = DirectReader::default().capture(&b"data"[..], 4, &io, |_, _| {
+        Err(StateError::Conflict("fixture cancellation".into()))
+    });
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        source_error(StateError::Conflict(String::new())).to_string()
+    );
+    assert_eq!(io.read_bytes.load(Ordering::Relaxed), 4);
+}
+
+#[test]
+fn referenced_record_bounds_reject_malformed_authenticated_locations() {
+    let entry = PackIndexEntry {
+        chunk_hash: noland_cas::blake3_hex(b"a"),
+        pack_id: Uuid::new_v4().to_string(),
+        offset: 24,
+        ciphertext_len: 17,
+        plaintext_len: 1,
+        compression: Default::default(),
+        nonce: vec![0; noland_crypto::NONCE_LEN],
+    };
+    assert_eq!(referenced_record_end(&entry).unwrap(), 77);
+    for bad in 0..8 {
+        let mut invalid = entry.clone();
+        match bad {
+            0 => invalid.offset = 23,
+            1 => invalid.offset = u64::MAX,
+            2 => invalid.offset = noland_state_core::constants::PACK_MAX,
+            3 => invalid.nonce.clear(),
+            4 => invalid.ciphertext_len = 15,
+            5 => invalid.ciphertext_len = FASTCDC_MAX as u32 + 1025,
+            6 => invalid.plaintext_len = FASTCDC_MAX as u32 + 1,
+            _ => invalid.pack_id = "../outside".into(),
+        }
+        assert!(referenced_record_end(&invalid).is_err(), "case {bad}");
+    }
+}
+
+#[test]
+fn capture_and_download_io_details_preserve_existing_native_progress() -> Result<()> {
+    let fixture = super::super::tests::Fixture::new();
+    let db = StateDb::open_native(&fixture.root.join("io.db"))?;
+    let operation = Uuid::new_v4();
+    let now = chrono::Utc::now();
+    db.upsert_operation(&OperationRecord {
+        operation_id: operation,
+        kind: "restore".into(),
+        app_id: None,
+        state: "RESTORING".into(),
+        created_at: now,
+        updated_at: now,
+        last_error: None,
+        detail_json: json!({}),
+    })?;
+    let mut progress = OperationProgress::new("restoring", 12);
+    progress.detail_json =
+        json!({"native_provider_id": "fixture", "native_software_id": "fixture-app"});
+    db.set_operation_progress(operation, Some(&progress))?;
+    let io = CaptureIo::default();
+    io.read_bytes.store(23, Ordering::Relaxed);
+    io.completed_receipt_bytes.store(1024, Ordering::Relaxed);
+    record_progress_detail(&db, operation, "local_capture", io.value())?;
+    let mut restore_io = noland_restore::PipelineIoMetrics::default();
+    restore_io.readback_bytes = 7;
+    record_progress_detail(&db, operation, "pipeline", json!({"io": restore_io}))?;
+    let saved = db.get_operation_progress(operation)?.unwrap();
+    assert_eq!(saved.phase, progress.phase);
+    assert_eq!(saved.completed_units, 12);
+    assert_eq!(saved.detail_json["native_provider_id"], "fixture");
+    assert_eq!(saved.detail_json["native_software_id"], "fixture-app");
+    assert_eq!(saved.detail_json["local_capture"]["read_bytes"], 23);
+    assert_eq!(
+        saved.detail_json["local_capture"]["completed_receipt_bytes"],
+        1024
+    );
+    assert_eq!(saved.detail_json["pipeline"]["io"]["readback_bytes"], 7);
+    assert!(record_progress_detail(&db, Uuid::new_v4(), "pipeline", json!({})).is_err());
+    Ok(())
 }
 
 #[tokio::test]

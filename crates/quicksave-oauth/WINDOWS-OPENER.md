@@ -26,9 +26,12 @@ listener on opener failure. A process-wide one-job gate prevents unbounded
 accumulation of stuck native threads. No retry spawns a second job while the
 first is pending. The UTF-16 authorization URL remains zeroizing native memory.
 
-macOS's fixed `/usr/bin/open` + pinned SafeRoot checks and Linux's existing
-trusted `/usr/bin/xdg-open` checks/launch restrictions are preserved.
-Feature-disabled builds reject browser handoff before any OS call.
+macOS retains the fixed `/usr/bin/open` and pinned SafeRoot checks. Linux uses
+pinned, OS-owned `/usr/bin/gio open` to use the desktop's HTTPS association.
+The helper gets only the approved display, local session bus, and XDG
+association environment. No inherited tool overrides, loader options, or
+credentials are forwarded. Feature-disabled builds reject browser handoff
+before any OS call.
 
 Pure origin/status tests and Windows-gated ABI/flag-construction tests never call
 ShellExecuteExW or launch an ambient browser. No Cargo/test execution or native

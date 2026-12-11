@@ -116,7 +116,13 @@ def stage_exe(verified_zip, member: str, resource: Path) -> str:
 
 def stage_rclone(target: str, target_dir: Path, debug_dir: Path, explicit_zip: Path | None, offline: bool) -> str:
     arch, expected = RELEASES[target]
-    stem = f"rclone-{VERSION}-windows-{arch}"
+    return stage_release("windows", arch, expected, target_dir, debug_dir / "resources" / "rclone.exe", explicit_zip, offline)
+
+
+def stage_release(platform: str, arch: str, expected: str, target_dir: Path, resource: Path,
+                  explicit_zip: Path | None = None, offline: bool = False) -> str:
+    stem = f"rclone-{VERSION}-{platform}-{arch}"
+    member = "rclone.exe" if platform == "windows" else "rclone"
     cached = target_dir / "rclone-cache" / f"{stem}.zip"
     directory(cached.parent, create=True)
     if explicit_zip is not None:
@@ -143,7 +149,9 @@ def stage_rclone(target: str, target_dir: Path, debug_dir: Path, explicit_zip: P
             if actual != expected:
                 raise ValueError(f"ZIP SHA-256 mismatch for {source_label}: expected {expected}, got {actual}")
             verified_zip.seek(0)
-            digest = stage_exe(verified_zip, f"{stem}/rclone.exe", debug_dir / "resources" / "rclone.exe")
+            digest = stage_exe(verified_zip, f"{stem}/{member}", resource)
+            if platform != "windows":
+                resource.chmod(0o755)
         if source_path is None:
             snapshot.replace(cached)
     print(f"Verified ZIP SHA-256: {actual}", flush=True)

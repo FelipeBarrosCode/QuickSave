@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::interfaces::PublishGuard;
+use quicksave_noland::NativeUploadFailure;
 use std::{
     io::Write,
     sync::{
@@ -23,7 +24,7 @@ pub(crate) enum NativeCancelCause {
     SourcePin,
 }
 
-/// Native upload diagnostics only. Never emits selections, account IDs, or errors.
+/// Native upload diagnostics only. Never emits selections, account IDs, or raw errors.
 #[doc(hidden)]
 pub struct UploadTrace(Option<Trace>);
 
@@ -45,14 +46,22 @@ struct TraceContext {
 
 impl UploadTrace {
     pub fn start(action: &str, stage: &'static str) -> Self {
-        let trace = Self::new(action, stage);
+        Self::start_with_id(action, stage, Uuid::new_v4())
+    }
+
+    pub(crate) fn start_for_operation(action: &str, stage: &'static str, operation: &str) -> Self {
+        Self::start_with_id(action, stage, Uuid::parse_str(operation).unwrap_or_else(|_| Uuid::new_v4()))
+    }
+
+    fn start_with_id(action: &str, stage: &'static str, id: Uuid) -> Self {
+        let trace = Self::new(action, stage, id);
         if let Some(trace) = &trace.0 {
             trace.event("started");
         }
         trace
     }
 
-    fn new(action: &str, stage: &'static str) -> Self {
+    fn new(action: &str, stage: &'static str, id: Uuid) -> Self {
         let action = match action {
             "upload" => "upload",
             "preview_upload_all" => "preview_upload_all",
@@ -61,7 +70,7 @@ impl UploadTrace {
         };
         Self(Some(Trace {
             context: Arc::new(TraceContext {
-                id: Uuid::new_v4(),
+                id,
                 action,
                 started: Instant::now(),
                 #[cfg(test)]
@@ -160,9 +169,14 @@ impl UploadTrace {
         }
     }
 
-    pub(crate) fn native_terminal(&self, state: &str) {
+    pub(crate) fn native_terminal(&self, state: &str, failure: Option<NativeUploadFailure>) {
         if let (Some(trace), Some(state)) = (&self.0, terminal_token(state)) {
-            trace.context.event("native_terminal", state);
+            let reason = failure
+                .filter(|_| state == "failed")
+                .map(NativeUploadFailure::reason);
+            trace
+                .context
+                .event_with_reason("native_terminal", state, reason);
         }
     }
 
@@ -180,7 +194,7 @@ impl UploadTrace {
     #[cfg(test)]
     pub(crate) fn recording() -> (Self, Arc<std::sync::Mutex<Vec<u8>>>) {
         let output = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut wrapper = Self::new("upload", "validate_source_scope");
+        let mut wrapper = Self::new("upload", "validate_source_scope", Uuid::new_v4());
         let trace = wrapper.0.as_mut().unwrap();
         Arc::get_mut(&mut trace.context).unwrap().output = Some(output.clone());
         trace.event("started");

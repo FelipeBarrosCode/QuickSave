@@ -340,6 +340,8 @@ fn shared_descendant_bind_aliases_are_found_beyond_both_root_ancestor_chains() -
     assert!(!selected.same_root(&protected)?);
     assert!(selected.overlaps_directory_identities(&protected)?);
     assert!(protected.overlaps_directory_identities(&selected)?);
+    assert!(selected.overlaps_for_approval(&protected)?);
+    assert!(protected.overlaps_for_approval(&selected)?);
     drop(selected);
     drop(protected);
     drop(mounts);

@@ -482,6 +482,8 @@ pub(crate) struct NativeBindings {
     apps: BTreeMap<AppId, Vec<RootBinding>>,
     publication_guards: BTreeMap<Uuid, NativePublicationGuard>,
     pub(crate) captures: crate::native_capture::NativeCaptures,
+        #[cfg(unix)]
+        pub(crate) retry: BTreeMap<Uuid, Arc<dyn crate::native_retry::NativeRetryAuthority>>,
 }
 
 impl StateAgent {

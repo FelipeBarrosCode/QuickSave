@@ -40,13 +40,13 @@ deletion. It only retrieves the stored frozen preview, including dependencies.
 `approve_provider_writes {providerId}` (`authorize_provider_writes` accepted as an
 alias) is a separate native-confirmed action,
 required before uploads/deletes/autosave on imported read-only providers.
-`verify_provider {providerId}` explicitly retries real read-only health with the
-retained native credentials, never a cache-only success. Failed verification
+`verify_provider {providerId}` explicitly retries verification with retained
+native credentials, never a cache-only success. Failed verification
 stays an error without deleting encryption keys; disconnected profiles require
 a fresh connection/reimport because their credentials were removed.
-`connect_oauth` uses `quicksave_oauth::authorize` with private native PKCE for
-Google Drive, OneDrive and Dropbox; other kinds explicitly fail. A registered
-public/native client ID is required. Tokens go directly into the native
+`connect_oauth` uses private native PKCE for Google Drive, OneDrive, Dropbox and
+Box. A registered native client is required; Box also requires a confidential
+client secret. Tokens go directly into the native
 vault-backed store's exact `o_auth2` shape, never into IPC/state/history. Real
 engine provider health must succeed after authorization before connected.
 Before any browser, vault read, master-key creation or token acquisition,
@@ -72,12 +72,15 @@ catalog requires recovery, not another OAuth sign-in. The UI receives only
 allowlisted messages; provider output, credentials, paths and folder names are
 not logged.
 
-The usual Google Drive OAuth approval or explicit **Check connection** on an
-unverified QuickSave-owned writable Drive profile binds the configured folder.
-QuickSave automatically reuses No Land's `mkdir` only if Drive reports that
-root missing, then verifies repository health. If it exists, verification makes
-no remote writes. Imported and read-only profiles, and background checks, never
-create folders. No backup is sent or upload grant issued.
+A native-approved credential or OAuth connection binds a `providerSetup` object
+with the canonical `kind`, exact `bucket` (or `null`), and effective `prefix`
+(`""` when absent). **Check connection** may also carry this scope for an
+original, unverified writable QuickSave profile. Before setup, the service checks
+that the signed action, saved profile, and operation-bound native session all
+match. Only this scope can invoke guarded setup for the exact destination; root-
+only folder checks, existing verified profiles, imports, read-only providers,
+status checks and reauthorization do not create remote resources. Setup neither
+publishes backups nor grants future writes.
 `open_oauth_browser` is exported for parent integration: fixed OS-owned browser
 opener, allowlisted HTTPS authorization URL as an argument, no shell, no output,
 three-second bounded launch wait. Tests inject `ServiceOAuth` instead.

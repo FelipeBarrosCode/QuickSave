@@ -123,7 +123,7 @@ fn admitted_verification_pool_really_runs_more_than_sixteen_workers() {
         &mut transaction,
         admitted.reconstruction_workers,
         io,
-        move |resolved_workers| {
+        move |resolved_workers, _durability_workers| {
             assert_eq!(resolved_workers, workers);
             VerificationPool::start(resolved_workers, move |task, stats, stopped, buffer| {
                 started.send(std::thread::current().id()).unwrap();

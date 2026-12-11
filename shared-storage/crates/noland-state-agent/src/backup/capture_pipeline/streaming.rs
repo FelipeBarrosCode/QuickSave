@@ -19,7 +19,75 @@ const FIRST_PACK_BYTES: u64 = 64 * 1024 * 1024;
 const PACK_BYTES: u64 = constants::PACK_TARGET;
 
 mod durability;
+#[cfg(unix)]
+mod retry;
 mod scheduler;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RetryPolicy {
+    format: String,
+    // Missing only in the first v4 implementation: preserve its frozen policy.
+    #[serde(default = "legacy_retry_pack_target")]
+    pack_target: u64,
+    limits: noland_storage::retry_storage::Limits,
+}
+fn legacy_retry_pack_target() -> u64 {
+    32 << 20
+}
+impl RetryPolicy {
+    pub(super) fn new() -> Self {
+        Self {
+            format: "quicksave-unix-capture-v4".into(),
+            pack_target: constants::PACK_TARGET,
+            limits: noland_storage::retry_storage::Limits {
+                disk_bytes: 4 << 30,
+                memory_bytes: 256 << 20,
+                cache_bytes: 2 * (constants::PACK_MAX + (64 << 10)),
+                cache_packs: 2,
+                workers: 1,
+                queued_requests: 1,
+                max_references: 32768,
+                max_artifacts: 65536,
+                remote_bytes: 16 << 30,
+            },
+        }
+    }
+    pub(super) fn for_readers(readers: usize) -> Self {
+        let mut policy = Self::new();
+        policy.limits.workers = readers.clamp(1, noland_cas::held::MAX_READERS) as u32;
+        // Freeze only the core workers that fit the explicit core envelope.
+        while policy.limits.workers > 1
+            && policy
+                .limits
+                .core_memory_bound()
+                .is_none_or(|n| n > policy.limits.memory_bytes)
+        {
+            policy.limits.workers -= 1;
+        }
+        policy.limits.queued_requests = policy.limits.workers;
+        policy
+    }
+    pub(super) fn validate(&self) -> Result<()> {
+        if self.format != "quicksave-unix-capture-v4"
+            || self.limits.workers == 0
+            || self.limits.workers as usize > noland_cas::held::MAX_READERS
+            || self.limits.queued_requests == 0
+            || self.limits.queued_requests > self.limits.workers
+            || self.pack_target == 0
+            || self.pack_target > constants::PACK_MAX
+            || self
+                .limits
+                .core_memory_bound()
+                .is_none_or(|n| n > self.limits.memory_bytes)
+        {
+            return Err(StateError::Integrity(
+                "unsupported Unix retry-storage policy".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 use durability::PlanWriter;
 use scheduler::{QueuedPlan, WaitTime};
 
@@ -122,6 +190,8 @@ fn read<T: serde::de::DeserializeOwned>(
 #[derive(Default)]
 struct Counters {
     read_bytes: AtomicU64,
+    replay_read_bytes: AtomicU64,
+    completed_receipt_bytes: AtomicU64,
     durable_bytes: AtomicU64,
     active_readers: AtomicUsize,
     active_codecs: AtomicUsize,
@@ -166,7 +236,8 @@ impl Read for PrefixReader<'_> {
                 self.offset = 0;
             }
         }
-        let n = if self.offset < self.bytes.len() {
+        let replay = self.offset < self.bytes.len();
+        let n = if replay {
             let n = output.len().min(self.bytes.len() - self.offset);
             output[..n].copy_from_slice(&self.bytes[self.offset..self.offset + n]);
             self.offset += n;
@@ -174,9 +245,15 @@ impl Read for PrefixReader<'_> {
         } else {
             self.file.read(output)?
         };
-        self.counters
-            .read_bytes
-            .fetch_add(n as u64, Ordering::Relaxed);
+        if replay {
+            self.counters
+                .replay_read_bytes
+                .fetch_add(n as u64, Ordering::Relaxed);
+        } else {
+            self.counters
+                .read_bytes
+                .fetch_add(n as u64, Ordering::Relaxed);
+        }
         Ok(n)
     }
 }
@@ -185,11 +262,15 @@ struct CaptureWorkers {
     receiver: tokio::sync::mpsc::Receiver<Result<Receipt>>,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    sources: Option<noland_cas::held::HeldProducer<(std::fs::File, std::fs::Metadata)>>,
 }
 impl Drop for CaptureWorkers {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.receiver.close();
+        if let Some(sources) = &self.sources {
+            sources.queue().cancel();
+        }
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }
@@ -219,8 +300,44 @@ fn capture_workers(
         receiver,
         stop: stop.clone(),
         threads: Vec::new(),
+        sources: None,
     };
+    if ceilings.readers == 0 {
+        return pool;
+    }
+    let source_state = state.clone();
+    let source_counters = counters.clone();
+    let source_stop = stop.clone();
+    let source_operations = agent.operations.clone();
+    let sources = (|| {
+        let memory = (ceilings.readers as u64)
+            .checked_mul(preparation::MEMORY_PER_WORKER)
+            .ok_or_else(|| StateError::Integrity("capture memory admission overflow".into()))?;
+        let admission = noland_cas::held::Admission::new(
+            ceilings.readers,
+            noland_rclone_adapter::BACKUP_MEMORY_PER_WORKER,
+            memory,
+            noland_cas::held::DESCRIPTOR_LIMIT,
+        )?;
+        noland_cas::held::HeldProducer::start(admission, move |index| {
+            if source_stop.load(Ordering::Acquire) || source_operations.cancel_requested(operation)
+            {
+                return Err(cancellation_error());
+            }
+            open_capture_source(&source_state, &source_counters, index)
+        })
+    })();
+    let sources = match sources {
+        Ok(sources) => sources,
+        Err(error) => {
+            let _ = sender.try_send(Err(error));
+            return pool;
+        }
+    };
+    let held_queue = sources.queue();
+    pool.sources = Some(sources);
     for worker in 0..ceilings.readers {
+        let sources = held_queue.clone();
         let (sender, queue, state, stop, counters) = (
             sender.clone(),
             queue.clone(),
@@ -245,14 +362,24 @@ fn capture_workers(
                     if let Some(hooks) = &counters.hooks {
                         hooks.before_capture(index, &stop)?;
                     }
-                    capture_work(
-                        &cas_root, &directory, operation, index, &state, &master, &counters,
-                        &cancelled, &sender,
+                    capture_work_with_sources(
+                        &cas_root,
+                        &directory,
+                        operation,
+                        index,
+                        &state,
+                        &master,
+                        &counters,
+                        &cancelled,
+                        &sender,
+                        &|file| sources.take(file, &cancelled),
                     )
                 }))
                 .unwrap_or_else(|_| Err(StateError::Storage("capture worker panicked".into())));
                 counters.active_readers.fetch_sub(1, Ordering::Relaxed);
                 if let Err(e) = result {
+                    stop.store(true, Ordering::Release);
+                    sources.cancel();
                     let _ = sender.blocking_send(Err(e));
                     break;
                 }
@@ -262,6 +389,29 @@ fn capture_workers(
     pool
 }
 
+fn open_capture_source(
+    state: &State,
+    counters: &Counters,
+    index: usize,
+) -> Result<(std::fs::File, std::fs::Metadata)> {
+    let (job, identity) = &state.jobs[index];
+    let source = open_regular_nofollow(job.staged.as_deref().unwrap_or(&job.source))?;
+    #[cfg(test)]
+    counters.source_opens.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(test))]
+    let _ = counters;
+    let metadata = source.metadata()?;
+    if !identity.matches_current(&Identity::from_metadata(&metadata)) {
+        return Err(StateError::Conflict(
+            "streaming source replaced before open".into(),
+        ));
+    }
+    Ok((source, metadata))
+}
+
+// Direct journal fixtures exercise the compatibility reader without constructing
+// an operation. Production always supplies the operation-owned held queue.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn capture_work(
     cas_root: &Path,
@@ -271,8 +421,40 @@ fn capture_work(
     state: &State,
     master: &MasterKey,
     counters: &Counters,
-    cancelled: &dyn Fn() -> bool,
+    cancelled: &(dyn Fn() -> bool + Sync),
     sender: &tokio::sync::mpsc::Sender<Result<Receipt>>,
+) -> Result<()> {
+    capture_work_with_sources(
+        cas_root,
+        directory,
+        operation,
+        work,
+        state,
+        master,
+        counters,
+        cancelled,
+        sender,
+        &|index| {
+            if cancelled() {
+                return Err(cancellation_error());
+            }
+            open_capture_source(state, counters, index)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_work_with_sources(
+    cas_root: &Path,
+    directory: &Path,
+    operation: Uuid,
+    work: usize,
+    state: &State,
+    master: &MasterKey,
+    counters: &Counters,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    sender: &tokio::sync::mpsc::Sender<Result<Receipt>>,
+    sources: &dyn Fn(usize) -> Result<(std::fs::File, std::fs::Metadata)>,
 ) -> Result<()> {
     let range = state.ranges[work];
     let directory = directory.join("capture").join(work.to_string());
@@ -349,7 +531,7 @@ fn capture_work(
                 ));
             }
             counters
-                .read_bytes
+                .completed_receipt_bytes
                 .fetch_add(result.manifest_file.size, Ordering::Relaxed);
         }
         let done = receipt.done;
@@ -428,24 +610,16 @@ fn capture_work(
             .fetch_add(wait.elapsed().as_micros() as u64, Ordering::Relaxed);
         Ok(())
     };
-    for index in range.0..range.1 {
-        if completed.contains(&index) {
-            continue;
-        }
+    let mut direct = noland_cas::direct::DirectReader::default();
+    for index in (range.0..range.1).filter(|index| !completed.contains(index)) {
+        let (mut source, metadata) = sources(index)?;
         if cancelled() {
             return Err(cancellation_error());
         }
         let (job, identity) = &state.jobs[index];
-        // This anchored open is both the pre-read identity check and the source
-        // descriptor. Opening the same path once just to discard its metadata
-        // would not strengthen the subsequent descriptor-generation check.
-        let mut source = open_regular_nofollow(job.staged.as_deref().unwrap_or(&job.source))?;
-        #[cfg(test)]
-        counters.source_opens.fetch_add(1, Ordering::Relaxed);
-        let metadata = source.metadata()?;
-        if !identity.matches_current(&Identity::from_metadata(&metadata)) {
+        if !noland_snapshot::same_file_identity(&metadata, &source.metadata()?) {
             return Err(StateError::Conflict(
-                "streaming source replaced before open".into(),
+                "queued source changed before capture".into(),
             ));
         }
         let old = prefix.remove(&index).unwrap_or_default();
@@ -457,7 +631,10 @@ fn capture_work(
                 "capture prefix exceeds source size".into(),
             ));
         }
-        let view = if job.staged.is_none() && !noland_cas::is_small_file(identity.size) {
+        let view = if !job.native_direct
+            && job.staged.is_none()
+            && !noland_cas::is_small_file(identity.size)
+        {
             // Keep transient CoW artifacts beneath the operation-owned capture
             // tree so crash leftovers remain covered by retry cleanup too.
             noland_snapshot::create_cow_file_view(&directory.join("cow"), &job.source, &source)?
@@ -480,9 +657,18 @@ fn capture_work(
         }
         let started = Instant::now();
         let mut chunk_index = 0;
+        let mut captured_bytes = 0u64;
         let mut on_chunk = |chunk: &ChunkRef, payload: &[u8]| {
             if cancelled() {
                 return Err(cancellation_error());
+            }
+            captured_bytes = captured_bytes
+                .checked_add(chunk.size)
+                .ok_or_else(|| StateError::Integrity("streaming capture length overflow".into()))?;
+            if captured_bytes > identity.size {
+                return Err(StateError::Conflict(
+                    "streaming source grew during capture".into(),
+                ));
             }
             if let Some(previous) = old.get(chunk_index) {
                 if previous.hash != chunk.hash || previous.source.len()? != chunk.size {
@@ -516,7 +702,17 @@ fn capture_work(
             chunk_index += 1;
             Ok(())
         };
-        let summary = if old.is_empty() && noland_cas::is_small_file(identity.size) {
+        // Fresh native reads share the portable worker. Prefix replay remains
+        // the legacy authenticated journal adapter, not fresh capture policy.
+        let summary = if job.native_direct && old.is_empty() {
+            direct.capture(
+                &mut *captured_source,
+                identity.size,
+                usize::MAX,
+                &counters.read_bytes,
+                &mut on_chunk,
+            )?
+        } else if old.is_empty() && noland_cas::is_small_file(identity.size) {
             let summary = chunker.chunk_open_file(captured_source, &mut on_chunk)?;
             counters
                 .read_bytes
@@ -532,7 +728,13 @@ fn capture_work(
                 counters,
                 cancelled,
             };
-            chunker.chunk_reader(input, &mut on_chunk)?
+            // Bound live growth even before FastCDC emits its next chunk. One
+            // extra byte detects append races; never hash an unbounded writer.
+            let limit = identity
+                .size
+                .checked_add(1)
+                .ok_or_else(|| StateError::Integrity("streaming input length overflow".into()))?;
+            chunker.chunk_reader(input.take(limit), &mut on_chunk)?
         };
         #[cfg(test)]
         if let Some(hooks) = &counters.hooks {
@@ -897,7 +1099,7 @@ fn extend_details(target: &mut serde_json::Value, details: serde_json::Value) {
     }
 }
 
-pub(super) async fn run(
+pub(super) async fn run_with_repository_claim(
     agent: &StateAgent,
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
@@ -905,7 +1107,31 @@ pub(super) async fn run(
     prepared: &mut PreparedBackup,
     current: preparation::Budget,
     state: State,
+    first_repository_claim: Option<&noland_storage::RemoteKey>,
 ) -> Result<()> {
+    if first_repository_claim.is_some() && state.retry_storage.is_none() {
+        return Err(StateError::Conflict(
+            "missing-catalog retry requires a streaming retry checkpoint".into(),
+        ));
+    }
+    if state.retry_storage.is_some() {
+        #[cfg(unix)]
+        return retry::run_with_repository_claim(
+            agent,
+            provider,
+            master,
+            operation,
+            prepared,
+            current,
+            state,
+            first_repository_claim,
+        )
+        .await;
+        #[cfg(not(unix))]
+        return Err(StateError::Invalid(
+            "Unix retry-storage format on unsupported host".into(),
+        ));
+    }
     run_with_counters(
         agent,
         provider,
@@ -1128,6 +1354,13 @@ async fn run_with_counters(
                     continue;
                 }
                 if let Some(entry) = remote.lookup(&chunk.hash)? {
+                    native_parity::validate_chunk_location(
+                        &ChunkRef {
+                            hash: chunk.hash.clone(),
+                            size: chunk.source.len()?,
+                        },
+                        &entry,
+                    )?;
                     seen.insert(chunk.hash.clone());
                     prepared.metrics.num_remote_index_hits += 1;
                     prepared.metrics.num_chunks_reused += 1;
@@ -1396,7 +1629,8 @@ async fn run_with_counters(
                 progress.detail_json["streaming_pipeline"] = serde_json::json!({
                     "version":3, "selected_files":base_files + state.jobs.len() as u64, "source_total_bytes":base_bytes + source_bytes,
                     "reused_files":base_files, "reused_bytes":base_bytes, "capture_total_bytes":source_bytes,
-                    "read_bytes":counters.read_bytes.load(Ordering::Relaxed), "durable_bytes":counters.durable_bytes.load(Ordering::Relaxed),
+                    "read_bytes":counters.read_bytes.load(Ordering::Relaxed), "replay_read_bytes":counters.replay_read_bytes.load(Ordering::Relaxed),
+                    "completed_receipt_bytes":counters.completed_receipt_bytes.load(Ordering::Relaxed), "durable_bytes":counters.durable_bytes.load(Ordering::Relaxed),
                     "completed_files":completed_files.len(), "prepared_bytes":prepared_bytes, "first_upload_ms":first_upload_ms,
                     "active_readers":counters.active_readers.load(Ordering::Relaxed), "reader_limit":ceilings.readers,
                     "active_codecs":counters.active_codecs.load(Ordering::Relaxed), "codec_limit":ceilings.codecs,
@@ -1516,7 +1750,8 @@ async fn run_with_counters(
     progress.detail_json["streaming_pipeline"] = serde_json::json!({
         "version":3, "selected_files":base_files + state.jobs.len() as u64, "source_total_bytes":base_bytes + source_bytes,
         "reused_files":base_files, "reused_bytes":base_bytes, "capture_total_bytes":source_bytes,
-        "read_bytes":counters.read_bytes.load(Ordering::Relaxed), "durable_bytes":counters.durable_bytes.load(Ordering::Relaxed),
+        "read_bytes":counters.read_bytes.load(Ordering::Relaxed), "replay_read_bytes":counters.replay_read_bytes.load(Ordering::Relaxed),
+        "completed_receipt_bytes":counters.completed_receipt_bytes.load(Ordering::Relaxed), "durable_bytes":counters.durable_bytes.load(Ordering::Relaxed),
         "completed_files":completed_files.len(), "prepared_bytes":prepared_bytes, "first_upload_ms":first_upload_ms,
         "active_readers":0, "reader_limit":ceilings.readers, "active_codecs":0, "codec_limit":ceilings.codecs,
         "ready_packs":0, "inflight_uploads":0, "upload_limit":slots, "reserved_bytes":0, "reserved_byte_limit":byte_limit,

@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Joined, bounded codec execution. Only the operation task may authorize plans
+//! or accept a result into the native checkpoint.
+use super::*;
+use tokio::sync::mpsc;
+
+const STACK: usize = 2 << 20;
+pub(super) const MEMORY_PER_CODEC: u64 = preparation::MEMORY_PER_WORKER + STACK as u64;
+
+#[cfg(test)]
+pub(super) type Hook = Arc<dyn Fn(Uuid, &AtomicBool) -> Result<()> + Send + Sync>;
+
+pub(super) struct SealPlan {
+    pub id: Uuid,
+    pub root: noland_cas::native::PrivateRoot,
+    pub bytes: u64,
+    pub allocation: u64,
+    // Sorted by hash, as in earlier v4. One journal pin per unique local object
+    // stays alive until this specific result is durably accepted or abandoned.
+    pub inputs: BTreeMap<String, (rs::ReplayRef, files::Artifact)>,
+}
+
+pub(super) struct Sealed {
+    pub plan: SealPlan,
+    pub pack: BuiltPack,
+    pub artifact: files::Artifact,
+}
+
+fn verify_source(
+    root: &noland_cas::native::PrivateRoot,
+    token: &rs::ReplayRef,
+    artifact: &files::Artifact,
+) -> Result<()> {
+    let local = token
+        .reference()
+        .backing
+        .local()
+        .ok_or_else(|| bad("nonlocal codec input"))?;
+    let held = Held::open(root.clone(), artifact)?;
+    if held.len()? != local.object_bytes || held.proof()? != local.native_proof {
+        return Err(bad("codec input native generation changed"));
+    }
+    Ok(())
+}
+
+fn check_stop(stop: &AtomicBool) -> Result<()> {
+    if stop.load(Ordering::Acquire) {
+        return Err(cancellation_error());
+    }
+    Ok(())
+}
+
+fn seal(plan: SealPlan, master: &MasterKey, stop: &AtomicBool) -> Result<Sealed> {
+    let sources = plan
+        .inputs
+        .iter()
+        .map(|(hash, (token, artifact))| {
+            check_stop(stop)?;
+            verify_source(&plan.root, token, artifact)?;
+            Ok((
+                hash.clone(),
+                ChunkSource::File(plan.root.path().join(&artifact.name)),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    // The existing codec authenticates each payload as it reads it. Its stop
+    // predicate can produce a partial pack; never accept such a result.
+    let mut packs = pack_chunk_files_with_limits(
+        plan.root.path(),
+        master,
+        sources,
+        |_| stop.load(Ordering::Acquire),
+        plan.bytes,
+        plan.bytes,
+    )?;
+    check_stop(stop)?;
+    if packs.len() != 1 {
+        return Err(bad("frozen pack produced unexpected object count"));
+    }
+    let pack = packs.pop().unwrap();
+    let name = format!("{}.pack", pack.pack_id);
+    if !Uuid::parse_str(&pack.pack_id)
+        .is_ok_and(|id| !id.is_nil() && id.to_string() == pack.pack_id)
+        || pack.path != plan.root.path().join(&name)
+        || pack.bytes > plan.bytes
+        || pack.entries.len() != plan.inputs.len()
+    {
+        return Err(bad("sealed pack differs from frozen plan"));
+    }
+    let mut end = PACK_HEADER_BYTES;
+    for (entry, (hash, (token, artifact))) in pack.entries.iter().zip(&plan.inputs) {
+        check_stop(stop)?;
+        if &entry.chunk_hash != hash
+            || entry.pack_id != pack.pack_id
+            || entry.plaintext_len != token.reference().plaintext_len
+            || entry.offset != end
+        {
+            return Err(bad("sealed record differs from frozen plan"));
+        }
+        end = entry.record_end()?;
+        verify_source(&plan.root, token, artifact)?;
+    }
+    if end != pack.bytes {
+        return Err(bad("sealed pack extent differs from index"));
+    }
+    let mut artifact = files::Artifact {
+        identity: Some(plan.root.source(&name)?.native_identity()?.into()),
+        name,
+        sealed_proof: None,
+        kind: 2,
+        bound: plan.allocation,
+        retired: false,
+    };
+    let mut held = Held::open(plan.root.clone(), &artifact)?;
+    let proof = held.proof()?;
+    if held.len()? != pack.bytes
+        || held.hash_checked(|| check_stop(stop))? != checksum(&pack.checksum)?
+    {
+        return Err(bad("sealed ciphertext identity mismatch"));
+    }
+    held.sync()?;
+    if held.proof()? != proof {
+        return Err(bad("sealed ciphertext generation changed"));
+    }
+    artifact.sealed_proof = Some(proof);
+    check_stop(stop)?;
+    Ok(Sealed {
+        plan,
+        pack,
+        artifact,
+    })
+}
+
+type Completion = (Uuid, Result<Sealed>);
+
+pub(super) struct Codecs {
+    limit: usize,
+    stop: Arc<AtomicBool>,
+    send: mpsc::Sender<Completion>,
+    receive: mpsc::Receiver<Completion>,
+    jobs: BTreeMap<Uuid, (u64, std::thread::JoinHandle<()>)>,
+}
+impl Codecs {
+    pub fn new(limit: usize) -> Self {
+        let (send, receive) = mpsc::channel(limit.max(1));
+        Self {
+            limit,
+            stop: Arc::new(AtomicBool::new(false)),
+            send,
+            receive,
+            jobs: BTreeMap::new(),
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.jobs.len()
+    }
+    pub fn bytes(&self) -> u64 {
+        self.jobs.values().map(|(bytes, _)| *bytes).sum()
+    }
+    pub fn has_slot(&self) -> bool {
+        self.len() < self.limit
+    }
+    pub fn submit(&mut self, runtime: &Runtime, plan: SealPlan, master: &MasterKey) -> Result<()> {
+        let (id, bytes) = (plan.id, plan.bytes);
+        if !self.has_slot() || self.jobs.contains_key(&id) {
+            return Err(bad("codec window admission exceeded"));
+        }
+        let (stop, send, live, key) = (
+            self.stop.clone(),
+            self.send.clone(),
+            runtime.live.clone(),
+            master.clone(),
+        );
+        #[cfg(test)]
+        let hook = runtime.codec_hook.clone();
+        let thread = std::thread::Builder::new()
+            .name("retry-pack-codec".into())
+            .stack_size(STACK)
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _active = diagnostics::Active::new(&live.counters.active_codecs);
+                    #[cfg(test)]
+                    if let Some(hook) = hook {
+                        hook(id, &stop)?;
+                    }
+                    seal(plan, &key, &stop)
+                }))
+                .unwrap_or_else(|_| Err(bad("codec task panicked")));
+                let _ = send.blocking_send((id, result));
+            })?;
+        self.jobs.insert(id, (bytes, thread));
+        Ok(())
+    }
+    pub async fn next(&mut self) -> Result<Sealed> {
+        let completion = self
+            .receive
+            .recv()
+            .await
+            .ok_or_else(|| bad("codec window stopped"))?;
+        self.complete(completion)
+    }
+    pub fn try_next(&mut self) -> Result<Option<Sealed>> {
+        match self.receive.try_recv() {
+            Ok(result) => self.complete(result).map(Some),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(bad("codec window stopped")),
+        }
+    }
+    fn complete(&mut self, (id, result): Completion) -> Result<Sealed> {
+        let (_, thread) = self
+            .jobs
+            .remove(&id)
+            .ok_or_else(|| bad("unknown codec completion"))?;
+        thread.join().map_err(|_| bad("codec task panicked"))?;
+        let sealed = result?;
+        if sealed.plan.id != id {
+            return Err(bad("codec result identity mismatch"));
+        }
+        Ok(sealed)
+    }
+}
+impl Drop for Codecs {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.receive.close();
+        for (_, (_, thread)) in std::mem::take(&mut self.jobs) {
+            let _ = thread.join();
+        }
+    }
+}

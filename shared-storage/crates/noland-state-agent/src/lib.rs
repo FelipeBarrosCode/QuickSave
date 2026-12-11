@@ -11,6 +11,8 @@ mod index_test_support;
 pub mod native_capture;
 mod native_deletion;
 pub mod native_host;
+#[cfg(unix)]
+pub mod native_retry;
 pub mod observer;
 mod operation_diagnostics;
 pub mod operation_manager;

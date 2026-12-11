@@ -1,5 +1,8 @@
 //! Restore-owned workers. Only completed partials cross this boundary; workers
 //! never publish paths or touch the database. Drop joins them before rollback.
+//! Staged durability derived from No Land 6054cdf4d6223488f19a9a07ad10557b0b102b9f,
+//! state-agent/crates/noland-restore/src/pipeline/verification.rs; native handle
+//! identity and metadata application remain QuickSave's platform-safe boundary.
 use std::fs;
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -26,6 +29,7 @@ pub(super) struct VerificationTask {
     mtime_ns: Option<i64>,
     uid: Option<u32>,
     gid: Option<u32>,
+    queued_at: Instant,
 }
 
 impl VerificationTask {
@@ -38,6 +42,7 @@ impl VerificationTask {
             mtime_ns: file.mtime_ns,
             uid: file.uid,
             gid: file.gid,
+            queued_at: Instant::now(),
         }
     }
 }
@@ -45,6 +50,17 @@ impl VerificationTask {
 pub(super) struct VerifiedFile {
     pub pending: PendingFile,
     pub identity: VerifiedIdentity,
+}
+
+pub(super) struct PreparedFile {
+    output: fs::File,
+    identity: VerifiedIdentity,
+}
+
+struct DurabilityTask {
+    task: VerificationTask,
+    prepared: PreparedFile,
+    queued_at: Instant,
 }
 
 #[derive(Default)]
@@ -57,10 +73,20 @@ pub(super) struct VerificationStats {
     verified_files: AtomicU64,
     verify_us: AtomicU64,
     sync_us: AtomicU64,
+    sync_syscall_us: AtomicU64,
+    sync_identity_us: AtomicU64,
+    prepare_us: AtomicU64,
+    hash_us: AtomicU64,
+    queue_wait_us: AtomicU64,
+    sync_latency_buckets: [AtomicU64; 6],
+    sync_max_us: AtomicU64,
     sync_publication_wait_us: AtomicU64,
     sync_gate: Arc<FileSyncGate>,
     active: AtomicU64,
     peak: AtomicU64,
+    durability_active: AtomicU64,
+    durability_peak: AtomicU64,
+    durability_queue_wait_us: AtomicU64,
 }
 
 struct ActiveVerification(Arc<VerificationStats>);
@@ -68,6 +94,14 @@ struct ActiveVerification(Arc<VerificationStats>);
 impl Drop for ActiveVerification {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct ActiveDurability(Arc<VerificationStats>);
+
+impl Drop for ActiveDurability {
+    fn drop(&mut self) {
+        self.0.durability_active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -147,12 +181,12 @@ impl FileSyncGate {
     }
 }
 
-pub(super) fn verify_file(
+fn prepare_file(
     task: &VerificationTask,
     stats: &VerificationStats,
     stopped: &AtomicBool,
     buffer: &mut [u8],
-) -> Result<VerifiedIdentity> {
+) -> Result<PreparedFile> {
     let started = Instant::now();
     let pending = &task.pending;
     super::validate_parent_chain(&pending.planned.root, &pending.partial)?;
@@ -178,6 +212,10 @@ pub(super) fn verify_file(
             "restore partial identity/size changed while applying native metadata".into(),
         ));
     }
+    stats
+        .prepare_us
+        .fetch_add(elapsed_us(started), Ordering::Relaxed);
+    let hash_started = Instant::now();
     let digest = if pending.readback || (pending.received != 0 && pending.hasher.is_none()) {
         let mut hasher = blake3::Hasher::new();
         let cause_bytes = match pending.readback_cause {
@@ -212,20 +250,46 @@ pub(super) fn verify_file(
         ));
     }
     stats
+        .hash_us
+        .fetch_add(elapsed_us(hash_started), Ordering::Relaxed);
+    stats
         .verify_us
         .fetch_add(elapsed_us(started), Ordering::Relaxed);
     if stopped.load(Ordering::Acquire) {
         return Err(StateError::Storage("restore verification cancelled".into()));
     }
+    Ok(PreparedFile {
+        output,
+        identity: before,
+    })
+}
+
+pub(super) fn sync_file(
+    task: &VerificationTask,
+    prepared: PreparedFile,
+    stats: &VerificationStats,
+    stopped: &AtomicBool,
+) -> Result<VerifiedIdentity> {
     stats
         .sync_gate
         .before_sync(stopped, &stats.sync_publication_wait_us)?;
     let sync_started = Instant::now();
     // A directory flush does not make file contents durable. Keep the file
     // barrier, but overlap it with assembly of the bounded next window.
-    output.sync_all()?;
-    let after = VerifiedIdentity::from_file(&output)?;
-    if before != after || !after.matches_path(&pending.partial) {
+    prepared.output.sync_all()?;
+    let sync_elapsed = elapsed_us(sync_started);
+    stats
+        .sync_syscall_us
+        .fetch_add(sync_elapsed, Ordering::Relaxed);
+    let bucket = [1_000, 4_000, 16_000, 64_000, 256_000]
+        .iter()
+        .position(|&limit| sync_elapsed <= limit)
+        .unwrap_or(5);
+    stats.sync_latency_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+    stats.sync_max_us.fetch_max(sync_elapsed, Ordering::Relaxed);
+    let identity_started = Instant::now();
+    let after = VerifiedIdentity::from_file(&prepared.output)?;
+    if prepared.identity != after || !after.matches_path(&task.pending.partial) {
         return Err(StateError::Integrity(
             "restore partial changed during verification".into(),
         ));
@@ -233,15 +297,33 @@ pub(super) fn verify_file(
     stats
         .sync_us
         .fetch_add(elapsed_us(sync_started), Ordering::Relaxed);
+    stats
+        .sync_identity_us
+        .fetch_add(elapsed_us(identity_started), Ordering::Relaxed);
     stats.verified_bytes.fetch_add(task.size, Ordering::Relaxed);
     stats.verified_files.fetch_add(1, Ordering::Relaxed);
     Ok(after)
+}
+
+pub(super) fn verify_file(
+    task: &VerificationTask,
+    stats: &VerificationStats,
+    stopped: &AtomicBool,
+    buffer: &mut [u8],
+) -> Result<VerifiedIdentity> {
+    sync_file(
+        task,
+        prepare_file(task, stats, stopped, buffer)?,
+        stats,
+        stopped,
+    )
 }
 
 pub(super) struct VerificationPool {
     jobs: Option<mpsc::SyncSender<VerificationTask>>,
     completed: mpsc::Receiver<Result<VerifiedFile>>,
     handles: Vec<std::thread::JoinHandle<()>>,
+    durability_handles: Vec<std::thread::JoinHandle<()>>,
     stopped: Arc<AtomicBool>,
     stats: Arc<VerificationStats>,
 }
@@ -249,6 +331,148 @@ pub(super) struct VerificationPool {
 impl VerificationPool {
     pub fn new(workers: usize) -> Result<Self> {
         Self::start(workers, verify_file)
+    }
+
+    pub fn new_staged(workers: usize, durability_workers: usize) -> Result<Self> {
+        Self::start_staged(workers, durability_workers, sync_file)
+    }
+
+    pub fn start_staged(
+        workers: usize,
+        durability_workers: usize,
+        sync: impl Fn(
+                &VerificationTask,
+                PreparedFile,
+                &VerificationStats,
+                &AtomicBool,
+            ) -> Result<VerifiedIdentity>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Result<Self> {
+        let (jobs, receiver) = mpsc::sync_channel::<VerificationTask>(MAX_UNPUBLISHED_FILES);
+        let receiver = Arc::new(Mutex::new(receiver));
+        let (completed, results) = mpsc::channel();
+        let mut pool = Self {
+            jobs: Some(jobs),
+            completed: results,
+            handles: Vec::new(),
+            durability_handles: Vec::new(),
+            stopped: Arc::new(AtomicBool::new(false)),
+            stats: Arc::new(VerificationStats::default()),
+        };
+        // All queues, running jobs, open descriptors and results share the
+        // assembler's unpublished-file bound. No stage can admit extra files.
+        let (durable_tx, durable_rx) = mpsc::sync_channel::<DurabilityTask>(MAX_UNPUBLISHED_FILES);
+        let durable_rx = Arc::new(Mutex::new(durable_rx));
+        let sync = Arc::new(sync);
+        for index in 0..durability_workers.max(1) {
+            let receiver = Arc::clone(&durable_rx);
+            let completed = completed.clone();
+            let stopped = Arc::clone(&pool.stopped);
+            let stats = Arc::clone(&pool.stats);
+            let sync = Arc::clone(&sync);
+            pool.durability_handles.push(
+                std::thread::Builder::new()
+                    .name(format!("restore-sync-{index}"))
+                    .spawn(move || loop {
+                        let task = match receiver.lock() {
+                            Ok(receiver) => receiver.recv(),
+                            Err(_) => return,
+                        };
+                        let Ok(job) = task else {
+                            return;
+                        };
+                        if stopped.load(Ordering::Acquire) {
+                            return;
+                        }
+                        stats
+                            .durability_queue_wait_us
+                            .fetch_add(elapsed_us(job.queued_at), Ordering::Relaxed);
+                        let active = stats.durability_active.fetch_add(1, Ordering::Relaxed) + 1;
+                        stats.durability_peak.fetch_max(active, Ordering::Relaxed);
+                        let active = ActiveDurability(Arc::clone(&stats));
+                        let result = catch_unwind(AssertUnwindSafe(|| {
+                            sync(&job.task, job.prepared, &stats, &stopped)
+                        }))
+                        .unwrap_or_else(|_| {
+                            Err(StateError::Storage(
+                                "restore durability worker panicked".into(),
+                            ))
+                        })
+                        .map(|identity| VerifiedFile {
+                            pending: job.task.pending,
+                            identity,
+                        });
+                        drop(active);
+                        let failed = result.is_err();
+                        if completed.send(result).is_err() || failed {
+                            return;
+                        }
+                    })?,
+            );
+        }
+        for index in 0..workers.max(1) {
+            let receiver = Arc::clone(&receiver);
+            let durable = durable_tx.clone();
+            let completed = completed.clone();
+            let stopped = Arc::clone(&pool.stopped);
+            let stats = Arc::clone(&pool.stats);
+            pool.handles.push(
+                std::thread::Builder::new()
+                    .name(format!("restore-verify-{index}"))
+                    .spawn(move || {
+                        let mut buffer = vec![0u8; BUFFER_BYTES];
+                        loop {
+                            let task = match receiver.lock() {
+                                Ok(receiver) => receiver.recv(),
+                                Err(_) => return,
+                            };
+                            let Ok(task) = task else {
+                                return;
+                            };
+                            if stopped.load(Ordering::Acquire) {
+                                return;
+                            }
+                            stats
+                                .queue_wait_us
+                                .fetch_add(elapsed_us(task.queued_at), Ordering::Relaxed);
+                            let active = stats.active.fetch_add(1, Ordering::Relaxed) + 1;
+                            stats.peak.fetch_max(active, Ordering::Relaxed);
+                            let active = ActiveVerification(Arc::clone(&stats));
+                            let result = catch_unwind(AssertUnwindSafe(|| {
+                                prepare_file(&task, &stats, &stopped, &mut buffer)
+                            }))
+                            .unwrap_or_else(|_| {
+                                Err(StateError::Storage(
+                                    "restore verification worker panicked".into(),
+                                ))
+                            });
+                            drop(active);
+                            let result = result.and_then(|prepared| {
+                                // Never block on a handoff during cancellation. The
+                                // shared file bound makes a full queue an invariant error.
+                                durable
+                                    .try_send(DurabilityTask {
+                                        task,
+                                        prepared,
+                                        queued_at: Instant::now(),
+                                    })
+                                    .map_err(|_| {
+                                        StateError::Storage(
+                                            "restore durability queue unavailable".into(),
+                                        )
+                                    })
+                            });
+                            if let Err(error) = result {
+                                let _ = completed.send(Err(error));
+                                return;
+                            }
+                        }
+                    })?,
+            );
+        }
+        Ok(pool)
     }
 
     pub fn start(
@@ -272,6 +496,7 @@ impl VerificationPool {
             jobs: Some(jobs),
             completed: results,
             handles: Vec::new(),
+            durability_handles: Vec::new(),
             stopped: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(VerificationStats::default()),
         };
@@ -299,6 +524,9 @@ impl VerificationPool {
                             if stopped.load(Ordering::Acquire) {
                                 return;
                             }
+                            stats
+                                .queue_wait_us
+                                .fetch_add(elapsed_us(task.queued_at), Ordering::Relaxed);
                             let active = stats.active.fetch_add(1, Ordering::Relaxed) + 1;
                             stats.peak.fetch_max(active, Ordering::Relaxed);
                             let active = ActiveVerification(Arc::clone(&stats));
@@ -338,7 +566,11 @@ impl VerificationPool {
     }
 
     pub fn workers(&self) -> usize {
-        self.handles.len()
+        self.handles.len().max(self.durability_handles.len())
+    }
+
+    pub fn durability_workers(&self) -> usize {
+        self.durability_handles.len()
     }
 
     pub fn pause_file_syncs(&self) -> Result<PublicationPause> {
@@ -386,9 +618,20 @@ impl VerificationPool {
         progress.io.file_syncs = self.stats.verified_files.load(Ordering::Relaxed);
         progress.io.verify_us = self.stats.verify_us.load(Ordering::Relaxed);
         progress.io.file_sync_us = self.stats.sync_us.load(Ordering::Relaxed);
+        progress.io.file_sync_syscall_us = self.stats.sync_syscall_us.load(Ordering::Relaxed);
+        progress.io.file_sync_identity_us = self.stats.sync_identity_us.load(Ordering::Relaxed);
+        progress.io.verification_prepare_us = self.stats.prepare_us.load(Ordering::Relaxed);
+        progress.io.verification_hash_us = self.stats.hash_us.load(Ordering::Relaxed);
+        progress.io.verification_queue_wait_us = self.stats.queue_wait_us.load(Ordering::Relaxed);
+        progress.io.file_sync_latency_buckets =
+            std::array::from_fn(|i| self.stats.sync_latency_buckets[i].load(Ordering::Relaxed));
+        progress.io.file_sync_max_us = self.stats.sync_max_us.load(Ordering::Relaxed);
         progress.io.file_sync_publication_wait_us =
             self.stats.sync_publication_wait_us.load(Ordering::Relaxed);
         progress.io.peak_verification_workers = self.stats.peak.load(Ordering::Relaxed);
+        progress.io.peak_durability_workers = self.stats.durability_peak.load(Ordering::Relaxed);
+        progress.io.durability_queue_wait_us =
+            self.stats.durability_queue_wait_us.load(Ordering::Relaxed);
     }
 }
 
@@ -400,6 +643,9 @@ impl Drop for VerificationPool {
         // Join EVERY worker, including after a failure or callback cancellation,
         // before the transaction can roll back or remove any partial paths.
         for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+        for handle in self.durability_handles.drain(..) {
             let _ = handle.join();
         }
     }

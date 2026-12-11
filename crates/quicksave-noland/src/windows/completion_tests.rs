@@ -11,9 +11,14 @@ use noland_storage::{Health, LocalStorage, RemoteEntry, RemoteKey, RemoteMeta};
 use quicksave_state::{CredentialVault, MemoryVault, QUICKSAVE_VAULT_SERVICE};
 use quicksave_tracking::{NativeCaptureReceipt, Tracker, TrackingPolicy, TrackingStore};
 
+#[path = "retry_completion_tests.rs"]
+mod retry_completion;
+
+const PAYLOAD: &[u8] = b"actual native capture fixture bytes";
 const SOFTWARE: &str = "fixture-software";
 const INSTANCE: &str = "steam:480@fixture-installation";
 const CANONICAL: &str = "steam:480";
+const MANUAL: &str = "quicksave.manual.1e1051d9-7681-4d0d-b0a9-af76a20bc887";
 
 struct Store(WorkspaceStore);
 impl TrackingStore for Store {
@@ -99,6 +104,7 @@ impl capture::NativeFullScopeAuthority for FullOwner {
 struct Controller {
     tracker: Arc<Tracker>,
     work: String,
+    storage_key: &'static str,
     full: Option<Arc<FullOwner>>,
 }
 impl capture::NativeCaptureController for Controller {
@@ -123,7 +129,7 @@ impl capture::NativeCaptureController for Controller {
                 Ok(capture::FrozenCaptureNode {
                     id: node["id"].as_str().unwrap().into(),
                     root_id: root.into(),
-                    logical_root: logical_token(CANONICAL, root),
+                    logical_root: logical_token(self.storage_key, root),
                     path: node["path"].as_str().unwrap().into(),
                     kind: node["kind"].as_str().unwrap().into(),
                     size: node["size"].as_u64().unwrap(),
@@ -153,21 +159,33 @@ impl capture::NativeCaptureController for Controller {
     }
 }
 
-struct ActualCapture {
+struct FrozenCapture {
     engine: NativeEngine,
     tracker: Arc<Tracker>,
     store: WorkspaceStore,
     vault: Arc<MemoryVault>,
     job: Job,
-    manifest: BundleManifest,
-    index: Vec<noland_pack::PackIndexEntry>,
-    packs: Vec<(String, PathBuf)>,
-    storage: noland_storage::LocalStorage,
-    binding: Value,
     _fixture: Fixture,
 }
 
-impl Drop for ActualCapture {
+struct ActualCapture {
+    frozen: FrozenCapture,
+    manifest: BundleManifest,
+    index: Vec<noland_pack::PackIndexEntry>,
+    packs: Vec<(String, PathBuf)>,
+    storage: LocalStorage,
+    binding: Value,
+}
+
+impl std::ops::Deref for ActualCapture {
+    type Target = FrozenCapture;
+
+    fn deref(&self) -> &Self::Target {
+        &self.frozen
+    }
+}
+
+impl Drop for FrozenCapture {
     fn drop(&mut self) {
         self.tracker.shutdown().unwrap();
     }
@@ -204,13 +222,28 @@ async fn actual_capture(empty_full: bool) -> ActualCapture {
 }
 
 async fn actual_capture_at_destination(empty_full: bool, alternate: bool) -> ActualCapture {
+    actual_capture_fixture(empty_full, alternate, None).await
+}
+
+#[derive(Clone, Copy)]
+enum UnassignedScope {
+    Leaf,
+    Folder,
+}
+
+async fn freeze_capture_fixture(
+    empty_full: bool,
+    alternate: bool,
+    manual: Option<UnassignedScope>,
+) -> FrozenCapture {
+    let unassigned = manual.is_some();
     let fixture = Fixture::new();
     let source_path = fixture.root.join("software");
     let source = SafeRoot::open(&source_path).unwrap();
     if !empty_full {
         source
             .write_new("save.dat", |file| {
-                file.write_all(b"actual native capture fixture bytes")?;
+                file.write_all(PAYLOAD)?;
                 Ok(())
             })
             .unwrap();
@@ -239,14 +272,45 @@ async fn actual_capture_at_destination(empty_full: bool, alternate: bool) -> Act
         )
     };
     let mut tracker = open_tracker();
-    let mut identity = AppIdentity::new(AppId::steam(480), "Native completion fixture");
-    identity.steam_app_id = Some(480);
-    tracker.approve_software(&json!({
-        "softwareId":SOFTWARE,"appId":INSTANCE,"name":identity.display_name,
-        "sourceIdentity":identity,"providerId":default_provider,
-        "roots":[{"path":source_path,"role":"save"}],
-        "_approvedPaths":[{"path":source_path,"kind":"directory","identity":source.identity().unwrap()}],
-    })).unwrap();
+    let name = "Native completion fixture";
+    let instance = if unassigned { MANUAL } else { INSTANCE };
+    let storage_key = if unassigned { MANUAL } else { CANONICAL };
+    let (identity, roots, proof) = if let Some(manual) = manual {
+        assert!(!empty_full && !alternate);
+        std::fs::write(source_path.join("sibling.dat"), b"not selected").unwrap();
+        match manual {
+            UnassignedScope::Leaf => {
+                let stamp = source.file_metadata("save.dat").unwrap();
+                (
+                    None,
+                    json!([{"path":source_path,"role":"manual","allowedFiles":["save.dat"]}]),
+                    json!({"path":source_path.join("save.dat"),"kind":"file",
+                        "identity":quicksave_state::NativeFileStampID::from(&stamp),"stamp":stamp,
+                        "parentIdentity":source.identity().unwrap()}),
+                )
+            }
+            UnassignedScope::Folder => (
+                None,
+                json!([{"path":source_path,"role":"manual"}]),
+                json!({"path":source_path,"kind":"directory","identity":source.identity().unwrap()}),
+            ),
+        }
+    } else {
+        let mut identity = AppIdentity::new(AppId::steam(480), name);
+        identity.steam_app_id = Some(480);
+        (
+            Some(identity),
+            json!([{"path":source_path,"role":"save"}]),
+            json!({"path":source_path,"kind":"directory","identity":source.identity().unwrap()}),
+        )
+    };
+    tracker
+        .approve_software(&json!({
+            "softwareId":SOFTWARE,"appId":instance,"name":name,
+            "sourceIdentity":identity,"providerId":default_provider,
+            "roots":roots,"_approvedPaths":[proof],
+        }))
+        .unwrap();
     tracker.scan_metadata(SOFTWARE).unwrap();
     if alternate {
         // Leave an authentic interrupted plan on A, as after a restart.
@@ -267,13 +331,28 @@ async fn actual_capture_at_destination(empty_full: bool, alternate: bool) -> Act
         .unwrap();
     let record = store.software_record(SOFTWARE).unwrap();
     assert_eq!(record["id"], SOFTWARE);
-    assert_eq!(record["appId"], INSTANCE);
-    assert_eq!(record["sourceIdentity"]["app_id"], CANONICAL);
+    assert_eq!(record["appId"], instance);
+    if unassigned {
+        assert!(record["sourceIdentity"].is_null());
+        let mut widened = record.clone();
+        widened["roots"][0]["allowedFiles"] = if matches!(manual, Some(UnassignedScope::Leaf)) {
+            Value::Null
+        } else {
+            json!(["sibling.dat"])
+        };
+        assert!(engine.register(&widened).await.is_err());
+        let mut unsigned = record.clone();
+        unsigned["trackingGrant"] = Value::Null;
+        assert!(engine.register(&unsigned).await.is_err());
+    } else {
+        assert_eq!(record["sourceIdentity"]["app_id"], CANONICAL);
+    }
     engine.register(&record).await.unwrap();
     let ids = tracker.file_listing(SOFTWARE, None, 500).unwrap()["files"]
         .as_array()
         .unwrap()
         .iter()
+        .filter(|file| !unassigned || file["path"] == "save.dat")
         .filter_map(|file| file["id"].as_str().map(str::to_owned))
         .collect::<Vec<_>>();
     let work = tracker
@@ -296,6 +375,7 @@ async fn actual_capture_at_destination(empty_full: bool, alternate: bool) -> Act
     let controller = Arc::new(Controller {
         tracker: Arc::clone(&tracker),
         work: work_id,
+        storage_key,
         full,
     });
     let metadata = &work["captureSource"]["metadataSelection"];
@@ -335,7 +415,7 @@ async fn actual_capture_at_destination(empty_full: bool, alternate: bool) -> Act
         created_at: chrono::Utc::now(),
         work: Work::Upload {
             software: SOFTWARE.into(),
-            software_instance_id: INSTANCE.into(),
+            software_instance_id: instance.into(),
             app: binding.app.clone(),
             name: binding.name.clone(),
             source_identity: binding.identity.clone(),
@@ -376,6 +456,75 @@ async fn actual_capture_at_destination(empty_full: bool, alternate: bool) -> Act
             Ok(())
         })
         .unwrap();
+    let now = chrono::Utc::now();
+    engine
+        .inner
+        .db
+        .upsert_operation(&OperationRecord {
+            operation_id: id,
+            kind: "backup".into(),
+            app_id: Some(binding.app.clone()),
+            state: "RUNNING".into(),
+            created_at: now,
+            updated_at: now,
+            last_error: None,
+            detail_json: json!({}),
+        })
+        .unwrap();
+    let job = Job {
+        plan,
+        access,
+        guard: None,
+        stop: Arc::new(AtomicBool::new(false)),
+        controller: Some(controller),
+        restore: None,
+    };
+    FrozenCapture {
+        engine,
+        tracker,
+        store,
+        vault,
+        job,
+        _fixture: fixture,
+    }
+}
+
+// Focused completion-envelope fixtures can still supply their own prepared
+// manifest. The production retry fixture starts at freeze_capture_fixture instead.
+async fn actual_capture_fixture(
+    empty_full: bool,
+    alternate: bool,
+    manual: Option<UnassignedScope>,
+) -> ActualCapture {
+    let frozen = freeze_capture_fixture(empty_full, alternate, manual).await;
+    let FrozenCapture {
+        engine,
+        tracker,
+        job,
+        _fixture: fixture,
+        ..
+    } = &frozen;
+    let plan = &job.plan;
+    let access = &job.access;
+    let id = plan.operation;
+    let Work::Upload {
+        app,
+        name,
+        source_identity,
+        software_instance_id: instance,
+        roots,
+        files,
+        capture_scope: Some(scope),
+        bundle,
+        commit,
+        coverage,
+        full_snapshot,
+        ..
+    } = &plan.work
+    else {
+        unreachable!()
+    };
+    let source = SafeRoot::open(&fixture.root.join("software")).unwrap();
     pipeline::operation_directory(&engine.inner, id, "upload").unwrap();
     let root = SafeRoot::open(&fixture.root).unwrap();
     for name in ["cas", "packs", "remote"] {
@@ -386,7 +535,7 @@ async fn actual_capture_at_destination(empty_full: bool, alternate: bool) -> Act
     let mut reader = noland_cas::ChunkFileReader::default();
     let mut chunks = BTreeMap::new();
     let mut captured = Vec::new();
-    for expected in &files {
+    for expected in files {
         let (mut file, stamp) = source.read_file(&expected.relative).unwrap();
         assert_eq!(stamp, expected.stamp);
         let result = reader
@@ -430,18 +579,8 @@ async fn actual_capture_at_destination(empty_full: bool, alternate: bool) -> Act
         .iter()
         .map(|pack| (pack.pack_id.clone(), pack.path.clone()))
         .collect::<Vec<_>>();
-    let Work::Upload {
-        bundle,
-        commit,
-        coverage,
-        full_snapshot,
-        ..
-    } = &plan.work
-    else {
-        unreachable!()
-    };
     let mut manifest = BundleManifest::new(
-        noland_state_core::ManifestApp::from(&binding.identity),
+        manifest_app(app, name, source_identity.as_ref()),
         noland_state_core::ManifestSource {
             instance_id: plan.instance,
             image_id: "quicksave-native-windows".into(),
@@ -462,61 +601,33 @@ async fn actual_capture_at_destination(empty_full: bool, alternate: bool) -> Act
         .iter()
         .map(|file| file.logical_root.as_str())
         .collect::<BTreeSet<_>>();
-    let roots_hash = native_roots_fingerprint(&binding.app, &roots).unwrap();
+    let roots_hash = native_roots_fingerprint(app, roots).unwrap();
     manifest.environment = json!({
         "platform":"windows","capture_consistency":"validated_stable_files_not_application_atomic",
-        "software_instance_id":INSTANCE,"quicksave_native_root_layouts":
-            frozen_root_layouts_value(&binding.app,INSTANCE,&roots,if empty_full {None}else{Some(&selected)}).unwrap(),
-        "quicksave_native":{"platform":"windows","coverage":coverage,"software_instance_id":INSTANCE,
+        "software_instance_id":instance,"quicksave_native_root_layouts":
+            frozen_root_layouts_value(app,instance,roots,if empty_full {None}else{Some(&selected)}).unwrap(),
+        "quicksave_native":{"platform":"windows","coverage":coverage,"software_instance_id":instance,
             "operation_id":id,"rootsFingerprint":roots_hash,
             "selection":{"coverage":coverage,"capture_scope":scope,
-                "software_instance_id":INSTANCE,"roots_fingerprint":roots_hash}},
+                "software_instance_id":instance,"roots_fingerprint":roots_hash}},
         "windowsSymlinkMetadata":[],
     });
     if let Some(full) = full_snapshot {
-        full.apply_manifest(&mut manifest, None, &roots).unwrap();
+        full.apply_manifest(&mut manifest, None, roots).unwrap();
     }
-    pipeline::validate_captured_manifest(&manifest, &plan).unwrap();
-    let now = chrono::Utc::now();
-    engine
-        .inner
-        .db
-        .upsert_operation(&OperationRecord {
-            operation_id: id,
-            kind: "backup".into(),
-            app_id: Some(binding.app.clone()),
-            state: "RUNNING".into(),
-            created_at: now,
-            updated_at: now,
-            last_error: None,
-            detail_json: json!({}),
-        })
-        .unwrap();
-    let job = Job {
-        plan,
-        access,
-        guard: None,
-        stop: Arc::new(AtomicBool::new(false)),
-        controller: Some(controller),
-        restore: None,
-    };
-    capture::accept(&engine.inner, &job, &manifest).unwrap();
+    pipeline::validate_captured_manifest(&manifest, plan).unwrap();
+    capture::accept(&engine.inner, job, &manifest).unwrap();
     let binding = tracker
         .capture_completion_binding(job.plan.work_capture_id_for_test())
         .unwrap();
     let storage = noland_storage::LocalStorage::new(fixture.root.join("remote"));
     ActualCapture {
-        engine,
-        tracker,
-        store,
-        vault,
-        job,
+        frozen,
         manifest,
         index,
         packs,
         storage,
         binding,
-        _fixture: fixture,
     }
 }
 
@@ -560,17 +671,21 @@ async fn publish(fixture: &ActualCapture) {
     drain_publication(fixture);
 }
 
-fn drain_publication(fixture: &ActualCapture) {
-    if let Some(lifecycle) = &fixture.job.access.lifecycle {
+fn drain_publication(fixture: &FrozenCapture) {
+    let job = &fixture.job;
+    if let Some(lifecycle) = &job.access.lifecycle {
         lifecycle.invalidate().unwrap();
     }
-    finalize(&fixture.engine.inner, &fixture.job).unwrap();
+    if let Some(sink) = &job.access._sink {
+        sink.invalidate().unwrap();
+    }
+    finalize(&fixture.engine.inner, job).unwrap();
     fixture
         .engine
         .inner
-        .state(fixture.job.plan.operation, "COMPLETED", None)
+        .state(job.plan.operation, "COMPLETED", None)
         .unwrap();
-    retain(&fixture.engine.inner, &fixture.job).unwrap();
+    retain(&fixture.engine.inner, job).unwrap();
 }
 
 struct MarkerIo<'a> {
@@ -884,6 +999,60 @@ async fn genuine_empty_full_scope_has_distinct_workspace_installation_and_canoni
         .verify_capture_completion(&fixture.job.plan.operation.to_string(), forged)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn unassigned_windows_selections_publish_custom_and_verify_original_completion() {
+    for scope in [UnassignedScope::Leaf, UnassignedScope::Folder] {
+        let fixture = actual_capture_fixture(false, false, Some(scope)).await;
+        assert_eq!(fixture.manifest.mode, noland_state_core::BackupMode::Custom);
+        assert_eq!(fixture.manifest.app.app_id.as_str(), MANUAL);
+        assert!(fixture.manifest.app.canonical_executable.is_none());
+        assert!(fixture.manifest.app.steam_app_id.is_none());
+        assert_eq!(fixture.manifest.files.len(), 1);
+        assert_eq!(fixture.manifest.files[0].relative_path, "save.dat");
+        assert_eq!(
+            fixture.manifest.environment["quicksave_native"]["coverage"],
+            "selected_nodes"
+        );
+        assert_eq!(fixture.binding["appId"], MANUAL);
+        assert_eq!(fixture.binding["softwareInstanceId"], MANUAL);
+        let Work::Upload {
+            source_identity, ..
+        } = &fixture.job.plan.work
+        else {
+            unreachable!()
+        };
+        assert!(source_identity.is_none());
+        publish(&fixture).await;
+        let operation = fixture.job.plan.operation.to_string();
+        let verified = fixture
+            .engine
+            .verify_capture_completion(&operation, fixture.binding.clone())
+            .await
+            .unwrap();
+        assert_eq!(verified["verified"], true);
+        let mut forged = fixture.binding.clone();
+        forged["appId"] = json!(CANONICAL);
+        assert!(fixture
+            .engine
+            .verify_capture_completion(&operation, forged)
+            .await
+            .is_err());
+        let done = fixture
+            .tracker
+            .complete_upload(
+                fixture.binding["workId"].as_str().unwrap(),
+                fixture.binding["generation"].as_u64().unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(done["sourceConfirmed"], true);
+        let saved = fixture.store.software_record(SOFTWARE).unwrap();
+        assert!(saved["sourceIdentity"].is_null());
+        assert_eq!(saved["baselineFullScope"], false);
+        assert!(fixture.engine.inner.runtime.get().is_none());
+    }
 }
 
 #[tokio::test]
