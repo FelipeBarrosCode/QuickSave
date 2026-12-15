@@ -1907,6 +1907,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "quicksave-faststore"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "hex",
+ "keyring",
+ "libdbus-sys",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "static_assertions",
+ "tokio",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "quicksave-integrations"
 version = "0.1.0"
 dependencies = [
