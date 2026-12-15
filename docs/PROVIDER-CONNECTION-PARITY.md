@@ -19,6 +19,34 @@ Comparison source: local No Land commit `b08eeba911591aa07c43853d7d4c74c2afd99e4
 | Dropbox | Registered public PKCE client and durable token, optional folder relative to the registered application's accessible root. |
 | Box | Registered confidential client ID and secret, durable token, optional folder. |
 
+## Importing No Land connections
+
+Compared with No Land `d333875a4d4eeaefcd00c067e411ec5e21e44a11` using source and isolated fixtures. The 14 providers above share the desktop `sharedStorageProfiles` reference and typed credential formats. QuickSave recognizes No Land's `digital_ocean_spaces` and `microsoft_one_drive` spellings. Its importer uses the `com.noland.connect` application data location, the `noland-connect.desktop-secrets.v2` vault document and the desktop state namespace. It looks up each profile by the SHA-256 of its ID and uses the shared repository key before a legacy per-profile key.
+
+**Connect providers → Import No Land** selects a source, not individual profiles. The import is transactional. A FastStore profile (which needs No Land's hosted grants) or an already imported, still-configured profile can block the entire selection. Manually choosing the same `state.json` does not change this. On macOS, the source Keychain read is noninteractive; an item that requires an OS prompt can block import even after the native import confirmation. A denied read never falls back to less protected credentials.
+
+**Restore → Transfer connections** supports No Land **Settings → Cloud Storage**
+and QuickSave in either direction. Use **Copy token**, choose a new passphrase
+and approve the native prompt. On the other computer, use **Import token** and
+enter the passphrase separately. Anyone with both can recover account credentials
+and backup keys; read-only is a local QuickSave policy, not a provider restriction.
+The token is reusable. Rotated or expired provider credentials may need sign-in again.
+
+`crates/quicksave-state/src/connection_token.rs` is the identical v1 wire contract
+from No Land `src-tauri/src/services/shared_storage/connection_token.rs`, developed
+in tandem. It uses compact JWE (`PBES2-HS512+A256KW`, `A256GCM`), at most 256
+profiles and a 192 KiB token. It carries only standalone storage profiles and
+their effective keys. No Land excludes FastStore. Neither app exports local vault
+anchors, unrelated accounts, pending OAuth sessions or device permissions.
+Imported profile identities survive re-export. Direct No Land file imports also
+recognize the `token-` + 64 hex namespace and never fall back to the main key
+for such profiles. A synthetic round trip covered all 14 standalone providers,
+including both SFTP auth modes and Google Drive with and without a named folder.
+
+An isolated cross-project check used No Land's profile and credential serializers, static form normalization, vault naming and destination rules. QuickSave discovered and imported 16 synthetic profiles covering all 14 providers, including SFTP with both authentication methods and Google Drive with and without an explicit folder. Each native session matched the source backend, root and shared key. The source file and in-memory vault document stayed byte-identical. Adding FastStore rejected the mixed import before any writes; passing only the 16 standalone `profileIds` to `WorkspaceStore::import_noland` succeeded. The desktop currently sends no profile selection. This check did not use a real Keychain or contact cloud accounts.
+
+Imported profiles start read-only. **Check connection** verifies access for restore. **Enable uploads** requires separate native approval. Previously verified profiles marked `verifyOnUse` appear as connected on restart; an explicit check or actual use can report a new failure. Newly imported, unverified profiles do not count as connected.
+
 ## Connection vs. remote write permission
 
 Connect preflights the native helper before opening a browser or storing a profile. On Linux, OAuth uses the desktop’s default HTTPS handler through the verified system `gio` opener and a limited graphical-session environment. After saving, the same operation checks the exact root with private, operation-bound credentials. A connected result requires authenticated catalog/committed-bundle evidence or a verified empty repository namespace. When no authenticated history exists, health uses one bounded recursive inventory of the exact destination to check all reserved namespaces, rather than a separate listing per namespace. An unreadable, ambiguous, or oversized listing never proves emptiness. A probe failure leaves the saved profile unverified and does not itself require signing in again.

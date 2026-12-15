@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  api, nativeRuntime, normalizeAppTracking, normalizeDashboard, normalizeProviderDisconnect, record, safeError, terminal,
+  api, nativeRuntime, normalizeAppTracking, normalizeDashboard, normalizeProviderDisconnect, providerSelectable, record, safeError, terminal,
   type Action, type ActionParams, type Activity, type AppTracking, type BatchReference, type Dashboard,
 } from './api'
 
@@ -296,7 +296,7 @@ export function useQuickSave() {
         if (!current?.providers.some((provider) => provider.id === providerId)) return current
         const providers = current.providers.map((provider) => provider.id === providerId ? checked : provider)
         return { ...current, providers, summary: { ...current.summary,
-          connectedProviders: providers.filter((provider) => provider.status === 'connected').length } }
+          connectedProviders: providers.filter(providerSelectable).length } }
       })
       if (dashboardRefresh.current.pending) void refresh('fresh')
     } catch (reason) {
@@ -319,7 +319,7 @@ export function useQuickSave() {
       const result = await api.action(action, params, consent.signal)
       if (!mounted.current) return undefined
       if (action === 'preview_delete' || action === 'preview_restore' || action === 'preview_upload_all'
-        || action === 'discover_noland_import') return result
+        || action === 'discover_noland_import' || action === 'copy_connection_token') return result
       // A newly accepted user operation gets its own bounded status budget.
       setPollIssue(null)
       setPollRound((round) => round + 1)
@@ -360,7 +360,7 @@ export function useQuickSave() {
           const software = current.software.map((app) =>
             affected.has(app.id) && app.providerId === id ? { ...app, autosave: false } : app)
           return { ...current, providers, software, summary: { ...current.summary,
-            connectedProviders: providers.filter((row) => row.status === 'connected').length,
+            connectedProviders: providers.filter(providerSelectable).length,
             autosaveEnabled: software.filter((app) => app.autosave).length } }
         })
         setError(null)
@@ -425,13 +425,13 @@ export function useQuickSave() {
 
   const trackedSources = useMemo(() => dashboard?.software.filter((item) =>
     item.verificationPending || item.startupReadOnly || (item.tracked && item.status !== 'not_tracked')) ?? [], [dashboard?.software])
-  const { trackedSoftware, unassignedSources } = useMemo(() => ({
-    trackedSoftware: trackedSources.filter((item) => item.attribution !== 'unassigned'),
-    unassignedSources: trackedSources.filter((item) => item.attribution === 'unassigned'),
-  }), [trackedSources])
+  const trackedSoftware = useMemo(() => trackedSources.filter((item) => item.attribution !== 'unassigned'), [trackedSources])
+  const connectedProviders = useMemo(() => dashboard?.providers.filter(providerSelectable) ?? [], [dashboard?.providers])
+  const writableProviders = useMemo(() => connectedProviders.filter((provider) => !provider.readOnly), [connectedProviders])
 
   return {
-    native, dashboard, trackedSources, trackedSoftware, unassignedSources, activity, batches, tracking, trackingError, trackingPollIssue,
+    native, dashboard, trackedSources, trackedSoftware, connectedProviders, writableProviders,
+    activity, batches, tracking, trackingError, trackingPollIssue,
     loading, error, notice, busy, pollIssue, ready, checkingProviderId,
     refresh, refreshTracking, run, pick, checkProvider, reportError,
     dismissNotice: () => setNotice(null),

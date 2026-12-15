@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
-import { api, chooseNoLandState, chooseRecoveryDestination, normalizeNoLandDiscovery, record, safeError, type NoLandSource, type Provider, type ProviderType } from './api'
+import { api, chooseNoLandState, chooseRecoveryDestination, normalizeNoLandDiscovery, providerSelectable, record, safeError, type NoLandSource, type Provider, type ProviderType } from './api'
+import { Icon } from './Icon'
 import { date, number } from './format'
 import type { QuickSave } from './useQuickSave'
 import { Button, Dialog, InlineError } from './ui'
@@ -119,7 +120,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
         setSources(discovery.candidates)
         setSourceId(discovery.candidates[0].id)
       } else {
-        setImportError('No No Land state.json was found in the approved locations.')
+        setImportError('QuickSave couldn’t find No Land on this device. You can choose its state.json file under Advanced import.')
       }
     } catch (reason) {
       if (importRound.current === round) setImportError(safeError(reason))
@@ -150,7 +151,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
   }
   function reauthorize(provider: Provider) {
     const schema = types.find((type) => type.kind === provider.kind)
-    if (disabled || !schema || !['connected', 'error'].includes(provider.status)) return
+    if (disabled || !schema || (!providerSelectable(provider) && provider.status !== 'error')) return
     attempt.clearFeedback()
     model.dismissNotice()
     if (schema.auth === 'oauth') void attempt.start('reauthorize_provider', { providerId: provider.id })
@@ -169,17 +170,8 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
 
   if (reauthorizing) return <ReauthorizeDialog provider={reauthorizing.provider} schema={reauthorizing.schema} model={model}
     onClose={() => setReauthorizing(null)} />
-  return <Dialog title="Connect providers" sheet onClose={onClose} busy={busyOutsideConnection || importing}>
-    <p className="dialog-note">Credentials stay in the native vault. Review the exact destination in the native confirmation. QuickSave checks access automatically after saving. Connection setup does not upload test data, create a catalog, or modify existing backups.</p>
-    {attempt.notice && <InlineError message={attempt.notice} onRetry={attempt.unverified ? model.resumePolling : undefined} />}
-    {attempt.progress && <p role="status">{attempt.progress}</p>}
-    {attempt.success && <p className="runtime-banner" role="status">{attempt.success}</p>}
-    {attempt.pending === 'reauthorize_provider' && !attempt.unverified && !attempt.progress && <p role="status">Awaiting native reauthorization…</p>}
-    {exported && <p className="runtime-banner" role="status">Recovery-key file exported with native protection. Keep the external copy private and separate from your backups.</p>}
-    {loading && <p className="empty-line" role="status">Loading provider types…</p>}
-    {error && <InlineError message={error} onRetry={() => setRound((value) => value + 1)} />}
-    {!model.native && <p className="empty-line">Open QuickSave desktop to connect a provider.</p>}
-    {types.length > 0 && <form className="provider-form" onSubmit={connect} autoComplete="off">
+  const form = types.length > 0 && <form className="provider-form" onSubmit={connect} autoComplete="off">
+      <h3>Add a connection</h3>
       <label className="field">Cloud provider
         <select value={kind} disabled={disabled} onChange={(event) => {
           if (event.target.value === kind) return
@@ -188,9 +180,6 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
           attempt.clearFeedback()
           model.dismissNotice()
         }}>{types.map((type) => <option key={type.kind} value={type.kind}>{type.name}</option>)}</select>
-      </label>
-      <label className="field">Connection name
-        <input readOnly value={selected?.name ?? ''} />
       </label>
       {selected?.kind === 'google_drive' && <p className="dialog-note">
         Use a Google Cloud OAuth Desktop app client with the Drive API enabled. QuickSave refreshes saved OAuth tokens automatically when it uses the provider.
@@ -223,16 +212,25 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
       </label>)}
       {validationError && <p role="alert" className="dialog-note">{validationError}</p>}
       <Button type="submit" icon={selected?.auth === 'oauth' ? 'external' : 'plus'} disabled={disabled || !selected || missingField || !!validationError}>
-        {attempt.pending === 'connect_oauth' || attempt.pending === 'connect_provider' ? 'Awaiting native connection…'
-          : selected?.auth === 'oauth' ? 'Continue with native OAuth' : 'Connect provider'}
+        {attempt.pending === 'connect_oauth' || attempt.pending === 'connect_provider' ? 'Connecting…'
+          : selected?.auth === 'oauth' ? `Continue with ${selected.name}` : 'Connect provider'}
       </Button>
-    </form>}
-    {!loading && !error && model.native && types.length === 0 && <p className="empty-line">No provider types are available from this native runtime.</p>}
-    <section className="provider-import"><h3>Already use No Land?</h3>
+    </form>
+  return <Dialog title="Connect providers" sheet onClose={onClose} busy={busyOutsideConnection || importing}>
+    {attempt.notice && <InlineError message={attempt.notice} onRetry={attempt.unverified ? model.resumePolling : undefined} />}
+    {attempt.progress && <p role="status">{attempt.progress}</p>}
+    {attempt.success && <p className="runtime-banner" role="status">{attempt.success}</p>}
+    {attempt.pending === 'reauthorize_provider' && !attempt.unverified && !attempt.progress && <p role="status">Waiting for sign-in…</p>}
+    {exported && <p className="runtime-banner" role="status">Recovery key exported. Keep the file private and separate from your backups.</p>}
+    {loading && <p className="empty-line" role="status">Loading providers…</p>}
+    {error && <InlineError message={error} onRetry={() => setRound((value) => value + 1)} />}
+    {!model.native && <p className="empty-line">Open QuickSave desktop to connect a provider.</p>}
+    <section className="provider-import"><div className="section-heading"><h3>Already use No Land?</h3>
       <Button variant="secondary" icon="download" disabled={disabled}
         onClick={() => { void importNoLand() }}>
-        {importing ? 'Awaiting native import…' : 'Import No Land'}
-      </Button>
+        {importing ? 'Importing…' : 'Import No Land'}
+      </Button></div>
+      <p className="muted">Bring over your saved connections. Check each connection below to restore backups, then enable uploads if you want to save new ones.</p>
       {importError && <InlineError message={importError} />}
       {sources.length > 1 && <div className="import-source-picker">
         <label className="field">No Land source
@@ -260,6 +258,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
     {(model.dashboard?.providers.length ?? 0) > 0 && <section className="connected-list">
       <h3>Your connections</h3>
       <ul>{model.dashboard?.providers.map((provider) => {
+        const connected = providerSelectable(provider)
         const needsCheck = provider.status === 'error' || provider.status === 'connecting'
         const needsRecovery = provider.repositoryRecoveryRequired === true
         const rootLabel = objectRootLabel(provider.kind)
@@ -270,10 +269,13 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
             ? 'Check access and, with native approval, create the configured folder if confirmed missing'
             : 'Check access without writing to the cloud'
         const checking = checkingProviderId === provider.id
+        const label = connected ? 'Connected' : provider.status === 'connecting' ? 'Check connection to finish setup'
+          : provider.status === 'error' ? 'Needs attention' : 'Disconnected'
         return <li key={provider.id}>
+          <span className={`connection-icon${connected ? ' connected' : ''}`}><Icon name={connected ? 'check' : 'cloud'} size={19} /></span>
           <div className="provider-copy"><strong className="truncate" title={provider.name}>{provider.name}</strong>
             <span>{needsRecovery ? 'Signed in · Repository recovery required'
-              : provider.verifyOnUse ? 'Saved connection · Verifies on use' : provider.status}{provider.readOnly ? ' · Read-only' : ''}</span>
+              : label}{provider.readOnly ? ' · Read-only' : ''}{provider.origin === 'token' ? ' · Imported key' : ''}</span>
             {provider.error && <span className="error-text">{provider.error}</span>}
             {needsRecovery && <span className="muted">For a new backup location, connect to a different empty folder or prefix. Existing backup files will be left untouched.</span>}
           </div>
@@ -283,18 +285,20 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
               disabled={disabled || checkingProviderId !== null} aria-busy={checking} onClick={() => checkConnection(provider.id)}>
               {needsRecovery ? (checking ? 'Checking repository…' : 'Recheck repository') : (checking ? 'Checking connection…' : 'Check connection')}
             </Button>}
-            {!needsRecovery && (provider.status === 'connected' || provider.status === 'error') && <Button variant="secondary"
+            {provider.readOnly && <Button variant="secondary" disabled={disabled || checking || !connected}
+              onClick={() => { void model.run('authorize_provider_writes', { providerId: provider.id }) }}>Enable uploads</Button>}
+            {!needsRecovery && (connected || provider.status === 'error') && <Button variant="secondary"
               disabled={disabled || checking || !types.some((type) => type.kind === provider.kind)}
               onClick={() => reauthorize(provider)}>Reauthorize</Button>}
             <Button variant="ghost" disabled={disabled}
               onClick={() => { void exportRecoveryKey(provider) }}>Export recovery key</Button>
             <Button variant="ghost" disabled={disabled || checking || provider.status === 'disconnected'}
               onClick={() => { attempt.clearFeedback(); void model.run('disconnect_provider', { providerId: provider.id }) }}>Disconnect</Button>
-            {provider.readOnly && <Button variant="secondary" disabled={disabled || checking || provider.status !== 'connected'}
-              onClick={() => { void model.run('authorize_provider_writes', { providerId: provider.id }) }}>Enable uploads</Button>}
           </div>
         </li>
       })}</ul>
     </section>}
+    {form}
+    {!loading && !error && model.native && types.length === 0 && <p className="empty-line">No providers are available.</p>}
   </Dialog>
 }

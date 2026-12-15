@@ -7,7 +7,7 @@ import { normalizeOperationDiagnostics, type OperationDiagnostics } from './oper
 export type Provider = {
   id: string; name: string; kind: string
   status: 'connected' | 'connecting' | 'disconnected' | 'error'
-  origin?: 'quicksave' | 'noland'; readOnly?: boolean; error?: string | null
+  origin?: 'quicksave' | 'noland' | 'token'; readOnly?: boolean; error?: string | null
   repositoryRecoveryRequired?: boolean
   verifyOnUse?: boolean
 }
@@ -167,6 +167,8 @@ export type ActionParams = {
   verify_provider: { providerId: string }
   reauthorize_provider: { providerId: string; credentials?: { type: string; value: Inputs } }
   export_recovery_key: { providerId: string; destination: string }
+  copy_connection_token: { passphrase: string }
+  import_connection_token: { passphrase: string; token: string }
   authorize_provider_writes: { providerId: string }
   discover_noland_import: Record<string, never>
   import_noland: { sourceId?: string; stateFile?: string; profileIds?: string[] }
@@ -315,8 +317,8 @@ function provider(item: Record<string, unknown>): Provider {
   return {
     id: requiredText(item.id), name: requiredText(item.name), kind: requiredText(item.kind),
     status: member(item.status, ['connected', 'connecting', 'disconnected', 'error']),
-    origin: item.origin == null ? undefined : member(item.origin, ['quicksave', 'noland'] as const),
-    readOnly: item.readOnly == null ? item.origin === 'noland' : bool(item.readOnly), error: text(item.error),
+    origin: item.origin == null ? undefined : member(item.origin, ['quicksave', 'noland', 'token'] as const),
+    readOnly: item.readOnly == null ? item.origin === 'noland' || item.origin === 'token' : bool(item.readOnly), error: text(item.error),
     ...(item.status === 'error' && item.repositoryRecoveryRequired === true ? { repositoryRecoveryRequired: true } : {}),
     ...(item.status === 'connecting' && item.verifyOnUse === true ? { verifyOnUse: true } : {}),
   }
@@ -847,6 +849,12 @@ async function action<A extends Action>(name: A, params: ActionParams[A], signal
     return await command('workspace_execute', { ticketId })
   } catch (error) {
     // A backend error must never reflect transient credentials back into the UI.
+    if (name === 'copy_connection_token' || name === 'import_connection_token') {
+      if (safeError(error) === 'Native authorization canceled; no new access was granted') throw new Error('Transfer canceled.')
+      throw new Error(name === 'copy_connection_token'
+        ? 'Could not copy the token. Check saved connections, local secret storage and clipboard access.'
+        : 'Could not import connections. Check the transfer token, passphrase and local secret storage.')
+    }
     if (name === 'reauthorize_provider') {
       throw new Error('Reauthorization was cancelled or failed. Check native provider status; it has not been marked verified by this request.')
     }

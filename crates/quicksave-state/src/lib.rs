@@ -4,6 +4,9 @@
 
 mod admission;
 mod cold_grants;
+// Verbatim portable JWE contract from No Land's services/shared_storage.
+mod connection_token;
+mod connection_transfer;
 mod discovery;
 mod encrypted_vault;
 mod grant;
@@ -1068,35 +1071,43 @@ impl WorkspaceStore {
         } else {
             input
         };
-        let mut imports = import::prepare(input, self.inner.vault.as_ref())?;
+        let imports = import::prepare(input, self.inner.vault.as_ref())?;
+        self.commit_imports(imports, None)?;
+        self.sanitized()
+    }
+
+    fn commit_imports(
+        &self,
+        mut imports: Vec<import::ImportedProfile>,
+        transfer_scope: Option<&Value>,
+    ) -> Result<usize> {
         self.transaction_with_secrets(|document, vault| {
-            ensure!(document.providers.len() + imports.len() <= model::MAX_PROVIDERS, "too many provider profiles");
-            for import in &imports {
+            let existing: std::collections::BTreeSet<_> = document.providers.iter()
+                .filter(|p| p.status != "disconnected")
+                .map(connection_transfer::profile_identity).collect();
+            if let Some(scope) = transfer_scope {
+                ensure!(self.transfer_scope_for(document)? == *scope, "Connection transfer scope changed");
+                imports.retain(|item| !existing.contains(&item.source_id));
+            } else {
                 ensure!(
-                    !document.providers.iter().any(|provider|
-                        provider.origin == "noland"
-                            && provider.source_profile_id.as_deref() == Some(import.source_id.as_str())
-                            && provider.status != "disconnected"
-                    ),
+                    imports.iter().all(|item| !existing.contains(&connection_token::portable_id(&item.source_id))),
                     "source profile already has a configured import; explicitly disconnect it before a fresh native-consented import"
                 );
-                validate_provider_root(import.bucket.as_deref(), import.prefix.as_deref())?;
             }
+            ensure!(document.providers.len() + imports.len() <= model::MAX_PROVIDERS, "too many provider profiles");
+            // Validate every record, destination and adapter session before writing any secret.
+            let mut prepared = Vec::with_capacity(imports.len());
             for import in &mut imports {
                 let id = uuid::Uuid::new_v4().to_string();
                 let record = ProviderRecord {
                     id: id.clone(), name: import.name.clone(), kind: import.kind.clone(),
-                    status: "connecting".into(), origin: "noland".into(), read_only: true,
+                    status: "connecting".into(), origin: if transfer_scope.is_some() { "token" } else { "noland" }.into(), read_only: true,
                     bucket: import.bucket.clone(), prefix: import.prefix.clone(),
                     public_scope: provider::public_scope(&import.fields)?,
                     credential_ref: format!("provider.{id}"), repository_key_ref: format!("repository.import.{id}"),
                     source_profile_id: Some(import.source_id.clone()), authority_revision: 0, error: None,
                 };
-                let key_hex = Zeroizing::new(hex::encode(import.key.as_ref()));
-                vault.write(QUICKSAVE_VAULT_SERVICE, &record.repository_key_ref, &key_hex)?;
-                ensure!(vault.read(QUICKSAVE_VAULT_SERVICE, &record.repository_key_ref)?
-                    .as_deref().map(String::as_str) == Some(key_hex.as_str()),
-                    "Imported repository-key persistence failed verification");
+                record.validate()?;
                 let secret = SecretProfile {
                     version: 1, credential_generation: 0, authority_revision: 0, provider_id: id, kind: record.kind.clone(),
                     bucket: record.bucket.clone(), prefix: record.prefix.clone(), read_only: true,
@@ -1107,12 +1118,19 @@ impl WorkspaceStore {
                 };
                 let mut validation_session = secret.session("import")?;
                 zeroize_json(&mut validation_session);
+                prepared.push((record, secret));
+            }
+            for ((record, secret), import) in prepared.into_iter().zip(&imports) {
+                let key_hex = Zeroizing::new(hex::encode(import.key.as_ref()));
+                vault.write(QUICKSAVE_VAULT_SERVICE, &record.repository_key_ref, &key_hex)?;
+                ensure!(vault.read(QUICKSAVE_VAULT_SERVICE, &record.repository_key_ref)?
+                    .as_deref().map(String::as_str) == Some(key_hex.as_str()),
+                    "Imported repository-key persistence failed verification");
                 self.write_secret(vault, &record.credential_ref, &secret)?;
                 document.providers.push(record);
             }
-            Ok(())
-        })?;
-        self.sanitized()
+            Ok(imports.len())
+        })
     }
 
     /// Native bridge only. Includes guarded No Land session JSON, never a UI DTO.

@@ -5,28 +5,26 @@ import { bytes, date, number } from './format'
 import { Button, InlineError } from './ui'
 
 export function backupScope(bundle: Bundle): string {
-  if (bundle.completeApplication === true && bundle.completeness === 'complete_application') return 'Complete-application coverage'
+  if (bundle.completeApplication === true && bundle.completeness === 'complete_application') return 'Full app backup'
   if (bundle.completeness === 'selected_files') return 'Selected files only'
-  if (bundle.completeness === 'approved_software') return 'Approved roots only'
-  if (bundle.completeness === 'personal_state') return 'Personal state only'
-  if (bundle.mode === 'custom' || bundle.subset === true) return 'Custom / selected scope'
-  return 'Coverage unknown'
+  if (bundle.completeness === 'approved_software') return 'App files and folders'
+  if (bundle.completeness === 'personal_state') return 'Saves and settings'
+  if (bundle.mode === 'custom' || bundle.subset === true) return 'Selected files and folders'
+  return 'Backed-up files'
 }
 
 export function CatalogFreshnessNote({ page }: { page: CatalogPage<unknown> }) {
   const timestamp = page.freshness?.observedAt
   const observed = timestamp && Number.isFinite(Date.parse(timestamp)) ? timestamp : undefined
   return <div className="catalog-freshness">
-    <p className="muted">{observed ? `Catalog observed: ${date(observed)}` : 'Catalog freshness unknown — no native observation time reported.'}</p>
     <details className="dependency-list">
-      <summary>Catalog observation details</summary>
+      <summary>{observed ? `Last checked ${date(observed)}` : 'Backup list details'}</summary>
       <dl className="backup-identities">
         <div><dt>Source</dt><dd>{page.freshness?.source || 'Not reported'}</dd></div>
         <div><dt>Revision</dt><dd className="truncate" title={page.revision}>{page.revision ?? 'Not reported'}</dd></div>
         <div><dt>Catalog commit</dt><dd className="truncate" title={page.catalogCommitId}>{page.catalogCommitId ?? 'Not reported'}</dd></div>
         {page.freshness?.refreshStartedAt && <div><dt>Refresh started</dt><dd>{date(page.freshness.refreshStartedAt)}</dd></div>}
       </dl>
-      <p className="muted">Browse metadata is not execution authority. Restore and deletion require a fresh native frozen preview.</p>
     </details>
   </div>
 }
@@ -34,12 +32,10 @@ export function CatalogFreshnessNote({ page }: { page: CatalogPage<unknown> }) {
 export function BundleCoverageNote({ bundle }: { bundle: Bundle }) {
   const complete = bundle.completeApplication === true && bundle.completeness === 'complete_application'
   return <div className="backup-coverage">
-    <p className={complete ? 'muted' : 'coverage-warning'}>{backupScope(bundle)}{complete
-      ? '. Application reconstruction still requires native restore validation.'
-      : ' — not verified as a complete application.'}</p>
-    <p className="muted">{bundle.readiness
-      ? `${bundle.readiness.metadataVerified ? 'Metadata verified' : 'Metadata verification not reported'} · ${bundle.readiness.filesAvailable ? 'Files reported available' : 'File availability not verified'} · ${bundle.readiness.applicationReady ? 'Native application readiness reported' : 'Application reconstruction not verified'}.`
-      : 'Restore readiness unknown. Native validation is required.'}</p>
+    <p className="muted">{complete
+      ? 'Your files will be restored. You may still need to set up the app on this device.'
+      : 'This restores files only. You may need to reinstall the app separately.'}</p>
+    {bundle.readiness?.filesAvailable === false && <p className="coverage-warning">QuickSave couldn’t confirm that all files are available.</p>}
   </div>
 }
 
@@ -49,6 +45,9 @@ export function BundleIdentities({ bundle }: { bundle: Bundle }) {
       : bundle.mode === 'custom' ? 'Custom (catalog mode)' : 'Not reported'
   return <dl className="backup-identities">
     <div><dt>Bundle ID</dt><dd className="truncate" title={bundle.id}>{bundle.id}</dd></div>
+    {bundle.readiness && <div><dt>Restore readiness</dt><dd>
+      {bundle.readiness.metadataVerified ? 'Metadata verified' : 'Metadata unverified'} · {bundle.readiness.applicationReady ? 'App readiness reported' : 'App launch unverified'}
+    </dd></div>}
     <div><dt>Original app ID</dt><dd className="truncate" title={bundle.appId}>{bundle.appId}</dd></div>
     <div><dt>Source instance</dt><dd className="truncate" title={bundle.sourceInstanceId}>{bundle.sourceInstanceId ?? 'Not reported'}</dd></div>
     <div><dt>Commit</dt><dd className="truncate" title={bundle.commitId}>{bundle.commitId ?? 'Not reported'}</dd></div>

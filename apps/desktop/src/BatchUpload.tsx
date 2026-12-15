@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useEffect, useRef, useState } from 'react'
 import {
-  api, normalizeUploadBatchPreview, providerSelectable, safeError,
-  type BatchReference, type BatchStatus, type UploadBatchPlan, type UploadBatchPreview,
+  api, normalizeUploadBatchPreview, safeError,
+  type BatchReference, type BatchStatus, type Provider, type UploadBatchPlan, type UploadBatchPreview,
 } from './api'
 import { bytes, number } from './format'
+import { Icon } from './Icon'
 import { Button, Dialog, InlineError } from './ui'
 import { MAX_POLL_REQUESTS, POLL_INTERVAL_MS, type QuickSave } from './useQuickSave'
 
 type SelectedApp = { id: string; name: string }
 const inventoryBlockNotes = {
-  scanning: 'Batch upload waits for the native inventory check to finish.',
-  reconciliation: 'Batch upload is unavailable because native inventory reconciliation is required. Review App tracking.',
-  partial: 'Upload all is unavailable until the native inventory is reconciled. Select verified apps to request an exact native preview.',
-  unverified: 'Batch upload is unavailable until the native inventory is verified.',
+  scanning: 'Group uploads will be available when the scan finishes.',
+  reconciliation: 'Refresh app tracking before uploading a group.',
+  partial: 'Choose apps individually while some apps need attention.',
+  unverified: 'Group uploads are paused until the app list is ready.',
 }
 const usable = (model: QuickSave) => model.ready && !model.busy
 
@@ -30,41 +31,33 @@ function UploadBatchDialog({ preview, providerName, selected, model, blocked, on
   }
   const names = preview.sampleNames ?? selected?.slice(0, 16).map((item) => item.name)
   return <Dialog title="Review batch upload" busy={!!model.busy} onClose={onClose}>
-    <p className="dialog-note">Review the exact native-frozen app set. Local files are kept. No upload starts until you confirm.</p>
-    <div className="delete-summary"><strong>{number(preview.softwareCount)} apps · {selected ? 'Selected apps' : 'All native-approved apps'}</strong>
-      <span className="truncate" title={providerName}>{providerName}</span>
-      {preview.jobCount !== undefined && <span>{number(preview.jobCount)} native jobs</span>}
-      <span>{preview.fileCount === undefined ? 'File count unknown until native capture' : `${number(preview.fileCount)} files`}</span>
-      <span>{preview.logicalBytes === undefined ? 'Byte total unknown until native capture' : bytes(preview.logicalBytes)}</span>
+    <div className="delete-summary"><strong>{number(preview.softwareCount)} {preview.softwareCount === 1 ? 'item' : 'items'} · {selected ? 'Your selection' : 'All items assigned to this provider'}</strong>
+      <span className="truncate" title={providerName}>Upload to {providerName}</span>
+      {preview.fileCount !== undefined && <span>{number(preview.fileCount)} files</span>}
+      {preview.logicalBytes !== undefined && <span>{bytes(preview.logicalBytes)}</span>}
     </div>
-    <p className="preview-metric muted">The app identities and approved roots are frozen, not an app-atomic snapshot. Native capture and validation happen for each original app operation.</p>
-    {preview.summary && <p className="preview-metric muted">{preview.summary}</p>}
-    {!!names?.length && <details className="dependency-list"><summary>{preview.sampleNames ? 'Native app sample' : 'Requested app sample'} ({names.length})</summary>
+    <p className="preview-metric muted">QuickSave checks each item when its upload starts. Your local files stay on this device.</p>
+    {!!names?.length && <details className="dependency-list" open><summary>Included items ({names.length})</summary>
       <ul>{names.map((name, index) => <li key={index} className="truncate" title={name}>{name}</li>)}</ul>
-      {preview.softwareCount > names.length && <p className="muted">Showing {number(names.length)} of {number(preview.softwareCount)} apps. The native plan retains every exact identity.</p>}
+      {preview.softwareCount > names.length && <p className="muted">Showing {number(names.length)} of {number(preview.softwareCount)} items.</p>}
     </details>}
-    <details className="dependency-list"><summary>Frozen plan identity</summary>
-      <dl className="backup-identities"><div><dt>Plan-set ID</dt><dd className="truncate" title={preview.planSetId}>{preview.planSetId}</dd></div>
-        <div><dt>Provider ID</dt><dd className="truncate" title={preview.providerId}>{preview.providerId}</dd></div>
-      </dl>
-    </details>
     {consumed && !model.busy && <p className="error-text">This plan has been submitted. Close and create a fresh preview before trying again.</p>}
     {blocked && <p className="muted">Some apps in this plan are no longer available for upload. Close and review the selection again.</p>}
     <div className="modal-actions"><Button variant="secondary" disabled={!!model.busy} onClick={onClose}>Cancel</Button>
-      <Button icon="backup" disabled={!usable(model) || consumed || blocked} onClick={() => { void upload() }}>Upload frozen app set</Button></div>
+      <Button icon="backup" disabled={!usable(model) || consumed || blocked} onClick={() => { void upload() }}>Start upload</Button></div>
   </Dialog>
 }
 
-export function UploadBatchControls({ model, selected, inventoryBlock, onUploaded, onClear }: {
+export function UploadBatchControls({ model, selected, inventoryBlock, provider, chosenId, onChoose, onConnect, hasOtherDefaults, onUploaded, onClear }: {
   model: QuickSave; selected: SelectedApp[]; inventoryBlock: keyof typeof inventoryBlockNotes | null
+  provider?: Provider; chosenId: string | null; onChoose: (id: string) => void; onConnect: () => void
+  hasOtherDefaults: boolean
   onUploaded: () => void; onClear: () => void
 }) {
+  // Only the native preview knows the full set assigned to this provider.
   const allBlocked = inventoryBlock !== null
   const selectedBlocked = allBlocked && inventoryBlock !== 'partial'
-  const providers = model.dashboard?.providers.filter(providerSelectable) ?? []
-  const [chosenProviderId, setChosenProviderId] = useState<string | null>(null)
-  const provider = providers.find((item) => item.id === chosenProviderId)
-    ?? (chosenProviderId === null ? providers.find((item) => !item.readOnly) : undefined)
+  const { connectedProviders: providers, writableProviders: writable } = model
   const [review, setReview] = useState<{
     preview: UploadBatchPreview; providerName: string; selected: SelectedApp[] | null
   } | null>(null)
@@ -87,28 +80,33 @@ export function UploadBatchControls({ model, selected, inventoryBlock, onUploade
   }
   const disabled = !usable(model) || !provider || provider.readOnly
   return <section className="card batch-controls" aria-label="Batch upload">
-    <div className="section-heading"><div className="min-width-zero"><h2>Upload apps</h2>
-      <p className="muted">All apps covers approved app sources for this provider, across all pages and filters. Back up Unassigned files separately.</p></div>
-      <label className="field batch-provider">Batch provider
-        <select value={provider?.id ?? ''} disabled={!usable(model) || !providers.length}
-          onChange={(event) => setChosenProviderId(event.target.value)}>
-          <option value="" disabled>Choose provider</option>
-          {providers.map((item) => <option value={item.id} key={item.id}>{item.name}{item.readOnly ? ' (read-only)' : ''}</option>)}
+    <div className="section-heading">
+      <label className="batch-provider"><Icon name="cloud" size={22} /><span>Upload to</span>
+        <select value={provider?.id ?? chosenId ?? ''} disabled={!usable(model) || !writable.length}
+          onChange={(event) => { onChoose(event.target.value); onClear() }}>
+          <option value="" disabled>Choose cloud storage</option>
+          {chosenId && !provider && <option value={chosenId} disabled>Storage unavailable</option>}
+          {writable.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}
         </select>
       </label>
+      <div className="row-actions">
+        {!writable.length && <Button variant="secondary" icon="plus" disabled={!usable(model) || model.dashboard?.cloudConnectionsDisabled} onClick={onConnect}>Connect providers</Button>}
+        {!!selected.length && <button className="text-button" type="button" disabled={!usable(model)} onClick={onClear}>Clear selection</button>}
+        <Button icon="backup" variant={selected.length ? 'secondary' : 'primary'} disabled={disabled || allBlocked}
+          onClick={() => { void previewUpload(true) }}>Preview all uploads</Button>
+        {selected.length > 0 && <Button icon="backup" disabled={disabled || selectedBlocked}
+          onClick={() => { void previewUpload(false) }}>Preview selected ({number(selected.length)})</Button>}
+      </div>
     </div>
-    <div className="row-actions">
-      <Button icon="backup" variant="secondary" disabled={disabled || allBlocked} onClick={() => { void previewUpload(true) }}>Preview upload all</Button>
-      <Button icon="backup" variant="secondary" disabled={disabled || selectedBlocked || !selected.length}
-        onClick={() => { void previewUpload(false) }}>Preview selected apps{selected.length ? ` (${number(selected.length)})` : ''}</Button>
-      {!!selected.length && <button className="text-button" type="button" disabled={!usable(model)} onClick={onClear}>Clear app selection</button>}
-    </div>
-    {inventoryBlock && <p className="muted">{inventoryBlockNotes[inventoryBlock]}</p>}
-    {provider?.readOnly && <p className="muted">This connection is read-only. Use the separate native “Enable uploads” grant in Connect providers.</p>}
-    {!!selected.length && <p className="muted">Selected apps must already be assigned to this provider. Change an app’s provider separately; this batch cannot widen its native approval.</p>}
+    <p className="muted">{!writable.length ? providers.length
+      ? 'Your storage is read-only. Open Connect providers and choose Enable uploads.' : 'Connect cloud storage to start uploading.'
+      : !provider ? 'Choose where you want to save your backups.'
+      : inventoryBlock ? inventoryBlockNotes[inventoryBlock]
+      : 'The preview includes all eligible apps and folders assigned here, even outside your search.'}</p>
+    {hasOtherDefaults && <p className="muted">Open an app to change its default for group uploads and Autosave.</p>}
     {review && <UploadBatchDialog key={review.preview.planSetId} preview={review.preview}
       providerName={review.providerName} selected={review.selected} model={model}
-      blocked={review.selected ? selectedBlocked || review.selected.some((app) => !selected.some((current) => current.id === app.id)) : allBlocked}
+      blocked={provider?.id !== review.preview.providerId || (review.selected ? selectedBlocked || review.selected.some((app) => !selected.some((current) => current.id === app.id)) : allBlocked)}
       onClose={() => setReview(null)} onUploaded={onUploaded} />}
   </section>
 }

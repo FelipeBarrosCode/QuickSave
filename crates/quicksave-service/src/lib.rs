@@ -848,7 +848,7 @@ impl WorkspaceService {
             "summary":{
                 "needsBackup":software.iter().filter(|s| s["tracked"] == true && (s["dirty"] == true || s["status"] == "needs_backup")).count(),
                 "autosaveEnabled":software.iter().filter(|s| s["autosave"] == true).count(),
-                "connectedProviders":providers.iter().filter(|p| p["status"] == "connected").count(),
+                "connectedProviders":providers.iter().filter(|p| p["status"] == "connected" || p["verifyOnUse"] == true).count(),
             },
             "providers":providers,"software":software,"activity":activity,
             "cloudConnectionsDisabled":!self.store.allows_live_provider_connections(),

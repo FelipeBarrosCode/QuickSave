@@ -33,8 +33,8 @@ keeps the startup gate closed until explicit native authorization or recovery;
 no key reset or automatic bulk import occurs. This is local-storage readiness,
 not a successful cloud login or backup.
 
-Tracking defaults to saves/settings. Installation/runtime coverage remains an
-explicit option. Data-only macOS selection omits whole-container boundaries in
+New macOS tracking approvals include installation and runtime alongside saves
+and settings. Refresh retains the approved roles. Older data-only policies omit whole-container boundaries in
 favor of independently verified owned children; zero usable roots yields no
 bundle. Omitted roles and inaccessible roots remain coverage gaps.
 

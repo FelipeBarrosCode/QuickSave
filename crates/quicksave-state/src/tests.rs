@@ -640,6 +640,86 @@ fn actual_empty_repository_probe_connects_without_fabricating_can_read_or_authen
 }
 
 #[test]
+fn connection_tokens_preserve_local_and_foreign_keys_across_restarts() -> Result<()> {
+    let (_source_dir, _, source) = fixture();
+    let b2 = connected(&source);
+    connected_oauth(&source, ProviderKind::MicrosoftOneDrive);
+    let disconnected = connected(&source);
+    source.disconnect_provider(&disconnected)?;
+    let pass = "a synthetic passphrase";
+    let source_key = source.provider_access(&b2, "source")?.repository_key;
+    let (token, count) =
+        source.export_connection_token(&source.connection_transfer_scope()?, pass)?;
+    assert_eq!(count, 2);
+    let (directory, vault, dest) = fixture();
+    let stale = dest.connection_transfer_scope()?;
+    let original = connected(&dest);
+    let local_key = dest.provider_access(&original, "local")?.repository_key;
+    assert_ne!(local_key, source_key);
+    dest.migrate_to_encrypted_state()?;
+    let scope = dest.connection_transfer_scope()?;
+    let before = vault.access_log()?["writes"].clone();
+    assert!(dest.import_connection_token(&stale, &token, pass).is_err());
+    assert!(dest
+        .import_connection_token(&scope, &token, "invalid passphrase")
+        .is_err());
+    assert_eq!(vault.access_log()?["writes"], before);
+    assert_eq!(dest.import_connection_token(&scope, &token, pass)?, 2);
+    let scope = dest.connection_transfer_scope()?;
+    assert_eq!(dest.import_connection_token(&scope, &token, pass)?, 0);
+    drop(dest);
+    let dest =
+        WorkspaceStore::open_with_vault(&directory.path().join("workspace"), Arc::new(vault))?;
+    let doc = dest.document()?;
+    assert_eq!(doc.providers.len(), 3);
+    for p in &doc.providers[1..] {
+        let access = dest.provider_access(&p.id, "restore")?;
+        assert!(access.read_only && !dest.provider_writable(&p.id)?);
+        assert_eq!(access.repository_key, source_key);
+        assert_eq!(p.status, "connecting");
+    }
+    assert_eq!(doc.providers[2].kind, "microsoft_onedrive");
+    assert_eq!(
+        dest.provider_access(&original, "existing")?.repository_key,
+        local_key
+    );
+    assert_eq!(
+        dest.provider_access(&connected(&dest), "new")?
+            .repository_key,
+        local_key
+    );
+    let (next, _) = dest.export_connection_token(&dest.connection_transfer_scope()?, pass)?;
+    let (_third_dir, _, third) = fixture();
+    assert_eq!(
+        third.import_connection_token(&third.connection_transfer_scope()?, &next, pass)?,
+        4
+    );
+    for (index, profile) in third.document()?.providers.iter().enumerate() {
+        let expected = if index == 1 || index == 2 {
+            source_key
+        } else {
+            local_key
+        };
+        assert_eq!(
+            third.provider_access(&profile.id, "check")?.repository_key,
+            expected
+        );
+    }
+    let state = fs::read_to_string(directory.path().join("workspace/state.json"))?;
+    for sensitive in [
+        token.as_str(),
+        pass,
+        &hex::encode(source_key),
+        "PRIVATE-OLD-REFRESH",
+        "synthetic-provider-secret",
+    ] {
+        assert!(!state.contains(sensitive));
+        assert!(!dest.sanitized()?.to_string().contains(sensitive));
+    }
+    Ok(())
+}
+
+#[test]
 fn native_repository_key_is_shared_and_survives_every_disconnect_and_restart() {
     let (temp, vault, store) = fixture();
     let first = connected(&store);
@@ -837,6 +917,27 @@ fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
             );
         }
     }
+    let pass = "synthetic transfer only";
+    let (token, count) = store
+        .export_connection_token(&store.connection_transfer_scope().unwrap(), pass)
+        .unwrap();
+    assert_eq!(count, 14);
+    let (_new_dir, _, other) = fixture();
+    let scope = other.connection_transfer_scope().unwrap();
+    assert_eq!(
+        other.import_connection_token(&scope, &token, pass).unwrap(),
+        count
+    );
+    let originals = store.document().unwrap();
+    for (idx, imported) in other.document().unwrap().providers.iter().enumerate() {
+        let original = &originals.providers[idx];
+        let old = store.provider_access(&original.id, "source").unwrap();
+        let new = other.provider_access(&imported.id, "import").unwrap();
+        assert!(new.read_only);
+        assert_eq!(old.session["provider"], new.session["provider"]);
+        assert_eq!(old.session["root"], new.session["root"]);
+        assert_eq!(old.repository_key, new.repository_key);
+    }
 }
 
 #[test]
@@ -930,6 +1031,30 @@ fn failed_vault_writes_never_publish_configured_profiles() {
         .as_array()
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn noland_file_import_uses_token_subkey_instead_of_default() {
+    let (temp, vault, store) = fixture();
+    let path = source_file(&temp, None);
+    let id = connection_token::portable_id("incoming");
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data["sharedStorageProfiles"][0]["id"] = json!(id);
+    fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    let account = dynamic_profile_account(&id);
+    source_document(
+        &vault,
+        vec![
+            (&account, Some(source_secret(&"bb".repeat(32)).to_string())),
+            ("shared-storage.repository-key", Some("aa".repeat(32))),
+        ],
+    );
+    let result = store.import_noland(&json!({"stateFile":path})).unwrap();
+    let id = result["providers"][0]["id"].as_str().unwrap();
+    assert_eq!(
+        store.provider_access(id, "test").unwrap().repository_key,
+        [0xbb; 32]
+    );
 }
 
 #[test]

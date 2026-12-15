@@ -2,6 +2,7 @@
 import type { CSSProperties } from 'react'
 
 const paths = {
+  search: <><circle cx="10.5" cy="10.5" r="7" /><path d="m16 16 5 5" /></>,
   overview: <><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></>,
   backup: <><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4M12 3v12m-5-7 5-5 5 5" /></>,
   restore: <><path d="M3 10a9 9 0 1 1 1.8 7.4M3 4v6h6m3-3v5l3 2" /></>,

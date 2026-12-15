@@ -101,13 +101,14 @@ fallback; selected filesystem/provider operations require exact native tickets.
 
 ### Backing up to another provider
 
-Use **Manual upload destination** on an app to upload the whole approved app or
-selected files to a different connected, writable provider. This does not
-change the app's default provider or Autosave. The same local index is reused;
+In **Backup**, choose a writable connection under **Upload to**. This sets the
+destination for manual uploads, selected files and new sources. Group uploads
+include only items assigned to that provider. To change an app's default, expand
+its row and choose **Use … as default**. This separate action turns off Autosave
+for that app until you approve it again. The same local index is reused;
 each destination keeps its own saved baseline and interrupted work. One capture
 per app can run at a time, and a retained plan can only be resumed against its
-original provider. Batch uploads still use the apps assigned to the batch
-provider. Deduplication uses the selected repository's own pack index, not
+original provider. Deduplication uses the selected repository's own pack index, not
 another provider's packs; copying an existing cloud revision is a separate flow.
 
 ### Windows scanning in this revision
@@ -119,9 +120,8 @@ registry names do not authorize unrelated AppData or save folders. Partial or
 failed scans remain visible with diagnostics rather than appearing as successful
 backup setup.
 
-New Windows desktop tracking approvals use **save/config-only** coverage. The
-installation/runtime expansion control is inactive; existing approvals are not
-changed. The default policy can still produce no bundles because native package
+New Windows desktop tracking approvals use **save/config-only** coverage.
+The default policy can still produce no bundles because native package
 enumeration and reviewed Win32 save mappings are not implemented. The legacy CLI
 `discover` remains unsupported on Windows; it must not bypass desktop consent.
 

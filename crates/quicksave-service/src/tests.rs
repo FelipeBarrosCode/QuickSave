@@ -1142,6 +1142,7 @@ async fn unavailable_history_does_not_hide_local_tracking_or_admit_new_data_oper
 #[tokio::test]
 async fn configuration_is_not_connection_and_discovery_is_not_tracking() {
     let fixture = Fixture::new(false);
+    fixture.store.document.lock().unwrap()["providers"][0]["status"] = json!("connecting");
     let dashboard = fixture.service.query("dashboard", json!({})).await.unwrap();
     assert_eq!(dashboard["providers"][0]["status"], "connecting");
     assert_eq!(dashboard["summary"]["connectedProviders"], 0);
@@ -1844,7 +1845,7 @@ async fn saved_oauth_connection_is_verified_once_without_another_consent_or_prob
     let saved = service.query("dashboard", json!({})).await.unwrap();
     assert_eq!(saved["providers"][0]["status"], "connecting");
     assert_eq!(saved["providers"][0]["verifyOnUse"], true);
-    assert_eq!(saved["summary"]["connectedProviders"], 0);
+    assert_eq!(saved["summary"]["connectedProviders"], 1);
     assert_eq!(fixture.engine.count("health_check"), 0);
     let (startup, joined) = tokio::join!(
         service.query("resume_saved_connections", json!({})),
@@ -1882,6 +1883,7 @@ async fn saved_oauth_reports_repository_failure_without_resetting_the_account() 
     let report = fixture.service.query("dashboard", json!({})).await.unwrap();
     assert_eq!(report["providers"][0]["status"], "error");
     assert_eq!(report["providers"][0]["repositoryRecoveryRequired"], true);
+    assert_eq!(report["summary"]["connectedProviders"], 0);
     assert!(report["providers"][0].get("verifyOnUse").is_none());
     assert_eq!(
         report["providers"][0]["error"],

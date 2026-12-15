@@ -664,7 +664,7 @@ pub fn provider(value: &Value, verified: bool) -> Result<Value> {
             Some("error") => "error",
             _ => "disconnected",
         },
-        "origin": if value["origin"] == "noland" { "noland" } else { "quicksave" },
+        "origin": match value["origin"].as_str() { Some("noland") => "noland", Some("token") => "token", _ => "quicksave" },
         "readOnly": value["readOnly"].as_bool().unwrap_or(true),
         "error": Value::Null,
     });

@@ -25,6 +25,7 @@ strip = "symbols"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+arboard = { version = "3.4", default-features = false }
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde_json = "1"

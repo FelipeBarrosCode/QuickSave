@@ -587,7 +587,9 @@ fn execute_vault_migration_with_backend(
                 directory, generation, identity,
             )
         }
-        (Action::ReconnectWorkspace, None) => store.reconnect_workspace_scoped(generation, identity),
+        (Action::ReconnectWorkspace, None) => {
+            store.reconnect_workspace_scoped(generation, identity)
+        }
         (Action::MigrateVault, Some(directory)) => {
             WorkspaceStore::migrate_with_native_authorization(directory, generation, identity)
         }
@@ -598,7 +600,9 @@ fn execute_vault_migration_with_backend(
     };
     result.map_err(|error| {
         // Keychain may only reveal the binding after interactive approval.
-        if action == Action::AuthorizeTrackingStorage && WorkspaceStore::is_workspace_binding_error(&error) {
+        if action == Action::AuthorizeTrackingStorage
+            && WorkspaceStore::is_workspace_binding_error(&error)
+        {
             return "different_workspace".to_owned();
         }
         let message = durability_error(&error)
@@ -614,8 +618,71 @@ fn execute_vault_migration_with_backend(
 fn is_local_vault_action(action: Action) -> bool {
     matches!(
         action,
-        Action::MigrateVault | Action::SetupLocalTracking | Action::AuthorizeTrackingStorage | Action::ReconnectWorkspace
+        Action::MigrateVault
+            | Action::SetupLocalTracking
+            | Action::AuthorizeTrackingStorage
+            | Action::ReconnectWorkspace
     )
+}
+
+fn is_connection_transfer(action: Action) -> bool {
+    matches!(
+        action,
+        Action::CopyConnectionToken | Action::ImportConnectionToken
+    )
+}
+
+fn transfer_connections(
+    store: &WorkspaceStore,
+    ticket: Ticket<WorkspaceProofs>,
+) -> Result<Value, String> {
+    let scope = store.connection_transfer_scope().map_err(public_error)?;
+    ticket.verify(&scope).map_err(public_error)?;
+    let params = ticket.request.params();
+    let pass = params["passphrase"].as_str().ok_or("Missing passphrase")?;
+    let count = match ticket.request.action() {
+        Action::CopyConnectionToken => {
+            let (encrypted, count) = store.export_connection_token(&scope, pass)
+                .map_err(|_| "Could not export every saved connection. Check local secret storage and connection settings.")?;
+            copy_connection_token(encrypted)
+                .map_err(|_| "Could not copy the token to the clipboard.")?;
+            count
+        }
+        Action::ImportConnectionToken => {
+            let token = params["token"].as_str().ok_or("Missing transfer token")?;
+            store.import_connection_token(&scope, token, pass)
+                .map_err(|_| "Could not import connections. Check the token, passphrase and local secret storage.")?
+        }
+        _ => return Err("Invalid connection transfer approval".into()),
+    };
+    Ok(json!({"count":count}))
+}
+
+// Desktop clipboard behavior shared with No Land's services/clipboard.rs.
+fn copy_connection_token(token: String) -> Result<(), arboard::Error> {
+    use arboard::Clipboard;
+    let mut clipboard = Clipboard::new()?;
+    #[cfg(target_os = "linux")]
+    {
+        use arboard::SetExtLinux;
+        // X11 needs a live selection owner until another app replaces the text.
+        static OWNER: Mutex<Option<Clipboard>> = Mutex::new(None);
+        clipboard.set().exclude_from_history().text(token)?;
+        *OWNER.lock().unwrap_or_else(|e| e.into_inner()) = Some(clipboard);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use arboard::SetExtApple;
+        clipboard.set().exclude_from_history().text(token)?;
+    }
+    #[cfg(windows)]
+    {
+        use arboard::SetExtWindows;
+        clipboard.set().exclude_from_monitoring().text(token)?;
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    return Err(arboard::Error::ClipboardNotSupported);
+    Ok(())
 }
 
 #[cfg(all(windows, debug_assertions))]
@@ -775,7 +842,22 @@ pub async fn workspace_prepare(
             .map_err(|_| "Native workspace approvals are unavailable".to_owned())?
             .check_capacity(Instant::now())
             .map_err(|error| error.to_string())?;
-        let scope = if is_local_vault_action(request.action()) {
+        let scope = if is_connection_transfer(request.action()) {
+            #[cfg(debug_assertions)]
+            if std::env::var_os("QUICKSAVE_DEV_WORKSPACE").is_some() {
+                return Err(
+                    "Connection transfer is disabled in an isolated development workspace.".into(),
+                );
+            }
+            let host = Arc::clone(&host);
+            tokio::task::spawn_blocking(move || {
+                host.local_store()?
+                    .connection_transfer_scope()
+                    .map_err(public_error)
+            })
+            .await
+            .map_err(|_| "Connection transfer approval failed".to_owned())??
+        } else if is_local_vault_action(request.action()) {
             let _startup = host.startup.lock().await;
             host.migration_available()?;
             let host = Arc::clone(&host);
@@ -859,6 +941,11 @@ pub async fn workspace_execute(
     let mut trace = UploadTrace::start(ticket.request.action().name(), "mutation_admission");
     let host = Arc::clone(host.inner());
     asynchronous(Arc::clone(state.inner()), Lane::Mutation, async move {
+        if is_connection_transfer(ticket.request.action()) {
+            return tokio::task::spawn_blocking(move || {
+                transfer_connections(&host.local_store()?, ticket)
+            }).await.map_err(|_| "The connection transfer did not finish.".to_owned())?;
+        }
         if is_local_vault_action(ticket.request.action()) {
             // Ticket was already spent, including if startup admission fails.
             let _startup = host.startup.lock().await;

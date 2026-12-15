@@ -78,6 +78,12 @@ Actions:
 - `verify_provider` `{providerId}` (explicit read-only connection/metadata recheck;
   never treats retained configuration as successful authentication)
 - `import_noland` `{stateFile?,profileIds?}`
+- `copy_connection_token` `{passphrase}` and `import_connection_token` `{passphrase,token}`:
+  Restore → Transfer connections. Native approval binds the exact provider set and
+  workspace. Only `{count}` returns to the webview; the native clipboard receives
+  the encrypted JWT. Import adds new read-only profiles with independent vault
+  keys, skips existing source identities, and grants neither uploads nor Autosave.
+  Verify imported accounts in Connect providers before restoring.
 - `track_software` `{appId?,name,roots:[{path,role?}],providerId?}`
 - `add_files` `{paths:string[],providerId?}` (native-picked individual files)
 - `add_folder` `{roots:[{path:string}],providerId?}` (exactly one native-picked folder; native confirmation pins and rechecks its directory identity)
@@ -101,6 +107,7 @@ Unimplemented/unsupported actions return explicit errors, never fake results.
 type Provider = {
   id:string; name:string; kind:string;
   status:'connected'|'connecting'|'disconnected'|'error';
+  verifyOnUse?:boolean;
   origin?:'quicksave'|'noland'; readOnly?:boolean; error?:string|null;
 }
 type Software = {
@@ -141,8 +148,10 @@ type Dashboard = {
 }
 ```
 
-Names/IDs from untrusted metadata are validated and rendered as text. Detected app
-IDs are display-only and their rows may appear before any file index exists.
+`connectedProviders` includes a previously verified `connecting` profile with
+`verifyOnUse: true`. This does not confer write access or skip native health checks.
+Names/IDs from untrusted metadata are validated and rendered as text. Detection
+IDs are diagnostic only. Backup rows come from approved software records.
 `Software.attribution` labels the approved source. `FileItem.softwareOwner` is a
 separate per-file display hint derived from an exact approved path and matching
 native file stamp in authenticated indexes. `null` means Unassigned (no current,

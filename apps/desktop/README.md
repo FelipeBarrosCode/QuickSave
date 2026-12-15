@@ -65,9 +65,10 @@ for filesystem identities, confinement, provider verification and all safety.
   `import_noland {sourceId}`. Only unresolved multiple candidates need a chooser;
   none is an explicit error. A JSON picker remains under **Advanced import** as
   `import_noland {stateFile}`. JS never searches or reads the source filesystem.
-- Read-only connections expose a distinct `authorize_provider_writes` action with
-  `{providerId}`. Selecting a provider or enabling autosave never updates the UI
-  optimistically; only returned/refreshed native state can do that.
+- Previously verified connections marked `verifyOnUse` count as connected until
+  native health reports otherwise. New imports need **Check connection** before
+  restore, then a separate **Enable uploads** (`authorize_provider_writes`)
+  approval for writes.
 - Existing connected/error profiles offer `reauthorize_provider`. OAuth sends
   only `{providerId}` and reuses the native registered client/browser flow;
   no token/client replacement fields are exposed. Static providers use only
@@ -85,36 +86,36 @@ for filesystem identities, confinement, provider verification and all safety.
   QuickSave requires native confirmation and rechecks the exact directory's identity
   before watching. **Add files** still approves explicit native-picked files. Both
   work without a connected provider and do not enable writes or Autosave.
-- **Detected apps** is a separate, display-only list from `app_tracking`, which
-  supplies scan progress and optional `detectedApps[]` (`id,name,status,reason?`)
-  and `omittedDetectedApps`. Apps may appear before their files are indexed or
-  without verified roots. Bundles are backup outputs, not inventory entries.
-  App tracking is opt-in via native consent for `enable_app_tracking`. Linux
-  preselects installation/runtime in addition to saves/settings; users can opt out.
-  The expansion control is inactive on Windows. `refresh_app_tracking {}` checks
-  the existing scope without expanding it.
-- **Software** and **Unassigned** list approved sources, using optional
+- App tracking is opt-in via native consent for `enable_app_tracking`. New
+  macOS/Linux approvals request installation, saves, settings and runtime;
+  Windows requests saves and settings. `refresh_app_tracking {}` checks the
+  existing scope without expanding it. Raw detections are not backup rows.
+- **Upload to** selects one writable connection for manual uploads and new
+  sources. A common saved default or the only available provider on an unbound
+  workspace can be preselected. A lost destination requires a new choice.
+  Changing the dropdown clears group selections. Changing an existing default
+  requires a separate `set_provider` action and revokes that source's Autosave.
+- **Your apps** and **Files and folders** list eligible sources, using optional
   `Software.attribution` (`software` or `unassigned`) and actual `roots[]`.
   Expanding a row loads paged `software_files`. A current regular file can show
   `softwareOwner:{id,name}` for a verified match or `null` for Unassigned. The label
   never moves files to another source or changes backup authority. An individual
   backup reviews the selected source without waiting for unrelated app discovery.
-  For Unassigned, browse and select files to make a `Custom` backup; there is no
-  whole-source upload or Autosave.
+  File-only approvals require a file selection for a `Custom` backup.
 - Individual transfer IDs never derive from arbitrary path inputs. File pages
   contain at most 100 rows; replacing pages keeps the DOM bounded. A selection is
   limited to 512 IDs; discovered software renders 20 rows per page.
 - All-app and selected-app uploads first prepare/execute
   `preview_upload_all {providerId,softwareIds?}`. **All** omits `softwareIds`:
-  the backend chooses approved app instances bound to that provider,
-  irrespective of the UI's filter/page. Unassigned sources are excluded from both
-  all-app and explicit app batches. Selected apps retain at most 512 exact
+  the backend chooses approved apps and whole folders bound to that provider,
+  irrespective of the UI's filter/page. File-only sources are excluded from
+  groups. Selected items retain at most 512 exact
   software IDs across display pages. The response requires
-  `{planSetId,providerId,softwareCount,summary?}`; bounded native `sampleNames`,
-  `jobCount`, `selection`, and optional file/byte totals are displayed when known.
+  `{planSetId,providerId,softwareCount,summary?}`; the review shows the destination,
+  count, bounded sample names and optional file/byte totals when known.
   File/byte totals remain unknown otherwise: roots/identities are frozen, while
   each original child's metadata capture occurs when it starts. A separate
-  **Upload frozen app set** confirmation sends only `upload_all {planSetId}`.
+  **Start upload** confirmation sends only `upload_all {planSetId}`.
   No wildcard, per-row fallback, automatic submission or automatic retry exists.
 - Cloud pages retain original `appId`, bundle/commit/parent/source-instance IDs,
   `mode`, `completeness`, `captureScopeLabel`, current/per-mode head flags,
@@ -134,14 +135,18 @@ for filesystem identities, confinement, provider verification and all safety.
   `dependentBundleCount`, bounded `dependentBundles[]`, `items`, `logicalBytes`,
   `physicalBytes`, and `packCount`. Dependency counts and selected scope are
   validated before displaying a usable preview.
-- Restore first prepares `preview_restore` with the exact
-  `{providerId,bundleId,appId,destination,fileIds?,mode}` plan; `mode` is
+- Expand a backup to choose a restore folder, browse files or view history.
+  **Restore options** exposes the mode and **Manage backup** contains deletion
+  controls and technical details. Restore prepares `preview_restore` with the exact
+  `{providerId,bundleId,appId,destination,fileIds?,mode,applyDeletionState?}` plan; `mode` is
   `create_new`, `merge`, or `replace`. A usable native response requires
   `{previewId,files,bytes,conflicts:[{path,reason?}],requiresOverwriteAcknowledgement}`.
   Optional total `conflictCount` is distinct from the bounded conflict sample;
   native `blockingConflicts` cannot be resolved by checking overwrite approval.
   The final `download` contains only
-  `{restorePreviewId,overwriteAcknowledgement}`, through a fresh native ticket.
+  `{restorePreviewId,overwriteAcknowledgement,deletionAcknowledgement?}` through
+  a fresh native ticket. Recorded deletions require a whole-backup replace
+  request and separate confirmation of any local removals.
   Missing/unsupported preview APIs never fall back to direct downloads. Submitted
   previews are not reused after failures. `recover_restore` and `retry` send only
   an original `operationId`, and controls require actual `canRecover`/`canRetry`

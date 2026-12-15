@@ -24,6 +24,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-kw"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69fa2b352dcefb5f7f3a5fb840e02665d311d878955380515e4fd50095dd3d8c"
+dependencies = [
+ "aes",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2035,7 +2044,9 @@ dependencies = [
 name = "quicksave-state"
 version = "0.1.0"
 dependencies = [
+ "aes-kw",
  "anyhow",
+ "base64 0.22.1",
  "blake3",
  "chacha20poly1305",
  "chrono",
@@ -2048,6 +2059,7 @@ dependencies = [
  "noland-rclone-adapter",
  "quicksave-platform",
  "rand 0.8.8",
+ "ring",
  "security-framework 3.7.0",
  "serde",
  "serde_json",
