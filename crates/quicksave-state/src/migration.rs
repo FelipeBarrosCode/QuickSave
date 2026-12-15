@@ -22,8 +22,10 @@ pub enum MigrationStage {
     CheckNativeAnchor,
     Inventory,
     ReadLegacy,
+    ReadLocalSigner,
     VerifyInventory,
     VerifyLegacy,
+    VerifyLocalSigner,
     PrepareEncrypted,
     WriteEncrypted,
     CommitAnchor,
@@ -46,8 +48,10 @@ impl std::fmt::Display for MigrationStage {
             Self::CheckNativeAnchor => "checking the native encryption-key item",
             Self::Inventory => "listing old QuickSave credential items",
             Self::ReadLegacy => "reading old QuickSave credentials",
+            Self::ReadLocalSigner => "reading the existing local tracking key",
             Self::VerifyInventory => "rechecking the old credential inventory",
             Self::VerifyLegacy => "verifying old QuickSave credentials",
+            Self::VerifyLocalSigner => "verifying the existing local tracking key",
             Self::PrepareEncrypted => "preparing encrypted state",
             Self::WriteEncrypted => "writing encrypted state",
             Self::CommitAnchor => "saving the native encryption key",
@@ -59,12 +63,13 @@ impl std::fmt::Display for MigrationStage {
 impl std::error::Error for MigrationStage {}
 
 #[derive(Debug)]
-enum MigrationCondition {
+pub(crate) enum MigrationCondition {
     AlreadyEncrypted,
     MissingEncryptedState,
     ScopeChanged,
     SourceChanged,
     Capacity,
+    InvalidLocalSigner,
 }
 impl std::fmt::Display for MigrationCondition {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -74,6 +79,7 @@ impl std::fmt::Display for MigrationCondition {
             Self::ScopeChanged => "The approved workspace changed. Obtain a new native approval.",
             Self::SourceChanged => "The old credential inventory or a required item changed or disappeared. Migration stopped before accepting a partial copy.",
             Self::Capacity => "The complete credential inventory cannot fit the bounded encrypted-state format. No items will be truncated.",
+            Self::InvalidLocalSigner => "The existing local tracking key is invalid. QuickSave did not replace it.",
         })
     }
 }
@@ -88,6 +94,9 @@ pub fn migration_error_message(error: &anyhow::Error) -> String {
         .unwrap_or_else(|| "validating the migration request".into());
     let reason = if let Some(condition) = error.downcast_ref::<MigrationCondition>() {
         condition.to_string()
+    } else if let Some(failure) = error.downcast_ref::<crate::secret_store::VaultIntegrityFailure>()
+    {
+        failure.to_string()
     } else if let Some(native) = error.downcast_ref::<crate::vault::NativeVaultFailure>() {
         if native.authorization_required() {
             format!("{native}. Existing items cannot be copied without macOS authorization.")
@@ -162,7 +171,8 @@ impl WorkspaceStore {
         let backing = std::sync::Arc::new(crate::vault::SessionVaultGate::new(
             std::sync::Arc::new(crate::vault::ApprovedMigrationVault),
         ));
-        let store = Self::open_inner(data_dir, backing, false)?;
+        let store =
+            Self::open_inner(data_dir, backing, false).context(MigrationStage::LoadState)?;
         store.migrate_to_encrypted_state_scoped(generation, workspace_identity)
     }
 
@@ -243,7 +253,11 @@ impl WorkspaceStore {
         if let Some((generation, identity)) = expected {
             ensure!(
                 generation == document.generation
-                    && identity == hex::encode(self.encrypted_workspace_binding()?),
+                    && identity
+                        == hex::encode(
+                            self.encrypted_workspace_binding()
+                                .context(MigrationStage::LoadState)?
+                        ),
                 MigrationCondition::ScopeChanged
             );
         }
@@ -340,7 +354,8 @@ impl WorkspaceStore {
         let access = LockedSecretAccess::initialize(
             &locked,
             vault,
-            self.encrypted_workspace_binding()?,
+            self.encrypted_workspace_binding()
+                .context(MigrationStage::PrepareEncrypted)?,
             contents,
         )
         .map_err(|error| MigrationStage::PrepareEncrypted.attach(error))?;

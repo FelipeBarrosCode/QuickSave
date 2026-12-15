@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Isolated controller fixtures, not Windows runtime/packaging acceptance.
 use super::*;
+use noland_restore::NativeRestoreAction;
 use noland_state_core::{ManifestApp, ManifestSource};
 
 fn preview() -> NativeRestorePreview {
@@ -202,7 +203,7 @@ fn selected_empty_inventory_requires_real_authenticated_root_layout() {
         },
         noland_state_core::BackupMode::CompleteApplication,
     );
-    assert!(select_payload(&mut manifest, None).is_err());
+    assert!(select_payload(&mut manifest, None, false).is_err());
     let token = logical_token(app.as_str(), "empty-save");
     manifest.environment = json!({
         "quicksave_native":{"platform":"windows","software_instance_id":"steam:480@fixture",
@@ -213,10 +214,10 @@ fn selected_empty_inventory_requires_real_authenticated_root_layout() {
                 "source_kind":"directory","leaf_name":"Save",
             }]},
     });
-    select_payload(&mut manifest, None).unwrap();
+    select_payload(&mut manifest, None, false).unwrap();
     assert!(manifest.files.is_empty());
     assert!(
-        select_payload(&mut manifest, Some(&BTreeSet::new())).is_err(),
+        select_payload(&mut manifest, Some(&BTreeSet::new()), false).is_err(),
         "Some([]) must never become wildcard/empty-root authority"
     );
 }
@@ -377,7 +378,7 @@ fn local_scope_and_recovery_need_no_helper_provider_repository_key_or_new_device
         2,
         "only actual local spend authenticates the existing device key"
     );
-    assert!(engine.inner.active.lock().unwrap().is_empty());
+    assert!(engine.inner.operations.running_snapshots().is_empty());
     drop(engine);
     let restarted = NativeEngine::open(&data, &home).unwrap();
     assert!(restarted.restore_recovery_available(id).unwrap());

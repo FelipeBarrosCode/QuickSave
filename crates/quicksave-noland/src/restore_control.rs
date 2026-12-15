@@ -4,23 +4,19 @@
 //! New code; engine integration derives from No Land
 //! e81238a7536aae201540956ce76981364fd36595. This module does not read a vault,
 //! source application state, production provider, or repository key by itself.
+use crate::restore_preview::{needs_ack, summary, PREVIEW_TTL};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
 use noland_restore::{
     NativeConflictMode, NativeExpectedGate, NativeObjectId, NativeRecoveryAuthority,
     NativeRestoreControl, NativeRestorePreview,
 };
-use noland_state_agent::{
-    native_host::{validate_native_relative, NativeFileKey},
-    StateAgent,
-};
-use noland_state_core::native_layout::{
-    logical_root_map, native_restore_layout, native_root_layouts, project_native_root_layouts,
-};
+use noland_state_agent::{native_host::NativeFileKey, StateAgent};
+use noland_state_core::native_layout::{logical_root_map, native_restore_layout};
 use noland_state_core::{BundleManifest, RestoreMode, StateError};
 use quicksave_platform::SafeRoot;
 use quicksave_state::ProviderAccess;
@@ -57,7 +53,6 @@ pub struct NativeRestoreController {
     previews: Mutex<BTreeMap<Uuid, Arc<FrozenPreview>>>,
 }
 
-const PREVIEW_TTL: Duration = Duration::from_secs(600);
 const MAX_PREVIEWS: usize = 64;
 
 struct FrozenPreview {
@@ -148,50 +143,8 @@ impl NativeRestoreController {
         hasher.update(provider_id.as_bytes());
         hasher.update(preview_id.as_bytes());
         hasher.update(digest.as_bytes());
-        let requires_overwrite_acknowledgement = preview
-            .entries
-            .iter()
-            .chain(&preview.tombstones)
-            .any(|entry| {
-                matches!(
-                    entry.action,
-                    noland_restore::NativeRestoreAction::Replace
-                        | noland_restore::NativeRestoreAction::Remove
-                        | noland_restore::NativeRestoreAction::Metadata
-                )
-            })
-            || preview
-                .root_entries
-                .iter()
-                .any(|entry| entry.action == noland_restore::NativeRestoreAction::Metadata);
-        let logical_bytes = preview.entries.iter().try_fold(0u64, |sum, entry| {
-            sum.checked_add(entry.size)
-                .ok_or_else(|| anyhow::anyhow!("restore logical byte count overflow"))
-        })?;
-        let summary = json!({
-            "operationId":preview.job_id,"fileCount":preview.entries.len(),
-            "logicalBytes":logical_bytes,"tombstoneCount":preview.tombstones.len(),
-            "conflictCount":preview.entries.iter().chain(&preview.tombstones).chain(&preview.root_entries).filter(|entry| entry.action == noland_restore::NativeRestoreAction::Conflict).count(),
-            "replacementCount":preview.entries.iter().filter(|entry| entry.action == noland_restore::NativeRestoreAction::Replace).count(),
-            "metadataChangeCount":preview.entries.iter().chain(&preview.root_entries).filter(|entry| entry.action == noland_restore::NativeRestoreAction::Metadata).count(),
-            "rootChanges":preview.root_entries.iter().map(|entry| json!({
-                "destinationRelative":entry.destination_relative,"kind":"directory",
-                "action":entry.action,"requestedMode":entry.mode,"requestedMtimeNs":entry.mtime_ns,
-                "requestedUid":entry.uid,"requestedGid":entry.gid,
-            })).collect::<Vec<_>>(),
-            "mode":match preview.conflict_mode { NativeConflictMode::CreateOnly=>"create_new",NativeConflictMode::Merge=>"merge",NativeConflictMode::Overwrite=>"replace" },
-            "expiresInSeconds":PREVIEW_TTL.as_secs(),
-            "selectionKind":if preview.entire_manifest {"full_manifest"} else {"selected_files"},
-            "sourceFullScope":preview.source_full_scope,
-            "sourceAppName":preview.source_app_name,
-            "rootMappingFingerprint":preview.root_mapping_digest().map_err(source_error)?,
-            "reconstruction":if preview.root_layout.is_some() {"authenticated_native_layout"} else {"legacy_files_only"},
-            "sourcePlatform":preview.root_layout.as_ref().map(|layout| layout.platform),
-            "platformCompatible":preview.root_layout.as_ref().is_some_and(|layout| layout.platform.is_current()),
-            "readiness":if preview.reconstruction_eligible() {
-                "reconstruction_unverified"
-            } else {"files_only"},
-        });
+        let requires_overwrite_acknowledgement = needs_ack(&preview);
+        let summary = summary(&preview)?;
         let frozen = Arc::new(FrozenPreview {
             preview: Arc::new(preview),
             provider_id: provider_id.into(),
@@ -281,9 +234,11 @@ impl NativeRestoreController {
         &self,
         preview_id: Uuid,
         overwrite_acknowledgement: bool,
+        deletion_acknowledgement: bool,
         gate: RestoreConsentGate,
     ) -> Result<ApprovedNativeRestore> {
         let frozen = self.retained_preview(preview_id)?;
+        crate::restore_preview::check_removal_ack(&frozen.preview, deletion_acknowledgement)?;
         frozen
             .preview
             .validate_native_destination()
@@ -336,79 +291,6 @@ impl NativeRestoreController {
                 .mac(&plan_message(control.preview())?)
                 .map_err(source_error)?,
         })
-    }
-
-    /// Freeze the already-authenticated source manifest in place. Whole-app and
-    /// subset restores both use exact entry keys, never a retry-time wildcard.
-    /// Native download is additive: tombstones are not local deletion consent.
-    pub fn select_manifest(
-        manifest: &mut BundleManifest,
-        selected: Option<&[NativeFileKey]>,
-    ) -> Result<Vec<NativeFileKey>> {
-        native_root_layouts(manifest).map_err(source_error)?;
-        let original_file_count = manifest.files.len();
-        let mut present = BTreeSet::new();
-        ensure!(
-            manifest.files.len() <= 250_000,
-            "native restore exceeds its bounded entry limit"
-        );
-        for file in &manifest.files {
-            validate_native_relative(&file.relative_path)?;
-            ensure!(
-                present.insert((file.logical_root.as_str(), file.relative_path.as_str())),
-                "authenticated manifest has duplicate native entry identities"
-            );
-            ensure!(
-                matches!(file.file_type.as_str(), "file" | "directory" | "symlink"),
-                "authenticated manifest contains an unsupported special entry"
-            );
-        }
-        let selected_set = selected.map(|keys| {
-            keys.iter()
-                .map(|key| (key.logical_root.as_str(), key.relative_path.as_str()))
-                .collect::<BTreeSet<_>>()
-        });
-        if let Some(keys) = selected {
-            ensure!(
-                !keys.is_empty() && keys.len() <= 250_000,
-                "select 1–250000 restore entries"
-            );
-            let set = selected_set.as_ref().expect("selection initialized");
-            ensure!(
-                set.len() == keys.len(),
-                "duplicate native restore selection"
-            );
-            ensure!(
-                set.iter().all(|key| present.contains(key)),
-                "selected native entry is not in the authenticated manifest"
-            );
-        }
-        // Release the borrowed inventory before retaining the selected entries.
-        drop(present);
-        if let Some(selected) = selected_set {
-            manifest.files.retain(|file| {
-                selected.contains(&(file.logical_root.as_str(), file.relative_path.as_str()))
-            });
-        }
-        manifest.tombstones.clear();
-        manifest.environment["quicksave_native_download"] = json!({
-            "whole_bundle":manifest.files.len() == original_file_count,
-        });
-        project_native_root_layouts(manifest).map_err(source_error)?;
-        let mut keys = manifest
-            .files
-            .iter()
-            .map(|file| NativeFileKey {
-                logical_root: file.logical_root.clone(),
-                relative_path: file.relative_path.clone(),
-            })
-            .collect::<Vec<_>>();
-        keys.sort();
-        ensure!(
-            !keys.is_empty(),
-            "native restore selection contains no entries"
-        );
-        Ok(keys)
     }
 
     pub fn preview(
@@ -654,7 +536,15 @@ impl super::NativeEngine {
         )?;
         let mut manifest = self.manifest(&private, &selection).await?;
         let keys = selected_manifest_keys(&manifest, &selection)?;
-        NativeRestoreController::select_manifest(&mut manifest, keys.as_deref())?;
+        noland_state_agent::restore::select_native_payload(
+            &mut manifest,
+            keys.as_ref().map(|keys| {
+                keys.iter()
+                    .map(|key| (key.logical_root.as_str(), key.relative_path.as_str()))
+            }),
+            crate::restore_preview::apply_omissions(&selection)?,
+        )
+        .map_err(source_error)?;
         let preview = controller.preview(
             job_id,
             &manifest,
@@ -694,6 +584,7 @@ impl super::NativeEngine {
         Ok(json!({
             "previewId":scope.preview_id,"operationId":job_id,
             "fileCount":summary["fileCount"],"logicalBytes":summary["logicalBytes"],
+            "tombstoneCount":summary["tombstoneCount"],"removalCount":summary["removalCount"],
             "conflictCount":summary["conflictCount"],"replacementCount":summary["replacementCount"],
             "metadataChangeCount":summary["metadataChangeCount"],
             "selectionKind":summary["selectionKind"],"sourceFullScope":summary["sourceFullScope"],
@@ -917,6 +808,7 @@ impl super::NativeEngine {
         let approved = controller.approve_preview(
             preview_id,
             selection["overwriteAcknowledgement"].as_bool() == Some(true),
+            selection["deletionAcknowledgement"] == true,
             Arc::clone(&gate),
         )?;
         ensure!(
@@ -1196,7 +1088,11 @@ fn selection_from_control_with_keys(
     );
     Ok(noland_state_agent::native_host::NativeSelection {
         version: 1,
-        file_keys: Some(keys),
+        file_keys: if keys.is_empty() && preview.entire_manifest && preview.root_layout.is_some() {
+            None
+        } else {
+            Some(keys)
+        },
         roots_fingerprint: blake3::hash(format!("{}:{}", identity.0, identity.1).as_bytes())
             .to_hex()
             .to_string(),
@@ -1492,7 +1388,7 @@ mod recovery_tests {
             )?;
             let scope = controller.freeze_preview("disconnected-fixture-provider", preview)?;
             let approved =
-                controller.approve_preview(scope.preview_id, false, Arc::new(|| Ok(())))?;
+                controller.approve_preview(scope.preview_id, false, false, Arc::new(|| Ok(())))?;
             self.engine
                 .persist_restore_plan(&controller, &approved, &"8".repeat(64))?;
             let now = chrono::Utc::now();
@@ -1532,6 +1428,72 @@ mod recovery_tests {
                 approved.control,
             ))
         }
+    }
+
+    #[test]
+    fn restore_omissions_require_distinct_consent_and_rollback_preserves_local_data() -> Result<()>
+    {
+        let fixture = Fixture::new()?;
+        fixture.engine.install_restore_authority(Arc::new(|bytes| {
+            Ok(*blake3::keyed_hash(&[0x64; 32], bytes).as_bytes())
+        }))?;
+        let (mut plan, _) = fixture.plan()?;
+        let controller = fixture.engine.restore_controller()?;
+        let root = plan.manifest.files[0].logical_root.clone();
+        plan.manifest
+            .tombstones
+            .push(noland_state_core::ManifestTombstone {
+                logical_root: root.clone(),
+                relative_path: "old.sav".into(),
+                reason: "deleted".into(),
+            });
+        let mut additive = plan.manifest.clone();
+        noland_state_agent::restore::select_native_payload(
+            &mut additive,
+            None::<std::iter::Empty<(&str, &str)>>,
+            false,
+        )?;
+        assert!(additive.tombstones.is_empty());
+        noland_state_agent::restore::select_native_payload(
+            &mut plan.manifest,
+            None::<std::iter::Empty<(&str, &str)>>,
+            true,
+        )?;
+        let layout = native_restore_layout(&plan.manifest, &fixture.destination)?;
+        let directory = &layout.roots[&root];
+        fs::create_dir_all(directory)?;
+        let old = directory.join("old.sav");
+        fs::write(&old, b"original")?;
+        fs::write(directory.join("unrelated"), b"keep")?;
+        let identity = SafeRoot::open(&fixture.destination)?.identity()?;
+        let preview = controller.preview(
+            Uuid::new_v4(),
+            &plan.manifest,
+            &fixture.destination,
+            NativeObjectId {
+                device: identity.device,
+                file_id: identity.file_id,
+            },
+            NativeConflictMode::Overwrite,
+        )?;
+        let scope = controller.freeze_preview("isolated", preview)?;
+        assert_eq!(scope.summary["removalCount"], 1);
+        assert!(controller
+            .approve_preview(scope.preview_id, true, false, Arc::new(|| Ok(())))
+            .is_err());
+        assert_eq!(fs::read(&old)?, b"original");
+        let approved =
+            controller.approve_preview(scope.preview_id, true, true, Arc::new(|| Ok(())))?;
+        let roots = approved.control.logical_roots()?;
+        let mut tx =
+            noland_restore::RestoreTransaction::new_native(&plan, &roots, approved.control)?;
+        tx.enable_chunk_eviction()?;
+        tx.publish_to(noland_restore::RestoreTarget::Complete)?;
+        assert!(!old.exists());
+        tx.abort()?;
+        assert_eq!(fs::read(&old)?, b"original");
+        assert_eq!(fs::read(directory.join("unrelated"))?, b"keep");
+        Ok(())
     }
 
     #[test]

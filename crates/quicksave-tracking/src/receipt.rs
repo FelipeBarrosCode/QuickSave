@@ -202,15 +202,12 @@ pub(crate) fn verify_pending_receipt(
                 && shared.uncertainty_epoch.load(Ordering::Acquire) == pending.uncertainty_epoch),
         "source changed or observation became uncertain after native capture"
     );
+    // The caller authenticated this enrollment under the same Tracker lock.
+    // Keep the original capture handles and manifest as the publication source.
     if let Some(enrollment) = &app.record.auto_enrollment {
-        enrollment.revalidate_native(shared.store.as_ref(), &shared.policy)?;
+        enrollment.check_authenticated_native_bases(&shared.policy)?;
     }
-    for root in &app.record.roots {
-        scan::PinnedRoot::open(root)?.check()?;
-    }
-    for pin in &pending.source_pins {
-        pin.check()?;
-    }
+    pending.check_source_pins(&app.record.roots)?;
     receipt
         .revalidate()
         .context("revalidate actual native source publication receipt")
@@ -250,39 +247,45 @@ impl Tracker {
             .full_scope_proof
             .as_ref()
             .context("frozen full-scope proof is missing")?;
+        let authorization = &pending.frozen_authorization;
+        let capture = ("tracking_full_capture", &proof["scope"], &proof["grant"]);
+        let tracking = (
+            "tracking",
+            &authorization["trackingScope"],
+            &authorization["trackingGrant"],
+        );
+        let store = self.shared.store.as_ref();
+        let (capture_valid, tracking_valid, autosave_valid) = if automatic {
+            let autosave = (
+                "autosave",
+                &authorization["autosaveScope"],
+                &authorization["autosaveGrant"],
+            );
+            let [a, b, c] = crate::verify_exact_grant_batch(store, [capture, tracking, autosave])?;
+            (a, b, c)
+        } else {
+            let [a, b] = crate::verify_exact_grant_batch(store, [capture, tracking])?;
+            (a, b, false)
+        };
+        let tracking_scope = app.record.tracking_scope();
         ensure!(
-            self.shared.store.verify_grant(
-                "tracking_full_capture",
-                &proof["scope"],
-                &proof["grant"]
-            )? && proof["scope"]["workId"] == pending.work_id
+            capture_valid
+                && proof["scope"]["workId"] == pending.work_id
                 && proof["scope"]["generation"] == pending.generation
                 && proof["scope"]["metadataIdentity"] == pending.frozen_metadata_identity
-                && proof["scope"]["trackingScopeHash"]
-                    == bundle::digest(&app.record.tracking_scope())?
+                && proof["scope"]["trackingScopeHash"] == bundle::digest(&tracking_scope)?
                 && proof["scope"]["expectedNodeIdsHash"]
                     == bundle::digest(&json!(pending.captured.nodes.keys().collect::<Vec<_>>()))?
                 && proof["scope"]["deletedNodeIdsHash"] == bundle::digest(&json!(pending.deleted))?,
             "frozen full-scope proof no longer matches work/root/omission authority"
         );
-        let authorization = &pending.frozen_authorization;
         ensure!(
-            authorization["trackingScope"] == app.record.tracking_scope()
-                && self.shared.store.verify_grant(
-                    "tracking",
-                    &authorization["trackingScope"],
-                    &authorization["trackingGrant"]
-                )?,
+            authorization["trackingScope"] == tracking_scope && tracking_valid,
             "original native tracking grant is invalid or revoked"
         );
         if automatic {
             ensure!(
-                authorization["autosaveScope"] == pending.scope
-                    && self.shared.store.verify_grant(
-                        "autosave",
-                        &authorization["autosaveScope"],
-                        &authorization["autosaveGrant"]
-                    )?,
+                authorization["autosaveScope"] == pending.scope && autosave_valid,
                 "original automatic-capture grant is invalid or revoked"
             );
         }
@@ -292,11 +295,11 @@ impl Tracker {
         if let Some(enrollment) = &app.record.auto_enrollment {
             enrollment.revalidate_native(self.shared.store.as_ref(), &self.shared.policy)?;
         }
+        // The immutable baseline was hashed on emission or authenticated load.
         let baseline_identity = pending
-            .frozen_baseline
+            .frozen_baseline_reference
             .as_ref()
-            .map(|snapshot| snapshot.identity())
-            .transpose()?;
+            .map(|reference| &reference.hash);
         let baseline_kind = if pending.frozen_baseline.is_none() {
             "none"
         } else if pending.frozen_baseline_full_scope {
@@ -566,10 +569,12 @@ impl Tracker {
             pending.matches_source(&app.record),
             "source capture selection/provider changed"
         );
+        let current_metadata_matches = app
+            .current
+            .as_ref()
+            .is_some_and(|current| current.same_metadata(&pending.captured));
         ensure!(
-            app.current
-                .as_ref()
-                .is_some_and(|current| current.same_metadata(&pending.captured)),
+            immutable_prepared_capture || current_metadata_matches,
             "indexed native metadata changed while the source prepared its initial frozen capture"
         );
         ensure!(
@@ -651,27 +656,31 @@ impl Tracker {
             captured.validate(&app.record.roots)?;
         }
 
-
+        let observation_matches = app.event_epoch.load(Ordering::Acquire) == pending.event_epoch
+            && app.record.unknown_generation == pending.unknown_generation
+            && self.shared.uncertainty_epoch.load(Ordering::Acquire) == pending.uncertainty_epoch;
         ensure!(
-            app.event_epoch.load(Ordering::Acquire) == pending.event_epoch
-                && app.record.unknown_generation == pending.unknown_generation
-                && self.shared.uncertainty_epoch.load(Ordering::Acquire)
-                    == pending.uncertainty_epoch,
+            immutable_prepared_capture || observation_matches,
             "source events/uncertainty changed while the engine prepared capture"
         );
+        // Native immutable receipts authenticate the captured generation, not
+        // today's live tree. Match verify_pending_receipt's publication rule,
+        // but do not replace a newer live index or clear its dirty/unknown state.
+        let install_captured_index = current_metadata_matches && observation_matches;
         for pin in &pending.source_pins {
             pin.check()?;
         }
         receipt.revalidate()?;
         let files = expected_files(&pending.selected, &captured)?;
         let provider = pending.provider().to_owned();
+        let captured_identity = captured.identity()?;
         let scope = json!({
             "version": 1, "workId": pending.work_id, "generation": pending.generation,
             "softwareId": app.record.id, "providerId": provider,
             "trackingScopeHash": bundle::digest(&app.record.tracking_scope())?,
             "metadataIdentity": pending.frozen_metadata_identity,
             "unknownGeneration": pending.unknown_generation,
-            "capturedSnapshotIdentity": captured.identity()?,
+            "capturedSnapshotIdentity": captured_identity,
             "expectedFilesHash": bundle::digest(&files)?,
             "sourceSnapshotId": source_id,
             "sourceExpectedManifestAuthHash": bundle::digest(&evidence["sourceExpectedManifestAuth"])?,
@@ -707,17 +716,16 @@ impl Tracker {
         )?;
         let mut record = app.record.clone();
         record.update_destination(&destination)?;
-        record.bundle_index_source = Some(bundle::write_index(
-            &captured,
-            &record,
-            self.shared.store.as_ref(),
-            &self.shared.policy,
-        )?);
+        if install_captured_index {
+            record.bundle_index_source = Some(bundle::write_index(
+                &captured,
+                &record,
+                self.shared.store.as_ref(),
+                &self.shared.policy,
+            )?);
+        }
         record.tracked = true;
-        self.shared
-            .store
-            .save_record(&serde_json::to_value(&record)?)?;
-        crate::trackingresume::readback_reference(self.shared.store.as_ref(), &record)?;
+        crate::trackingresume::save_work_record(self.shared.store.as_ref(), &record)?;
         let pending = app.pending.as_mut().unwrap();
         pending.captured = Arc::new(captured);
         pending.receipt = Some(receipt);
@@ -735,8 +743,17 @@ impl Tracker {
                 .install(&app.record.id, reference)?;
         }
         // Retain the actual source index, not a separately recomputed hash pass.
-        let current = app.pending.as_ref().unwrap().captured.clone();
-        self.shared.replace_current(app, current)?;
+        let pending = app.pending.as_ref().unwrap();
+        if install_captured_index
+            && app.event_epoch.load(Ordering::Acquire) == pending.event_epoch
+            && app.record.unknown_generation == pending.unknown_generation
+            && self.shared.uncertainty_epoch.load(Ordering::Acquire) == pending.uncertainty_epoch
+        {
+            let current = pending.captured.clone();
+            let totals = self.shared.index_totals_after(app, &current)?;
+            self.shared
+                .install_current(app, current, &captured_identity, totals);
+        }
         Ok(json!({
             "workId": work_id, "generation": app.pending.as_ref().unwrap().generation,
             "captureSource": {
@@ -841,8 +858,10 @@ impl Tracker {
             .context("source software instance ID is missing")?;
         let source_identity = app.record.source_identity.as_ref();
         ensure!(
-            source_identity.is_some() || (app.record.is_unassigned_source() && !pending.full_scope),
-            "capture completion requires canonical app evidence or an approved exact manual selection"
+            source_identity.is_some()
+                || (app.record.is_unassigned_source()
+                    && (!pending.full_scope || !app.record.full_scope_capture_blocked())),
+            "capture completion requires canonical app evidence or an approved manual source scope"
         );
         let storage_key = model::capture_storage_key(instance, source_identity)?;
         let binding = json!({

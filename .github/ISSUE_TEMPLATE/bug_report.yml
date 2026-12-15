@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a reproducible problem in QuickSave.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing reports first. Never include credentials, recovery keys,
+        private user data, or unsanitized diagnostic logs. For security issues,
+        use the private reporting route in `SECURITY.md`.
+  - type: input
+    id: version
+    attributes:
+      label: QuickSave version or commit
+      description: Include the version/build or Git commit you are testing.
+      placeholder: "commit hash or development build"
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system
+      description: Include OS version and CPU architecture.
+      placeholder: "macOS 15, Apple Silicon"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Use a small, isolated example where possible.
+      placeholder: "1. ...\n2. ..."
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include sanitized error text and relevant context.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Additional context
+      description: Add relevant tests run, screenshots with private data removed, or sanitized logs.
+    validations:
+      required: false

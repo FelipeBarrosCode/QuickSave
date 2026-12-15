@@ -16,10 +16,19 @@ use quicksave_state::WorkspaceStore;
 use quicksave_tracking::NativeFrozenWork;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{
-    io::{Read, Write},
-    path::Path,
-};
+#[cfg(test)]
+use std::io::Write;
+use std::{io::Read, path::Path};
+
+#[cfg(any(unix, windows))]
+pub(super) fn pending_reference<'a>(record: &'a Value, provider: &str) -> Option<&'a Value> {
+    [
+        &record["pendingWork"],
+        &record["backupDestinations"][provider]["pendingWork"],
+    ]
+    .into_iter()
+    .find(|reference| reference["scope"]["providerId"] == provider)
+}
 use uuid::Uuid;
 
 #[cfg(unix)]
@@ -72,6 +81,7 @@ impl Store {
         Ok(json!({"domain":DOMAIN,"operation":id,"root":self.root.identity()?,"payload":payload}))
     }
 
+    #[cfg(test)]
     pub(super) fn write(&self, id: Uuid, locator: &Locator) -> Result<()> {
         locator.validate(id)?;
         let scope = self.scope(id, serde_json::to_value(locator)?)?;
@@ -258,14 +268,18 @@ impl Locator {
     }
 
     pub(super) fn permit_provider(&self, binding: RetryProviderBinding) -> Result<()> {
+        use quicksave_noland::NativeUploadFailure as Failure;
         ensure!(
-            self.provider
-                == [
-                    binding.repository,
-                    binding.provider_identity,
-                    binding.key_binding
-                ],
-            "Original ordinary retry provider/repository/key authority changed"
+            self.provider[2] == binding.key_binding,
+            Failure::RetryRepositoryKeyChanged
+        );
+        ensure!(
+            self.provider[1] == binding.provider_identity,
+            Failure::RetryProviderSessionChanged
+        );
+        ensure!(
+            self.provider[0] == binding.repository,
+            Failure::RetryProviderBindingChanged
         );
         Ok(())
     }
@@ -352,6 +366,13 @@ impl WorkspaceService {
             return Ok(None);
         };
         let id = dto::canonical_operation_uuid(id)?;
+        #[cfg(windows)]
+        if let Some(keys) = self.engine.windows_capture_lookup(id)? {
+            if keys.is_null() {
+                return Ok(None);
+            }
+            return Locator::from_source(id, keys, &self.snapshot()?);
+        }
         let store = store.clone();
         tokio::task::spawn_blocking(move || store.read(id))
             .await
@@ -375,16 +396,29 @@ impl WorkspaceService {
         #[cfg(unix)]
         {
             let completion_only = self.engine.original_unix_completion_ready(id).await?;
-            ensure!(approved_completion_only.is_none_or(|approved| approved == completion_only),
-                "The original Unix operation changed after native approval");
+            ensure!(
+                approved_completion_only.is_none_or(|approved| approved == completion_only),
+                "The original Unix operation changed after native approval"
+            );
             if completion_only {
-                ensure!(crate::unix_completion::pending_completion_hint(&locator, &snapshot)?,
-                    "The original completed capture has no pending Tracker acknowledgement");
+                ensure!(
+                    crate::unix_completion::pending_completion_hint(&locator, &snapshot)?,
+                    "The original completed capture has no pending Tracker acknowledgement"
+                );
                 let mut params = params;
                 // Historical acknowledgement does not review today’s browse revision.
-                if let Some(params) = params.as_object_mut() { params.remove("_manualUploadRevision"); }
+                if let Some(params) = params.as_object_mut() {
+                    params.remove("_manualUploadRevision");
+                }
                 params["_unixCompletionOnly"] = json!(true);
-                return self.start_operation(locator.kind(), "upload", params, None, Some(id.to_string()), None);
+                return self.start_operation(
+                    locator.kind(),
+                    "upload",
+                    params,
+                    None,
+                    Some(id.to_string()),
+                    None,
+                );
             }
         }
         #[cfg(windows)]

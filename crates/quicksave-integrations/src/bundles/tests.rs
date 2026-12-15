@@ -81,7 +81,8 @@ fn product<'a>(report: &'a Value, product_id: &str) -> &'a Value {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn libreoffice_link_dependencies_are_exact_files_under_independently_approved_bases() -> Result<()> {
+fn libreoffice_link_dependencies_are_exact_files_under_independently_approved_bases() -> Result<()>
+{
     use quicksave_platform::SafeRoot;
     use std::sync::Arc;
 
@@ -115,11 +116,19 @@ fn libreoffice_link_dependencies_are_exact_files_under_independently_approved_ba
             let expected = self.local(expected);
             self.links.matches_reviewed_linux_link(&local, &expected)
         }
-        fn list_directory(&mut self, path: &Path, maximum: usize) -> Result<Option<DirectoryEntries>> {
+        fn list_directory(
+            &mut self,
+            path: &Path,
+            maximum: usize,
+        ) -> Result<Option<DirectoryEntries>> {
             let local = self.local(path);
             self.fs.list_directory(&local, maximum)
         }
-        fn read_metadata(&mut self, path: &Path, maximum: usize) -> Result<Option<MetadataDocument>> {
+        fn read_metadata(
+            &mut self,
+            path: &Path,
+            maximum: usize,
+        ) -> Result<Option<MetadataDocument>> {
             let local = self.local(path);
             self.fs.read_metadata(&local, maximum)
         }
@@ -133,23 +142,41 @@ fn libreoffice_link_dependencies_are_exact_files_under_independently_approved_ba
     let print = Path::new(LIBREOFFICE_SYSTEM_CONFIG).join("psprint.conf");
     let bad = Path::new(LIBREOFFICE_THEME_FILES).join("images_retargeted.zip");
     let chain = Path::new(LIBREOFFICE_THEME_FILES).join("images_chain.zip");
-    for path in [launcher_base, LIBREOFFICE_THEME_LINKS, LIBREOFFICE_THEME_FILES,
-        LIBREOFFICE_SYSTEM_CONFIG, "/usr/lib/libreoffice/presets", "/usr/lib/libreoffice/share/psprint"]
-    {
+    for path in [
+        launcher_base,
+        LIBREOFFICE_THEME_LINKS,
+        LIBREOFFICE_THEME_FILES,
+        LIBREOFFICE_SYSTEM_CONFIG,
+        "/usr/lib/libreoffice/presets",
+        "/usr/lib/libreoffice/share/psprint",
+    ] {
         fs::create_dir_all(local(path))?;
     }
     executable(&local("/usr/lib/libreoffice/program/soffice.bin"));
-    fs::write(local("/usr/share/applications/libreoffice-startcenter.desktop"),
-        b"[Desktop Entry]\nType=Application\nName=LibreOffice\nExec=libreoffice %U\n")?;
+    fs::write(
+        local("/usr/share/applications/libreoffice-startcenter.desktop"),
+        b"[Desktop Entry]\nType=Application\nName=LibreOffice\nExec=libreoffice %U\n",
+    )?;
     for path in [&theme, &print, &bad] {
         fs::write(local(path.to_str().unwrap()), b"fixture")?;
     }
-    symlink("../../../../share/libreoffice/share/config/images_example.zip",
-        local(LIBREOFFICE_THEME_LINKS).join("images_example.zip"))?;
-    symlink(local(print.to_str().unwrap()), local("/usr/lib/libreoffice/share/psprint/psprint.conf"))?;
+    symlink(
+        "../../../../share/libreoffice/share/config/images_example.zip",
+        local(LIBREOFFICE_THEME_LINKS).join("images_example.zip"),
+    )?;
+    symlink(
+        local(print.to_str().unwrap()),
+        local("/usr/lib/libreoffice/share/psprint/psprint.conf"),
+    )?;
     // Even another file in the approved theme base is not an acceptable redirect.
-    symlink(local(theme.to_str().unwrap()), local(LIBREOFFICE_THEME_LINKS).join("images_retargeted.zip"))?;
-    symlink(local(chain.to_str().unwrap()), local(LIBREOFFICE_THEME_LINKS).join("images_chain.zip"))?;
+    symlink(
+        local(theme.to_str().unwrap()),
+        local(LIBREOFFICE_THEME_LINKS).join("images_retargeted.zip"),
+    )?;
+    symlink(
+        local(chain.to_str().unwrap()),
+        local(LIBREOFFICE_THEME_LINKS).join("images_chain.zip"),
+    )?;
     symlink("images_example.zip", local(chain.to_str().unwrap()))?;
 
     let pin = |path: &str| -> Result<ApprovedDiscoveryBase> {
@@ -161,7 +188,11 @@ fn libreoffice_link_dependencies_are_exact_files_under_independently_approved_ba
         desktop_directories: vec![PathBuf::from(launcher_base)],
         ..BundleInventoryScope::default()
     };
-    let mut bases = vec![pin("/usr/lib")?, pin(LIBREOFFICE_THEME_FILES)?, pin(LIBREOFFICE_SYSTEM_CONFIG)?];
+    let mut bases = vec![
+        pin("/usr/lib")?,
+        pin(LIBREOFFICE_THEME_FILES)?,
+        pin(LIBREOFFICE_SYSTEM_CONFIG)?,
+    ];
     for expected_approved in [true, false] {
         let mut backend = DebianFixture {
             root: temp.path(),
@@ -187,10 +218,17 @@ fn libreoffice_link_dependencies_are_exact_files_under_independently_approved_ba
         assert!(has_reason(plan, "reviewed_linux_link_unverified"));
         assert_eq!(report["contentScanAuthorized"], false);
         if expected_approved {
-            let target_root = roots(plan).iter().find(|root| root["path"].as_str() == theme.to_str()).unwrap();
+            let target_root = roots(plan)
+                .iter()
+                .find(|root| root["path"].as_str() == theme.to_str())
+                .unwrap();
             assert_eq!(target_root["nativeIdentity"]["kind"], "regular_file");
             assert_eq!(target_root["classification"], "install");
-            assert!(target_root["evidence"].as_array().unwrap().iter().any(|e| e["kind"] == LINUX_REVIEWED_LINK_EVIDENCE));
+            assert!(target_root["evidence"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == LINUX_REVIEWED_LINK_EVIDENCE));
         }
         bases.truncate(1);
     }
@@ -648,14 +686,20 @@ fn steam_shortcut_matches_only_a_verified_installation_with_the_same_id() -> Res
     let orphan = product(&report, "xdg-desktop:orphan.desktop");
     assert!(has_reason(orphan, "steam_shortcut_installation_unverified"));
     assert!(roots(orphan).is_empty() && orphan["sourceIdentity"].is_null());
-    assert!(!has_reason(product(&report, "xdg-desktop:wrapper.desktop"), "steam_shortcut_installation_unverified"));
+    assert!(!has_reason(
+        product(&report, "xdg-desktop:wrapper.desktop"),
+        "steam_shortcut_installation_unverified"
+    ));
 
     // Without an approved Steam scope, even the installed game's shortcut is
     // just a detection. It cannot cause a manifest or an executable to be opened.
     scope.steam_roots.clear();
     let report = run(&mut backend, &scope);
     assert!(plans(&report).is_empty());
-    assert!(has_reason(product(&report, "xdg-desktop:installed.desktop"), "steam_shortcut_installation_unverified"));
+    assert!(has_reason(
+        product(&report, "xdg-desktop:installed.desktop"),
+        "steam_shortcut_installation_unverified"
+    ));
     Ok(())
 }
 
@@ -902,7 +946,10 @@ impl SoftwareBundleBackend for SystemFixture<'_> {
     fn inspect_native(&mut self, path: &Path) -> Result<Option<NativeNode>> {
         self.approved.inspect_native(&self.local(path))
     }
-    fn read_linux_snap_current(&mut self, base: &Path) -> Result<quicksave_platform::NativeLinkStamp> {
+    fn read_linux_snap_current(
+        &mut self,
+        base: &Path,
+    ) -> Result<quicksave_platform::NativeLinkStamp> {
         self.approved.read_linux_snap_current(&self.local(base))
     }
     fn list_directory(&mut self, path: &Path, maximum: usize) -> Result<Option<DirectoryEntries>> {
@@ -921,12 +968,18 @@ fn linux_launcher_fixture(root: &Path, desktop_dirs: &[&str], bases: &[&str]) ->
         desktop_directories: desktop_dirs.iter().map(|path| local(path)).collect(),
         ..BundleInventoryScope::default()
     };
-    let proofs = bases.iter().map(|path| {
-        let path = local(path);
-        let pin = Arc::new(quicksave_platform::SafeRoot::open(&path)?);
-        ApprovedDiscoveryBase::from_pinned(path, pin.clone(), pin.identity()?)
-    }).collect::<Result<Vec<_>>>()?;
-    let mut backend = SystemFixture { root, approved: NativeApprovedBundleBackend::new(&native_scope, &proofs)? };
+    let proofs = bases
+        .iter()
+        .map(|path| {
+            let path = local(path);
+            let pin = Arc::new(quicksave_platform::SafeRoot::open(&path)?);
+            ApprovedDiscoveryBase::from_pinned(path, pin.clone(), pin.identity()?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut backend = SystemFixture {
+        root,
+        approved: NativeApprovedBundleBackend::new(&native_scope, &proofs)?,
+    };
     let scope = BundleInventoryScope {
         desktop_directories: desktop_dirs.iter().map(PathBuf::from).collect(),
         ..BundleInventoryScope::default()
@@ -943,17 +996,32 @@ fn linux_system_desktop_bare_commands_use_only_exact_pinned_executable_leaves() 
     let system_local = "/usr/local/share/applications";
     let user = "/fixture/home/.local/share/applications";
     let dirs = [user, system_local, system];
-    for root in dirs { fs::create_dir_all(local(root))?; }
-    for path in ["/usr/bin/fixture-files", "/usr/local/bin/fixture-files", "/usr/bin/env", "/usr/bin/other"] {
+    for root in dirs {
+        fs::create_dir_all(local(root))?;
+    }
+    for path in [
+        "/usr/bin/fixture-files",
+        "/usr/local/bin/fixture-files",
+        "/usr/bin/env",
+        "/usr/bin/other",
+    ] {
         executable(&local(path));
     }
     symlink("other", local("/usr/bin/linked"))?;
     let entry = |dir: &str, name: &str, command: &str, extra: &str| {
-        fs::write(local(dir).join(format!("{name}.desktop")), format!(
+        fs::write(
+            local(dir).join(format!("{name}.desktop")),
+            format!(
             "[Desktop Entry]\nType=Application\nName=Synthetic launcher\nExec={command}\n{extra}"
-        ))
+        ),
+        )
     };
-    entry(system, "org.fixture.Files", "fixture-files --new-window %U", "")?;
+    entry(
+        system,
+        "org.fixture.Files",
+        "fixture-files --new-window %U",
+        "",
+    )?;
     entry(system_local, "local-files", "fixture-files %U", "")?;
     entry(user, "user-files", "fixture-files", "")?;
     entry(system, "wrapper", "env SOMETHING=value fixture-files", "")?;
@@ -961,9 +1029,16 @@ fn linux_system_desktop_bare_commands_use_only_exact_pinned_executable_leaves() 
     entry(system, "linked", "linked", "")?;
     entry(system, "helper", "fixture-files", "NoDisplay=true\n")?;
 
-    let report = linux_launcher_fixture(temp.path(), &dirs, &[user, system_local, system, "/usr/local/bin", "/usr/bin"])?;
+    let report = linux_launcher_fixture(
+        temp.path(),
+        &dirs,
+        &[user, system_local, system, "/usr/local/bin", "/usr/bin"],
+    )?;
     assert_eq!(plans(&report).len(), 2, "{report}");
-    for (id, runtime) in [("org.fixture.Files", "/usr/bin/fixture-files"), ("local-files", "/usr/local/bin/fixture-files")] {
+    for (id, runtime) in [
+        ("org.fixture.Files", "/usr/bin/fixture-files"),
+        ("local-files", "/usr/local/bin/fixture-files"),
+    ] {
         let plan = product(&report, &format!("xdg-desktop:{id}.desktop"));
         assert_eq!(plan["sourceIdentity"]["canonical_executable"], runtime);
         assert_eq!(roots(plan).len(), 1);
@@ -971,15 +1046,24 @@ fn linux_system_desktop_bare_commands_use_only_exact_pinned_executable_leaves() 
         assert_eq!(roots(plan)[0]["path"], runtime);
         assert_eq!(plan["rootsComplete"], false);
     }
-    let report = linux_launcher_fixture(temp.path(), &dirs, &[user, system_local, system, "/usr/local/bin"])?;
-    assert_eq!(plans(&report).len(), 1, "No /usr/bin runtime without its own approved base");
+    let report = linux_launcher_fixture(
+        temp.path(),
+        &dirs,
+        &[user, system_local, system, "/usr/local/bin"],
+    )?;
+    assert_eq!(
+        plans(&report).len(),
+        1,
+        "No /usr/bin runtime without its own approved base"
+    );
     assert!(roots(product(&report, "xdg-desktop:org.fixture.Files.desktop")).is_empty());
     Ok(())
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn linux_reviewed_snap_runtime_requires_exact_launcher_numeric_revision_and_approved_base() -> Result<()> {
+fn linux_reviewed_snap_runtime_requires_exact_launcher_numeric_revision_and_approved_base(
+) -> Result<()> {
     let temp = temporary();
     let local = |path: &str| temp.path().join(path.trim_start_matches('/'));
     let snap_dir = LINUX_SNAP_DESKTOP_DIRECTORY;
@@ -988,14 +1072,19 @@ fn linux_reviewed_snap_runtime_requires_exact_launcher_numeric_revision_and_appr
     let exec = "/snap/firefox/87/usr/lib/firefox/firefox";
     executable(&local(exec));
     executable(&local("/snap/firefox/41/usr/lib/firefox/firefox"));
-    executable(&local("/snap/thunderbird/93/usr/lib/thunderbird/thunderbird"));
+    executable(&local(
+        "/snap/thunderbird/93/usr/lib/thunderbird/thunderbird",
+    ));
     let link = local(FIREFOX_SNAP).join("current");
     symlink("87", &link)?;
     symlink("93", local(THUNDERBIRD_SNAP).join("current"))?;
     let entry = "[Desktop Entry]\nType=Application\nName=Fixture Firefox\nX-SnapInstanceName=firefox\nExec=/snap/bin/firefox %U\n";
     fs::write(&launcher, entry)?;
     fs::write(local(snap_dir).join("lookalike.desktop"), entry)?;
-    fs::write(local(snap_dir).join("thunderbird_thunderbird.desktop"), entry.replace("firefox", "thunderbird"))?;
+    fs::write(
+        local(snap_dir).join("thunderbird_thunderbird.desktop"),
+        entry.replace("firefox", "thunderbird"),
+    )?;
     let discover = |bases: &[&str]| linux_launcher_fixture(temp.path(), &[snap_dir], bases);
     let bases = [snap_dir, FIREFOX_SNAP, THUNDERBIRD_SNAP];
     let report = discover(&bases)?;
@@ -1012,15 +1101,27 @@ fn linux_reviewed_snap_runtime_requires_exact_launcher_numeric_revision_and_appr
     for target in ["/snap/firefox/87", "../thunderbird/93", "087", "87/usr"] {
         fs::remove_file(&link)?;
         symlink(target, &link)?;
-        assert!(roots(&firefox(&discover(&bases)?)).is_empty(), "adopted link {target}");
+        assert!(
+            roots(&firefox(&discover(&bases)?)).is_empty(),
+            "adopted link {target}"
+        );
     }
     fs::remove_file(&link)?;
     symlink("87", &link)?;
     fs::remove_file(local(exec))?;
     symlink("../../../../41/usr/lib/firefox/firefox", local(exec))?;
-    assert!(roots(&firefox(&discover(&bases)?)).is_empty(), "followed an executable link");
-    fs::write(launcher, entry.replace("/snap/bin/firefox", "env /snap/bin/firefox"))?;
-    assert!(has_reason(&firefox(&discover(&bases)?), "snap_launcher_mismatch"));
+    assert!(
+        roots(&firefox(&discover(&bases)?)).is_empty(),
+        "followed an executable link"
+    );
+    fs::write(
+        launcher,
+        entry.replace("/snap/bin/firefox", "env /snap/bin/firefox"),
+    )?;
+    assert!(has_reason(
+        &firefox(&discover(&bases)?),
+        "snap_launcher_mismatch"
+    ));
     Ok(())
 }
 

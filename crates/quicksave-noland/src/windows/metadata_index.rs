@@ -574,7 +574,11 @@ fn overlaps(a: &Path, b: &Path) -> Result<bool> {
         .to_owned();
     Ok(a == b || a.starts_with(&(b.clone() + "\\")) || b.starts_with(&(a + "\\")))
 }
-fn scope_overlaps(path: &Path, leaves: Option<&BTreeSet<String>>, excluded: &Path) -> Result<bool> {
+pub(super) fn scope_overlaps(
+    path: &Path,
+    leaves: Option<&BTreeSet<String>>,
+    excluded: &Path,
+) -> Result<bool> {
     match leaves {
         None => overlaps(path, excluded),
         Some(leaves) => {
@@ -629,39 +633,9 @@ fn safe_relative(path: &str) -> Result<()> {
     }
     Ok(())
 }
-fn validate_metadata_app_id(id: &str) -> Result<()> {
-    let Some(registry) = id.strip_prefix("windows-registry:") else {
-        return validate_id(id);
-    };
-    // This is the discovery planner's opaque product ID, not a filesystem path
-    // or a name to use for native opens. Preserve its exact signed spelling.
-    let (hive, key) = registry
-        .split_once(':')
-        .context("native registry app ID lacks hive")?;
-    let leaf = [
-        "software\\microsoft\\windows\\currentversion\\uninstall\\",
-        "software\\wow6432node\\microsoft\\windows\\currentversion\\uninstall\\",
-    ]
-    .into_iter()
-    .find_map(|prefix| key.strip_prefix(prefix));
-    ensure!(
-        id.len() <= 512
-            && matches!(hive, "HKEY_CURRENT_USER" | "HKEY_LOCAL_MACHINE")
-            && !key
-                .chars()
-                .any(|c| c.is_control() || c.is_ascii_uppercase())
-            && leaf.is_some_and(|leaf| !leaf.is_empty()
-                && leaf.len() <= 255
-                && !leaf.contains('\\')
-                && !matches!(leaf, "." | "..")),
-        "invalid native registry application identity"
-    );
-    Ok(())
-}
-
 fn pin_roots(record: &Value) -> Result<Vec<Arc<BoundRoot>>> {
     let app: AppIdentity = serde_json::from_value(record["sourceIdentity"].clone())?;
-    validate_metadata_app_id(&app.app_id.0)?;
+    validate_app_id(&app.app_id.0)?;
     ensure!(
         !app.app_id.0.starts_with("quicksave.observed:") && record["tracked"] == true,
         "unconfirmed native source identity"
@@ -716,26 +690,7 @@ fn pin_roots(record: &Value) -> Result<Vec<Arc<BoundRoot>>> {
             role != NativeRootRole::Installer || allowed_files.is_some(),
             "installer requires exact leaves"
         );
-        for prior in &roots {
-            ensure!(
-                !match &allowed_files {
-                    None =>
-                        scope_overlaps(&prior.spec.path, prior.spec.allowed_files.as_ref(), &path)?,
-                    Some(leaves) => {
-                        let mut overlap = false;
-                        for leaf in leaves {
-                            overlap |= scope_overlaps(
-                                &prior.spec.path,
-                                prior.spec.allowed_files.as_ref(),
-                                &path.join(leaf),
-                            )?;
-                        }
-                        overlap
-                    }
-                },
-                "overlapping native roots"
-            );
-        }
+        check_overlap(&roots, &path, allowed_files.as_ref())?;
         roots.push(Arc::new(BoundRoot {
             spec: RootSpec {
                 logical: logical_token(&app.app_id.0, &id),
@@ -746,10 +701,35 @@ fn pin_roots(record: &Value) -> Result<Vec<Arc<BoundRoot>>> {
                 role,
             },
             handle,
-            scope: ScopeIds::default(),
         }));
     }
     Ok(roots)
+}
+pub(super) fn check_overlap(
+    roots: &[Arc<BoundRoot>],
+    path: &Path,
+    leaves: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    for prior in roots {
+        let overlaps_prior = |candidate: &Path| {
+            scope_overlaps(
+                &prior.spec.path,
+                prior.spec.allowed_files.as_ref(),
+                candidate,
+            )
+        };
+        if let Some(leaves) = leaves {
+            for leaf in leaves {
+                ensure!(
+                    !overlaps_prior(&path.join(leaf))?,
+                    "overlapping native roots"
+                );
+            }
+        } else {
+            ensure!(!overlaps_prior(path)?, "overlapping native roots");
+        }
+    }
+    Ok(())
 }
 fn check_roots_current(roots: &[Arc<BoundRoot>]) -> Result<()> {
     for root in roots {
@@ -1944,7 +1924,7 @@ fn collect_entries(
                                     path: Cow::Owned(node.path),
                                     kind: &node.kind,
                                     size: node.size,
-                                    stamp: &node.stamp,
+                                    stamp: &node.stamp.into(),
                                     has_link: node.link_target_hash.is_some(),
                                 },
                                 &mut *inspect,

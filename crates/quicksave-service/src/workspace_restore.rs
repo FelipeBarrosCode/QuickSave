@@ -32,6 +32,7 @@ fn conflict_inventory(raw: &Value, files: u64) -> Result<Value> {
     let replacements = optional_count("replacementCount")?;
     let metadata = optional_count("metadataChangeCount")?;
     let tombstones = optional_count("tombstoneCount")?;
+    let removals = optional_count("removalCount")?;
     let mut root_conflicts = 0u64;
     let mut root_metadata = 0u64;
     let root_count = match raw.get("rootChanges") {
@@ -72,6 +73,7 @@ fn conflict_inventory(raw: &Value, files: u64) -> Result<Value> {
     let conflicts = blocking
         .checked_add(replacements)
         .and_then(|n| n.checked_add(metadata))
+        .and_then(|n| n.checked_add(removals))
         .ok_or_else(|| anyhow!("Native restore conflict count overflow"))?;
     let file_targets = files
         .checked_add(tombstones)
@@ -83,6 +85,7 @@ fn conflict_inventory(raw: &Value, files: u64) -> Result<Value> {
         blocking >= root_conflicts
             && metadata >= root_metadata
             && replacements <= files
+            && removals <= tombstones
             && conflicts <= all_targets
             && conflicts - root_conflicts - root_metadata <= file_targets,
         "Native restore conflict inventory is inconsistent"
@@ -90,6 +93,7 @@ fn conflict_inventory(raw: &Value, files: u64) -> Result<Value> {
     Ok(json!({
         "conflictCount":conflicts, "blockingConflicts":blocking,
         "replacementCount":replacements, "metadataChangeCount":metadata,
+        "removalCount":removals,
         "rootChangeCount":root_count, "rootConflictCount":root_conflicts,
         "rootMetadataChangeCount":root_metadata,
     }))
@@ -248,6 +252,14 @@ impl WorkspaceService {
             .as_u64()
             .ok_or_else(|| anyhow!("Native restore file count is missing"))?;
         let inventory = conflict_inventory(&raw, count)?;
+        let removals = inventory["removalCount"].as_u64().unwrap();
+        ensure!(
+            removals == 0
+                || (params["applyDeletionState"] == true
+                    && params["mode"] == "replace"
+                    && params.get("fileIds").is_none()),
+            "The restore preview includes unrequested local removals"
+        );
         let conflicts = inventory["conflictCount"].as_u64().unwrap();
         for (field, value) in inventory.as_object().unwrap() {
             summary[field] = value.clone();
@@ -306,7 +318,10 @@ impl WorkspaceService {
             let mut conflicts = Vec::new();
             for entry in &entries {
                 let action = entry["action"].as_str().unwrap_or("");
-                if matches!(action, "replace" | "metadata" | "conflict" | "delete") {
+                if matches!(
+                    action,
+                    "replace" | "metadata" | "conflict" | "delete" | "remove"
+                ) {
                     let path = entry
                         .get("destinationPath")
                         .or_else(|| entry.get("path"))
@@ -318,7 +333,7 @@ impl WorkspaceService {
                     );
                     conflicts.push(json!({"path":path,"reason":match action {
                         "metadata" => "Existing metadata will be changed",
-                        "delete" => "An authenticated deletion-state entry needs acknowledgement",
+                        "delete" | "remove" => "This existing local file will be removed",
                         "replace" => "An existing entry will be replaced",
                         _ => "This existing entry blocks the frozen restore plan",
                     }}));

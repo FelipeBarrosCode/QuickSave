@@ -78,11 +78,7 @@ fn verify_index(shared: &Shared, app: &Runtime, tracking_checked: bool) -> Resul
     let Some(source) = &app.record.bundle_index_source else {
         return Ok(false);
     };
-    let identity = blake3::hash(format!("{}:{}", app.record.id, source.snapshot_identity).as_bytes())
-        .to_hex();
-    if app.index_identity.as_deref() != Some(identity.as_str())
-        || app.record.pending_references().next().is_some()
-    {
+    if app.indexed_identity().is_none() || app.record.pending_references().next().is_some() {
         return Ok(false);
     }
     let scope = app.record.tracking_scope();
@@ -132,7 +128,9 @@ fn find_claims<'a>(
                         .allowed_files
                         .as_ref()
                         .is_some_and(|leaves| !leaves.contains(relative))
-                    || !rows.iter().any(|target| claims[target.row].could_change(id))
+                    || !rows
+                        .iter()
+                        .any(|target| claims[target.row].could_change(id))
                 {
                     continue;
                 }
@@ -148,7 +146,7 @@ fn find_claims<'a>(
                             && (target.root.path != root.path
                                 || target.root.identity == root.identity)
                             && claims[target.row].could_change(id))
-                            .then_some(target.row)
+                        .then_some(target.row)
                     }));
                 }
             }
@@ -180,7 +178,10 @@ pub(super) fn project_page(
     source: &Runtime,
     page: &[(&model::Node, &str)],
 ) -> Vec<Value> {
-    let mut files: Vec<_> = page.iter().map(|(node, status)| node.item(status)).collect();
+    let mut files: Vec<_> = page
+        .iter()
+        .map(|(node, status)| node.item(status))
+        .collect();
     if !source.record.is_unassigned_source() {
         return files;
     }
@@ -225,7 +226,9 @@ pub(super) fn project_page(
         return files;
     };
     // The page's own tracking grant was already checked by file_listing.
-    if !claims.iter().any(|claim| matches!(claim, Claim::Unique { .. }))
+    if !claims
+        .iter()
+        .any(|claim| matches!(claim, Claim::Unique { .. }))
         || !verify_index(shared, source, true).unwrap_or(false)
         || !usable(source, uncertainty)
         || shared.uncertainty_epoch.load(Acquire) != uncertainty
@@ -237,7 +240,9 @@ pub(super) fn project_page(
             continue;
         };
         if !usable(app, uncertainty)
-            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-@".contains(&b))
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:-@".contains(&b))
         {
             continue;
         }
@@ -277,21 +282,32 @@ mod tests {
             Ok(Vec::new())
         }
         fn save_record(&self, _: &Value) -> Result<()> {
-            self.writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
         fn issue_grant(&self, kind: &str, scope: &Value) -> Result<Value> {
             Ok(json!(bundle::digest(&json!([kind, scope]))?))
         }
         fn verify_grant(&self, kind: &str, scope: &Value, grant: &Value) -> Result<bool> {
-            let id = scope["softwareId"].as_str().or(scope["tracking"]["softwareId"].as_str());
-            self.checks.lock().unwrap().push((kind.into(), id.unwrap_or_default().into()));
+            let id = scope["softwareId"]
+                .as_str()
+                .or(scope["tracking"]["softwareId"].as_str());
+            self.checks
+                .lock()
+                .unwrap()
+                .push((kind.into(), id.unwrap_or_default().into()));
             Ok(grant == &self.issue_grant(kind, scope)?
-                && !grant.as_str().is_some_and(|proof| self.denied.lock().unwrap().contains(proof)))
+                && !grant
+                    .as_str()
+                    .is_some_and(|proof| self.denied.lock().unwrap().contains(proof)))
         }
         fn revoke_grant(&self, kind: &str, scope: &Value) -> Result<()> {
             let grant = self.issue_grant(kind, scope)?;
-            self.denied.lock().unwrap().insert(grant.as_str().unwrap().into());
+            self.denied
+                .lock()
+                .unwrap()
+                .insert(grant.as_str().unwrap().into());
             Ok(())
         }
         fn provider_writable(&self, _: &str) -> Result<bool> {
@@ -316,7 +332,12 @@ mod tests {
             policy.supports_metadata_snapshots = true;
             let store = Arc::new(Store::default());
             let tracker = Tracker::open_impl(store.clone(), Arc::new(|_| Ok(())), policy, false)?;
-            Ok(Self { tracker, store, base, _temp: temp })
+            Ok(Self {
+                tracker,
+                store,
+                base,
+                _temp: temp,
+            })
         }
 
         fn dir(&self, path: &str) -> Result<PathBuf> {
@@ -359,7 +380,10 @@ mod tests {
             }))?;
             let rows = report["bundles"].as_array().unwrap();
             assert_eq!(rows.len(), candidates.len(), "{report}");
-            Ok(rows.iter().map(|row| row["id"].as_str().unwrap().into()).collect())
+            Ok(rows
+                .iter()
+                .map(|row| row["id"].as_str().unwrap().into())
+                .collect())
         }
     }
 
@@ -383,7 +407,12 @@ mod tests {
     }
 
     fn row<'a>(page: &'a Value, path: &str) -> &'a Value {
-        page["files"].as_array().unwrap().iter().find(|file| file["path"] == path).unwrap()
+        page["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|file| file["path"] == path)
+            .unwrap()
     }
 
     fn unassigned(file: &Value) {
@@ -410,7 +439,11 @@ mod tests {
         ));
         let owners = f.enroll(&[
             candidate("fixture-installation", Some(CANONICAL_ID), &owner)?,
-            candidate("unrelated-installation", Some("desktop:unrelated"), &unrelated)?,
+            candidate(
+                "unrelated-installation",
+                Some("desktop:unrelated"),
+                &unrelated,
+            )?,
         ])?;
         f.store.checks.lock().unwrap().clear();
         let counters = f.tracker.performance_counters();
@@ -419,19 +452,30 @@ mod tests {
         let expected = json!({"id":CANONICAL_ID,"name":NAME});
         let owned = row(&page, "owned/nested/save.dat");
         assert_eq!(owned["softwareOwner"], expected);
-        assert_eq!(row(&page, "owned/nested/other.dat")["softwareOwner"], expected);
+        assert_eq!(
+            row(&page, "owned/nested/other.dat")["softwareOwner"],
+            expected
+        );
         unassigned(row(&page, &format!("{NAME}/save.dat")));
         assert!(row(&page, "owned/nested").get("softwareOwner").is_none());
-        assert_eq!(owned["id"], model::file_id(owned["rootId"].as_str().unwrap(), "owned/nested/save.dat"));
+        assert_eq!(
+            owned["id"],
+            model::file_id(owned["rootId"].as_str().unwrap(), "owned/nested/save.dat")
+        );
         assert_eq!(f.tracker.performance_counters(), counters);
         assert_eq!(f.store.writes.load(Acquire), writes);
         {
             let checks = f.store.checks.lock().unwrap();
             assert_eq!(
-                checks.iter().filter(|(kind, id)| kind == "tracking" && id == &owners[0]).count(),
+                checks
+                    .iter()
+                    .filter(|(kind, id)| kind == "tracking" && id == &owners[0])
+                    .count(),
                 1
             );
-            assert!(checks.iter().all(|(_, id)| id != &legacy[0] && id != &owners[1]));
+            assert!(checks
+                .iter()
+                .all(|(_, id)| id != &legacy[0] && id != &owners[1]));
         }
 
         let mut cursor = None;
@@ -441,7 +485,10 @@ mod tests {
             cursor = next["nextCursor"].as_str().map(str::to_owned);
         }
         assert!(cursor.is_none());
-        let leaves = f.index(&f.tracker.add_files(&json!({"paths":[owner.join("save.dat")]}))?)?;
+        let leaves = f.index(
+            &f.tracker
+                .add_files(&json!({"paths":[owner.join("save.dat")]}))?,
+        )?;
         let picked = f.tracker.file_listing(&leaves, None, 20)?;
         assert_eq!(picked["files"].as_array().unwrap().len(), 1);
         assert_eq!(row(&picked, "save.dat")["softwareOwner"], expected);
@@ -461,13 +508,37 @@ mod tests {
         ])?;
         let browse = || f.tracker.file_listing(&manual, None, 1);
         assert_eq!(browse()?["files"][0]["softwareOwner"]["id"], CANONICAL_ID);
-        let second = f.enroll(&[candidate("another-install", Some("desktop:another-editor"), &root)?])?;
+        let second = f.enroll(&[candidate(
+            "another-install",
+            Some("desktop:another-editor"),
+            &root,
+        )?])?;
         unassigned(&browse()?["files"][0]);
         {
             let apps = f.tracker.shared.apps()?;
-            f.store.revoke_grant("tracking", &apps[&second[0]].record.tracking_scope())?;
+            f.store
+                .revoke_grant("tracking", &apps[&second[0]].record.tracking_scope())?;
         }
         assert_eq!(browse()?["files"][0]["softwareOwner"]["id"], CANONICAL_ID);
+        Ok(())
+    }
+
+    fn mutate_and_scan(
+        f: &Fixture,
+        manual: &str,
+        mutate: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<()> {
+        let approved = f.tracker.shared.apps()?[manual].record.roots[0].clone();
+        let session = f.tracker.shared.io.sessions.acquire(&approved);
+        let revision = session
+            .as_ref()
+            .map(|session| session.test_revision())
+            .transpose()?;
+        mutate()?;
+        if let (Some(session), Some(revision)) = (session, revision) {
+            session.wait_for_test_revision(revision)?;
+        }
+        f.tracker.scan_metadata(manual)?;
         Ok(())
     }
 
@@ -481,15 +552,36 @@ mod tests {
         let owners = f.enroll(&[candidate("fixture-install", Some(CANONICAL_ID), &root)?])?;
         let owner = &owners[0];
         let browse = || f.tracker.file_listing(&manual, None, 20);
-        assert_eq!(row(&browse()?, "save.dat")["softwareOwner"]["id"], CANONICAL_ID);
+        assert_eq!(
+            row(&browse()?, "save.dat")["softwareOwner"]["id"],
+            CANONICAL_ID
+        );
         let grants = {
             let apps = f.tracker.shared.apps()?;
             let record = &apps[owner].record;
             [
                 record.tracking_grant.clone(),
-                record.auto_enrollment.as_ref().unwrap().policy_grant.clone(),
-                record.bundle_index_source.as_ref().unwrap().index.grant.clone(),
-                apps[&manual].record.bundle_index_source.as_ref().unwrap().manifest.grant.clone(),
+                record
+                    .auto_enrollment
+                    .as_ref()
+                    .unwrap()
+                    .policy_grant
+                    .clone(),
+                record
+                    .bundle_index_source
+                    .as_ref()
+                    .unwrap()
+                    .index
+                    .grant
+                    .clone(),
+                apps[&manual]
+                    .record
+                    .bundle_index_source
+                    .as_ref()
+                    .unwrap()
+                    .manifest
+                    .grant
+                    .clone(),
             ]
         };
         for grant in grants {
@@ -498,7 +590,13 @@ mod tests {
             unassigned(row(&browse()?, "save.dat"));
             f.store.denied.lock().unwrap().remove(proof);
         }
-        f.tracker.shared.apps()?.get_mut(owner).unwrap().scheduler.paused = true;
+        f.tracker
+            .shared
+            .apps()?
+            .get_mut(owner)
+            .unwrap()
+            .scheduler
+            .paused = true;
         unassigned(row(&browse()?, "save.dat"));
         {
             let mut apps = f.tracker.shared.apps()?;
@@ -518,17 +616,22 @@ mod tests {
             let mut apps = f.tracker.shared.apps()?;
             let app = apps.get_mut(owner).unwrap();
             app.record.authorization_pending = false;
-            app.event_epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            app.event_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
         unassigned(row(&browse()?, "save.dat"));
         f.tracker.scan_metadata(owner)?;
-        assert_eq!(row(&browse()?, "save.dat")["softwareOwner"]["id"], CANONICAL_ID);
+        assert_eq!(
+            row(&browse()?, "save.dat")["softwareOwner"]["id"],
+            CANONICAL_ID
+        );
 
         // Same exact path and length, but a new native file identity. Keep the
         // old inode allocated so the filesystem cannot reuse it in this test.
-        fs::rename(&path, root.join("old.dat"))?;
-        fs::write(&path, b"fixture")?;
-        f.tracker.scan_metadata(&manual)?;
+        mutate_and_scan(&f, &manual, || {
+            fs::rename(&path, root.join("old.dat"))?;
+            fs::write(&path, b"fixture")
+        })?;
         unassigned(row(&browse()?, "save.dat"));
         unassigned(row(&browse()?, "old.dat"));
         Ok(())
@@ -548,10 +651,12 @@ mod tests {
             let app = apps.get_mut(&manual).unwrap();
             app.baseline = app.current.clone();
         }
-        fs::remove_file(root.join("deleted.dat"))?;
-        f.tracker.scan_metadata(&manual)?;
+        mutate_and_scan(&f, &manual, || fs::remove_file(root.join("deleted.dat")))?;
         let page = f.tracker.file_listing(&manual, None, 20)?;
-        assert_eq!(row(&page, "retained.dat")["softwareOwner"]["id"], CANONICAL_ID);
+        assert_eq!(
+            row(&page, "retained.dat")["softwareOwner"]["id"],
+            CANONICAL_ID
+        );
         let deleted = row(&page, "deleted.dat");
         let link = row(&page, "link.dat");
         assert_eq!(deleted["status"], "deleted");
@@ -567,9 +672,15 @@ mod tests {
         let root = f.dir("owned")?;
         fs::write(root.join("save.dat"), b"fixture")?;
         let manual = f.folder(&root)?;
-        let candidates = (0..=MAX_OWNER_CHECKS).map(|i| {
-            candidate(&format!("fixture-install-{i}"), Some(&format!("desktop:fixture-{i}")), &root)
-        }).collect::<Result<Vec<_>>>()?;
+        let candidates = (0..=MAX_OWNER_CHECKS)
+            .map(|i| {
+                candidate(
+                    &format!("fixture-install-{i}"),
+                    Some(&format!("desktop:fixture-{i}")),
+                    &root,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut owners = f.enroll(&candidates)?;
         owners.sort();
         // The first and last owners are valid. A truncated search would see
@@ -577,13 +688,20 @@ mod tests {
         {
             let apps = f.tracker.shared.apps()?;
             for id in &owners[1..MAX_OWNER_CHECKS] {
-                f.store.revoke_grant("tracking", &apps[id].record.tracking_scope())?;
+                f.store
+                    .revoke_grant("tracking", &apps[id].record.tracking_scope())?;
             }
         }
         f.store.checks.lock().unwrap().clear();
         unassigned(&f.tracker.file_listing(&manual, None, 1)?["files"][0]);
         let calls = f.store.checks.lock().unwrap();
-        assert_eq!(calls.iter().filter(|(kind, id)| kind == "tracking" && id != &manual).count(), MAX_OWNER_CHECKS);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(kind, id)| kind == "tracking" && id != &manual)
+                .count(),
+            MAX_OWNER_CHECKS
+        );
         assert!(calls.iter().all(|(_, id)| id != owners.last().unwrap()));
         Ok(())
     }

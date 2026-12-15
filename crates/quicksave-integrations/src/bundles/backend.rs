@@ -268,7 +268,10 @@ pub trait SoftwareBundleBackend {
     }
     /// Observe the link itself at one reviewed Snap installation base. The
     /// planner must validate the revision and independently open its file.
-    fn read_linux_snap_current(&mut self, _base: &Path) -> Result<quicksave_platform::NativeLinkStamp> {
+    fn read_linux_snap_current(
+        &mut self,
+        _base: &Path,
+    ) -> Result<quicksave_platform::NativeLinkStamp> {
         bail!("this backend cannot inspect the Snap revision link")
     }
     fn list_directory(&mut self, path: &Path, maximum: usize) -> Result<Option<DirectoryEntries>>;
@@ -431,7 +434,10 @@ impl SoftwareBundleBackend for NativeFilesystemBackend {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_linux_snap_current(&mut self, base: &Path) -> Result<quicksave_platform::NativeLinkStamp> {
+    fn read_linux_snap_current(
+        &mut self,
+        base: &Path,
+    ) -> Result<quicksave_platform::NativeLinkStamp> {
         validate_path(base)?;
         quicksave_platform::SafeRoot::open(base)?.read_link("current")
     }

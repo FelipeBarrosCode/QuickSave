@@ -606,6 +606,10 @@ struct PendingWorkScope<'a> {
     selected_ids_hash: &'a str,
     deleted_ids_hash: &'a str,
     original_reference_hash: &'a str,
+    #[serde(default)]
+    original_bytes: Option<u64>,
+    #[serde(default)]
+    metadata_bytes: Option<u64>,
     capture_receipt_hash: &'a str,
     frame_hash: &'a str,
     name: &'a str,
@@ -660,7 +664,18 @@ pub(crate) fn validate_pending_work_reference(value: &Value, software_id: &str) 
         "native work reference must name one private work-file leaf"
     );
     ensure!(
-        reference.bytes > 0 && reference.bytes <= MAX_PENDING_WORK_FRAME_BYTES,
+        reference.bytes > 0
+            && reference.bytes <= MAX_PENDING_WORK_FRAME_BYTES
+            && scope
+                .original_bytes
+                .is_none_or(|bytes| scope.stage == "source_receipt_accepted"
+                    && bytes > 0
+                    && bytes <= MAX_PENDING_WORK_FRAME_BYTES - reference.bytes)
+            && scope.metadata_bytes.is_none_or(|bytes| bytes > 0
+                && bytes
+                    <= MAX_PENDING_WORK_FRAME_BYTES
+                        - reference.bytes
+                        - scope.original_bytes.unwrap_or(0)),
         "native work reference exceeds its frame byte bound"
     );
     ensure!(
@@ -1196,6 +1211,12 @@ pub(crate) fn validate_pending_work_quota<'a>(
                     .as_u64()
                     .context("invalid native frame size")?,
             )
+            .and_then(|sum| {
+                sum.checked_add(reference["scope"]["originalBytes"].as_u64().unwrap_or(0))
+            })
+            .and_then(|sum| {
+                sum.checked_add(reference["scope"]["metadataBytes"].as_u64().unwrap_or(0))
+            })
             .context("native frame aggregate byte count overflow")?;
         ensure!(
             names.len() <= MAX_PENDING_WORK_FRAMES && pending_bytes <= MAX_PENDING_WORK_FRAME_BYTES,

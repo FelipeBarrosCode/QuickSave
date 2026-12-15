@@ -9,8 +9,37 @@ use std::sync::atomic::{AtomicBool, Ordering};
 mod automatic_ceilings;
 mod streaming;
 
+#[cfg(all(test, unix))]
+pub(super) fn fixture_authority(
+    path: &Path,
+    operation: Uuid,
+) -> Arc<dyn crate::native_retry::NativeRetryAuthority> {
+    streaming::fixture_authority(path, operation)
+}
+
 const BATCH_FILES: usize = 1024;
 const BATCH_BYTES: u64 = 256 * 1024 * 1024;
+
+// std::fs::Metadata carries the complete Unix identity, but not FILE_ID_128.
+// Keep the source pipeline's single observation per boundary on each platform.
+#[cfg(windows)]
+type CaptureMetadata = SourceMetadata;
+#[cfg(not(windows))]
+type CaptureMetadata = std::fs::Metadata;
+
+fn capture_metadata(file: &std::fs::File) -> Result<CaptureMetadata> {
+    #[cfg(windows)]
+    return SourceMetadata::from_file(file);
+    #[cfg(not(windows))]
+    Ok(file.metadata()?)
+}
+
+fn capture_stamp(metadata: &CaptureMetadata) -> Result<crate::native_capture::NativeCaptureStamp> {
+    #[cfg(windows)]
+    return crate::native_capture::NativeCaptureStamp::from_source_metadata(metadata);
+    #[cfg(not(windows))]
+    crate::native_capture::NativeCaptureStamp::from_metadata(metadata)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Identity {
@@ -27,10 +56,26 @@ struct Identity {
 impl Identity {
     fn read(job: &HashJob) -> Result<Self> {
         let file = open_regular_nofollow(job.staged.as_deref().unwrap_or(&job.source))?;
-        let meta = file.metadata()?;
-        Ok(Self::from_metadata(&meta))
+        Self::from_capture_metadata(&capture_metadata(&file)?)
     }
 
+    fn from_capture_metadata(meta: &CaptureMetadata) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            let stamp = capture_stamp(meta)?;
+            Ok(Self {
+                size: meta.len(),
+                mtime: meta.mtime_ns(),
+                native_stamp: Some(stamp),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self::from_metadata(meta))
+        }
+    }
+
+    #[cfg(not(windows))]
     fn from_metadata(meta: &std::fs::Metadata) -> Self {
         Self {
             size: meta.len(),
@@ -168,23 +213,24 @@ impl State {
     ) -> Result<Self> {
         let mut state = Self::new(jobs, snapshot, budget)?;
         state.streaming = true;
-        // Docker's descriptor queue distributes even a small app across readers.
-        // Freeze smaller native ranges once, rather than letting a sub-1,024-file
-        // app serialize behind one range. Retries never repartition these IDs.
-        let max_files =
-            if !state.jobs.is_empty() && state.jobs.iter().all(|(job, _)| job.native_direct) {
-                state
-                    .jobs
-                    .len()
-                    .div_ceil(state.budget.hashing.max(1))
-                    .clamp(1, BATCH_FILES)
-            } else {
-                BATCH_FILES
-            };
-        state.ranges = noland_storage::streaming_upload::capture_ranges(
-            state.jobs.iter().map(|(_, identity)| identity.size),
-            max_files,
-        );
+        // Source: No Land cc405b1b8cb5b40e6bc18337f446015ba2d02624,
+        // backup/capture_pipeline.rs::State::new_streaming.
+        state.ranges.clear();
+        let mut start = 0;
+        while start < state.jobs.len() {
+            let mut end = start;
+            let mut bytes = 0u64;
+            while end < state.jobs.len() && end - start < BATCH_FILES {
+                let size = state.jobs[end].1.size;
+                if end > start && bytes.saturating_add(size) > 32 * 1024 * 1024 {
+                    break;
+                }
+                bytes = bytes.saturating_add(size);
+                end += 1;
+            }
+            state.ranges.push((start, end));
+            start = end;
+        }
         Ok(state)
     }
 }
@@ -211,6 +257,49 @@ fn batch_path(agent: &StateAgent, operation: Uuid, index: usize) -> PathBuf {
         .join(format!("{index}.enc"))
 }
 
+/// Same source metadata decoder for prepared state and streaming receipts.
+/// Windows reads hold a private no-follow file handle and bound ciphertext.
+pub(super) fn read_metadata<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    master: &MasterKey,
+    aad: &str,
+) -> Result<Option<T>> {
+    #[cfg(windows)]
+    {
+        use std::io::Read;
+        let source = match SourcePath::new(path).and_then(|source| source.open_private_object()) {
+            Ok(file) => file,
+            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        let limit = noland_storage::MAX_METADATA_BYTES + (1 << 20);
+        source.take(limit + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(StateError::Integrity(
+                "native capture receipt exceeds its bound".into(),
+            ));
+        }
+        return Ok(Some(noland_storage::open_metadata(
+            &noland_crypto::derive_keys(master).manifest,
+            aad.as_bytes(),
+            bytes,
+        )?));
+    }
+    #[cfg(not(windows))]
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(noland_storage::open_metadata(
+            &noland_crypto::derive_keys(master).manifest,
+            aad.as_bytes(),
+            bytes,
+        )?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn write_batch(
     path: &Path,
     aad: &str,
@@ -219,7 +308,10 @@ fn write_batch(
 ) -> Result<()> {
     use std::io::Write;
     let parent = path.parent().expect("batch parent");
+    #[cfg(not(windows))]
     std::fs::create_dir_all(parent)?;
+    #[cfg(windows)]
+    let native = noland_cas::native::PrivateRoot::create(parent)?;
     let bytes = noland_storage::seal_metadata(
         &noland_crypto::derive_keys(master).manifest,
         aad.as_bytes(),
@@ -227,20 +319,51 @@ fn write_batch(
     )?
     .envelope;
     disk::ensure_space(parent, bytes.len() as u64)?;
-    let partial = path.with_extension("partial");
-    let mut file = std::fs::File::create(&partial)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    std::fs::rename(partial, path)?;
-    // Persist all V3 directory levels beneath the already durable packs root.
-    for directory in parent
-        .ancestors()
-        .take(4)
-        .filter(|p| !p.as_os_str().is_empty())
+    #[cfg(windows)]
     {
-        std::fs::File::open(directory)?.sync_all()?;
+        let leaf = path
+            .file_name()
+            .and_then(|leaf| leaf.to_str())
+            .ok_or_else(|| {
+                StateError::UnsafePath("native capture receipt filename is invalid".into())
+            })?;
+        // Capture range/sequence receipts are immutable. Reuse the existing
+        // native CAS publication adapter, including protected creation and real
+        // Windows directory/volume barriers; no path-based rename fallback.
+        let (mut staged, mut file) = noland_cas::native::StagedFile::create(&native, leaf)?;
+        file.write_all(&bytes)?;
+        staged.check_writer(&file)?;
+        file.sync_all()?;
+        drop(file);
+        staged.publish(bytes.len() as u64)?;
+        for directory in parent
+            .ancestors()
+            .take(4)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            noland_snapshot::native_metadata::flush_directory(
+                &SourcePath::new(directory)?.open_directory()?,
+            )?;
+        }
+        return Ok(());
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let partial = path.with_extension("partial");
+        let mut file = std::fs::File::create(&partial)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        std::fs::rename(partial, path)?;
+        // Persist all V3 directory levels beneath the already durable packs root.
+        for directory in parent
+            .ancestors()
+            .take(4)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            std::fs::File::open(directory)?.sync_all()?;
+        }
+        Ok(())
+    }
 }
 
 struct Capture {
@@ -564,6 +687,7 @@ pub(super) async fn run_with_repository_claim(
         let mut manifest = BundleManifest::new(prepared.manifest.app.clone(), prepared.manifest.source.clone(), prepared.manifest.mode);
         manifest.bundle_id = prepared.manifest.bundle_id;
         let part = PreparedBackup {
+            live_verified_packs: Default::default(),
             version: 1, storage_id: prepared.storage_id.clone(), manifest,
             pack_index: Vec::new(), pack_files: Vec::new(), new_pack_entries: Vec::new(), cas_observations: Vec::new(),
             trusted_states: Vec::new(), pending_mutations: Vec::new(), captured_generation: prepared.captured_generation,
@@ -846,6 +970,7 @@ mod tests {
         }
         let storage = LocalStorage::new(root.join("remote"));
         let prepared = PreparedBackup {
+            live_verified_packs: Default::default(),
             version: 2,
             storage_id: storage.storage_identity().map(|i| i.cache_key()),
             manifest: BundleManifest::new(

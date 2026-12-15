@@ -31,8 +31,17 @@ use crate::StateAgent;
 
 mod cache;
 mod capture_pipeline;
+
+#[cfg(all(test, unix))]
+pub(crate) fn fixture_retry_authority(
+    path: &Path,
+    operation: Uuid,
+) -> Arc<dyn crate::native_retry::NativeRetryAuthority> {
+    capture_pipeline::fixture_authority(path, operation)
+}
 pub(crate) mod finalization;
 mod group;
+pub use group::{NativeGroupStore, SavedGroupSelection};
 #[cfg(test)]
 mod metadata_tests;
 mod native_parity;
@@ -836,17 +845,33 @@ fn fresh_preflight(
     if agent.config.native_host {
         // There is no authoritative kernel write observer in native mode. Even
         // equal-size/restored-mtime writes must be rehashed, never called clean.
-        for app in agent.db.list_apps()? {
-            agent.db.mark_dirty(&app.app_id, None, true)?;
+        if let Some(app) = operation
+            .as_ref()
+            .and_then(|operation| operation.app_id.as_ref())
+        {
+            agent.db.mark_dirty(app, None, true)?;
+        } else {
+            for app in agent.db.list_apps()? {
+                agent.db.mark_dirty(&app.app_id, None, true)?;
+            }
         }
     }
     if let Some(operation) = operation.as_deref_mut() {
         persist_operation(agent, operation, BackupState::Discovering, metrics)?;
     }
     let started = Instant::now();
-    let result = agent
-        .discover()
-        .and_then(|_| agent.process_events().map(|_| ()));
+    let discovery = if agent.config.native_host {
+        match operation
+            .as_ref()
+            .and_then(|operation| operation.app_id.as_ref())
+        {
+            Some(app) => agent.native_binding_fingerprint(app).map(|_| ()),
+            None => agent.discover(),
+        }
+    } else {
+        agent.discover()
+    };
+    let result = discovery.and_then(|_| agent.process_events().map(|_| ()));
     let elapsed = elapsed_ms(started);
     metrics.discovery_duration_ms = metrics.discovery_duration_ms.saturating_add(elapsed);
     if let Some(operation) = operation {
@@ -872,6 +897,142 @@ pub async fn run_backup(
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
     operation_id: Option<Uuid>,
+) -> Result<BundleManifest> {
+    run_backup_with_completion(
+        agent,
+        app_id,
+        mode,
+        performance,
+        provider,
+        master,
+        operation_id,
+        true,
+    )
+    .await
+}
+
+/// Native hosts own the checked transport and credential handoff. Reuse that
+/// transport and the source backup body; terminal publication follows handoff.
+pub async fn run_native_backup_with_provider<P: SharedStorageProvider>(
+    agent: &StateAgent,
+    app_id: &AppId,
+    mode: BackupMode,
+    performance: BackupPerformanceMode,
+    session: &EphemeralRcloneSession,
+    master: &MasterKey,
+    operation: Uuid,
+    provider: &P,
+) -> Result<BundleManifest> {
+    if !agent.config.native_host || session.operation_id != operation.to_string() {
+        return Err(StateError::Invalid(
+            "native backup requires its operation-bound session".into(),
+        ));
+    }
+    let storage =
+        crate::session_storage::SessionStorage::borrowed(provider, agent, session, master)
+            .with_upload_diagnostics();
+    storage.ensure_root().await?;
+    run_backup_with_completion(
+        agent,
+        app_id,
+        mode,
+        performance,
+        &storage,
+        master,
+        Some(operation),
+        false,
+    )
+    .await
+}
+
+impl StateAgent {
+    pub fn native_complete_backup_after_session(&self, operation: Uuid) -> Result<()> {
+        if !self.config.native_host
+            || self
+                .db
+                .get_operation(operation)?
+                .is_none_or(|record| record.kind != "backup")
+        {
+            return Err(StateError::Invalid(
+                "native backup completion has no original operation".into(),
+            ));
+        }
+        crate::operation_diagnostics::complete_after_repository_release(self, operation)
+    }
+
+    /// Authenticated source cache for local-only native completion recovery.
+    /// The host must also authenticate its original device-bound work/selection.
+    pub fn native_completed_capture_manifest(
+        &self,
+        operation: Uuid,
+        session: &EphemeralRcloneSession,
+        master: &MasterKey,
+    ) -> Result<BundleManifest> {
+        let record = self
+            .db
+            .get_operation(operation)?
+            .ok_or_else(|| StateError::NotFound(operation.to_string()))?;
+        self.native_completed_record_manifest(&record, session, master)
+    }
+
+    /// Use the same committed row that supplied the authenticated submission.
+    pub fn native_completed_record_manifest(
+        &self,
+        record: &OperationRecord,
+        session: &EphemeralRcloneSession,
+        master: &MasterKey,
+    ) -> Result<BundleManifest> {
+        let operation = record.operation_id;
+        if !self.config.native_host
+            || self.operations.is_running(operation)
+            || session.operation_id != operation.to_string()
+            || record.kind != "backup"
+            || record.state != "COMPLETED"
+            || record.detail_json["completion"]["status"] != "FINALIZED"
+            || record.detail_json["completion"]["durable"] != true
+        {
+            return Err(StateError::Conflict(
+                "native capture is not drained and completed".into(),
+            ));
+        }
+        let app = record
+            .app_id
+            .as_ref()
+            .ok_or_else(|| StateError::Integrity("completed capture app missing".into()))?;
+        let bundle = record.detail_json["bundle_id"]
+            .as_str()
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or_else(|| StateError::Integrity("completed capture revision missing".into()))?;
+        let manifest = native_committed_manifest(self, app, bundle, session, master)?;
+        group::validate_completed(
+            &manifest,
+            app,
+            bundle,
+            record.detail_json["mode"].as_str().unwrap_or_default(),
+            RegenerableCachePolicy::from_value(record.detail_json.get("regenerable_caches"))?,
+        )?;
+        if record.detail_json["commit_id"] != manifest.commit_id.to_string()
+            || manifest.source.instance_id != self.config.instance_id
+            || manifest.environment["quicksave_native"]["selection"]
+                != record.detail_json["native_selection"]
+        {
+            return Err(StateError::Integrity(
+                "completed capture revision changed".into(),
+            ));
+        }
+        Ok(manifest)
+    }
+}
+
+async fn run_backup_with_completion(
+    agent: &StateAgent,
+    app_id: &AppId,
+    mode: BackupMode,
+    performance: BackupPerformanceMode,
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    operation_id: Option<Uuid>,
+    complete: bool,
 ) -> Result<BundleManifest> {
     if agent.config.native_host && agent.config.converge_complete_backups {
         return Err(StateError::Invalid(
@@ -907,7 +1068,10 @@ pub async fn run_backup(
             "missing-catalog reconciliation requires the queued original retry".into(),
         ));
     }
-    let repository_guard = crate::repository::acquire(agent, provider, master, id).await?;
+    let admission_started = Instant::now();
+    let mut repository_guard = crate::repository::acquire(agent, provider, master, id).await?;
+    let admission_ms = elapsed_ms(admission_started);
+    let admission_io = provider.operation_metrics().saturating_sub(before);
     let result = async {
         let claim = first_repository_retry
             .then(|| repository_guard.active_exclusive_claim_key())
@@ -928,6 +1092,8 @@ pub async fn run_backup(
             master,
             id,
             claim.as_ref(),
+            retired,
+            repository_guard.upload_guard()?,
         )
         .await
     }
@@ -964,6 +1130,8 @@ pub async fn run_backup(
         operation.detail_json["metrics"] = serde_json::to_value(&metrics)?;
         operation.detail_json["remote_metadata"] = serde_json::json!({
             "provider_io": provider.metadata_read_metrics().saturating_sub(metadata_before),
+            "repository_admission_ms": admission_ms,
+            "repository_admission_commands": admission_io.rclone_invocations,
         });
         agent.db.set_operation_metrics(id, &metrics)?;
         agent.db.upsert_operation(&operation)
@@ -972,7 +1140,7 @@ pub async fn run_backup(
         // Never replace the original transfer error with a metrics-write error.
         tracing::warn!(%error, operation_id = %id, "could not persist complete backup network accounting");
     }
-    if result.is_ok() {
+    if result.is_ok() && complete {
         crate::operation_diagnostics::complete_after_repository_release(agent, id)?;
     }
     result
@@ -997,6 +1165,7 @@ fn reconcile_selected_backup_app(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_backup_inner(
     agent: &StateAgent,
     app_id: &AppId,
@@ -1006,6 +1175,8 @@ async fn run_backup_inner(
     master: &MasterKey,
     op_id: Uuid,
     first_repository_claim: Option<&RemoteKey>,
+    retired: BTreeSet<String>,
+    guard: &mut noland_storage::RepositoryGuard<'_>,
 ) -> Result<BundleManifest> {
     let total_started = Instant::now();
     let mut op = agent
@@ -1038,6 +1209,7 @@ async fn run_backup_inner(
         None
     };
     if let Some(prepared) = prepared {
+        drop(retired);
         if !cache_policy.matches_parent(&prepared.manifest) {
             return Err(StateError::Invalid(
                 "backup retry cache policy differs from its captured revision".into(),
@@ -1051,7 +1223,7 @@ async fn run_backup_inner(
             prepared,
             total_started,
             0,
-            true,
+            Preparation::Resumed,
             performance,
             first_repository_claim,
         )
@@ -1066,7 +1238,7 @@ async fn run_backup_inner(
     if agent.config.native_host
         && frozen_restart_paths.is_none()
         && (op.detail_json["retry_count"].as_u64().unwrap_or(0) > 0
-            || matches!(op.state.as_str(), "FAILED" | "CANCELLED" | "INTERRUPTED"))
+            || crate::rpc_handler::is_capture_retry_state(&op.state))
         && op.detail_json["native_selection"]["capture_scope"].is_object()
     {
         return Err(StateError::Conflict(
@@ -1138,49 +1310,63 @@ async fn run_backup_inner(
         .unwrap_or(0);
     metrics.num_dirty_roots = agent.db.list_dirty_roots(Some(app_id))?.len() as u64;
 
-    let parent_started = Instant::now();
-    let parent = load_parent(provider, master, agent, app_id).await;
-    #[cfg(unix)]
-    let mut parent = parent;
-    #[cfg(unix)]
-    let prepared_boundaries =
-        if agent.config.native_host && crate::native_capture::is_installed(agent, op_id) {
-            let owner = agent.native_retry_authority(op_id)?;
-            if owner
-                .prepared_boundary_mac(b"QuickSave/prepared-start/capability/v1")?
-                .is_some()
-            {
-                Some(native_boundaries::parent_binding(parent.as_mut())?)
-            } else {
-                None
+    // Both reads are under the same exclusive repository claim. Join rather
+    // than cancelling an in-flight provider command when its peer fails.
+    let ((parent, parent_ms), catalog) = tokio::join!(
+        async {
+            let started = Instant::now();
+            let parent = load_parent(provider, master, agent, app_id).await;
+            (parent, elapsed_ms(started))
+        },
+        async {
+            if mode != BackupMode::CompleteApplication {
+                return None;
             }
-        } else {
-            None
-        };
+            let started = Instant::now();
+            let catalog = guard.upload_catalog().await;
+            Some((catalog, elapsed_ms(started)))
+        }
+    );
+    // Only compatibility fixtures can produce the retired format. Production
+    // fresh uploads always use source streaming; historical readers are below.
+    #[cfg(all(unix, feature = "historical-test-fixtures"))]
+    let mut parent = parent;
+    #[cfg(all(unix, feature = "historical-test-fixtures"))]
+    let historical_fixture = op.detail_json["_historical_test_fixture"] == true;
+    #[cfg(all(unix, feature = "historical-test-fixtures"))]
+    let prepared_boundaries = if historical_fixture {
+        Some(native_boundaries::parent_binding(parent.as_mut())?)
+    } else {
+        None
+    };
     let native_tombstones = crate::native_capture::prepare_history(
         agent,
         op_id,
         parent.as_ref().map(|(manifest, _)| manifest),
     )?;
     op.detail_json["catalog"] = serde_json::json!({
-        "parent_load_duration_ms": elapsed_ms(parent_started),
+        "parent_load_duration_ms": parent_ms,
     });
-    if mode == BackupMode::CompleteApplication {
-        let catalog_started = Instant::now();
-        let catalog = noland_storage::load_catalog(provider, master).await;
-        op.detail_json["catalog"]["load_catalog_duration_ms"] =
-            serde_json::json!(elapsed_ms(catalog_started));
+    let mut upload_catalog = None;
+    if let Some((catalog, catalog_ms)) = catalog {
+        op.detail_json["catalog"]["load_catalog_duration_ms"] = serde_json::json!(catalog_ms);
         // Persist even a failed browse; terminal handlers cannot reconstruct
         // time spent awaiting an unavailable/authentication-failing provider.
         agent.db.upsert_operation(&op)?;
         let catalog = catalog?;
-        if let Some(current) = catalog.apps.iter().find(|app| app.app_id == *app_id) {
+        if let Some(current) = catalog
+            .document()
+            .and_then(|c| c.apps.iter().find(|app| app.app_id == *app_id))
+        {
             if parent
                 .as_ref()
                 .is_none_or(|(manifest, _)| manifest.bundle_id != current.latest_bundle_id)
             {
                 return Err(StateError::Conflict("cloud application changed on another PC; restore the current bundle before replacing it".into()));
             }
+        }
+        if !agent.config.converge_complete_backups || catalog.document().is_none() {
+            upload_catalog = Some(catalog);
         }
     }
     let parent_scope = parent
@@ -1205,8 +1391,13 @@ async fn run_backup_inner(
             .list_dirty_roots(Some(app_id))?
             .iter()
             .any(|root| root.requires_reconciliation);
-    #[cfg(unix)]
-    if let Some(paths) = frozen_restart_paths {
+    #[cfg(any(unix, windows))]
+    let selected_paths = match frozen_restart_paths {
+        Some(paths) => Some(paths),
+        None => crate::native_capture::selected_paths(agent, op_id)?,
+    };
+    #[cfg(any(unix, windows))]
+    if let Some(paths) = selected_paths {
         persist_operation(agent, &mut op, BackupState::Reconciling, &metrics)?;
         let started = Instant::now();
         let reconciled = crate::reconcile::reconcile_native_frozen_paths(agent, app_id, paths)?;
@@ -1215,7 +1406,7 @@ async fn run_backup_inner(
     } else if requires_reconciliation || mode == BackupMode::CompleteApplication {
         reconcile_selected_backup_app(agent, app_id, mode, &mut op, &mut metrics)?;
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     if requires_reconciliation || mode == BackupMode::CompleteApplication {
         reconcile_selected_backup_app(agent, app_id, mode, &mut op, &mut metrics)?;
     }
@@ -1962,6 +2153,7 @@ async fn run_backup_inner(
                         "parent capture policy changed".into(),
                     ));
                 }
+                provider.finish_upload_inventory();
                 agent.native_check_publication(op_id, &parent_manifest)?;
                 verify_runtime_scope(agent, app_id, &runtime_scope)?;
                 finish_backup_evidence(agent, app_id, &pending_mutations, captured_generation)?;
@@ -2116,7 +2308,7 @@ async fn run_backup_inner(
                 app_id: app_id.clone(),
                 snapshot_root: agent.config.paths.snapshots.clone(),
                 staged: staged_paths.remove(&source),
-                native_direct: cfg!(unix) && agent.config.native_host,
+                native_direct: cfg!(any(unix, windows)) && agent.config.native_host,
                 source,
                 record,
                 association,
@@ -2130,27 +2322,32 @@ async fn run_backup_inner(
     if provider.storage_identity().is_some() {
         // Persist the selected scope before publishing any partial capture. A
         // retry resumes these jobs and sealed batches, never a fresh discovery.
-        let mut capture = capture_pipeline::State::new_streaming(
+        let capture = capture_pipeline::State::new_streaming(
             jobs,
             atomic_cleanup.as_ref().map(|v| v.0.clone()),
             preparation_budget,
         )?;
-        #[cfg(unix)]
+        #[cfg(all(unix, feature = "historical-test-fixtures"))]
+        let mut capture = capture;
+        #[cfg(any(unix, windows))]
         if agent.config.native_host {
-            // Fail before freezing a new format if its native persistence owner
-            // was not installed. Old pending captures retain their old decoder.
-            agent.native_retry_authority(op_id)?;
-            capture.freeze_retry_storage()?;
+            // Fresh captures use No Land's streaming state and persistence.
+            // Only native filesystem receipt metadata belongs in this adapter.
             crate::native_capture::bind_pending_capture(agent, op_id, &mut manifest)?;
-            if let Some(parent) = prepared_boundaries {
-                crate::native_capture::set_frozen_retry_parent(agent, op_id, parent.clone())?;
-                native_boundaries::bind_parent(&mut manifest, parent);
+            #[cfg(all(unix, feature = "historical-test-fixtures"))]
+            if historical_fixture {
+                capture.freeze_retry_storage()?;
+                if let Some(parent) = prepared_boundaries {
+                    crate::native_capture::set_frozen_retry_parent(agent, op_id, parent.clone())?;
+                    native_boundaries::bind_parent(&mut manifest, parent);
+                }
             }
         }
         // Job identities now include the exact registry/receipt bytes' file
         // generations. Do not freeze new controls with an older selected scope.
         verify_runtime_scope(agent, app_id, &runtime_scope)?;
         let prepared = PreparedBackup {
+            live_verified_packs: Default::default(),
             version: 3,
             storage_id: provider
                 .storage_identity()
@@ -2188,7 +2385,10 @@ async fn run_backup_inner(
             prepared,
             total_started,
             discovery_in_elapsed_ms,
-            false,
+            Preparation::Fresh {
+                upload_catalog,
+                retired,
+            },
             performance,
             None,
         )
@@ -2317,6 +2517,7 @@ async fn run_backup_inner(
     metrics.packing_duration_ms = elapsed_ms(packing_started);
 
     let prepared = PreparedBackup {
+        live_verified_packs: Default::default(),
         version: 1,
         storage_id: provider
             .storage_identity()
@@ -2367,7 +2568,10 @@ async fn run_backup_inner(
         prepared,
         total_started,
         discovery_in_elapsed_ms,
-        false,
+        Preparation::Fresh {
+            upload_catalog,
+            retired,
+        },
         performance,
         None,
     )
@@ -2376,6 +2580,10 @@ async fn run_backup_inner(
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PreparedBackup {
+    /// Live transfer receipts only. Serialized checkpoints and user JSON can
+    /// never establish present-day remote availability.
+    #[serde(skip)]
+    live_verified_packs: BTreeSet<String>,
     version: u32,
     storage_id: Option<String>,
     manifest: BundleManifest,
@@ -2431,18 +2639,48 @@ fn write_prepared_backup(
     if agent.config.native_host && native_boundaries::enabled(&prepared.manifest) {
         return native_boundaries::write(agent, master, operation_id, prepared, &encrypted);
     }
-    std::fs::create_dir_all(parent)?;
-    let temp = path.with_extension("partial");
-    disk::ensure_space(parent, encrypted.len() as u64)?;
-    let mut file = std::fs::File::create(&temp)?;
-    file.write_all(&encrypted)?;
-    file.sync_all()?;
-    std::fs::rename(temp, &path)?;
-    std::fs::File::open(parent)?.sync_all()?;
-    if let Some(parent) = parent.parent() {
-        std::fs::File::open(parent)?.sync_all()?;
+    #[cfg(windows)]
+    {
+        let root = noland_cas::native::PrivateRoot::create(parent)?;
+        let temporary = format!("{operation_id}.partial");
+        let target = format!("{operation_id}.enc");
+        disk::ensure_space(parent, encrypted.len() as u64)?;
+        let mut file = root.create_file(&temporary)?;
+        file.write_all(&encrypted)?;
+        file.sync_all()?;
+        drop(file);
+        // Reuse the same native replacement primitive as checked credential
+        // rotation. Fresh operations never truncate an unknown retained partial.
+        match root.metadata(&target) {
+            Ok(_) => noland_storage::replace_native_private_file(
+                &noland_snapshot::SourcePath::new(parent)?.open_directory()?,
+                &temporary,
+                &target,
+            )?,
+            Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                root.source(&temporary)?
+                    .publish_new_to(&root.source(&target)?)?;
+            }
+            Err(error) => return Err(error),
+        }
+        root.check()?;
+        return Ok(());
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        std::fs::create_dir_all(parent)?;
+        let temp = path.with_extension("partial");
+        disk::ensure_space(parent, encrypted.len() as u64)?;
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(&encrypted)?;
+        file.sync_all()?;
+        std::fs::rename(temp, &path)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        if let Some(parent) = parent.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
 }
 
 fn read_prepared_backup(
@@ -2527,16 +2765,11 @@ fn read_legacy_prepared(
     master: &MasterKey,
     operation: Uuid,
 ) -> Result<Option<PreparedBackup>> {
-    let bytes = match std::fs::read(prepared_backup_path(agent, operation)) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    Ok(Some(noland_storage::open_metadata(
-        &noland_crypto::derive_keys(master).manifest,
-        format!("backup-resume:{operation}").as_bytes(),
-        bytes,
-    )?))
+    capture_pipeline::read_metadata(
+        &prepared_backup_path(agent, operation),
+        master,
+        &format!("backup-resume:{operation}"),
+    )
 }
 
 #[cfg(unix)]
@@ -3403,13 +3636,23 @@ mod native_boundaries {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "historical-test-fixtures"))]
     mod tests {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/native_capture_boundary_tests.rs"
         ));
     }
+}
+
+// Only a fresh capture still holds the claim used for its catalog lookup.
+// A serialized checkpoint cannot carry this authority into a later attempt.
+enum Preparation<'a> {
+    Fresh {
+        upload_catalog: Option<noland_storage::UploadCatalog<'a>>,
+        retired: BTreeSet<String>,
+    },
+    Resumed,
 }
 
 // Keep current performance explicit alongside dependencies and frozen operation
@@ -3423,19 +3666,33 @@ async fn finish_prepared_backup(
     mut prepared: PreparedBackup,
     total_started: Instant,
     discovery_in_elapsed_ms: u64,
-    resumed: bool,
+    preparation: Preparation<'_>,
     performance: BackupPerformanceMode,
     first_repository_claim: Option<&RemoteKey>,
 ) -> Result<BundleManifest> {
     if agent.operations.cancel_requested(op.operation_id) {
         return Err(cancellation_error());
     }
-    if noland_storage::bundle_is_deleted(provider, master, prepared.manifest.bundle_id).await? {
+    // A fresh capture still owns the exclusive claim that authenticated INDEX.
+    // Publication independently checks the final pack references after transfer.
+    let resumed = matches!(preparation, Preparation::Resumed);
+    let deleted = noland_storage::bundle_is_deleted(provider, master, prepared.manifest.bundle_id);
+    let (deleted, retired, upload_catalog) = match preparation {
+        Preparation::Fresh {
+            upload_catalog,
+            retired,
+        } => (deleted.await, retired, upload_catalog),
+        Preparation::Resumed => {
+            let (deleted, retired) =
+                tokio::join!(deleted, noland_storage::retired_pack_ids(provider, master));
+            (deleted, retired?, None)
+        }
+    };
+    if deleted? {
         return Err(StateError::Conflict(
             "this captured revision was deleted and cannot be retried".into(),
         ));
     }
-    let retired = noland_storage::retired_pack_ids(provider, master).await?;
     if prepared
         .pack_index
         .iter()
@@ -3450,13 +3707,15 @@ async fn finish_prepared_backup(
                 .into(),
         ));
     }
-    if prepared.manifest.mode == BackupMode::CompleteApplication {
-        let catalog = noland_storage::load_catalog(provider, master).await?;
-        if let Some(current) = catalog
-            .apps
-            .iter()
-            .find(|app| app.app_id == prepared.manifest.app.app_id)
-        {
+    drop(retired);
+    if resumed && prepared.manifest.mode == BackupMode::CompleteApplication {
+        let catalog = noland_storage::load_catalog_if_present(provider, master).await?;
+        if let Some(current) = catalog.as_ref().and_then(|catalog| {
+            catalog
+                .apps
+                .iter()
+                .find(|app| app.app_id == prepared.manifest.app.app_id)
+        }) {
             if Some(current.latest_bundle_id) != prepared.manifest.parent_bundle_id
                 && current.latest_bundle_id != prepared.manifest.bundle_id
             {
@@ -3468,6 +3727,14 @@ async fn finish_prepared_backup(
     // pools. Both first-finish and replay retain the caller's CURRENT mode, game
     // and IO profile; saved counts must not replace Balanced with Automatic.
     let current = preparation::Budget::detect(agent, performance)?;
+    // Record the existing lane timestamps in the next normal operation write.
+    // Worker time includes destination setup and admission, but excludes queueing.
+    let timing = agent.operations.worker_timings_ms(op.operation_id);
+    op.detail_json["capture_start"] = serde_json::json!({
+        "queue_ms": timing.map(|(queue, _)| queue),
+        "worker_before_capture_ms": timing.map(|(_, worker)| worker),
+        "preparation_ms": elapsed_ms(total_started),
+    });
     capture_pipeline::run_with_repository_claim(
         agent,
         provider,
@@ -3478,6 +3745,15 @@ async fn finish_prepared_backup(
         first_repository_claim,
     )
     .await?;
+    if let Some(pipeline) = agent
+        .db
+        .get_operation_progress(op.operation_id)?
+        .and_then(|progress| progress.detail_json.get("streaming_pipeline").cloned())
+        .filter(serde_json::Value::is_object)
+    {
+        // Later progress writers may replace the capture details before commit.
+        op.detail_json["streaming_pipeline"] = pipeline;
+    }
     packing::pack_and_upload(
         agent,
         provider,
@@ -3489,9 +3765,17 @@ async fn finish_prepared_backup(
     )
     .await?;
     if agent.config.native_host {
-        native_parity::verify_reused_packs(provider, &prepared.pack_index, &prepared.pack_files)
-            .await?;
+        native_parity::verify_reused_packs_with_receipts(
+            provider,
+            &prepared.pack_index,
+            &prepared.pack_files,
+            &prepared.live_verified_packs,
+        )
+        .await?;
     }
+    // The guard checkpoints every OAuth config before the first metadata
+    // batch. Retire the read lease here, including already-committed retries.
+    provider.finish_upload_inventory();
     crate::native_capture::accept_prepared(agent, op.operation_id, &prepared.manifest, master)?;
     if agent.operations.cancel_requested(op.operation_id) {
         return Err(cancellation_error());
@@ -3544,9 +3828,12 @@ async fn finish_prepared_backup(
         COMMITTED_MARKER
     ));
     let already_committed = if resumed && provider.stat(&committed_key).await?.is_some() {
-        let existing =
-            read_committed_manifest(provider, master, app_id, manifest.bundle_id).await?;
-        let existing_index = read_pack_index(provider, master, app_id, manifest.bundle_id).await?;
+        let (existing, existing_index) = tokio::join!(
+            read_committed_manifest(provider, master, app_id, manifest.bundle_id),
+            read_pack_index(provider, master, app_id, manifest.bundle_id),
+        );
+        let existing = existing?;
+        let existing_index = existing_index?;
         if noland_storage::compact_json_hash(&existing)?
             != noland_storage::compact_json_hash(&manifest)?
             || noland_storage::compact_json_hash(&existing_index)?
@@ -3595,7 +3882,11 @@ async fn finish_prepared_backup(
     let commit_started = Instant::now();
     let report = finalization::Step::begin(agent, provider, op_id, finalization::Stage::Catalog);
     agent.native_check_publication(op_id, &manifest)?;
-    let publication = update_catalog_with_bundle(provider, master, &manifest, incremental).await;
+    let publication = if let Some(catalog) = upload_catalog {
+        catalog.publish(&manifest, incremental).await
+    } else {
+        update_catalog_with_bundle(provider, master, &manifest, incremental).await
+    };
     crate::cloud_catalog::invalidate(agent, provider.storage_identity(), master);
     publication?;
     report.finish();
@@ -3691,16 +3982,15 @@ async fn finish_prepared_backup(
             .saturating_sub(discovery_in_elapsed_ms),
     );
     crate::operation_diagnostics::retain(agent, &mut op)?;
-    if let Some(pipeline) = agent
-        .db
-        .get_operation_progress(op_id)?
-        .and_then(|progress| progress.detail_json.get("streaming_pipeline").cloned())
+    if let Some(pipeline) = op
+        .detail_json
+        .get_mut("streaming_pipeline")
+        .and_then(serde_json::Value::as_object_mut)
     {
-        // Live progress is cleared on completion; retain credential-free
-        // diagnostics for completed-operation inspection and later benchmarks.
-        op.detail_json["streaming_pipeline"] = pipeline;
-        op.detail_json["streaming_pipeline"]["waiting_on"] =
-            serde_json::json!("releasing_repository");
+        pipeline.insert(
+            "waiting_on".into(),
+            serde_json::json!("releasing_repository"),
+        );
     }
     let detail = op
         .detail_json
@@ -4111,6 +4401,49 @@ fn cache_parent(
     Ok(())
 }
 
+/// Native adapters pin the private directory and open both leaves. The source
+/// owns the original cache domain, MAC, descriptor stability and manifest codec.
+pub fn native_open_manifest(
+    file: std::fs::File,
+    tag: &str,
+    master: &MasterKey,
+    binding: &str,
+    app: &AppId,
+    bundle: Uuid,
+    limit: u64,
+) -> Result<BundleManifest> {
+    cache::read_open_json(
+        file,
+        tag,
+        master,
+        &format!("parent:{binding}:{app}:{bundle}:manifest"),
+        limit,
+    )
+    .ok_or_else(|| StateError::Integrity("native committed manifest authentication failed".into()))
+}
+
+fn native_committed_manifest(
+    agent: &StateAgent,
+    app: &AppId,
+    bundle: Uuid,
+    session: &EphemeralRcloneSession,
+    master: &MasterKey,
+) -> Result<BundleManifest> {
+    let identity = crate::storage_scope::bound_session_identity(session, master);
+    let binding = crate::storage_scope::binding(Some(identity), master)
+        .ok_or_else(|| StateError::Invalid("native repository binding is missing".into()))?;
+    cache::read_json(
+        &parent_cache_dir(agent, app, bundle)
+            .join(&binding)
+            .join("manifest.json"),
+        master,
+        &format!("parent:{binding}:{app}:{bundle}:manifest"),
+    )
+    .ok_or_else(|| {
+        StateError::Conflict("authenticated post-COMMITTED source manifest is unavailable".into())
+    })
+}
+
 fn manifest_source_path(file: &ManifestFile, roots: &LogicalRootMap) -> Option<PathBuf> {
     // A restored parent can carry another PC's absolute path hint. Its logical
     // location, resolved on this instance, governs scope and inherited identity.
@@ -4483,8 +4816,7 @@ pub async fn run_backup_with_session_performance(
         write_guarded_ephemeral_session(&agent.config.paths.run_root, session)?;
     let result = async {
         let tuning = transfer_tuning(agent, performance, session);
-        let storage =
-            RcloneStorage::try_from_session(session, &config_path)?.with_transfer_tuning(tuning);
+        let storage = upload_storage(session, &config_path, tuning)?;
         let storage = crate::session_storage::SessionStorage::new(storage, agent, session, master)
             .with_upload_diagnostics();
         if agent.config.native_host {
@@ -4508,6 +4840,21 @@ pub async fn run_backup_with_session_performance(
     // authenticated success path.
     session_guard.finish()?;
     result
+}
+
+fn upload_storage(
+    session: &EphemeralRcloneSession,
+    config_path: &Path,
+    tuning: TransferTuning,
+) -> Result<RcloneStorage> {
+    let storage =
+        RcloneStorage::try_from_session(session, config_path)?.with_transfer_tuning(tuning);
+    Ok(match storage.provider_kind() {
+        ProviderKind::GoogleDrive | ProviderKind::CloudflareR2 => {
+            storage.with_reused_upload_reads()
+        }
+        _ => storage,
+    })
 }
 
 pub async fn run_backup_all_with_session(
@@ -4539,8 +4886,7 @@ pub async fn run_backup_all_with_session_performance(
         write_guarded_ephemeral_session(&agent.config.paths.run_root, session)?;
     let result = async {
         let tuning = transfer_tuning(agent, performance, session);
-        let storage =
-            RcloneStorage::try_from_session(session, &config_path)?.with_transfer_tuning(tuning);
+        let storage = upload_storage(session, &config_path, tuning)?;
         let storage = crate::session_storage::SessionStorage::new(storage, agent, session, master)
             .with_upload_diagnostics();
         run_backup_all(agent, mode, performance, &storage, master, operation_id).await
@@ -4548,6 +4894,32 @@ pub async fn run_backup_all_with_session_performance(
     .await;
     session_guard.finish()?;
     result
+}
+
+/// Ordered group execution shared with native hosts. The native callback
+/// joins its receipt handoff before the child scope is released. Returning
+/// false stops dispatch without admitting any later child.
+pub async fn run_backup_all_targets<T, S, E, F>(
+    parent: Option<(&crate::operation_manager::OperationManager, Uuid)>,
+    targets: impl IntoIterator<Item = (Uuid, T)>,
+    mut state: S,
+    mut execute: impl FnMut(usize, T, S) -> F,
+) -> std::result::Result<(S, bool), E>
+where
+    F: std::future::Future<Output = std::result::Result<(S, bool), E>>,
+{
+    for (index, (id, target)) in targets.into_iter().enumerate() {
+        if parent.is_some_and(|(operations, id)| operations.cancel_requested(id)) {
+            return Ok((state, false));
+        }
+        let _cancellation = parent.map(|(operations, parent)| operations.child_scope(parent, id));
+        let (next, proceed) = execute(index, target, state).await?;
+        state = next;
+        if !proceed {
+            break;
+        }
+    }
+    Ok((state, true))
 }
 
 async fn run_backup_all(
@@ -4569,93 +4941,98 @@ async fn run_backup_all(
     )?;
     // Persist the selection and child IDs before the first child's side effects.
     // Dirty flags and discovered apps may change before the parent is retried.
-    let targets = group::plan(agent, operation_id, cache_policy)?;
-    let mut out: Vec<BundleManifest> = Vec::new();
+    let targets = group::plan_from_record(agent, operation_id, parent_options, cache_policy)?;
     provider.ensure_root().await?;
     let total = targets.len() as u64;
-    for (index, child) in targets.iter().enumerate() {
-        let app_id = &child.app_id;
-        if operation_id.is_some_and(|id| agent.operations.cancel_requested(id)) {
-            return Err(cancellation_error());
-        }
-        if let Some(operation_id) = operation_id {
-            let mut progress = OperationProgress::new("backing_up_apps", index as u64);
-            progress.total_units = Some(total);
-            progress.unit = Some("apps".into());
-            progress.message = Some(format!(
-                "Backing up {} ({}/{})",
-                app_id.as_str(),
-                index + 1,
-                total
-            ));
-            let completed_apps = out
-                .iter()
-                .map(|manifest| manifest.app.app_id.clone())
-                .collect::<Vec<_>>();
-            progress.detail_json = serde_json::json!({
-                "app_id": app_id,
-                "app_index": index,
-                "app_count": total,
-                "completed_apps": completed_apps,
-            });
-            agent
-                .db
-                .set_operation_progress(operation_id, Some(&progress))?;
-        }
-        let child_operation = if let Some(parent_id) = operation_id {
-            let child_id = child.operation_id;
-            let now = Utc::now();
-            if agent.db.get_operation(child_id)?.is_none() {
-                agent.db.upsert_operation(&OperationRecord {
-                    operation_id: child_id,
-                    kind: "backup".into(),
-                    app_id: Some(app_id.clone()),
-                    state: BackupState::Queued.as_str().into(),
-                    created_at: now,
-                    updated_at: now,
-                    last_error: None,
-                    detail_json: serde_json::json!({
-                        "parent_operation_id": parent_id,
-                        "regenerable_caches": cache_policy.as_str(),
-                    }),
-                })?;
+    let targets = targets.into_iter().map(|child| (child.operation_id, child));
+    let (out, finished) = run_backup_all_targets(
+        operation_id.map(|id| (&agent.operations, id)),
+        targets,
+        Vec::<BundleManifest>::new(),
+        |index, child, mut out| async move {
+            let app_id = &child.app_id;
+            if let Some(operation_id) = operation_id {
+                let mut progress = OperationProgress::new("backing_up_apps", index as u64);
+                progress.total_units = Some(total);
+                progress.unit = Some("apps".into());
+                progress.message = Some(format!(
+                    "Backing up {} ({}/{})",
+                    app_id.as_str(),
+                    index + 1,
+                    total
+                ));
+                let completed_apps = out
+                    .iter()
+                    .map(|manifest| manifest.app.app_id.clone())
+                    .collect::<Vec<_>>();
+                progress.detail_json = serde_json::json!({
+                    "app_id": app_id,
+                    "app_index": index,
+                    "app_count": total,
+                    "completed_apps": completed_apps,
+                });
+                agent
+                    .db
+                    .set_operation_progress(operation_id, Some(&progress))?;
             }
-            Some(child_id)
-        } else {
-            None
-        };
-        let _cancellation = operation_id
-            .zip(child_operation)
-            .map(|(parent, child)| agent.operations.child_scope(parent, child));
-        if let Some(completed) = group::completed(
-            agent,
-            provider,
-            master,
-            child_operation,
-            app_id,
-            mode,
-            cache_policy,
-        )
-        .await?
-        {
-            out.push(completed);
-            continue;
-        }
-        match run_backup(
-            agent,
-            app_id,
-            mode,
-            performance,
-            provider,
-            master,
-            child_operation,
-        )
-        .await
-        {
-            Ok(manifest) => out.push(manifest),
-            Err(StateError::NotFound(_)) => continue,
-            Err(err) => return Err(err),
-        }
+            let (child_operation, existing) = if let Some(parent_id) = operation_id {
+                let child_id = child.operation_id;
+                let existing = agent.db.get_operation(child_id)?;
+                if existing.is_none() {
+                    let now = Utc::now();
+                    agent.db.insert_operation(&OperationRecord {
+                        operation_id: child_id,
+                        kind: "backup".into(),
+                        app_id: Some(app_id.clone()),
+                        state: BackupState::Queued.as_str().into(),
+                        created_at: now,
+                        updated_at: now,
+                        last_error: None,
+                        detail_json: serde_json::json!({
+                            "parent_operation_id": parent_id,
+                            "regenerable_caches": cache_policy.as_str(),
+                        }),
+                    })?;
+                }
+                (Some(child_id), existing)
+            } else {
+                (None, None)
+            };
+            if let Some(completed) = group::completed(
+                agent,
+                provider,
+                master,
+                existing,
+                app_id,
+                mode,
+                cache_policy,
+            )
+            .await?
+            {
+                out.push(completed);
+                return Ok((out, true));
+            }
+            match run_backup(
+                agent,
+                app_id,
+                mode,
+                performance,
+                provider,
+                master,
+                child_operation,
+            )
+            .await
+            {
+                Ok(manifest) => out.push(manifest),
+                Err(StateError::NotFound(_)) => return Ok((out, true)),
+                Err(err) => return Err(err),
+            }
+            Ok((out, true))
+        },
+    )
+    .await?;
+    if !finished {
+        return Err(cancellation_error());
     }
     Ok(out)
 }
@@ -5656,7 +6033,7 @@ mod tests {
             .leases
             .first()
             .unwrap();
-        std::fs::create_dir_all(retired_lease).unwrap();
+        noland_cas::native::PrivateRoot::create(retired_lease).unwrap();
         std::fs::hard_link(
             &active_chunk.path,
             retired_lease.join(active_chunk.path.file_name().unwrap()),

@@ -939,7 +939,7 @@ describe('software backup and exact file subsets', () => {
       fireEvent.click(screen.getByRole('button', { name: page }))
       const panel = screen.getByRole('region', { name: 'App tracking' })
       expect(within(panel).getByText(/Verified saves and settings may be unavailable/)).toBeTruthy()
-      expect(within(panel).getByText(/Installation-only apps require explicit approval/)).toBeTruthy()
+      expect(within(panel).getByText(/Installation and runtime files require native approval/)).toBeTruthy()
       expect(within(panel).queryByText('App tracking enabled. Local files stay on this device.')).toBeNull()
       if (withDiagnostics) {
         expect(within(panel).queryByText('No approved save or config roots.')).toBeNull()
@@ -1015,8 +1015,10 @@ describe('software backup and exact file subsets', () => {
       enabled: true, defaultProviderId: provider.id, roles: ['installation', 'save', 'config', 'runtime'],
     } })
   })
-  it.each([true, false])('defaults to installation and runtime on Linux while allowing opt-out (%s)', async (keepDefault) => {
-    nativeTracking = { ...appTracking, enabled: false, platform: 'linux' }
+  it.each([
+    ['linux', true], ['linux', false], ['macos', true], ['macos', false],
+  ] as const)('defaults to installation and runtime on %s while allowing opt-out (%s)', async (platform, keepDefault) => {
+    nativeTracking = { ...appTracking, enabled: false, platform }
     await backup()
     const checkbox = screen.getByRole<HTMLInputElement>('checkbox', { name: /Also include installation and runtime files/ })
     expect(checkbox.checked).toBe(true)
@@ -1356,6 +1358,28 @@ describe('software backup and exact file subsets', () => {
     expect(batch.getByText('Batch upload is unavailable until the native inventory is verified.')).toBeTruthy()
     expect(batch.getByRole<HTMLButtonElement>('button', { name: 'Preview upload all' }).disabled).toBe(true)
   })
+  it('lets a blocked saved-index row start native reconciliation without granting upload authority', async () => {
+    nativeDashboard.software = [{
+      ...software, tracked: false, verificationPending: true, previouslyIndexed: true,
+    }]
+    nativeTracking = {
+      ...appTracking, enabled: true, scanning: false, state: 'ready',
+      phase: 'reconciliation_required', incomplete: true,
+    }
+    await backup()
+    const list = within(screen.getByRole('region', { name: 'Software' }))
+    expect(list.getByRole<HTMLButtonElement>('button', { name: 'Upload' }).disabled).toBe(true)
+    expect(list.getByText(/Reconciliation has not completed for this app/)).toBeTruthy()
+    const reconcile = list.getByRole<HTMLButtonElement>('button', { name: `Reconcile apps for ${software.name}` })
+    expect(reconcile.disabled).toBe(false)
+    nativeTracking = { ...nativeTracking, scanning: true, state: 'scanning', phase: 'materializing_real_file_indices' }
+    fireEvent.click(reconcile)
+    await waitFor(() => expect(preparations().map((call) => call.args.action)).toEqual(['refresh_app_tracking']))
+    await waitFor(() => expect(list.getByText(/Reconciliation is running/)).toBeTruthy())
+    expect(list.getByRole<HTMLButtonElement>('button', { name: `Reconcile apps for ${software.name}` }).disabled).toBe(true)
+    expect(list.getByRole<HTMLButtonElement>('button', { name: 'Upload' }).disabled).toBe(true)
+    expect(preparations().some((call) => call.args.action === 'upload')).toBe(false)
+  })
   it('offers only explicit manual upload for an acknowledged app while another app is still scanning', async () => {
     nativeDashboard.providers.push(alternateProvider)
     const other = { ...software, id: 'pending-software', name: 'App B' }
@@ -1591,6 +1615,21 @@ describe('software backup and exact file subsets', () => {
     await waitFor(() => expect(preparations().map((call) => call.args)).toEqual([
       { action: 'upload', params: { softwareId: folder.id, providerId: provider.id, fileIds: [file.id] } },
     ]))
+  })
+  it('uploads an approved whole folder through the frozen native scope without a file selection', async () => {
+    const folder: Software = { ...software, id: 'approved-whole-folder', name: 'Project folder',
+      attribution: 'unassigned', fullScopeCaptureBlocked: false, autosave: false }
+    nativeDashboard.software = [folder]
+    await backup()
+    const sources = within(screen.getByRole('region', { name: 'Unassigned' }))
+    expect(sources.getByRole<HTMLInputElement>('switch', { name: `Autosave for ${folder.name}` }).disabled).toBe(false)
+    expect(sources.getByRole<HTMLInputElement>('checkbox', { name: `Include source ${folder.name} in batch` }).disabled).toBe(false)
+    fireEvent.click(sources.getByRole('button', { name: 'Upload' }))
+    await waitFor(() => expect(calls.filter((call) => call.command === 'workspace_execute').map((call) => call.args))
+      .toEqual([{ ticketId: 'ticket-upload' }]))
+    expect(preparations().map((call) => call.args)).toEqual([
+      { action: 'upload', params: { softwareId: folder.id, providerId: provider.id } },
+    ])
   })
   it('keeps autosave off after native rejection or network failure', async () => {
     await backup()
@@ -1971,6 +2010,28 @@ describe('provider-based restore and frozen deletion', () => {
     expect(calls.filter((call) => call.command === 'workspace_execute').map((call) => call.args))
       .toEqual([{ ticketId: 'ticket-preview_delete' }, { ticketId: 'ticket-delete_cloud' }])
   })
+  it('previews all application history explicitly and confirms only its frozen plan', async () => {
+    const original = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const result = await original(command, args)
+      if (command === 'workspace_execute' && action === 'preview_delete') {
+        return { ...preview, entireApplication: true, bundleId: null, dependentBundleCount: 0, dependentBundles: [] }
+      }
+      return result
+    })
+    await restore()
+    fireEvent.click(screen.getByRole('button', { name: 'Delete all app backups' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Delete application backups' })
+    expect(preparations()[0].args.params).toEqual({
+      providerId: provider.id, appId: bundle.appId, entireApplication: true,
+    })
+    expect(within(dialog).getByText(/including older history/)).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete with native confirmation' }))
+    await waitFor(() => expect(preparations()).toHaveLength(2))
+    expect(preparations()[1].args).toEqual({ action: 'delete_cloud', params: {
+      providerId: provider.id, previewId: preview.previewId, acknowledgeDependencies: false,
+    } })
+  })
   it('cancels a deletion preview without preparing the destructive action', async () => {
     await restore()
     fireEvent.click(screen.getByRole('button', { name: 'Delete cloud backup' }))
@@ -1978,6 +2039,52 @@ describe('provider-based restore and frozen deletion', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
     expect(preparations().map((call) => call.args.action)).toEqual(['preview_delete'])
     expect(screen.queryByRole('dialog')).toBeNull()
+  })
+  it.each(['running', 'completed', 'failed'] as const)('shows exact remote deletion %s status and refreshes only after termination', async (state) => {
+    const deletion: Activity = { id: 'delete-fixture', providerId: provider.id, kind: 'delete',
+      name: 'Fixture deletion', state, phase: 'deleting_packs',
+      ...(state === 'failed' ? { error: 'Synthetic remote delete failure' } : {}) }
+    executeResult = { operationId: deletion.id }
+    const original = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const query = record(args)?.query
+      if (query === 'operation') return deletion
+      if (query === 'activity') return { activity: [deletion] }
+      if (command === 'workspace_execute' && action === 'delete_cloud') {
+        nativeDashboard.activity = [deletion]
+      }
+      return original(command, args)
+    })
+    await restore()
+    const reads = () => calls.filter((call) => call.args.query === 'bundles').length
+    const before = reads()
+    fireEvent.click(screen.getByRole('button', { name: 'Delete cloud backup' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Delete cloud backup' })
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: /I acknowledge/ }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete with native confirmation' }))
+    const status = await screen.findByRole('region', { name: 'Remote deletion status' })
+    if (state === 'running') {
+      expect(within(status).getByText('Deleting reclaimable remote payloads')).toBeTruthy()
+      expect(reads()).toBe(before)
+      expect(within(status).queryByText(/deletion completed/)).toBeNull()
+    } else {
+      await waitFor(() => expect(reads()).toBe(before + 1))
+      expect(within(status).getByText(state === 'completed'
+        ? 'Remote backup deletion completed. Local files were kept.'
+        : /Remote deletion did not complete/)).toBeTruthy()
+    }
+    if (state === 'failed') expect(within(status).getByText('Synthetic remote delete failure')).toBeTruthy()
+  })
+  it('does not claim deletion completed when submission lacks its operation identity', async () => {
+    executeResult = {}
+    await restore()
+    fireEvent.click(screen.getByRole('button', { name: 'Delete cloud backup' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Delete cloud backup' })
+    fireEvent.click(within(dialog).getByRole('checkbox', { name: /I acknowledge/ }))
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete with native confirmation' }))
+    await screen.findByText('Deletion was submitted without a valid operation ID. Check activity before requesting another deletion.')
+    expect(screen.queryByRole('region', { name: 'Remote deletion status' })).toBeNull()
+    expect((within(dialog).getByRole('button', { name: 'Delete with native confirmation' }) as HTMLButtonElement).disabled).toBe(true)
   })
   it('does not reuse a preview after final native denial and never executes the denied action', async () => {
     await restore()
@@ -2196,7 +2303,7 @@ describe('frozen all-app and selected-app uploads', () => {
     expect(calls.filter((call) => call.command === 'workspace_execute')).toHaveLength(1)
     expect(screen.queryByRole('region', { name: 'Batch uploads' })).toBeNull()
   })
-  it('uses only the native-returned original batch operation ID for explicit cancel and retry', async () => {
+  it('cancels the original batch but does not offer original-operation retry', async () => {
     executeResult = { operationId: batchStatus.operationId }
     const original = vi.mocked(invoke).getMockImplementation()!
     vi.mocked(invoke).mockImplementation(async (command, args) =>
@@ -2211,10 +2318,7 @@ describe('frozen all-app and selected-app uploads', () => {
     fireEvent.click(within(region).getByRole('button', { name: 'Cancel original app batch' }))
     await waitFor(() => expect(preparations()).toHaveLength(3))
     expect(preparations()[2].args).toEqual({ action: 'cancel', params: { operationId: batchStatus.operationId } })
-    await waitFor(() => expect((within(region).getByRole('button', { name: 'Retry original app batch' }) as HTMLButtonElement).disabled).toBe(false))
-    fireEvent.click(within(region).getByRole('button', { name: 'Retry original app batch' }))
-    await waitFor(() => expect(preparations()).toHaveLength(4))
-    expect(preparations()[3].args).toEqual({ action: 'retry', params: { operationId: batchStatus.operationId } })
+    expect(within(region).queryByRole('button', { name: 'Retry original app batch' })).toBeNull()
     expect(preparations().filter((call) => call.args.action === 'preview_upload_all')).toHaveLength(1)
     expect(calls.some((call) => call.args.query === 'software_files')).toBe(false)
   })
@@ -2329,7 +2433,18 @@ describe('compact actual activity and scroll boundaries', () => {
     expect(section.querySelectorAll('progress')).toHaveLength(1)
     expect(within(section).getByText('Test connection')).toBeTruthy()
   })
-  it('offers restore recovery and retry only using native capability flags and the original operation ID', async () => {
+  it.each(['upload', 'autosave'] as const)('does not offer original-operation retry for failed %s', async (kind) => {
+    nativeDashboard.activity = [{
+      ...activity, id: 'failed-capture', kind, name: 'Failed capture',
+      state: 'failed', canCancel: false, canRetry: true,
+    }]
+    await ready()
+    const region = screen.getByRole('region', { name: 'Activity' })
+    fireEvent.click(within(region).getByText('Failed capture').closest('summary')!)
+    expect(within(region).queryByRole('button', { name: /Retry|Verify completed backup/ })).toBeNull()
+    expect(preparations()).toHaveLength(0)
+  })
+  it('offers restore recovery but no original-operation retry', async () => {
     nativeDashboard.activity = [{
       ...activity, id: 'interrupted-restore', kind: 'download', name: 'Interrupted restore',
       state: 'interrupted', canCancel: false, canRetry: true, canRecover: true,
@@ -2340,10 +2455,7 @@ describe('compact actual activity and scroll boundaries', () => {
     fireEvent.click(within(region).getByRole('button', { name: 'Recover original restore' }))
     await waitFor(() => expect(preparations()).toHaveLength(1))
     expect(preparations()[0].args).toEqual({ action: 'recover_restore', params: { operationId: 'interrupted-restore' } })
-    await waitFor(() => expect((within(region).getByRole('button', { name: 'Retry original operation' }) as HTMLButtonElement).disabled).toBe(false))
-    fireEvent.click(within(region).getByRole('button', { name: 'Retry original operation' }))
-    await waitFor(() => expect(preparations()).toHaveLength(2))
-    expect(preparations()[1].args).toEqual({ action: 'retry', params: { operationId: 'interrupted-restore' } })
+    expect(within(region).queryByRole('button', { name: 'Retry original operation' })).toBeNull()
     expect(open).not.toHaveBeenCalled()
   })
   it.each(['upload', 'autosave'] as const)('offers completion-only verification for a finished %s using only its original ID', async (kind) => {

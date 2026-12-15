@@ -6,8 +6,8 @@ The current desktop revision is specified in
 [WORKSPACE-V2-CONTRACT.md](WORKSPACE-V2-CONTRACT.md); its acceptance evidence and
 remaining limitations belong in
 [WORKSPACE-V2-ACCEPTANCE.md](WORKSPACE-V2-ACCEPTANCE.md).
-The local-preview architecture below remains relevant to the CLI, but does not
-describe the new cloud workspace or imply that the two formats interoperate.
+The CLI now uses the same workspace gateway. The local-preview sections below
+are historical: that separate engine and its callers have been removed.
 
 ```text
 Overview / Backup / Restore
@@ -17,7 +17,7 @@ Overview / Backup / Restore
          + quicksave-tracking: approved roots, reconciliation, autosave scheduling
          + quicksave-noland -> shared-storage: adapted native No Land libraries
 
-CLI -> quicksave-client -> quicksave-engine -> local QuickSave preview format
+CLI JSON-lines session -> native scope tickets -> quicksave-service (same path)
 ```
 
 `upstream/no-land/` is still immutable reference material. `shared-storage/` is
@@ -56,7 +56,7 @@ activation reopens it. Explicit quit is blocked during active/finalizing work,
 then joins the tracker and owned queue before exit. Keep QuickSave running for
 its in-process background worker; a separate OS login service is not implied.
 
-## Initial local-preview architecture (retained CLI path)
+## Historical local-preview architecture (removed)
 
 Read [the plan](PORTING-PLAN.md) for sequencing and
 [the implementation contract](IMPLEMENTATION-CONTRACT.md) for current APIs.

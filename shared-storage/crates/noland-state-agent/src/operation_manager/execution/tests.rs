@@ -384,6 +384,7 @@ async fn stale_supervision_and_running_leases_cannot_cancel_or_remove_a_reused_i
         operation_id: id,
         execution_id: old_execution,
         state: Arc::clone(&manager.state),
+        idle: Arc::clone(&manager.idle),
     };
     first_release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {

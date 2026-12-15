@@ -656,7 +656,7 @@ async fn upload_exact<T: SharedStorageProvider>(
     };
     check_roots(roots)?;
     (provider.check)().map_err(source_error)?;
-    let path = operation_directory(inner, job.plan.operation, "upload")?;
+    let path = upload_directory(inner, job.plan.operation)?;
     let directory = Arc::new(ReceiptDirectory::open(inner, &path)?);
     let master = &job.access.master;
     if capture_scope.is_some() {
@@ -2177,52 +2177,13 @@ pub(super) async fn download<T: SharedStorageProvider>(
     job: &Job,
     provider: &CheckedProvider<T>,
 ) -> Result<()> {
-    use noland_restore::{DownloadJournal, PipelineOptions, RestorePlan};
-    use noland_state_core::RestoreMode;
-    let Work::Download {
-        app,
-        bundle,
-        commit,
-        manifest_hash,
-        files,
-        destination,
-        identity,
-        ..
-    } = &job.plan.work
-    else {
+    let Work::Download { app, bundle, .. } = &job.plan.work else {
         bail!("native restore plan kind mismatch");
     };
-    let root = SafeRoot::open(destination)?;
-    ensure!(
-        &root.identity()? == identity,
-        "native restore destination identity changed"
-    );
-    let mut manifest = read_committed_manifest(provider, &job.access.master, app, *bundle)
-        .await
-        .map_err(source_error)?;
-    ensure!(
-        manifest.commit_id == *commit
-            && noland_storage::compact_json_hash(&manifest).map_err(source_error)?
-                == *manifest_hash,
-        "authenticated restore payload changed from original frozen revision"
-    );
-    restore::select_payload(&mut manifest, files.as_ref())?;
     let control = job.restore.as_ref().context(
         "native restore lost its original frozen control; preview again, never downgrade",
     )?;
     restore::check_frozen_control(&job.plan, control)?;
-    let mappings = control.logical_roots().map_err(source_error)?;
-    control
-        .validate_payload(&manifest, RestoreMode::CompleteApplication)
-        .map_err(source_error)?;
-    let index = noland_storage::read_pack_index(provider, &job.access.master, app, *bundle)
-        .await
-        .map_err(source_error)?;
-    ensure!(
-        index.len() <= MAX_CHUNKS,
-        "native restore pack-index bound exceeded"
-    );
-    restore::install_recorders(inner, job.plan.operation, control)?;
     if let Some(lifecycle) = &job.access.lifecycle {
         let lifecycle = Arc::clone(lifecycle);
         control
@@ -2235,120 +2196,22 @@ pub(super) async fn download<T: SharedStorageProvider>(
             }))
             .map_err(source_error)?;
     }
-    let reports = restore::recover_recorded(inner, job.plan.operation, control)?;
-    if let Some(report) = reports.last() {
-        ensure!(
-            report.retained_artifacts.is_empty()
-                && report.owned_artifacts_clean
-                && report.metadata_only_workspace,
-            "native restore recovery retained artifacts; explicit native inspection is required"
-        );
-        if report.committed {
-            return Ok(());
-        }
-        ensure!(
-            report.rolled_back,
-            "native restore recovery did not confirm rollback"
-        );
-    }
-    control
-        .validate_fresh(&manifest, RestoreMode::CompleteApplication, &mappings)
-        .map_err(source_error)?;
-    let (attempt, workspace) = restore::new_workspace(inner, job.plan.operation)?;
-    let restore = RestorePlan {
-        restore_id: attempt,
-        staging: workspace,
-        pack_cache: inner.paths.cache.join("restore-packs"),
-        manifest,
-        mode: RestoreMode::CompleteApplication,
-    }
-    .into_shared()
-    .with_native_control(Arc::clone(control));
-    let options = PipelineOptions::for_transfer_tuning(
-        WorkerResources::detect(),
-        TransferWorkload::Throughput,
-        &provider.transfer_tuning(),
-    );
-    let report = noland_restore::restore_pipelined(
-        provider,
+    noland_state_agent::restore::run_native_restore_with_provider(
+        inner,
+        app,
+        *bundle,
+        &job.access.session,
         &job.access.master,
-        &restore,
-        &index,
-        &mappings,
-        Some(&inner.db),
-        Some(DownloadJournal {
-            db: &inner.db,
-            operation_id: job.plan.operation,
-        }),
-        options,
-        |progress| {
-            (provider.check)()?;
-            inner
-                .progress(
-                    job.plan.operation,
-                    &progress.phase,
-                    progress.verified_bytes,
-                    Some(progress.total_bytes),
-                    "bytes",
-                )
-                .map_err(native_capture_error)
-        },
+        job.plan.operation,
+        provider,
     )
     .await
-    .map_err(source_error)?;
-    record_progress_detail(
-        &inner.db,
-        job.plan.operation,
-        "pipeline",
-        json!({"io": report.io}),
-    )?;
-    let completion = restore.verify_native_completion().map_err(source_error)?;
-    ensure!(
-        completion.is_clean_committed(),
-        "native restore completion is not authenticated/clean; retain original recovery artifacts"
-    );
-    ensure!(
-        &root.identity()? == identity,
-        "native destination changed after verified restore"
-    );
-    (provider.check)().map_err(source_error)
+    .map_err(source_error)
 }
 
-pub(super) struct DeletionProgressSink<'a> {
-    pub inner: &'a Arc<Inner>,
-    pub job: &'a Job,
-}
-impl noland_storage::DeletionObserver for DeletionProgressSink<'_> {
-    fn progress(
-        &self,
-        progress: &noland_storage::DeletionProgress,
-    ) -> noland_state_core::Result<()> {
-        if self.job.stop.load(Ordering::Acquire) {
-            return Err(StateError::Conflict("native deletion cancelled".into()));
-        }
-        self.inner
-            .progress(
-                self.job.plan.operation,
-                &progress.phase,
-                progress.verified_absent_bytes,
-                Some(progress.total_bytes),
-                "bytes",
-            )
-            .map_err(native_capture_error)
-    }
-}
-
-pub(super) fn operation_directory(inner: &Inner, operation: Uuid, kind: &str) -> Result<PathBuf> {
-    if kind == "restore" {
-        let root = SafeRoot::open(&inner.paths.restore)?;
-        let name = operation.to_string();
-        root.create_dir(&name)?;
-        let path = inner.paths.restore.join(name);
-        ensure_private_directory(&path)?;
-        return Ok(path);
-    }
+pub(super) fn upload_directory(inner: &Inner, operation: Uuid) -> Result<PathBuf> {
     let root = SafeRoot::open(&inner.paths.packs)?;
-    let name = format!("native-{kind}-{operation}");
+    let name = format!("native-upload-{operation}");
     root.create_dir(&name)?;
     let path = inner.paths.packs.join(name);
     ensure_private_directory(&path)?;

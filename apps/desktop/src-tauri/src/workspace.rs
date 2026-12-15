@@ -162,6 +162,11 @@ pub(crate) fn host_discovery_preview() -> bool {
 fn workspace_directories() -> Result<(PathBuf, PathBuf), String> {
     #[cfg(debug_assertions)]
     if let Some(directory) = std::env::var_os("QUICKSAVE_DEV_WORKSPACE") {
+        if quicksave_state::fresh_mac_workspace() {
+            return Err(
+                "Choose either the isolated test workspace or the fresh macOS workspace.".into(),
+            );
+        }
         let root = PathBuf::from(directory);
         let temporary = std::env::temp_dir()
             .canonicalize()
@@ -207,6 +212,11 @@ fn workspace_directories() -> Result<(PathBuf, PathBuf), String> {
         .ok_or_else(|| "Native QuickSave data directory is unavailable".to_owned())?;
     let home = quicksave_platform::home_directory()
         .map_err(|_| "Native account home directory is unavailable".to_owned())?;
+    let data = if quicksave_state::fresh_mac_workspace() {
+        data.with_file_name("QuickSave Local")
+    } else {
+        data
+    };
     Ok((data, home))
 }
 
@@ -351,7 +361,17 @@ fn public_error(error: anyhow::Error) -> String {
         return message.into();
     }
     let text = error.to_string().to_ascii_lowercase();
-    if text.contains("no eligible native enrollment bases are available") {
+    if text == "existing native history is unavailable; new data operations remain blocked" {
+        "QuickSave could not open the saved operation history. No new transfer was started. Quit and reopen QuickSave, then check Activity.".into()
+    } else if text == "a storage operation is already active; retry after it completes" {
+        "Another storage operation is still active. Wait for it to finish in Activity before starting a new one.".into()
+    } else if text == "a native operation needs durable finalization; keep quicksave open" {
+        "An earlier storage operation still needs to finish saving its result. Keep QuickSave open and check Activity.".into()
+    } else if text == "create a fresh deletion preview before requesting native confirmation"
+        || text == "deletion preview scope changed or expired; create a new preview"
+    {
+        "This deletion preview expired or was already used. Check Activity, then refresh the backup list to review a new selection.".into()
+    } else if text.contains("no eligible native enrollment bases are available") {
         "App tracking could not start because no eligible application directories are accessible. Check that the application directories exist and QuickSave has filesystem permission, then enable or refresh app tracking and approve the native request again.".into()
     } else if text.contains("unsupported") || text.contains("not supported") {
         "This operation is not supported by the current native engine on this platform.".into()
@@ -562,6 +582,12 @@ fn execute_vault_migration_with_backend(
         (Action::AuthorizeTrackingStorage, None) => {
             store.authorize_tracking_storage_scoped(generation, identity)
         }
+        (Action::ReconnectWorkspace, Some(directory)) => {
+            WorkspaceStore::reconnect_workspace_with_native_authorization(
+                directory, generation, identity,
+            )
+        }
+        (Action::ReconnectWorkspace, None) => store.reconnect_workspace_scoped(generation, identity),
         (Action::MigrateVault, Some(directory)) => {
             WorkspaceStore::migrate_with_native_authorization(directory, generation, identity)
         }
@@ -571,6 +597,10 @@ fn execute_vault_migration_with_backend(
         _ => unreachable!("local vault action checked before vault access"),
     };
     result.map_err(|error| {
+        // Keychain may only reveal the binding after interactive approval.
+        if action == Action::AuthorizeTrackingStorage && WorkspaceStore::is_workspace_binding_error(&error) {
+            return "different_workspace".to_owned();
+        }
         let message = durability_error(&error)
             .map(str::to_owned)
             .unwrap_or_else(|| quicksave_state::migration_error_message(&error));
@@ -584,7 +614,7 @@ fn execute_vault_migration_with_backend(
 fn is_local_vault_action(action: Action) -> bool {
     matches!(
         action,
-        Action::MigrateVault | Action::SetupLocalTracking | Action::AuthorizeTrackingStorage
+        Action::MigrateVault | Action::SetupLocalTracking | Action::AuthorizeTrackingStorage | Action::ReconnectWorkspace
     )
 }
 
@@ -689,7 +719,12 @@ pub async fn workspace_query(
                 let store = host.local_store()?;
                 if query == "vault_readiness" {
                     // Existing root only, strictly noninteractive; never service boot.
-                    store.encrypted_storage_readiness().map_err(public_error)
+                    let readiness = store.encrypted_storage_readiness().map_err(public_error)?;
+                    #[cfg(debug_assertions)]
+                    if let Some(code) = readiness["issueCode"].as_str() {
+                        eprintln!("[QuickSave storage readiness] {code}");
+                    }
+                    Ok(readiness)
                 } else {
                     store
                         .encrypted_vault_status()
@@ -729,6 +764,7 @@ pub async fn workspace_prepare(
         &action,
         std::env::var_os("QUICKSAVE_DEV_WORKSPACE").is_some(),
     )?;
+    let connecting = matches!(action.as_str(), "connect_oauth" | "connect_provider");
     let mut request = Request::new(&action, params).map_err(|error| error.to_string())?;
     let host = Arc::clone(host.inner());
     trace.stage("dialog_admission");
@@ -755,7 +791,13 @@ pub async fn workspace_prepare(
                 .await?
                 .approval_scope(request.action().name(), request.params())
                 .await
-                .map_err(public_error)?
+                .map_err(|error| {
+                    if connecting && !error.is::<quicksave_service::IsolatedProviderConnection>() {
+                        "Provider destination approval failed".to_owned()
+                    } else {
+                        public_error(error)
+                    }
+                })?
         };
         request
             .bind_scope(scope)

@@ -29,6 +29,7 @@ pub enum Action {
     MigrateVault,
     SetupLocalTracking,
     AuthorizeTrackingStorage,
+    ReconnectWorkspace,
     ConnectProvider,
     ConnectOauth,
     DisconnectProvider,
@@ -64,6 +65,7 @@ impl Action {
             "migrate_vault" => Self::MigrateVault,
             "setup_local_tracking" => Self::SetupLocalTracking,
             "authorize_tracking_storage" => Self::AuthorizeTrackingStorage,
+            "reconnect_workspace" => Self::ReconnectWorkspace,
             "connect_provider" => Self::ConnectProvider,
             "connect_oauth" => Self::ConnectOauth,
             "disconnect_provider" => Self::DisconnectProvider,
@@ -100,6 +102,7 @@ impl Action {
             Self::MigrateVault => "migrate_vault",
             Self::SetupLocalTracking => "setup_local_tracking",
             Self::AuthorizeTrackingStorage => "authorize_tracking_storage",
+            Self::ReconnectWorkspace => "reconnect_workspace",
             Self::ConnectProvider => "connect_provider",
             Self::ConnectOauth => "connect_oauth",
             Self::DisconnectProvider => "disconnect_provider",
@@ -135,6 +138,7 @@ impl Action {
             Self::MigrateVault => "Authorize native Keychain access ONLY during this explicit migration. macOS may ask for several one-time approvals of old QuickSave items. Encrypt secrets in state.json using ONE active native-vault key/rollback-anchor item; keep old credential values and delete no old items. Background access remains noninteractive. This does not connect an account, upload data, or grant file access",
             Self::SetupLocalTracking => "Set up encrypted local tracking storage. Read legacy account attributes and only the old device signing key, if present; macOS may request approval for that one old signing key. Create one encrypted vault anchor and local signing key. Leave cloud credentials pending and locked; do not read provider passwords, connect accounts, upload data, enable tracking, or delete old items",
             Self::AuthorizeTrackingStorage => "Authorize access to only QuickSave's existing native encryption-key/rollback-anchor item for local tracking storage. macOS may require Always Allow for background access. Verify noninteractive access before reporting readiness. Do not import cloud credentials, replace keys, reset storage, or enable tracking",
+            Self::ReconnectWorkspace => "Reconnect the existing QuickSave encryption key to this local workspace only if its encrypted data matches the latest saved revision. This updates the local encrypted state and native key binding. Other copies will no longer open. Close other QuickSave windows first. No keys or backups will be deleted",
             Self::ConnectProvider => "Connect this cloud storage account",
             Self::ConnectOauth => "Open this provider's sign-in flow",
             Self::DisconnectProvider => "Disconnect this provider (keep backups and recovery keys)",
@@ -232,6 +236,7 @@ impl Request {
             Action::MigrateVault
             | Action::SetupLocalTracking
             | Action::AuthorizeTrackingStorage
+            | Action::ReconnectWorkspace
             | Action::DiscoverNolandImport
             | Action::RefreshAppTracking => &[],
             Action::ImportNoland => &["sourceId", "stateFile", "profileIds"],
@@ -251,9 +256,14 @@ impl Request {
                 "destination",
                 "fileIds",
                 "mode",
+                "applyDeletionState",
             ],
-            Action::Download => &["restorePreviewId", "overwriteAcknowledgement"],
-            Action::PreviewDelete => &["providerId", "bundleId", "appId"],
+            Action::Download => &[
+                "restorePreviewId",
+                "overwriteAcknowledgement",
+                "deletionAcknowledgement",
+            ],
+            Action::PreviewDelete => &["providerId", "bundleId", "appId", "entireApplication"],
             Action::DeleteCloud => &["providerId", "previewId", "acknowledgeDependencies"],
             Action::Cancel | Action::Retry | Action::RecoverRestore => &["operationId"],
         };
@@ -352,6 +362,14 @@ impl Request {
                 string_list(&params, "fileIds", MAX_SELECTED_FILES, false)?;
                 if action == Action::PreviewRestore {
                     absolute_path(required_text(&params, "destination", 4096)?)?;
+                    if params.get("applyDeletionState").is_some() {
+                        ensure!(
+                            params["applyDeletionState"] == true
+                                && params["mode"] == "replace"
+                                && params.get("fileIds").is_none(),
+                            "Deletion state requires a whole-backup replace preview"
+                        );
+                    }
                     ensure!(
                         matches!(
                             params["mode"].as_str(),
@@ -363,9 +381,29 @@ impl Request {
             }
             Action::Download => {
                 ensure!(
+                    params
+                        .get("deletionAcknowledgement")
+                        .is_none_or(Value::is_boolean),
+                    "Invalid local deletion acknowledgement"
+                );
+                ensure!(
                     params["overwriteAcknowledgement"].is_boolean(),
                     "A frozen restore needs an explicit overwrite acknowledgement"
                 );
+            }
+            Action::PreviewDelete => {
+                if let Some(entire) = params.get("entireApplication") {
+                    ensure!(
+                        entire.is_boolean(),
+                        "Application deletion scope must be a boolean"
+                    );
+                    if entire == true {
+                        ensure!(
+                            params.get("bundleId").is_none(),
+                            "Choose an application or an exact backup"
+                        );
+                    }
+                }
             }
             Action::DeleteCloud => {
                 ensure!(
@@ -392,7 +430,9 @@ impl Request {
                 let optional = matches!(
                     action,
                     Action::TrackSoftware | Action::AddFiles | Action::AddFolder
-                );
+                ) || (action == Action::PreviewDelete
+                    && field == "bundleId"
+                    && params["entireApplication"] == true);
                 if optional {
                     optional_text(&params, field, 4096)?;
                 } else {
@@ -443,7 +483,10 @@ impl Request {
         );
         if matches!(
             self.action,
-            Action::MigrateVault | Action::SetupLocalTracking | Action::AuthorizeTrackingStorage
+            Action::MigrateVault
+                | Action::SetupLocalTracking
+                | Action::AuthorizeTrackingStorage
+                | Action::ReconnectWorkspace
         ) {
             fields(&scope, &["generation", "workspaceIdentity", "format"])?;
             ensure!(
@@ -461,7 +504,8 @@ impl Request {
             ensure!(
                 match self.action {
                     Action::SetupLocalTracking => scope["format"] == "legacy",
-                    Action::AuthorizeTrackingStorage => scope["format"] == "encrypted_state",
+                    Action::AuthorizeTrackingStorage | Action::ReconnectWorkspace =>
+                        scope["format"] == "encrypted_state",
                     _ => scope["format"] == "legacy" || scope["format"] == "encrypted_state",
                 },
                 "Local vault format does not match the requested native action"
@@ -526,6 +570,15 @@ impl Request {
                 "Native restore preview does not match this request"
             );
             display_text(required_text(restore, "summary", 8192)?, 8192)?;
+            let removals = restore
+                .get("removalCount")
+                .map(|count| count.as_u64().context("Invalid local removal count"))
+                .transpose()?
+                .unwrap_or(0);
+            ensure!(
+                (removals > 0) == (self.params["deletionAcknowledgement"] == true),
+                "Local deletion acknowledgement must match the frozen restore"
+            );
             ensure!(
                 restore["requiresOverwriteAcknowledgement"].is_boolean(),
                 "Native restore preview is missing its conflict policy"
@@ -713,6 +766,12 @@ impl Request {
             message.push_str("Explicitly recheck paused local tracking approvals and reconcile their metadata. A deferred legacy approval may be renewed only for a never-captured, metadata-only app with unchanged exact roots and no pending work or history. Other unavailable/revoked approvals remain blocked. This does not import cloud credentials, enable autosave, or start uploads.\n");
         }
         if self.action == Action::Download {
+            if self.params["deletionAcknowledgement"] == true {
+                message.push_str(&format!(
+                    "Remove {} existing local entries at the restore destination as recorded by this backup. This does not delete cloud backups.\n",
+                    self.scope["restore"]["removalCount"]
+                ));
+            }
             message.push_str(if self.params["overwriteAcknowledgement"] == true {
                 "Replacement of exactly the frozen conflicting files is explicitly acknowledged; authenticated rollback and native ownership checks remain required.\n"
             } else {
@@ -914,7 +973,11 @@ impl<'a> ProviderSetup<'a> {
         fields(value, &["kind", "bucket", "prefix"])?;
         let kind = required_text(value, "kind", 128)?;
         let object_root_label = match kind {
-            "amazon_s3" | "backblaze_b2" | "cloudflare_r2" | "wasabi" | "generic_s3"
+            "amazon_s3"
+            | "backblaze_b2"
+            | "cloudflare_r2"
+            | "wasabi"
+            | "generic_s3"
             | "google_cloud_storage" => Some("bucket"),
             "digitalocean_spaces" => Some("space"),
             "azure_blob" => Some("container"),
@@ -1056,8 +1119,7 @@ fn effective_provider_prefix<'a>(kind: &str, prefix: &'a str) -> &'a str {
         if matches!(
             kind,
             "google_drive" | "microsoft_onedrive" | "dropbox" | "box" | "webdav"
-        )
-            && trimmed.trim().is_empty()
+        ) && trimmed.trim().is_empty()
         {
             ""
         } else {
@@ -1091,7 +1153,9 @@ fn canonical_provider_kind(kind: &str) -> &str {
 fn optional_provider_target(value: Option<&Value>) -> Result<Option<&str>> {
     match value {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => Ok(Some(value.as_str().context("Provider target must be text")?)),
+        Some(value) => Ok(Some(
+            value.as_str().context("Provider target must be text")?,
+        )),
     }
 }
 
@@ -1139,7 +1203,10 @@ fn append_destination_fields(
 ) -> Result<()> {
     for (key, label) in [
         ("endpoint", "HTTPS endpoint"),
-        ("project_number", "Google Cloud project number for bucket creation"),
+        (
+            "project_number",
+            "Google Cloud project number for bucket creation",
+        ),
         ("url", "WebDAV URL"),
         ("host", "SFTP host"),
         ("port", "SFTP port"),
@@ -1157,7 +1224,10 @@ fn append_destination_fields(
         ("force_path_style", "Force path style"),
     ] {
         if !include_root
-            && matches!(key, "remote_path" | "folder" | "bucket" | "space_name" | "container" | "prefix")
+            && matches!(
+                key,
+                "remote_path" | "folder" | "bucket" | "space_name" | "container" | "prefix"
+            )
         {
             continue;
         }
@@ -1203,7 +1273,17 @@ fn absolute_path(text: &str) -> Result<PathBuf> {
         path.is_absolute(),
         "Selected paths must be absolute native paths"
     );
-    let path = quicksave_client::literal_path(path)?;
+    let mut literal = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                anyhow::bail!("Parent traversal is not allowed in approved paths")
+            }
+            std::path::Component::CurDir => {}
+            other => literal.push(other.as_os_str()),
+        }
+    }
+    let path = literal;
     ensure!(
         path.file_name().is_some(),
         "A filesystem root cannot be selected as a software folder or file"
@@ -1631,6 +1711,7 @@ mod tests {
         for (action, format) in [
             ("setup_local_tracking", "legacy"),
             ("authorize_tracking_storage", "encrypted_state"),
+            ("reconnect_workspace", "encrypted_state"),
         ] {
             for field in [
                 "generation",
@@ -1775,14 +1856,49 @@ mod tests {
     #[test]
     fn provider_setup_binds_every_connection_kind_and_its_native_default() {
         for (kind, action, bucket, endpoint_label) in [
-            ("amazon_s3", "connect_provider", Some("test-bucket"), "bucket"),
-            ("backblaze_b2", "connect_provider", Some("test-bucket"), "bucket"),
-            ("cloudflare_r2", "connect_provider", Some("test-bucket"), "bucket"),
+            (
+                "amazon_s3",
+                "connect_provider",
+                Some("test-bucket"),
+                "bucket",
+            ),
+            (
+                "backblaze_b2",
+                "connect_provider",
+                Some("test-bucket"),
+                "bucket",
+            ),
+            (
+                "cloudflare_r2",
+                "connect_provider",
+                Some("test-bucket"),
+                "bucket",
+            ),
             ("wasabi", "connect_provider", Some("test-bucket"), "bucket"),
-            ("digitalocean_spaces", "connect_provider", Some("test-space"), "space"),
-            ("generic_s3", "connect_provider", Some("test-bucket"), "bucket"),
-            ("google_cloud_storage", "connect_provider", Some("test-bucket"), "bucket"),
-            ("azure_blob", "connect_provider", Some("test-container"), "container"),
+            (
+                "digitalocean_spaces",
+                "connect_provider",
+                Some("test-space"),
+                "space",
+            ),
+            (
+                "generic_s3",
+                "connect_provider",
+                Some("test-bucket"),
+                "bucket",
+            ),
+            (
+                "google_cloud_storage",
+                "connect_provider",
+                Some("test-bucket"),
+                "bucket",
+            ),
+            (
+                "azure_blob",
+                "connect_provider",
+                Some("test-container"),
+                "container",
+            ),
             ("google_drive", "connect_oauth", None, "folder"),
             ("microsoft_onedrive", "connect_oauth", None, "folder"),
             ("dropbox", "connect_oauth", None, "folder"),
@@ -1802,10 +1918,16 @@ mod tests {
             request.bind_scope(scope.clone()).unwrap();
             let message = request.confirmation_message().unwrap();
             assert!(message.contains(&format!("Setup provider type: {kind}")));
-            assert!(message.contains(&format!("Setup {endpoint_label}: {:?}", bucket.unwrap_or(prefix))));
+            assert!(message.contains(&format!(
+                "Setup {endpoint_label}: {:?}",
+                bucket.unwrap_or(prefix)
+            )));
             assert!(message.contains("No placeholders, test data, or catalog"));
             assert!(message.contains("Existing backups will not be modified"));
-            assert_eq!(message.contains("may incur provider charges"), bucket.is_some());
+            assert_eq!(
+                message.contains("may incur provider charges"),
+                bucket.is_some()
+            );
             assert_eq!(message.contains("virtual subprefix"), bucket.is_some());
             let mut forged = scope;
             forged["providerSetup"]["prefix"] = json!("another-target");
@@ -1817,12 +1939,21 @@ mod tests {
 
     #[test]
     fn provider_setup_displays_the_effective_destination_without_private_fields() {
-        let mut oauth = Request::new("connect_oauth", json!({
-            "kind":"microsoft_one_drive", "name":"Test", "clientSecret":"hidden-secret",
-            "fields":{"folder":"/Backup/Test/"}
-        })).unwrap();
-        for (kind, prefix) in [("microsoft_one_drive", "Backup/Test"), ("microsoft_onedrive", "/Backup/Test/")] {
-            assert!(oauth.bind_scope(json!({"providerSetup":{"kind":kind,"bucket":null,"prefix":prefix}})).is_err());
+        let mut oauth = Request::new(
+            "connect_oauth",
+            json!({
+                "kind":"microsoft_one_drive", "name":"Test", "clientSecret":"hidden-secret",
+                "fields":{"folder":"/Backup/Test/"}
+            }),
+        )
+        .unwrap();
+        for (kind, prefix) in [
+            ("microsoft_one_drive", "Backup/Test"),
+            ("microsoft_onedrive", "/Backup/Test/"),
+        ] {
+            assert!(oauth
+                .bind_scope(json!({"providerSetup":{"kind":kind,"bucket":null,"prefix":prefix}}))
+                .is_err());
         }
         oauth.bind_scope(json!({"providerSetup":{"kind":"microsoft_onedrive","bucket":null,"prefix":"Backup/Test"}})).unwrap();
         let message = oauth.confirmation_message().unwrap();
@@ -1833,17 +1964,33 @@ mod tests {
             "kind":"sftp", "name":"Test", "fields":{"host":"storage.example.invalid","remote_path":"/Backup/Test/"},
             "credentials":{"type":"username_password","value":{"password":"hidden-secret"}}
         })).unwrap();
-        assert!(sftp.bind_scope(json!({"providerSetup":{"kind":"sftp","bucket":null,"prefix":"Backup/Test"}})).is_err());
-        sftp.bind_scope(json!({"providerSetup":{"kind":"sftp","bucket":null,"prefix":"/Backup/Test"}})).unwrap();
+        assert!(sftp
+            .bind_scope(
+                json!({"providerSetup":{"kind":"sftp","bucket":null,"prefix":"Backup/Test"}})
+            )
+            .is_err());
+        sftp.bind_scope(
+            json!({"providerSetup":{"kind":"sftp","bucket":null,"prefix":"/Backup/Test"}}),
+        )
+        .unwrap();
         let message = sftp.confirmation_message().unwrap();
         assert!(message.contains("Setup folder: \"/Backup/Test\""));
-        assert!(message.contains("SFTP host: storage.example.invalid") && !message.contains("hidden-secret"));
+        assert!(
+            message.contains("SFTP host: storage.example.invalid")
+                && !message.contains("hidden-secret")
+        );
 
         let mut blob = Request::new("connect_provider", json!({
             "kind":"azure_blob", "name":"Test", "prefix":"", "fields":{"container":"test-container"}
         })).unwrap();
-        blob.bind_scope(json!({"providerSetup":{"kind":"azure_blob","bucket":"test-container","prefix":""}})).unwrap();
-        assert!(blob.confirmation_message().unwrap().contains("Setup prefix: (empty; destination root)"));
+        blob.bind_scope(
+            json!({"providerSetup":{"kind":"azure_blob","bucket":"test-container","prefix":""}}),
+        )
+        .unwrap();
+        assert!(blob
+            .confirmation_message()
+            .unwrap()
+            .contains("Setup prefix: (empty; destination root)"));
     }
 
     #[test]
@@ -1870,10 +2017,16 @@ mod tests {
         ] {
             let mut changed_scope = scope.clone();
             changed_scope[section][field] = value;
-            assert!(request.bind_scope(changed_scope).is_err(), "{section}.{field}");
+            assert!(
+                request.bind_scope(changed_scope).is_err(),
+                "{section}.{field}"
+            );
         }
         let mut missing_bucket = scope.clone();
-        missing_bucket["providerSetup"].as_object_mut().unwrap().remove("bucket");
+        missing_bucket["providerSetup"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bucket");
         assert!(request.bind_scope(missing_bucket).is_err());
         let mut overlapping_authority = scope.clone();
         overlapping_authority["driveFolder"] = json!("backups");
@@ -1883,8 +2036,13 @@ mod tests {
         let mut injected = params;
         injected["providerSetup"] = scope["providerSetup"].clone();
         assert!(Request::new("verify_provider", injected).is_err());
-        request.bind_scope(json!({"provider":scope["provider"]})).unwrap();
-        assert!(request.confirmation_message().unwrap().contains("read-only check"));
+        request
+            .bind_scope(json!({"provider":scope["provider"]}))
+            .unwrap();
+        assert!(request
+            .confirmation_message()
+            .unwrap()
+            .contains("read-only check"));
     }
 
     #[test]
@@ -2061,6 +2219,24 @@ mod tests {
         let message = request.confirmation_message().unwrap();
         assert!(message.contains("3 files; 4096 bytes; 2 dependent bundles"));
         assert!(message.contains("explicitly acknowledged"));
+    }
+
+    #[test]
+    fn restore_removal_consent_is_bound_to_the_exact_frozen_preview() {
+        let scope = json!({"restore":{"previewId":"frozen-one","summary":"Two recorded removals",
+            "requiresOverwriteAcknowledgement":true, "removalCount":2}});
+        let mut params = json!({"restorePreviewId":"frozen-one","overwriteAcknowledgement":true});
+        assert!(Request::new("download", params.clone())
+            .unwrap()
+            .bind_scope(scope.clone())
+            .is_err());
+        params["deletionAcknowledgement"] = json!(true);
+        let mut approved = Request::new("download", params).unwrap();
+        approved.bind_scope(scope).unwrap();
+        assert!(approved
+            .confirmation_message()
+            .unwrap()
+            .contains("Remove 2 existing local entries"));
     }
 
     #[test]

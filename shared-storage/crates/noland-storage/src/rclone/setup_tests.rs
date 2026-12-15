@@ -115,54 +115,6 @@ fn every_provider_has_one_exact_destination_and_backend_creation_policy() {
     }
 }
 
-#[test]
-fn setup_fixed_directory_parser_rejects_files_foreign_entries_and_duplicates() {
-    let dir = |name: &str| ListedObject {
-        path: name.into(),
-        size: -1,
-        is_dir: true,
-    };
-    let file = |name: &str| ListedObject {
-        path: name.into(),
-        size: 0,
-        is_dir: false,
-    };
-    assert_eq!(exact_folder(&[], "QuickSave"), Ok(false));
-    assert_eq!(exact_folder(&[dir("QuickSave")], "QuickSave"), Ok(true));
-    for inventory in [
-        vec![dir("QUICKSAVE")],
-        vec![file("QuickSave")],
-        vec![dir("QuickSave"), dir("QuickSave")],
-    ] {
-        assert_eq!(
-            exact_folder(&inventory, "QuickSave"),
-            Err(Setup::Unverified)
-        );
-    }
-    assert_eq!(
-        empty_setup_directories(&[dir("packs")], false).unwrap(),
-        ["catalog", "bundles", "checkpoints", "instances"]
-    );
-    assert_eq!(
-        empty_setup_directories(&[], true).unwrap(),
-        Vec::<&str>::new()
-    );
-    for inventory in [
-        vec![dir("packs"), dir("packs")],
-        vec![file("packs")],
-        vec![dir("unrelated")],
-        vec![dir("packs"), file("packs/foreign")],
-        vec![file("not-a-repository-object")],
-    ] {
-        for is_object in [false, true] {
-            assert_eq!(
-                empty_setup_directories(&inventory, is_object),
-                Err(Setup::Nonempty)
-            );
-        }
-    }
-}
-
 #[cfg(unix)]
 mod commands {
     use super::*;
@@ -194,7 +146,7 @@ case "$mode" in
   connect_*)
     [ "$verb" = lsjson ] || exit 99
     case "$*" in
-      'lsjson --no-modtime --no-mimetype -R -- fixture:bucket'|'lsjson --no-modtime --no-mimetype -R -- fixture:bucket/virtual/prefix'|'lsjson --no-modtime --no-mimetype -- fixture:bucket') ;;
+      'lsjson --no-modtime --no-mimetype -R -- fixture:bucket'|'lsjson --no-modtime --no-mimetype -R -- fixture:bucket/virtual/prefix'|'lsjson --no-modtime --no-mimetype -- fixture:bucket'|'lsjson --no-modtime --no-mimetype -- fixture:bucket/virtual/prefix') ;;
       *) printf 'unexpected fixture arguments\n' >&2; exit 1;;
     esac;;
 esac
@@ -206,7 +158,7 @@ case "$verb:$mode" in
     case "$last" in
       fixture:parent|fixture:/parent) : > "$base/parent.dir";;
       fixture:parent/QuickSave|fixture:/parent/QuickSave)
-        [ -f "$base/parent.dir" ] || exit 99
+        : > "$base/parent.dir"
         : > "$base/QuickSave.dir";;
       *) exit 99;;
     esac
@@ -373,33 +325,28 @@ exit 3
                 let inline = object_creation_overrides(kind, OPTIONS).unwrap();
                 let expected = format!("mkdir fixture{inline}:bucket");
                 assert_eq!(writes, [expected.as_str()]);
-                assert!(calls.starts_with("lsjson fixture:bucket\n"));
+                assert!(calls
+                    .starts_with("lsjson fixture:bucket/virtual/prefix\nlsjson fixture:bucket\n"));
                 assert!(calls.ends_with("lsjson fixture:bucket\n"));
-                assert!(!calls.contains("virtual/prefix"));
             } else {
                 assert_eq!(writes, ["mkdir fixture:QuickSave"]);
-                assert!(calls.starts_with("lsjson fixture:\nlsjson fixture:QuickSave\n"));
-                assert!(calls.ends_with("lsjson fixture:\nlsjson fixture:QuickSave\n"));
+                assert_eq!(
+                    calls,
+                    "lsjson fixture:QuickSave\nmkdir fixture:QuickSave\nlsjson fixture:QuickSave\n"
+                );
             }
         }
     }
 
     #[tokio::test]
-    async fn unknown_denied_ambiguous_or_missing_file_are_not_absence() {
+    async fn unknown_denied_or_missing_file_are_not_absence() {
         let fixture = Fixture::new();
         for (kind, root, mode, expected) in [
-            (GoogleDrive, "QuickSave", "ambiguous", Setup::Unverified),
             (
                 GoogleDrive,
                 "parent/QuickSave",
                 "nested_denied",
                 Setup::Listing(RemoteErrorClass::Authentication),
-            ),
-            (
-                GoogleDrive,
-                "parent/QuickSave",
-                "nested_hidden",
-                Setup::Unverified,
             ),
             (
                 Webdav,
@@ -423,13 +370,13 @@ exit 3
             (
                 BackblazeB2,
                 "bucket/virtual",
-                "denied_account",
+                "denied",
                 Setup::Listing(RemoteErrorClass::Authentication),
             ),
             (
                 GenericS3,
                 "bucket/virtual",
-                "denied_account",
+                "denied",
                 Setup::Listing(RemoteErrorClass::Authentication),
             ),
             (
@@ -455,13 +402,13 @@ exit 3
     }
 
     #[tokio::test]
-    async fn exact_nested_folder_creates_and_rechecks_only_approved_missing_components() {
+    async fn source_setup_creates_full_destination_once_without_parent_walks() {
         let fixture = Fixture::new();
         for kind in FOLDERS {
-            let (root, parent) = if kind == Sftp {
-                ("/parent/QuickSave", "/parent")
+            let root = if kind == Sftp {
+                "/parent/QuickSave"
             } else {
-                ("parent/QuickSave", "parent")
+                "parent/QuickSave"
             };
             let storage = fixture.setup(kind, root, "nested");
             let destination = Destination::parse(kind, root).unwrap();
@@ -470,10 +417,7 @@ exit 3
                 .await
                 .unwrap();
             let calls = fixture.calls();
-            let expected = [
-                format!("mkdir fixture:{parent}"),
-                format!("mkdir fixture:{root}"),
-            ];
+            let expected = [format!("mkdir fixture:{root}")];
             assert_eq!(
                 calls
                     .lines()
@@ -482,7 +426,10 @@ exit 3
                 expected.each_ref().map(String::as_str)
             );
             assert!(calls.find(&format!("lsjson fixture:{root}\n")) < calls.find(&expected[0]));
-            assert!(calls.ends_with(&format!("lsjson fixture:{parent}\nlsjson fixture:{root}\n")));
+            assert_eq!(
+                calls,
+                format!("lsjson fixture:{root}\nmkdir fixture:{root}\nlsjson fixture:{root}\n")
+            );
             storage
                 .ensure_setup_destination(destination, OPTIONS, &|| true)
                 .await
@@ -493,46 +440,9 @@ exit 3
                     .lines()
                     .filter(|line| line.starts_with("mkdir "))
                     .count(),
-                2
+                1
             );
         }
-    }
-
-    #[tokio::test]
-    async fn scaffold_creates_only_missing_fixed_children_and_will_not_touch_foreign_entries() {
-        let fixture = Fixture::new();
-        let root = "QuickSave";
-        let destination = Destination::parse(GoogleDrive, root).unwrap();
-        let storage = fixture.setup(GoogleDrive, root, "scaffold");
-        assert!(storage
-            .prepare_empty_destination(destination, &|| true)
-            .await
-            .unwrap());
-        let calls = fixture.calls();
-        assert_eq!(
-            calls
-                .lines()
-                .filter(|line| line.starts_with("mkdir "))
-                .collect::<Vec<_>>(),
-            [
-                "mkdir fixture:QuickSave/catalog",
-                "mkdir fixture:QuickSave/bundles",
-                "mkdir fixture:QuickSave/checkpoints",
-                "mkdir fixture:QuickSave/instances"
-            ],
-        );
-        assert!(!storage
-            .prepare_empty_destination(destination, &|| true)
-            .await
-            .unwrap());
-        let storage = fixture.setup(GoogleDrive, root, "foreign");
-        assert_eq!(
-            storage
-                .prepare_empty_destination(destination, &|| true)
-                .await,
-            Err(Setup::Nonempty)
-        );
-        assert_eq!(fixture.calls(), "lsjson fixture:QuickSave\n");
     }
 
     #[tokio::test]
@@ -542,7 +452,6 @@ exit 3
 
         let fixture = Fixture::new();
         let root = "bucket/virtual/prefix";
-        let destination = Destination::parse(AzureBlob, root).unwrap();
         for (mode, expected, base_checked) in [
             ("virtual_absent", None, true),
             (
@@ -584,9 +493,6 @@ exit 3
             let (storage, guard) = fixture.guarded_azure(root, mode);
             let health = storage.health_check().await.unwrap();
             let admission = storage.ensure_root().await;
-            let setup = storage
-                .prepare_empty_destination(destination, &|| true)
-                .await;
             if let Some(class) = expected {
                 assert!(!health.ok, "{mode}");
                 assert!(health.detail.contains(&format!("({class:?})")), "{mode}");
@@ -601,18 +507,20 @@ exit 3
                         "{mode}"
                     );
                 }
-                assert_eq!(setup, Err(Setup::Listing(class)), "{mode}");
             } else {
                 assert!(health.ok);
                 assert!(admission.is_ok());
-                assert_eq!(setup, Ok(false));
             }
             let base = if base_checked {
                 "lsjson fixture:bucket\n"
             } else {
                 ""
             };
-            assert_eq!(fixture.calls(), format!("lsd fixture:{root}\n{base}lsd fixture:{root}\n{base}lsjson fixture:{root}\n{base}"), "{mode}");
+            assert_eq!(
+                fixture.calls(),
+                format!("lsd fixture:{root}\n{base}lsd fixture:{root}\n{base}"),
+                "{mode}"
+            );
             assert_eq!(storage.operation_metrics().remote_mkdir_calls, 0);
             guard.finish().unwrap();
         }
@@ -626,12 +534,14 @@ exit 3
         let root = "bucket/virtual/prefix";
         let (storage, guard) = fixture.guarded_azure(root, "virtual_payload");
         assert!(storage.health_check().await.unwrap().ok);
-        assert_eq!(
-            storage
-                .prepare_empty_destination(Destination::parse(AzureBlob, root).unwrap(), &|| true)
-                .await,
-            Err(Setup::Nonempty)
-        );
+        storage
+            .ensure_setup_destination(
+                Destination::parse(AzureBlob, root).unwrap(),
+                OPTIONS,
+                &|| true,
+            )
+            .await
+            .unwrap();
         assert_eq!(
             fixture.calls(),
             format!("lsd fixture:{root}\nlsjson fixture:{root}\n")
@@ -654,7 +564,11 @@ exit 3
             ("connect_empty", vec![]),
             (
                 "connect_payload",
-                vec![("packs", true), ("packs/orphan.pack", false), ("foreign", false)],
+                vec![
+                    ("packs", true),
+                    ("packs/orphan.pack", false),
+                    ("foreign", false),
+                ],
             ),
         ] {
             let storage = fixture.setup(BackblazeB2, "bucket", mode);
@@ -681,27 +595,66 @@ exit 3
         let prefix = "bucket/virtual/prefix";
         for (mode, expected, checked_base) in [
             ("virtual_absent", None, true),
-            ("virtual_base_missing", Some(RemoteErrorClass::NotFound), true),
-            ("virtual_base_denied", Some(RemoteErrorClass::Authentication), true),
-            ("virtual_base_malformed", Some(RemoteErrorClass::Permanent), true),
-            ("connect_base_conflict", Some(RemoteErrorClass::Permanent), true),
-            ("virtual_prefix_denied", Some(RemoteErrorClass::Authentication), false),
-            ("virtual_missing_file", Some(RemoteErrorClass::Permanent), false),
-            ("connect_ambiguous", Some(RemoteErrorClass::Permanent), false),
+            (
+                "virtual_base_missing",
+                Some(RemoteErrorClass::NotFound),
+                true,
+            ),
+            (
+                "virtual_base_denied",
+                Some(RemoteErrorClass::Authentication),
+                true,
+            ),
+            (
+                "virtual_base_malformed",
+                Some(RemoteErrorClass::Permanent),
+                true,
+            ),
+            (
+                "connect_base_conflict",
+                Some(RemoteErrorClass::Permanent),
+                true,
+            ),
+            (
+                "virtual_prefix_denied",
+                Some(RemoteErrorClass::Authentication),
+                false,
+            ),
+            (
+                "virtual_missing_file",
+                Some(RemoteErrorClass::Permanent),
+                false,
+            ),
+            (
+                "connect_ambiguous",
+                Some(RemoteErrorClass::Permanent),
+                false,
+            ),
             ("connect_partial", Some(RemoteErrorClass::Permanent), false),
-            ("connect_stderr_limit", Some(RemoteErrorClass::Permanent), false),
+            (
+                "connect_stderr_limit",
+                Some(RemoteErrorClass::Permanent),
+                false,
+            ),
         ] {
             let (storage, guard) = fixture.guarded_azure(prefix, mode);
             let result = storage.list_prefix(&RemoteKey::new("")).await;
             if let Some(class) = expected {
                 assert!(
-                    result.unwrap_err().to_string().contains(&format!("({class:?})")),
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains(&format!("({class:?})")),
                     "{mode}",
                 );
             } else {
                 assert!(result.unwrap().is_empty(), "{mode}");
             }
-            let base_call = if checked_base { "lsjson fixture:bucket\n" } else { "" };
+            let base_call = if checked_base {
+                "lsjson fixture:bucket\n"
+            } else {
+                ""
+            };
             assert_eq!(
                 fixture.calls(),
                 format!("lsjson fixture:{prefix}\n{base_call}"),
@@ -759,14 +712,7 @@ exit 3
                 .ensure_setup_destination(destination, DestinationSetupOptions::default(), &|| true)
                 .await
                 .unwrap();
-            assert!(!storage
-                .prepare_empty_destination(destination, &|| true)
-                .await
-                .unwrap());
-            assert_eq!(
-                fixture.calls(),
-                "lsjson fixture:bucket\nlsjson fixture:bucket/virtual/prefix\n"
-            );
+            assert_eq!(fixture.calls(), "lsjson fixture:bucket/virtual/prefix\n");
         }
         for mode in ["cannot_create", "no_effect"] {
             let storage = fixture.setup(AzureBlob, "bucket/prefix", mode);

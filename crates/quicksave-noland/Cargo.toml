@@ -10,6 +10,7 @@ serde.workspace = true
 serde_json.workspace = true
 quicksave-state = { path = "../quicksave-state" }
 quicksave-platform.workspace = true
+noland-state-core = { path = "../../shared-storage/crates/noland-state-core" }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 blake3.workspace = true
@@ -17,17 +18,18 @@ sha2 = "0.10"
 chrono.workspace = true
 uuid.workspace = true
 tokio = { version = "1.41", features = ["sync", "rt-multi-thread", "time", "process", "io-util", "macros"] }
-noland-state-core = { path = "../../shared-storage/crates/noland-state-core" }
 noland-crypto = { path = "../../shared-storage/crates/noland-crypto" }
 noland-storage = { path = "../../shared-storage/crates/noland-storage" }
 noland-restore = { path = "../../shared-storage/crates/noland-restore" }
 noland-rclone-adapter = { path = "../../shared-storage/crates/noland-rclone-adapter" }
 noland-snapshot = { path = "../../shared-storage/crates/noland-snapshot" }
+noland-state-agent = { path = "../../shared-storage/crates/noland-state-agent", default-features = false, features = ["native-host"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+zstd = "0.14.3"
+reqwest = { version = "0.12.24", default-features = false, features = ["rustls-tls", "stream"] }
 noland-cas = { path = "../../shared-storage/crates/noland-cas" }
-noland-state-agent = { path = "../../shared-storage/crates/noland-state-agent", features = ["native-host"] }
 noland-rpc = { path = "../../shared-storage/crates/noland-rpc" }
 
 [target.'cfg(windows)'.dependencies]

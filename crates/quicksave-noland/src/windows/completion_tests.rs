@@ -525,7 +525,7 @@ async fn actual_capture_fixture(
         unreachable!()
     };
     let source = SafeRoot::open(&fixture.root.join("software")).unwrap();
-    pipeline::operation_directory(&engine.inner, id, "upload").unwrap();
+    pipeline::upload_directory(&engine.inner, id).unwrap();
     let root = SafeRoot::open(&fixture.root).unwrap();
     for name in ["cas", "packs", "remote"] {
         root.create_dir(name).unwrap();
@@ -862,14 +862,6 @@ async fn completion_only_reads_fresh_grant_nonces_not_credentials_keys_or_curren
         .unwrap()
         .is_none());
     let vault = fixture.vault.access_log().unwrap();
-    fixture.engine.inner.proofs.lock().unwrap().insert(
-        fixture.job.plan.operation,
-        PublicationProof {
-            guard: Arc::new(|| panic!("status must not call a publication/vault callback")),
-            roots: Vec::new(),
-            capture: None,
-        },
-    );
     fixture
         .engine
         .status(&fixture.job.plan.operation.to_string())

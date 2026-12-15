@@ -1438,14 +1438,12 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             }
         }
         self.progress.io.directory_sync_us += elapsed_us(directory_started);
-        // Legacy publication can resume syncs at the namespace barrier. Native
-        // publication retains its pause through authenticated receipt flushing:
-        // do not weaken that durability boundary merely to match upstream timing.
-        let mut publication = Some(publication);
-        if self.transaction.native.is_none() {
-            drop(publication.take());
-            self.progress.io.publication_pause_us += elapsed_us(started);
-        }
+        // Source: No Land cc405b1b8cb5b40e6bc18337f446015ba2d02624,
+        // pipeline.rs. File and namespace barriers are complete: unrelated
+        // partials may resume syncing while this durable subset is accounted.
+        // Native receipts still flush before this batch reports completion.
+        drop(publication);
+        self.progress.io.publication_pause_us += elapsed_us(started);
         let accounting_started = Instant::now();
         self.progress.io.publication_batches += 1;
         if ready.len() < self.verifying_files {
@@ -1483,10 +1481,6 @@ impl<'tx, 'plan, F: FnMut(PipelineProgress) -> Result<()> + Send> Pipeline<'tx, 
             native.flush_intents()?;
         }
         self.apply_time += started.elapsed();
-        if publication.is_some() {
-            drop(publication.take());
-            self.progress.io.publication_pause_us += elapsed_us(started);
-        }
         self.progress.io.publication_accounting_us += elapsed_us(accounting_started);
         self.emit_progress(false)
     }

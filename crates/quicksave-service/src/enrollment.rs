@@ -361,8 +361,13 @@ fn roles_for_base(
     path: &Path,
     requested: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>> {
-    if reviewed_link_base(path) || reviewed_resource_base(path) || reviewed_snap_runtime_base(path) {
-        let exact_role = if reviewed_snap_runtime_base(path) { "runtime" } else { "installation" };
+    if reviewed_link_base(path) || reviewed_resource_base(path) || reviewed_snap_runtime_base(path)
+    {
+        let exact_role = if reviewed_snap_runtime_base(path) {
+            "runtime"
+        } else {
+            "installation"
+        };
         return Ok(requested
             .iter()
             .filter(|role| role.as_str() == exact_role)
@@ -426,7 +431,14 @@ pub(super) fn requested_tracking_roles(input: &Value) -> Result<BTreeSet<String>
 /// not merely after discovery when materialization happens.
 pub(super) fn enrollment_policy(store: &WorkspaceStore, input: &Value) -> Result<Value> {
     let policy = if input["replacePolicy"] == true {
-        let previous = store.app_tracking_policy()?;
+        let previous = match store.app_tracking_policy() {
+            Ok(previous) => previous,
+            // Explicit native reapproval creates local tracking authority. A
+            // deferred legacy policy grants neither roots nor an inherited
+            // provider, and must not force credential import for local indexing.
+            Err(error) if quicksave_state::is_legacy_credential_deferred(&error) => None,
+            Err(error) => return Err(error),
+        };
         if let Some(expected) = input.get("_priorPolicy") {
             ensure!(
                 expected == previous.as_ref().unwrap_or(&Value::Null),
@@ -636,7 +648,22 @@ fn scan_log_reason(root: &Value) -> &'static str {
         Some(1314) => return "Required native privilege unavailable (Windows error 1314).",
         _ => {}
     }
+    #[cfg(unix)]
+    match root["osError"].as_i64() {
+        Some(1) => return "Operation not permitted (OS error 1).",
+        Some(2) => return "Native path not found (OS error 2).",
+        Some(5) => return "Native input-output failure (OS error 5).",
+        Some(13) => return "Permission denied (OS error 13).",
+        Some(24) => return "Native open-file limit reached (OS error 24).",
+        _ => {}
+    }
     match root["reason"].as_str() {
+        Some("directory-identity census exceeds bounded entry/name work limit") => {
+            "Directory identity inspection exceeded its entry or name work limit."
+        }
+        Some("directory-identity census exceeds bounded directory inventory limit") => {
+            "Directory identity inspection exceeded its directory inventory limit."
+        }
         Some("Permission denied") => "Permission denied",
         Some("only native relative symbolic-link reparse data is supported") => {
             "Only native relative symbolic-link reparse data is supported."
@@ -732,7 +759,20 @@ fn scan_diagnostics_json(status: &Value) -> String {
                         Some("config") => "config",
                         _ => "application",
                     });
-                    safe["reason"] = json!(scan_log_reason(root));
+                    let native_stage = match root["nativeInspectionStage"].as_str() {
+                        Some("validate_pinned_root") => Some("validate_pinned_root"),
+                        Some("record_directories") => Some("record_directories"),
+                        Some("verify_directories") => Some("verify_directories"),
+                        Some("revalidate_root_identity") => Some("revalidate_root_identity"),
+                        Some("revalidate_pinned_root") => Some("revalidate_pinned_root"),
+                        Some("unsupported_platform") => Some("unsupported_platform"),
+                        Some("native_namespace_proof") => Some("native_namespace_proof"),
+                        _ => None,
+                    };
+                    safe["reason"] = json!(match native_stage {
+                        Some(stage) => format!("{} Native phase: {stage}.", scan_log_reason(root)),
+                        None => scan_log_reason(root).to_owned(),
+                    });
                     safe
                 })
                 .collect();
@@ -833,7 +873,10 @@ fn detection_id(app: &Value) -> Option<String> {
     // Native inventory IDs may contain filesystem or registry paths. Both
     // phases hash the private key rather than interpreting it as an action ID.
     let app_id = super::boundary::text(app, "appId", 32_768).ok()?;
-    Some(format!("detected-{}", blake3::hash(app_id.as_bytes()).to_hex()))
+    Some(format!(
+        "detected-{}",
+        blake3::hash(app_id.as_bytes()).to_hex()
+    ))
 }
 
 fn project_detected_apps(status: &mut Value, report: &Value) {
@@ -861,7 +904,10 @@ fn project_detected_apps(status: &mut Value, report: &Value) {
             rows.push(row);
         }
     }
-    let count = report["discoveredApplications"].as_u64().unwrap_or(seen.len() as u64).min(4096);
+    let count = report["discoveredApplications"]
+        .as_u64()
+        .unwrap_or(seen.len() as u64)
+        .min(4096);
     status["omittedDetectedApps"] = json!(count.saturating_sub(rows.len() as u64));
     status["detectedApps"] = json!(rows);
 }
@@ -875,7 +921,9 @@ fn finish_detected_apps(status: &mut Value, result: Option<&Value>) {
         .collect();
     if let Some(rows) = status["detectedApps"].as_array_mut() {
         for row in rows {
-            if row["status"] != "checking" { continue; }
+            if row["status"] != "checking" {
+                continue;
+            }
             if row["id"].as_str().is_some_and(|id| indexed.contains(id)) {
                 row["status"] = json!("indexed");
             } else {
@@ -909,11 +957,17 @@ fn finish_scan(mut status: Value, result: Result<Value>, stage: ScanStage, enabl
                 });
             let failed = all_rejected || !enabled;
             status["state"] = json!(if failed { "error" } else { "ready" });
-            status["phase"] = json!(if failed { "reconciliation_required" } else { "indexed" });
+            status["phase"] = json!(if failed {
+                "reconciliation_required"
+            } else {
+                "indexed"
+            });
             if all_rejected {
                 status["error"] = json!("No application indexes could be verified. Review the discovery diagnostics before refreshing.");
             } else if !enabled {
-                status["error"] = json!("The app tracking policy could not be verified at the end of the refresh.");
+                status["error"] = json!(
+                    "The app tracking policy could not be verified at the end of the refresh."
+                );
             }
             status["currentApp"] = Value::Null;
             for field in ["incomplete", "diagnostics", "observation"] {
@@ -949,10 +1003,12 @@ impl super::WorkspaceService {
         status["completedApps"] = json!(completed);
         status["totalApps"] = json!(total);
         status["platform"] = json!(std::env::consts::OS);
-        status["refreshRecommended"] = json!(status["state"] == "ready"
-            && status["scanning"] == false
-            && status["canRefresh"] == true
-            && status["refreshRecommended"] == true);
+        status["refreshRecommended"] = json!(
+            status["state"] == "ready"
+                && status["scanning"] == false
+                && status["canRefresh"] == true
+                && status["refreshRecommended"] == true
+        );
         if let Some(revision) = self.tracking.manual_upload_progress() {
             status["manualUploadRevision"] = json!(revision);
         }
@@ -972,7 +1028,12 @@ impl super::WorkspaceService {
         Ok(status)
     }
 
-    pub(super) fn start_app_tracking(&self, params: Value, replace_policy: bool) -> Result<Value> {
+    pub(super) fn start_app_tracking(
+        &self,
+        params: Value,
+        replace_policy: bool,
+        explicit_recheck: bool,
+    ) -> Result<Value> {
         let current = self.app_tracking_status()?;
         ensure!(
             current["phase"] != "provider_diagnostics_only",
@@ -1043,10 +1104,10 @@ impl super::WorkspaceService {
                 }
 
                 stage = ScanStage::Index;
-                // This marker is assembled here after spending native consent;
-                // it is never accepted as renderer-supplied authority.
+                // Startup may use a saved policy, but only a native user
+                // action can clear paused authority and replace a stale index.
                 let input = json!({"report":report,"replacePolicy":false,
-                    "explicitAuthorizationRecheck":true});
+                    "explicitAuthorizationRecheck":explicit_recheck});
                 let worker = service.clone();
                 tokio::task::spawn_blocking(move || {
                     worker
@@ -1136,7 +1197,10 @@ mod diagnostic_tests {
         let data_only = requested_tracking_roles(&json!({"roles":["save","config"]}))?;
         for base in quicksave_integrations::bundles::LINUX_REVIEWED_SNAP_RUNTIME_BASES {
             let path = Path::new(base);
-            assert_eq!(roles_for_base(&json!({}), path, &all)?, BTreeSet::from(["runtime".to_owned()]));
+            assert_eq!(
+                roles_for_base(&json!({}), path, &all)?,
+                BTreeSet::from(["runtime".to_owned()])
+            );
             assert!(roles_for_base(&json!({}), path, &data_only)?.is_empty());
         }
         Ok(())
@@ -1154,7 +1218,12 @@ mod diagnostic_tests {
         assert_eq!(status["detectedApps"][0]["status"], "checking");
         assert_eq!(status["detectedApps"][2]["status"], "unavailable");
         assert!(!status.to_string().contains("/private-path"));
-        let completed = finish_scan(status, Ok(json!({"bundles":[{"appId":"fixture:b"}],"diagnostics":[]})), ScanStage::Index, true);
+        let completed = finish_scan(
+            status,
+            Ok(json!({"bundles":[{"appId":"fixture:b"}],"diagnostics":[]})),
+            ScanStage::Index,
+            true,
+        );
         assert_eq!(completed["detectedApps"][0]["status"], "unavailable");
         assert_eq!(completed["detectedApps"][1]["status"], "indexed");
         assert_eq!(completed["indexedApplications"], 1);
@@ -1498,6 +1567,25 @@ mod diagnostic_tests {
             {"message":"x".repeat(4097)},{"message":"Bounded native diagnosis"}
         ]});
         assert_eq!(diagnostic_message(&diagnostic), "Bounded native diagnosis");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scan_log_preserves_native_policy_phase_and_errno_without_private_text() {
+        let output = scan_diagnostics_json(&json!({"diagnostics":[{
+            "code":"bundle_materialization_rejected","name":"Synthetic app",
+            "rootDiagnostics":[{
+                "inspectionSide":"protected","stage":"inspect_policy_overlap",
+                "nativeInspectionStage":"record_directories","osError":13,
+                "path":"/private/secret","reason":"private credential text",
+                "relativePath":"secret-child"
+            }]
+        }]}));
+        assert!(output.contains("Permission denied (OS error 13)."));
+        assert!(output.contains("Native phase: record_directories."));
+        for private in ["/private/secret", "private credential text", "secret-child"] {
+            assert!(!output.contains(private), "{output}");
+        }
     }
 
     #[test]

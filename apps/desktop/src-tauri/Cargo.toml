@@ -11,6 +11,12 @@ description = "QuickSave native desktop development preview"
 [profile.dev]
 debug = 0
 incremental = false
+opt-level = 2
+
+# The native development app exercises the real hashing/encryption pipeline.
+# Symbol stripping alone does not optimize that work.
+[profile.dev.package."*"]
+opt-level = 3
 
 [profile.release]
 strip = "symbols"
@@ -25,7 +31,6 @@ serde_json = "1"
 anyhow = "1"
 tokio = { version = "1", features = ["sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
-quicksave-client = { path = "../../../crates/quicksave-client" }
 quicksave-control = { path = "../../../crates/quicksave-control" }
 quicksave-platform = { path = "../../../crates/quicksave-platform" }
 quicksave-integrations = { path = "../../../crates/quicksave-integrations" }

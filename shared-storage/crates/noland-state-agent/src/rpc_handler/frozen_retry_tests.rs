@@ -13,30 +13,32 @@ use noland_storage::{
 };
 use serde_json::Value;
 use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const CHILD_ROOT: &str = "NOLAND_FROZEN_RPC_TEST_ROOT";
 const CHILD_CASE: &str = "NOLAND_FROZEN_RPC_TEST_CASE";
+const CHILD_HELPER_DIGEST: &str = "NOLAND_FROZEN_RPC_TEST_HELPER_DIGEST";
 const CHILD_TEST: &str = "rpc_handler::frozen_retry_tests::local_fake_rclone_child";
 const OLD_SAVE: &[u8] = b"captured old save";
 const LIVE_SAVE: &[u8] = b"later live save must not be overwritten";
 
 // All operands and the explicit local-only config are checked before any I/O.
 // Unknown commands fail closed; there is no fallback to a real rclone binary.
-const FAKE_RCLONE: &str = r#"#!/usr/bin/env python3
+const FAKE_RCLONE: &str = r#"#!__FIXTURE_PYTHON__
 import json
 import os
 from pathlib import Path
 import shutil
 import sys
 
-root = Path(os.environ["NOLAND_FROZEN_RPC_TEST_ROOT"]).resolve(strict=True)
+root = Path(__FIXTURE_ROOT__).resolve(strict=True)
 repository = root / "repository"
 
 def reject(message):
+    (root / "rclone-rejection.txt").write_text(message)
     print("permission denied: local fixture " + message, file=sys.stderr)
     sys.exit(1)
 
@@ -65,6 +67,8 @@ def missing():
     sys.exit(3)
 
 args = sys.argv[1:]
+if args and args[0] == "--ask-password=false":
+    args = args[1:]
 if len(args) < 4 or args[0] != "--config":
     reject("explicit configuration required")
 config = within(args[1], root)
@@ -113,6 +117,10 @@ def copied(source, destination, name):
 
 if method == "mkdir":
     remote(operands[-1]).mkdir(parents=True, exist_ok=True)
+elif method == "lsd":
+    # Source destination admission only needs a successful directory listing.
+    if not remote(operands[-1]).is_dir():
+        missing()
 elif method == "lsjson":
     path = remote(operands[-1])
     if not path.exists():
@@ -178,25 +186,36 @@ impl Drop for OwnedRoot {
 fn run_isolated(case: &str) {
     let root = std::env::temp_dir().join(format!("frozen-rpc-{}", Uuid::new_v4()));
     fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let root = OwnedRoot(fs::canonicalize(root).unwrap());
     let bin = root.0.join("bin");
     fs::create_dir(&bin).unwrap();
     let executable = bin.join("rclone");
-    fs::write(&executable, FAKE_RCLONE).unwrap();
-    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     let temporary = root.0.join("tmp");
     fs::create_dir(&temporary).unwrap();
     let python = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .map(|directory| directory.join("python3"))
         .find(|path| path.is_file())
         .expect("local fake-rclone fixture requires Python 3");
-    symlink(fs::canonicalize(python).unwrap(), bin.join("python3")).unwrap();
+    let python = fs::canonicalize(python).unwrap();
+    // The real pinned-runtime launcher clears its environment. The isolated
+    // script therefore embeds its interpreter and sandbox instead of depending
+    // on inherited PATH or fixture-only environment variables.
+    let script = FAKE_RCLONE
+        .replace("__FIXTURE_PYTHON__", python.to_str().unwrap())
+        .replace("__FIXTURE_ROOT__", &serde_json::to_string(&root.0).unwrap());
+    fs::write(&executable, &script).unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
     // Like the CAS restart fixture, run a copy of the TEST harness. Only this
     // child inherits the fake PATH; concurrently running tests are unaffected.
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", CHILD_TEST, "--nocapture", "--test-threads=1"])
         .env(CHILD_ROOT, &root.0)
         .env(CHILD_CASE, case)
+        .env(
+            CHILD_HELPER_DIGEST,
+            blake3::hash(script.as_bytes()).to_hex().to_string(),
+        )
         // No inherited PATH entries: even an executable lookup failure cannot
         // fall through to a real rclone installation.
         .env("PATH", bin)
@@ -206,9 +225,10 @@ fn run_isolated(case: &str) {
         .unwrap();
     assert!(
         output.status.success(),
-        "local RPC fixture {case} failed:\n{}\n{}",
+        "local RPC fixture {case} failed:\n{}\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        String::from_utf8_lossy(&output.stderr),
+        fs::read_to_string(root.0.join("rclone-rejection.txt")).unwrap_or_default(),
     );
 }
 
@@ -292,6 +312,12 @@ fn key_hex(master: &MasterKey) -> String {
 }
 
 async fn exercise(root: PathBuf, case: &str) {
+    // Pin only this exact filesystem-only script, in this helper process. The
+    // production guarded transport deliberately has no PATH fallback.
+    let helper = root.join("bin/rclone");
+    let digest = blake3::Hash::from_hex(std::env::var(CHILD_HELPER_DIGEST).unwrap()).unwrap();
+    noland_storage::pin_native_rclone_resource(&helper, *digest.as_bytes()).unwrap();
+    noland_storage::install_native_rclone_for_local_tests(&helper, &root).unwrap();
     let agent = Arc::new(StateAgent::boot(AgentConfig::isolated(root.clone())).unwrap());
     let app = AppId::desktop("frozen-rpc-fixture");
     let mut identity = AppIdentity::new(app.clone(), "Frozen RPC Fixture");

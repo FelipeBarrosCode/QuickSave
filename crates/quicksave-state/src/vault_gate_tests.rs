@@ -3,6 +3,22 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[test]
+fn fresh_mac_vault_only_remaps_quicksave_items() {
+    assert_ne!(
+        mac_vault_service(QUICKSAVE_VAULT_SERVICE, true),
+        QUICKSAVE_VAULT_SERVICE
+    );
+    assert_eq!(
+        mac_vault_service(QUICKSAVE_VAULT_SERVICE, false),
+        QUICKSAVE_VAULT_SERVICE
+    );
+    assert_eq!(
+        mac_vault_service("foreign-fixture", true),
+        "foreign-fixture"
+    );
+}
+
 struct Counted {
     backing: MemoryVault,
     calls: AtomicUsize,

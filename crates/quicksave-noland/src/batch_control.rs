@@ -15,37 +15,38 @@
 use super::{public_source_error, NativeEngine, PrivateAccess};
 use anyhow::{bail, ensure, Context, Result};
 use noland_crypto::MasterKey;
-use noland_rclone_adapter::{EphemeralRcloneSession, ProviderRootIdentity};
+use noland_rclone_adapter::EphemeralRcloneSession;
 use noland_state_agent::native_capture::{
     self, resume::NativeOriginalCaptureAuthority, NativeCaptureReceipt, NativeCaptureScope,
     NativeCaptureSink,
 };
+#[cfg(test)]
+use noland_state_agent::native_host::native_root_token;
 use noland_state_agent::native_host::{
-    native_file_id, native_root_token, validate_native_relative, NativeCoverage, NativeSelection,
+    native_file_id, validate_native_relative, NativeCoverage, NativeSelection,
 };
+use noland_state_agent::{bound_session_identity, repository_cache_digest};
 use noland_state_core::{AppId, BundleManifest, OperationRecord};
+#[cfg(test)]
+use noland_state_core::{BackupMode, ConsistencyKind};
 use noland_storage::{
     load_catalog_with_evidence, read_committed_manifest_exact, write_guarded_ephemeral_session,
     CatalogEvidence, RcloneStorage, SharedStorageProvider,
 };
-#[cfg(test)]
-use noland_state_core::{BackupMode, ConsistencyKind};
 use quicksave_platform::{FileStamp, SafeRoot};
 use quicksave_state::ProviderAccess;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{BufReader, Read, Seek, SeekFrom, Write},
+    io::{BufReader, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, Weak},
 };
 use uuid::Uuid;
 
 const MAX_BINDINGS: usize = 8192;
-const MAX_BINDING_BYTES: usize = 2 * 1024 * 1024;
-const MAX_NODES: usize = 250_000;
-const MAX_SOURCE_DOCUMENT: usize = noland_storage::MAX_METADATA_BYTES as usize;
+pub(super) use crate::batch_binding::*;
 
 #[derive(Default)]
 pub(crate) struct EngineBatchState {
@@ -92,43 +93,39 @@ struct OriginalCommitBinding {
     expected_manifest_auth: Value,
 }
 
-struct ExpectedBinding<'a> {
-    id: Uuid,
-    app: AppId,
-    instance: &'a str,
-    provider: &'a str,
-    mode: &'a str,
-    root_authority: &'a str,
-    registration: &'a Value,
-    roots: &'a [Value],
-    native_roots_fingerprint: String,
-    capture: Option<&'a Value>,
-    capture_digest: Option<&'a str>,
-    ordinary: bool,
-    digest: String,
-}
-
 impl NativeEngine {
+    pub async fn wait_stopped(&self, id: Uuid) {
+        self.agent.operations.wait_stopped(id).await;
+    }
+
+    /// A fresh approval may replace a failed capture, but cannot consume an
+    /// active worker or a capture whose publication may have succeeded.
+    pub fn failed_capture_can_be_replaced(&self, app: &str, work: Uuid) -> Result<bool> {
+        self.agent
+            .native_failed_capture_can_be_replaced(&AppId(app.into()), work)
+            .map_err(public_source_error)
+    }
+
     /// Exact-ID, credential-free availability check. This is only a drain
     /// condition; neither the SQLite state nor this result grants recovery.
     pub fn original_capture_retryable(&self, id: Uuid) -> Result<bool> {
-        let status = self.agent.db.operation_monitoring_snapshot(id).map_err(public_source_error)?;
-        Ok(status.is_some_and(|status| status.operation.kind == "backup"
-            && matches!(status.operation.state.as_str(), "FAILED" | "CANCELLED" | "INTERRUPTED"))
-            && !self.agent.operations.is_running(id))
+        Ok(self
+            .agent
+            .native_drained_capture_state(id)
+            .map_err(public_source_error)?
+            .as_deref()
+            .is_some_and(noland_state_agent::rpc_handler::is_capture_retry_state))
     }
 
     /// Credential-free hint only; the accepted frozen capture and live
     /// repository proofs are still required before Tracker can acknowledge.
     pub fn original_unix_completion_ready(&self, id: Uuid) -> Result<bool> {
-        let status = self
+        Ok(self
             .agent
-            .db
-            .operation_monitoring_snapshot(id)
-            .map_err(public_source_error)?;
-        Ok(status.is_some_and(|status| {
-            status.operation.kind == "backup" && status.operation.state == "COMPLETED"
-        }) && !self.agent.operations.is_running(id))
+            .native_drained_capture_state(id)
+            .map_err(public_source_error)?
+            .as_deref()
+            == Some("COMPLETED"))
     }
 
     /// Complete only an accepted ordinary capture. Reuse the exact batch
@@ -193,23 +190,58 @@ impl NativeEngine {
         controller: Arc<dyn crate::capture_control::NativeCaptureController>,
         reconcile_missing_catalog: bool,
     ) -> Result<Value> {
-        let expected = ExpectedBinding::parse(&request["binding"])?;
-        ensure!(expected.ordinary && self.original_capture_retryable(expected.id)?,
-            "Original ordinary capture is not a drained retryable operation");
+        use crate::NativeUploadFailure as Failure;
+        let capture_error =
+            |error: anyhow::Error| Failure::RetryCaptureUnverified.at_admission(&error);
+        let expected = ExpectedBinding::parse(&request["binding"]).map_err(capture_error)?;
+        ensure!(
+            expected.ordinary && self.original_capture_retryable(expected.id)?,
+            "Original ordinary capture is not a drained retryable operation"
+        );
         let id = expected.id;
         let pending = request["captureReceipt"].is_null();
-        ensure!(!reconcile_missing_catalog || pending, "Missing-catalog reconciliation requires the original pending capture");
-        let result = self.recover_original_capture(access, request, guard.clone(), controller).await?;
-        ensure!(result["sourceOperationId"] == id.to_string()
-            && result["sourceAlreadyCompleted"] == false,
-            "Source did not reattach the original ordinary capture");
-        if pending {
-            ensure!(result["pendingCaptureReattached"] == true, "Original pending source owner was not reattached");
-            return self.retry_retained_capture_guarded(id, guard, reconcile_missing_catalog).await?
-                .context("Original pending source controller disappeared before retry");
+        ensure!(
+            !reconcile_missing_catalog || pending,
+            Failure::RetryCatalogReconciliationUnavailable
+        );
+        let result = self
+            .recover_original_capture(access, request, guard.clone(), controller)
+            .await;
+        if result.is_err() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(),
+                "[QuickSave retry recovery] operation={id} stage=authenticate_original_capture outcome=failed");
         }
-        ensure!(result["originalReceiptReattached"] == true, "Original accepted source owner was not reattached");
-        self.retry_original_capture_guarded(&id.to_string(), guard).await
+        let result = result.map_err(capture_error)?;
+        ensure!(
+            result["sourceOperationId"] == id.to_string()
+                && result["sourceAlreadyCompleted"] == false,
+            "Source did not reattach the original ordinary capture"
+        );
+        if pending {
+            ensure!(
+                result["pendingCaptureReattached"] == true,
+                "Original pending source owner was not reattached"
+            );
+            let retry = self
+                .retry_retained_capture_guarded(id, guard, reconcile_missing_catalog)
+                .await;
+            if retry.is_err() {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr().lock(),
+                    "[QuickSave retry recovery] operation={id} stage=reattach_pending_checkpoint outcome=failed");
+            }
+            return retry
+                .map_err(capture_error)?
+                .ok_or_else(|| Failure::RetryCaptureUnverified.into());
+        }
+        ensure!(
+            result["originalReceiptReattached"] == true,
+            "Original accepted source owner was not reattached"
+        );
+        self.retry_original_capture_guarded(&id.to_string(), guard)
+            .await
+            .map_err(|error| capture_error(error).into())
     }
 
     /// After the restarted worker drains, verify its real post-COMMITTED cache
@@ -219,20 +251,43 @@ impl NativeEngine {
         let expected = ExpectedBinding::parse(binding)?;
         ensure!(expected.ordinary, "Expected an ordinary capture binding");
         let _submission = self.submission.lock().await;
-        let authenticated = self.batch.lock().map_err(|_| anyhow::anyhow!("Native source binding lock failed"))?
-            .authenticated.get(&expected.id).cloned().context("Original capture recovery binding missing")?;
-        ensure!(authenticated.expected_digest == expected.digest
-            && authenticated.completion.lock().map_err(|_| anyhow::anyhow!("Native capture memo lock failed"))?
-                .original_capture.is_some(), "Original accepted capture receipt is unavailable");
-        let private = self.access.lock().map_err(|_| anyhow::anyhow!("Native provider access lock failed"))?
-            .get(&expected.id).cloned().context("Original operation provider access is unavailable")?;
-        self.authenticate_batch_completion(&expected, &authenticated, Some(&private), false).await?;
+        let authenticated = self
+            .batch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Native source binding lock failed"))?
+            .authenticated
+            .get(&expected.id)
+            .cloned()
+            .context("Original capture recovery binding missing")?;
+        ensure!(
+            authenticated.expected_digest == expected.digest
+                && authenticated
+                    .completion
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Native capture memo lock failed"))?
+                    .original_capture
+                    .is_some(),
+            "Original accepted capture receipt is unavailable"
+        );
+        let private = self
+            .access
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Native provider access lock failed"))?
+            .get(&expected.id)
+            .cloned()
+            .context("Original operation provider access is unavailable")?;
+        self.authenticate_batch_completion(&expected, &authenticated, Some(&private), false)
+            .await?;
         Ok(())
     }
 
     pub(super) fn has_staged_accepted_capture(&self, operation: Uuid) -> bool {
-        self.batch.lock().map_or(true, |state| state.resumed.get(&operation)
-            .is_some_and(|owner| owner.authority.strong_count() != 0))
+        self.batch.lock().map_or(true, |state| {
+            state
+                .resumed
+                .get(&operation)
+                .is_some_and(|owner| owner.authority.strong_count() != 0)
+        })
     }
 
     /// Cache only the first REAL receipt accepted by Tracker after resumed v4
@@ -386,7 +441,7 @@ impl NativeEngine {
             private.provider_id == expected.provider
                 && private.session.operation_id == expected.id.to_string()
                 && repository_cache_digest(
-                    &bound_session_identity(&private.session, &private.master)?,
+                    &bound_session_identity(&private.session, &private.master),
                     &private.master,
                 )? == authenticated.repository_binding,
             "Cached completion private repository/key/operation binding changed"
@@ -426,8 +481,13 @@ impl NativeEngine {
         let record = if expected.ordinary {
             store.software_record_for_backup_destination(software, expected.provider)?
         } else {
-            serde_json::to_value(document.software.iter().find(|record| record.id == software)
-                .context("Original native software is missing")?)?
+            serde_json::to_value(
+                document
+                    .software
+                    .iter()
+                    .find(|record| record.id == software)
+                    .context("Original native software is missing")?,
+            )?
         };
         let provider = document
             .providers
@@ -515,63 +575,13 @@ impl NativeEngine {
         children: Value,
     ) -> Result<Value> {
         self.batch_source_verification_supported()?;
-        let set = Uuid::parse_str(plan_set_id).context("Invalid native history plan-set ID")?;
-        ensure!(
-            set.to_string() == plan_set_id,
-            "Noncanonical native history plan-set ID"
-        );
-        valid_digest(root_digest)?;
-        bounded(&children, 128 * 1024)?;
-        let children = children
-            .as_array()
-            .context("Native history ownership keys are missing")?;
-        ensure!(
-            !children.is_empty() && children.len() <= 128,
-            "Native history ownership pages contain 1–128 children"
-        );
-        let mut seen = BTreeSet::new();
-        let mut items = Vec::with_capacity(children.len());
-        for child in children {
-            let id = uuid_field(child, "sourceId")?;
-            let app = text(child, "canonicalAppId", 512)?;
-            ensure!(
-                seen.insert(id) && !matches!(app, "*" | "_all"),
-                "Native history ownership requires unique exact source/app IDs"
-            );
-            let observed = self.agent.db.operation_monitoring_snapshot(id);
-            let running = self.agent.operations.is_running(id);
-            let item = match observed {
-                Ok(None) if !running => {
-                    json!({"sourceId":id,"presence":"absent","workerRunning":false})
-                }
-                Ok(Some(snapshot))
-                    if snapshot.operation.kind == "backup"
-                        && snapshot.operation.operation_id == id
-                        && snapshot
-                            .operation
-                            .app_id
-                            .as_ref()
-                            .is_some_and(|source| source.as_str() == app) =>
-                {
-                    json!({
-                        "sourceId":id,"presence":"present","state":batch_state(&snapshot.operation.state),
-                        "workerRunning":running,
-                        "progress":snapshot.progress.as_ref().map(|progress|json!({
-                            "phase":super::safe_phase(&progress.phase),
-                            "unit":match progress.unit.as_deref() {
-                                Some("bytes")=>"bytes",Some("files")=>"files",_=>"items",
-                            },
-                            "completed":progress.completed_units,"total":progress.total_units,
-                        })),
-                    })
-                }
-                // A missing row with a live owner, wrong kind/app, unreadable
-                // database, or unavailable status is never authoritative drain.
-                _ => json!({"sourceId":id,"presence":"unknown","workerRunning":running}),
-            };
-            items.push(item);
-        }
-        Ok(json!({"planSetId":set,"rootDigest":root_digest,"items":items}))
+        history_owners(
+            &self.agent,
+            plan_set_id,
+            root_digest,
+            children,
+            super::safe_phase,
+        )
     }
 
     /// Mandatory one-time barrier before EVERY successful native upload
@@ -718,7 +728,7 @@ impl NativeEngine {
                 && scope["sourceSnapshotId"] == envelope.source_snapshot_id.to_string(),
             "Actual source expected-manifest envelope belongs to another original scope/instance/root"
         );
-        let repository = bound_session_identity(&private.session, &private.master)?;
+        let repository = bound_session_identity(&private.session, &private.master);
         let repository_binding = repository_cache_digest(&repository, &private.master)?;
         let device_binding = digest(
             &json!({
@@ -952,11 +962,7 @@ impl NativeEngine {
             .map_err(public_source_error)?;
         let completed = record.state == "COMPLETED";
         ensure!(
-            completed
-                || matches!(
-                    record.state.as_str(),
-                    "FAILED" | "CANCELLED" | "INTERRUPTED"
-                ),
+            completed || noland_state_agent::rpc_handler::is_capture_retry_state(&record.state),
             "Original capture recovery requires a terminal/drained source operation"
         );
         ensure!(
@@ -1225,19 +1231,8 @@ impl NativeEngine {
         guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     ) -> Result<Value> {
         let operation = Uuid::parse_str(id).context("Invalid original capture operation ID")?;
-        let before = self
-            .agent
-            .db
-            .operation_monitoring_snapshot(operation)
-            .map_err(public_source_error)?
-            .context("Original source retry operation is missing")?;
         ensure!(
-            before.operation.kind == "backup"
-                && matches!(
-                    before.operation.state.as_str(),
-                    "FAILED" | "CANCELLED" | "INTERRUPTED"
-                )
-                && !self.agent.operations.is_running(operation),
+            self.original_capture_retryable(operation)?,
             "A completed or running source child can never start another captured retry"
         );
         if let Some(proof) = self
@@ -1295,10 +1290,8 @@ impl NativeEngine {
             .map_err(public_source_error)?
             .context("The original source retry record is missing")?;
         ensure!(
-            matches!(
-                record.state.as_str(),
-                "FAILED" | "CANCELLED" | "INTERRUPTED"
-            ) && record.kind == "backup",
+            noland_state_agent::rpc_handler::is_capture_retry_state(&record.state)
+                && record.kind == "backup",
             "A completed or non-retryable source child can never be rerun"
         );
         let native = NativeSelection::parse(&record.detail_json["native_selection"])
@@ -1742,13 +1735,11 @@ impl NativeEngine {
                     == "validated_stable_files",
             "Authenticated committed manifest differs from the exact native batch child"
         );
-        let selection =
-            NativeSelection::parse(&manifest.environment["quicksave_native"]["selection"])
-                .map_err(public_source_error)?;
-        verify_selection(expected, &selection)?;
+        // authenticate_record above parsed and verified this exact persisted
+        // selection. Compare directly rather than rebuilding every file key.
         ensure!(
-            digest(&serde_json::to_value(&selection)?, MAX_SOURCE_DOCUMENT)?
-                == authenticated.native_selection_digest,
+            manifest.environment["quicksave_native"]["selection"]
+                == record.detail_json["native_selection"],
             "Committed source manifest changed its original authenticated selection"
         );
         let mut ids = BTreeSet::new();
@@ -1883,16 +1874,6 @@ fn source_expected_envelope(
     Ok(binding)
 }
 
-fn repository_cache_digest(
-    repository: &ProviderRootIdentity,
-    master: &MasterKey,
-) -> Result<String> {
-    let mut hash = blake3::Hasher::new_keyed(&master.0);
-    hash.update(b"noland-repository-cache-v2\0");
-    hash.update(&serde_json::to_vec(repository)?);
-    Ok(hash.finalize().to_hex().to_string())
-}
-
 /// Exact non-secret provider projection used by native_plans::provider_scope.
 /// No credentials are read: references/revision/routing must still be unchanged.
 pub(super) fn batch_provider_digest(provider: &Value) -> Result<String> {
@@ -1953,17 +1934,15 @@ fn verify_native_submission(
                 || mode == "custom" && selection.coverage == NativeCoverage::SelectedNodes),
         "Actual source original native submission differs from its device-bound capture"
     );
-    let repository = bound_session_identity(&private.session, &private.master)?;
-    let expected = blake3::keyed_hash(
-        &private.master.0,
-        &serde_json::to_vec(&json!({
-            "domain":"noland-operation-submission-v1","kind":"backup","repository":repository,
-            "selection":{"app_id":app.as_str(),"mode":mode,"performance_mode":performance,
-                "regenerable_caches":"include","native_selection":selection},
-        }))?,
+    let repository = bound_session_identity(&private.session, &private.master);
+    let expected = noland_state_agent::rpc_handler::submission_binding(
+        &private.master,
+        &repository,
+        "backup",
+        &json!({"app_id":app.as_str(),"mode":mode,"performance_mode":performance,
+            "regenerable_caches":"include","native_selection":selection}),
     )
-    .to_hex()
-    .to_string();
+    .map_err(public_source_error)?;
     ensure!(
         equal_digest(
             text(&record.detail_json, "submission_binding", 64)?,
@@ -2299,9 +2278,11 @@ impl DeviceOriginalCaptureAuthority {
             "Original frozen frame and post-capture receipt do not bind this exact native source work"
         );
         if expected.ordinary {
-            ensure!(frozen_scope["originalReferenceHash"] == capture["metadataFrameDigest"]
-                && frozen_scope["trackingScopeHash"] == expected.root_authority,
-                "Accepted receipt did not descend from the exact original ordinary Tracker frame");
+            ensure!(
+                frozen_scope["originalReferenceHash"] == capture["metadataFrameDigest"]
+                    && frozen_scope["trackingScopeHash"] == expected.root_authority,
+                "Accepted receipt did not descend from the exact original ordinary Tracker frame"
+            );
         }
         if let Some(source) = frozen_scope.get("sourceOperationId") {
             ensure!(
@@ -2380,24 +2361,6 @@ impl DeviceOriginalCaptureAuthority {
         );
         let (frame, frame_name, frame_stamp) =
             read_original_artifact(&root, frame_reference, "work-")?;
-        let metadata_count = frame["metadata"]["nodes"]
-            .as_object()
-            .map(|nodes| nodes.len());
-        let selected_count = capture["fileCount"].as_u64().unwrap_or(u64::MAX);
-        ensure!(
-            frame["version"] == 1
-                && frame["request"] == *work
-                && frame["originToken"] == frozen_scope["originToken"]
-                && frame["unknownGeneration"] == frozen_scope["unknownGeneration"]
-                && frame["acceptedReceipt"] == *receipt
-                && metadata_count.is_some_and(|count| count <= MAX_NODES
-                    && if expected.mode == "complete_application" {
-                        count as u64 == selected_count
-                    } else {
-                        count as u64 >= selected_count
-                    }),
-            "Original native frame lacks its complete unchanged frozen metadata snapshot"
-        );
         // The accepted frame's fresh device MAC authenticates the ORIGINAL
         // pre-execution frame reference as well. Its old per-purpose registry
         // nonce may have rotated when the accepted frame was persisted; do not
@@ -2416,12 +2379,51 @@ impl DeviceOriginalCaptureAuthority {
         );
         let (initial, initial_name, initial_stamp) =
             read_original_artifact(&root, original_reference, "work-")?;
+        let mut artifacts = vec![(frame_name, frame_stamp), (initial_name, initial_stamp)];
+        let metadata_count = if initial["version"] == 2 {
+            // The original frame MAC covers the immutable index reference.
+            // Its live enrollment nonce may already belong to a later scan.
+            let index = &initial["record"]["bundleIndexSource"]["index"];
+            ensure!(
+                index["hash"] == capture["metadataIdentity"]
+                    && initial["metadataBytes"] == frozen_scope["metadataBytes"],
+                "Original native inventory binding changed"
+            );
+            let (inventory, name, stamp) = read_original_artifact(&root, index, "index-")?;
+            ensure!(
+                initial["metadataBytes"] == stamp.size,
+                "Original native inventory size changed"
+            );
+            artifacts.push((name, stamp));
+            inventory["nodes"].as_object().map(|nodes| nodes.len())
+        } else {
+            initial["metadata"]["nodes"]
+                .as_object()
+                .map(|nodes| nodes.len())
+        };
+        let selected_count = capture["fileCount"].as_u64().unwrap_or(u64::MAX);
         ensure!(
-            initial["version"] == 1
+            (initial["version"] == 1 || initial["version"] == 2)
                 && initial["request"] == *work
-                && initial["originToken"] == frame["originToken"]
-                && initial["metadata"] == frame["metadata"]
-                && initial["acceptedReceipt"].is_null(),
+                && initial["originToken"] == frozen_scope["originToken"]
+                && initial["unknownGeneration"] == frozen_scope["unknownGeneration"]
+                && initial["acceptedReceipt"].is_null()
+                && frame["acceptedReceipt"] == *receipt
+                && metadata_count.is_some_and(|count| count <= MAX_NODES
+                    && if expected.mode == "complete_application" {
+                        count as u64 == selected_count
+                    } else {
+                        count as u64 >= selected_count
+                    })
+                && if let Some(bytes) = frozen_scope.get("originalBytes") {
+                    *bytes == original_reference["bytes"]
+                } else {
+                    frame["version"] == 1
+                        && frame["request"] == *work
+                        && initial["originToken"] == frame["originToken"]
+                        && initial["unknownGeneration"] == frame["unknownGeneration"]
+                        && initial["metadata"] == frame["metadata"]
+                },
             "Original frozen pre-execution native snapshot changed"
         );
         drop(initial);
@@ -2439,14 +2441,11 @@ impl DeviceOriginalCaptureAuthority {
         );
         let evidence_digest = hash_serialized(&evidence, MAX_SOURCE_DOCUMENT)?;
         let expected_manifest_auth = evidence["sourceExpectedManifestAuth"].clone();
+        artifacts.push((receipt_name, receipt_stamp));
         Ok(Self {
             store,
             root,
-            artifacts: vec![
-                (frame_name, frame_stamp),
-                (initial_name, initial_stamp),
-                (receipt_name, receipt_stamp),
-            ],
+            artifacts,
             grants,
             original_evidence: Mutex::new(Some(Arc::new(evidence))),
             evidence_digest,
@@ -2497,13 +2496,25 @@ fn verify_original_work(expected: &ExpectedBinding<'_>, work: &Value) -> Result<
         .context("Original signed batch capture is missing")?;
     let registration = expected.registration;
     let selection_digest = if expected.ordinary {
-        ensure!(hash_serialized(work, MAX_SOURCE_DOCUMENT)? == text(capture, "workDigest", 64)?,
-            "Original ordinary capture work changed");
-        let ids = work["fileIds"].as_array().context("Original native node IDs missing")?;
-        ensure!(ids.len() <= MAX_NODES, "Original native selection exceeds its bound");
-        let sorted = ids.iter().map(|id| id.as_str().context("Original native node ID is not text"))
+        ensure!(
+            hash_serialized(work, MAX_SOURCE_DOCUMENT)? == text(capture, "workDigest", 64)?,
+            "Original ordinary capture work changed"
+        );
+        let ids = work["fileIds"]
+            .as_array()
+            .context("Original native node IDs missing")?;
+        ensure!(
+            ids.len() <= MAX_NODES,
+            "Original native selection exceeds its bound"
+        );
+        let sorted = ids
+            .iter()
+            .map(|id| id.as_str().context("Original native node ID is not text"))
             .collect::<Result<BTreeSet<_>>>()?;
-        ensure!(sorted.len() == ids.len(), "Original native selection contains duplicate IDs");
+        ensure!(
+            sorted.len() == ids.len(),
+            "Original native selection contains duplicate IDs"
+        );
         hash_serialized(&sorted, MAX_SOURCE_DOCUMENT)?
     } else {
         digest(&work["fileIds"], MAX_SOURCE_DOCUMENT)?
@@ -2568,12 +2579,13 @@ fn read_original_artifact(
         leaf.starts_with(prefix)
             && leaf.ends_with(".json")
             && !leaf.contains(['/', '\\', ':', '\0'])
-            && reference["scope"]["name"] == leaf
-            && if prefix == "work-" {
-                reference["scope"]["frameHash"] == reference["hash"]
-            } else {
-                reference["scope"]["hash"] == reference["hash"]
-            },
+            && (prefix == "index-"
+                || reference["scope"]["name"] == leaf
+                    && if prefix == "work-" {
+                        reference["scope"]["frameHash"] == reference["hash"]
+                    } else {
+                        reference["scope"]["hash"] == reference["hash"]
+                    }),
         "Original private native sidecar reference is not confined"
     );
     let expected = text(reference, "hash", 64)?;
@@ -2655,7 +2667,7 @@ fn original_prepared_manifest(
     let root = SafeRoot::open(path)?;
     let name = format!("resume/{operation}.enc");
     let (prepared, stamp) = read_original_prepared(path, operation, master)?;
-    let repository = bound_session_identity(session, master)?;
+    let repository = bound_session_identity(session, master);
     ensure!(
         matches!(prepared.version, 2 | 3)
             && prepared.storage_id.as_deref() == Some(repository.cache_key().as_str())
@@ -2696,7 +2708,6 @@ fn original_prepared_manifest(
     Ok((prepared.manifest, stamp))
 }
 
-
 fn read_original_prepared(
     path: &Path,
     operation: Uuid,
@@ -2732,200 +2743,18 @@ fn resume_error(message: &'static str) -> noland_state_core::StateError {
     noland_state_core::StateError::Conflict(message.into())
 }
 
-impl<'a> ExpectedBinding<'a> {
-    fn parse(value: &'a Value) -> Result<Self> {
-        bounded(value, MAX_BINDING_BYTES)?;
-        let ordinary = value["version"] == 2;
-        ensure!(ordinary || value["version"] == 1, "Unsupported native source binding version");
-        let id = uuid_field(value, "sourceId")?;
-        let app = AppId(text(value, "canonicalAppId", 512)?.into());
-        let instance = text(value, "trackerAppId", 512)?;
-        let provider = text(value, "providerId", 128)?;
-        let mode = value
-            .get("mode")
-            .and_then(Value::as_str)
-            .unwrap_or("complete_application");
-        ensure!(
-            matches!(mode, "complete_application" | "custom"),
-            "Unsupported original native capture mode"
-        );
-        let root_authority = text(value, "rootAuthorityRevision", 64)?;
-        for field in ["providerDigest", "rootAuthorityRevision"] {
-            valid_digest(text(value, field, 64)?)?;
-        }
-        if ordinary {
-            ensure!(!id.is_nil() && value["sourceId"] == id.to_string()
-                && value["automatic"].as_bool().is_some(), "Original ordinary capture authority is missing or noncanonical");
-        } else {
-            valid_digest(text(value, "nativePlanDigest", 64)?)?;
-            let _ = uuid_field(value, "planSetId")?;
-            let _ = uuid_field(value, "nativePlanId")?;
-        }
-        if let Some(root_digest) = value.get("rootDigest") {
-            valid_digest(
-                root_digest
-                    .as_str()
-                    .context("Invalid native plan-set root digest")?,
-            )?;
-        }
-        let registration = &value["registration"];
-        ensure!(
-            registration["id"] == value["softwareId"]
-                && registration["appId"] == instance
-                && (ordinary && value["automatic"] == false || registration["providerId"] == provider)
-                && registration["tracked"] == true,
-            "Frozen native registration identity changed"
-        );
-        ensure!(
-            registration
-                .pointer("/sourceIdentity/app_id")
-                .and_then(Value::as_str)
-                .unwrap_or(instance)
-                == app.as_str(),
-            "Frozen native canonical application identity changed"
-        );
-        let roots = registration["roots"]
-            .as_array()
-            .context("Frozen native source roots are missing")?;
-        ensure!(
-            !roots.is_empty() && roots.len() <= 128,
-            "Frozen native root count is outside its bound"
-        );
-        let native_roots_fingerprint = frozen_native_roots_fingerprint(&app, roots)?;
-        if ordinary {
-            ensure!(value["nativeRootsFingerprint"] == native_roots_fingerprint,
-                "Original ordinary native root fingerprint changed");
-        }
-        let capture = value.get("capture").filter(|capture| !capture.is_null());
-        let capture_digest = value.get("captureDigest").and_then(Value::as_str);
-        match capture {
-            Some(capture) => {
-                let declared = capture_digest.context("Frozen capture digest is missing")?;
-                valid_digest(declared)?;
-                ensure!(
-                    capture["version"] == 1
-                        && capture["sourceId"] == id.to_string()
-                        && if ordinary {
-                            hash_serialized(capture, MAX_BINDING_BYTES)? == declared
-                        } else {
-                            capture["nativePlanDigest"] == value["nativePlanDigest"]
-                                && digest(capture, MAX_BINDING_BYTES)? == declared
-                        },
-                    "Original signed native capture binding changed"
-                );
-                valid_digest(text(capture, "selectionDigest", 64)?)?;
-                if ordinary {
-                    valid_digest(text(capture, "workDigest", 64)?)?;
-                    valid_digest(text(capture, "metadataFrameDigest", 64)?)?;
-                }
-                let count = capture["fileCount"]
-                    .as_u64()
-                    .context("Frozen exact native node count is missing")?;
-                ensure!(
-                    count <= MAX_NODES as u64,
-                    "Frozen native capture exceeds its bound"
-                );
-                text(capture, "workId", 128)?;
-                text(capture, "metadataIdentity", 512)?;
-                text(capture, "snapshotIdentity", 512)?;
-                ensure!(
-                    capture["snapshotIdentity"] == capture["metadataIdentity"],
-                    "Frozen source snapshot and original metadata scope differ"
-                );
-            }
-            None => ensure!(
-                capture_digest.is_none(),
-                "An uncaptured source cannot carry a capture digest"
-            ),
-        }
-        Ok(Self {
-            id,
-            app,
-            instance,
-            provider,
-            mode,
-            root_authority,
-            registration,
-            roots,
-            native_roots_fingerprint,
-            capture,
-            capture_digest,
-            ordinary,
-            digest: digest(value, MAX_BINDING_BYTES)?,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn projection(
-        &self,
-        purpose: &str,
-        presence: &str,
-        state: Option<&str>,
-        running: bool,
-        progress: Option<Value>,
-        binding: Option<&str>,
-        completion: Option<&str>,
-    ) -> Value {
-        json!({
-            "version":1,"sourceId":self.id,"purpose":purpose,
-            "rootAuthorityRevision":self.root_authority,
-            "captureDigest":self.capture_digest,
-            "presence":presence,"state":state,"workerRunning":running,"progress":progress,
-            "bindingDigest":binding,"completionDigest":completion,
-        })
-    }
-}
-
 fn authenticate_record(
     expected: &ExpectedBinding<'_>,
     operation: &OperationRecord,
     private: &PrivateAccess,
 ) -> Result<AuthenticatedSource> {
-    ensure!(
-        operation.operation_id == expected.id
-            && operation.kind == "backup"
-            && operation.app_id.as_ref() == Some(&expected.app)
-            && operation.detail_json["client_operation_id"] == expected.id.to_string()
-            && operation.detail_json["app_id"] == expected.app.as_str()
-            && operation.detail_json["mode"] == expected.mode
-            && operation.detail_json["performance_mode"] == "automatic"
-            && operation.detail_json["regenerable_caches"] == "include"
-            && private.provider_id == expected.provider,
-        "Actual source does not match its frozen native backup identity/mode/policy"
-    );
-    bounded(
-        &operation.detail_json["native_selection"],
-        MAX_SOURCE_DOCUMENT,
+    let (native, submission, repository_binding) = verified_submission(
+        expected,
+        operation,
+        &private.provider_id,
+        &private.session,
+        &private.master,
     )?;
-    let native = NativeSelection::parse(&operation.detail_json["native_selection"])
-        .map_err(public_source_error)?;
-    verify_selection(expected, &native)?;
-    let selection = json!({
-        "app_id":expected.app.as_str(),"mode":expected.mode,
-        "performance_mode":"automatic","regenerable_caches":"include",
-        "native_selection":native,
-    });
-    let repository = bound_session_identity(&private.session, &private.master)?;
-    // Exact active-source submission domain/selection serialization, NOT a new
-    // service MAC or a claim that the row's own digest authenticates itself.
-    let submission = blake3::keyed_hash(
-        &private.master.0,
-        &serde_json::to_vec(&json!({
-            "domain":"noland-operation-submission-v1",
-            "kind":"backup","repository":repository,"selection":selection,
-        }))?,
-    )
-    .to_hex()
-    .to_string();
-    let stored = text(&operation.detail_json, "submission_binding", 64)?;
-    ensure!(
-        equal_digest(stored, &submission),
-        "Actual source replay/submission authentication failed"
-    );
-    let mut cache_hash = blake3::Hasher::new_keyed(&private.master.0);
-    cache_hash.update(b"noland-repository-cache-v2\0");
-    cache_hash.update(&serde_json::to_vec(&repository)?);
-    let repository_binding = cache_hash.finalize().to_hex().to_string();
     let native_selection_digest = digest(&serde_json::to_value(&native)?, MAX_SOURCE_DOCUMENT)?;
     let binding_digest = digest(
         &json!({
@@ -2955,185 +2784,6 @@ fn authenticate_record(
     })
 }
 
-fn verify_selection(expected: &ExpectedBinding<'_>, selection: &NativeSelection) -> Result<()> {
-    let capture = expected
-        .capture
-        .context("Original native capture binding is missing")?;
-    let scope = selection
-        .capture_scope
-        .as_ref()
-        .context("Actual source lost the original native capture/receipt scope")?;
-    ensure!(
-        selection.version == 1
-            && selection.destination.is_none()
-            && selection.destination_identity.is_none()
-            && selection.expected_files.is_none()
-            && selection.coverage
-                == if expected.mode == "complete_application" {
-                    NativeCoverage::FullApprovedScope
-                } else {
-                    NativeCoverage::SelectedNodes
-                }
-            && selection.software_instance_id.as_deref() == Some(expected.instance)
-            && selection.roots_fingerprint == expected.native_roots_fingerprint
-            && selection.snapshot_identity.as_deref() == capture["metadataIdentity"].as_str()
-            && scope.work_id == text(capture, "workId", 128)?
-            && scope.metadata_identity == text(capture, "metadataIdentity", 512)?
-            && scope.node_count as u64 == capture["fileCount"].as_u64().unwrap_or(u64::MAX)
-            && if expected.mode == "complete_application" {
-                scope
-                    .full_scope
-                    .as_ref()
-                    .is_some_and(|full| full.root_count == expected.roots.len())
-            } else {
-                scope.full_scope.is_none()
-            },
-        "Actual source selection widened or changed its original signed roots/capture/instance"
-    );
-    scope.validate().map_err(public_source_error)?;
-    let keys = selection
-        .file_keys
-        .as_ref()
-        .context("Actual source exact file selection is missing")?;
-    let allowed_roots = expected
-        .roots
-        .iter()
-        .map(|root| {
-            Ok((
-                native_root_token(&expected.app, text(root, "id", 128)?),
-                root,
-            ))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let mut ids = BTreeSet::new();
-    for key in keys {
-        let root = allowed_roots
-            .get(&key.logical_root)
-            .context("Actual source includes an unapproved logical root")?;
-        validate_native_relative(&key.relative_path).map_err(public_source_error)?;
-        if let Some(leaves) = root["allowedFiles"].as_array() {
-            ensure!(
-                !key.relative_path.contains('/')
-                    && leaves
-                        .iter()
-                        .any(|leaf| leaf.as_str() == Some(key.relative_path.as_str())),
-                "Actual source widened an exact native manual-file allowlist"
-            );
-        }
-        ensure!(
-            ids.insert(native_file_id(&key.logical_root, &key.relative_path)),
-            "Actual source has duplicate logical file IDs"
-        );
-    }
-    verify_ids(expected, &ids)
-}
-
-fn verify_ids(expected: &ExpectedBinding<'_>, ids: &BTreeSet<String>) -> Result<()> {
-    let capture = expected
-        .capture
-        .context("Original native capture is missing")?;
-    ensure!(
-        ids.len() <= MAX_NODES
-            && ids.len() as u64 == capture["fileCount"].as_u64().unwrap_or(u64::MAX)
-            && digest(&json!(ids), MAX_SOURCE_DOCUMENT)? == text(capture, "selectionDigest", 64)?,
-        "Actual source file IDs differ from the original exact sorted frozen work"
-    );
-    Ok(())
-}
-
-/// Reproduce native_host::native_binding_fingerprint v3 from SIGNED roots, not
-/// live row fields or whichever installation happens to be registered now. The
-/// frozen `directory:false` discriminator denotes a direct file root; omitted
-/// means an approved directory tree (including exact manual-leaf parent roots).
-/// No roots are reopened: revoked/missing roots must still permit cancellation.
-fn frozen_native_roots_fingerprint(app: &AppId, roots: &[Value]) -> Result<String> {
-    let mut sorted = BTreeMap::new();
-    for root in roots {
-        ensure!(
-            sorted.insert(text(root, "id", 128)?, root).is_none(),
-            "Duplicate frozen native root ID"
-        );
-    }
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"quicksave-native-roots-v3\0");
-    hash.update(app.as_str().as_bytes());
-    for (id, root) in sorted {
-        let role = root["role"].as_str().unwrap_or("manual");
-        noland_state_agent::native_host::NativeRootRole::parse(role)
-            .map_err(public_source_error)?;
-        let path = text(root, "path", 32768)?;
-        ensure!(
-            Path::new(path).is_absolute()
-                && !Path::new(path).components().any(|part| matches!(
-                    part,
-                    std::path::Component::ParentDir | std::path::Component::CurDir
-                )),
-            "Frozen native root path is not canonical and absolute"
-        );
-        let directory = match root.get("directory") {
-            None | Some(Value::Null) => true,
-            Some(Value::Bool(directory)) => *directory,
-            Some(_) => bail!("Frozen native root kind is not a directory/file discriminator"),
-        };
-        ensure!(
-            directory || root.get("allowedFiles").is_none_or(Value::is_null),
-            "A frozen manual-file allowlist requires its approved parent directory"
-        );
-        let leaf = Path::new(path)
-            .file_name()
-            .and_then(|leaf| leaf.to_str())
-            .context("Frozen native root has no UTF-8 layout basename")?;
-        noland_state_core::native_layout::validate_native_layout_leaf(leaf)
-            .map_err(public_source_error)?;
-        let identity: quicksave_platform::RootIdentity =
-            serde_json::from_value(root["identity"].clone())
-                .context("Frozen native root lacks its original device/file identity")?;
-        ensure!(
-            identity.file_id[1] == 0,
-            "Unsupported frozen Unix root identity"
-        );
-        hash.update(&(id.len() as u64).to_le_bytes());
-        hash.update(id.as_bytes());
-        hash.update(role.as_bytes());
-        hash.update(&[0]);
-        hash.update(if directory { b"directory\0" } else { b"file\0" });
-        hash.update(&(leaf.len() as u64).to_le_bytes());
-        hash.update(leaf.as_bytes());
-        hash.update(path.as_bytes());
-        hash.update(&identity.device.to_le_bytes());
-        hash.update(&identity.file_id[0].to_le_bytes());
-        match root.get("allowedFiles").filter(|leaves| !leaves.is_null()) {
-            Some(leaves) => {
-                let leaves = leaves
-                    .as_array()
-                    .context("Invalid frozen native leaf allowlist")?;
-                ensure!(
-                    !leaves.is_empty() && leaves.len() <= 4096,
-                    "Invalid native leaf count"
-                );
-                let mut sorted = BTreeSet::new();
-                for leaf in leaves {
-                    let leaf = leaf.as_str().context("Invalid frozen native leaf")?;
-                    validate_native_relative(leaf).map_err(public_source_error)?;
-                    ensure!(
-                        !leaf.contains('/') && sorted.insert(leaf),
-                        "Duplicate or non-leaf native allowlist entry"
-                    );
-                }
-                hash.update(b"allowed-files\0");
-                for leaf in sorted {
-                    hash.update(&(leaf.len() as u64).to_le_bytes());
-                    hash.update(leaf.as_bytes());
-                }
-            }
-            None => {
-                hash.update(b"whole-root\0");
-            }
-        }
-    }
-    Ok(hash.finalize().to_hex().to_string())
-}
-
 /// Only the source writes this authenticated cache after COMMITTED/publication,
 /// or after read_committed_manifest. Its exact original MAC domain is checked on
 /// the same no-follow descriptor subsequently parsed; full ctime is retained.
@@ -3150,7 +2800,7 @@ fn read_cached_manifest(
     let prefix = format!("manifests/{app_key}/{bundle}/{repository_binding}");
     let name = format!("{prefix}/manifest.json");
     let tag_name = format!("{prefix}/manifest.mac");
-    let (mut file, stamp) = match root.read_file(&name) {
+    let (file, stamp) = match root.read_file(&name) {
         Ok(file) => file,
         Err(error) if missing(&error) => return Ok(None),
         Err(_) => bail!("Native authenticated manifest cache cannot be opened safely"),
@@ -3171,317 +2821,19 @@ fn read_cached_manifest(
     let mut expected = String::new();
     tag.take(65).read_to_string(&mut expected)?;
     valid_digest(&expected)?;
-    let mut hash = blake3::Hasher::new_keyed(&master.0);
-    hash.update(b"noland-authenticated-cache-v1\0");
-    hash.update(format!("parent:{repository_binding}:{app}:{bundle}:manifest").as_bytes());
-    hash.update(&[0]);
-    let mut buffer = [0u8; 64 * 1024];
-    let mut read = 0usize;
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        read = read
-            .checked_add(count)
-            .context("Manifest cache byte count overflow")?;
-        ensure!(
-            read <= MAX_SOURCE_DOCUMENT,
-            "Manifest cache exceeded its metadata bound"
-        );
-        hash.update(&buffer[..count]);
-    }
-    ensure!(
-        equal_digest(&expected, hash.finalize().to_hex().as_str()),
-        "Native committed manifest cache authentication failed"
-    );
-    root.verify_file(&tag_name, &tag_stamp)?;
-    root.verify_file(&name, &stamp)?;
-    file.seek(SeekFrom::Start(0))?;
-    let manifest = serde_json::from_reader(BufReader::new(
-        (&mut file).take(MAX_SOURCE_DOCUMENT as u64 + 1),
-    ))
-    .context("Native authenticated source manifest is invalid")?;
-    // Check the parsed descriptor too, not merely a same-name replacement.
-    let after =
-        noland_state_agent::native_capture::NativeCaptureStamp::from_metadata(&file.metadata()?)
-            .map_err(public_source_error)?;
-    ensure!(
-        after.device == stamp.device
-            && after.file_id == stamp.file_id
-            && after.size == stamp.size
-            && after.modified_seconds == stamp.modified_seconds
-            && after.modified_nanoseconds == stamp.modified_nanoseconds
-            && after.changed_seconds == stamp.changed_seconds
-            && after.changed_nanoseconds == stamp.changed_nanoseconds,
-        "Native authenticated manifest descriptor changed during verification"
-    );
+    let manifest = noland_state_agent::backup::native_open_manifest(
+        file,
+        &expected,
+        master,
+        repository_binding,
+        app,
+        bundle,
+        MAX_SOURCE_DOCUMENT as u64,
+    )
+    .map_err(public_source_error)?;
     root.verify_file(&name, &stamp)?;
     root.verify_file(&tag_name, &tag_stamp)?;
     Ok(Some(manifest))
-}
-
-// This is the active fork's exact stable account/endpoint identity allowlist.
-// Unknown fields/accounts deliberately use the private exact-config fallback.
-// No config, account identifier, root path or private hash is exposed to the UI.
-pub(super) fn bound_session_identity(
-    session: &EphemeralRcloneSession,
-    master: &MasterKey,
-) -> Result<ProviderRootIdentity> {
-    if let Some(identity) = session_identity(session) {
-        return Ok(identity);
-    }
-    let mut hash = blake3::Hasher::new_keyed(&master.0);
-    hash.update(b"noland-private-session-config-v1\0");
-    hash.update(&serde_json::to_vec(&session.storage_identity())?);
-    hash.update(&[0]);
-    hash.update(session.config_ini.as_bytes());
-    Ok(ProviderRootIdentity::new(
-        &session.provider,
-        &session.backend_type,
-        format!("private-config-v1-{}", hash.finalize().to_hex()),
-        &session.root,
-    ))
-}
-
-fn session_identity(session: &EphemeralRcloneSession) -> Option<ProviderRootIdentity> {
-    let mut fields = BTreeMap::new();
-    let mut selected = false;
-    let mut sections = 0;
-    for line in session.config_ini.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with(['#', ';']) {
-            continue;
-        }
-        if line.starts_with('[') {
-            let name = line.strip_prefix('[')?.strip_suffix(']')?;
-            selected = name == session.remote_name;
-            sections += 1;
-            continue;
-        }
-        if !selected {
-            return None;
-        }
-        let (key, value) = line.split_once('=')?;
-        if fields.insert(key.trim(), value.trim()).is_some() {
-            return None;
-        }
-    }
-    if sections != 1 || fields.get("type").copied()? != session.backend_type {
-        return None;
-    }
-    let get = |name| fields.get(name).copied().filter(|value| !value.is_empty());
-    let mut namespace = BTreeMap::<&str, String>::new();
-    let allowed: &[&str] = match session.backend_type.as_str() {
-        "local" if Path::new(&session.root).is_absolute() => &["type", "nounc"],
-        "sftp" => {
-            namespace.insert("host", get("host")?.to_ascii_lowercase());
-            namespace.insert("user", get("user")?.into());
-            namespace.insert(
-                "port",
-                get("port").unwrap_or("22").parse::<u16>().ok()?.to_string(),
-            );
-            &[
-                "type",
-                "host",
-                "user",
-                "port",
-                "pass",
-                "key_pem",
-                "key_file_pass",
-                "host_keys",
-            ]
-        }
-        "webdav" => {
-            let url = get("url")?;
-            if (!url.starts_with("https://") && !url.starts_with("http://"))
-                || url.contains(['@', '?', '#'])
-            {
-                return None;
-            }
-            namespace.insert("url", url.trim_end_matches('/').into());
-            namespace.insert("user", get("user")?.into());
-            namespace.insert("vendor", get("vendor").unwrap_or("other").into());
-            &[
-                "type",
-                "url",
-                "user",
-                "pass",
-                "vendor",
-                "nextcloud_chunk_size",
-            ]
-        }
-        "azureblob" => {
-            namespace.insert("account", get("account")?.into());
-            if let Some(endpoint) = get("endpoint") {
-                if endpoint.contains(['@', '?', '#']) {
-                    return None;
-                }
-                namespace.insert("endpoint", endpoint.trim_end_matches('/').into());
-            }
-            &["type", "account", "key", "endpoint"]
-        }
-        "onedrive" => {
-            namespace.insert("drive_id", get("drive_id")?.into());
-            namespace.insert("drive_type", get("drive_type")?.into());
-            &[
-                "type",
-                "drive_id",
-                "drive_type",
-                "token",
-                "client_id",
-                "client_secret",
-            ]
-        }
-        "s3" if get("provider") == Some("Cloudflare") => {
-            let host = get("endpoint")?
-                .strip_prefix("https://")?
-                .trim_end_matches('/');
-            let account = host.strip_suffix(".r2.cloudflarestorage.com")?;
-            if account.is_empty() || !account.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
-                return None;
-            }
-            namespace.insert("endpoint", host.to_ascii_lowercase());
-            &[
-                "type",
-                "provider",
-                "endpoint",
-                "region",
-                "access_key_id",
-                "secret_access_key",
-                "session_token",
-            ]
-        }
-        _ => return None,
-    };
-    if fields.keys().any(|key| !allowed.contains(key)) {
-        return None;
-    }
-    let fingerprint =
-        blake3::hash(&serde_json::to_vec(&(session.storage_identity(), namespace)).ok()?)
-            .to_hex()
-            .to_string();
-    Some(ProviderRootIdentity::new(
-        &session.provider,
-        &session.backend_type,
-        format!("namespace-v2-{fingerprint}"),
-        &session.root,
-    ))
-}
-
-fn batch_state(state: &str) -> &'static str {
-    match state {
-        "QUEUED" | "REQUESTED" => "queued",
-        "DISCOVERING"
-        | "RECONCILING"
-        | "SNAPSHOTTING"
-        | "HASHING"
-        | "CAPTURING_AND_UPLOADING"
-        | "PACKING"
-        | "UPLOADING"
-        | "COMMITTING"
-        | "CHECKPOINTING" => "running",
-        "COMPLETED" => "completed",
-        "FAILED" => "failed",
-        "CANCELLED" => "cancelled",
-        "INTERRUPTED" => "interrupted",
-        _ => "unknown",
-    }
-}
-
-fn text<'a>(value: &'a Value, field: &str, max: usize) -> Result<&'a str> {
-    let text = value[field]
-        .as_str()
-        .context("Native batch identity field is missing")?;
-    ensure!(
-        !text.is_empty() && text.len() <= max && !text.chars().any(char::is_control),
-        "Native batch identity field exceeds its bound"
-    );
-    Ok(text)
-}
-
-fn uuid_field(value: &Value, field: &str) -> Result<Uuid> {
-    let raw = text(value, field, 36)?;
-    let id = Uuid::parse_str(raw).context("Native batch source identity is not a UUID")?;
-    ensure!(id.to_string() == raw, "Noncanonical native source UUID");
-    Ok(id)
-}
-
-fn valid_digest(value: &str) -> Result<()> {
-    ensure!(
-        value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()),
-        "Invalid native source authority digest"
-    );
-    Ok(())
-}
-
-fn equal_digest(left: &str, right: &str) -> bool {
-    if valid_digest(left).is_err() || valid_digest(right).is_err() {
-        return false;
-    }
-    left.bytes()
-        .zip(right.bytes())
-        .fold(0u8, |diff, (a, b)| diff | (a ^ b))
-        == 0
-}
-
-fn bounded(value: &impl Serialize, max: usize) -> Result<()> {
-    hash_serialized(value, max).map(|_| ())
-}
-
-pub(super) fn hash_serialized(value: &impl Serialize, max: usize) -> Result<String> {
-    struct Writer {
-        hash: blake3::Hasher,
-        bytes: usize,
-        max: usize,
-    }
-    impl Write for Writer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(bytes.len())
-                .ok_or_else(|| std::io::Error::other("Native source document size overflow"))?;
-            if self.bytes > self.max {
-                return Err(std::io::Error::other(
-                    "Native source document exceeds its bound",
-                ));
-            }
-            self.hash.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = Writer {
-        hash: blake3::Hasher::new(),
-        bytes: 0,
-        max,
-    };
-    serde_json::to_writer(&mut writer, value)?;
-    Ok(writer.hash.finalize().to_hex().to_string())
-}
-
-fn digest(value: &Value, max: usize) -> Result<String> {
-    fn canonical(value: &Value) -> Value {
-        match value {
-            Value::Array(values) => Value::Array(values.iter().map(canonical).collect()),
-            Value::Object(object) => {
-                let mut sorted: serde_json::Map<String, Value> = object
-                    .iter()
-                    .map(|(key, value)| (key.clone(), canonical(value)))
-                    .collect();
-                sorted.sort_keys();
-                Value::Object(sorted)
-            }
-            _ => value.clone(),
-        }
-    }
-    // Bound before cloning the small plan/capture or once-only native selection.
-    bounded(value, max)?;
-    hash_serialized(&canonical(value), max)
 }
 
 fn missing(error: &anyhow::Error) -> bool {
@@ -3512,6 +2864,87 @@ mod tests {
         binding: Value,
         native: NativeSelection,
         vault: Arc<quicksave_state::MemoryVault>,
+    }
+
+    #[tokio::test]
+    async fn only_failed_drained_unpublished_capture_can_be_replaced() -> Result<()> {
+        let fixture = fixture().await;
+        let app = AppId("steam:480".into());
+        let operation = Uuid::new_v4();
+        let work = Uuid::parse_str(&fixture.native.capture_scope.as_ref().unwrap().work_id)?;
+        let now = Utc::now();
+        let mut record = noland_state_core::OperationRecord {
+            operation_id: operation,
+            kind: "backup".into(),
+            app_id: Some(app.clone()),
+            state: "RUNNING".into(),
+            created_at: now,
+            updated_at: now,
+            last_error: None,
+            detail_json: json!({
+                "client_operation_id": operation,
+                "native_selection": fixture.native,
+                "repository_admission": {"status": "RELEASED"}
+            }),
+        };
+        let engine = &fixture.engine;
+        engine.agent.db.upsert_operation(&record)?;
+        assert!(!engine.failed_capture_can_be_replaced(app.as_str(), work)?);
+        record.state = "FAILED".into();
+        engine.agent.db.upsert_operation(&record)?;
+        assert!(engine.failed_capture_can_be_replaced(app.as_str(), work)?);
+        let (release, pending) = tokio::sync::oneshot::channel();
+        assert!(engine.agent.operations.spawn(
+            operation,
+            async move {
+                let _ = pending.await;
+            },
+            |_| {}
+        ));
+        assert!(
+            !engine.failed_capture_can_be_replaced(app.as_str(), work)?,
+            "a terminal DB row cannot supersede a still-owned source worker"
+        );
+        release.send(()).unwrap();
+        engine.agent.operations.wait_stopped(operation).await;
+        assert!(engine.failed_capture_can_be_replaced(app.as_str(), work)?);
+        assert!(!engine.failed_capture_can_be_replaced(app.as_str(), Uuid::new_v4())?);
+        record.detail_json["repository_admission"] =
+            json!({"status":"NOT_ADMITTED","cleanup_required":false});
+        engine.agent.db.upsert_operation(&record)?;
+        assert!(engine.failed_capture_can_be_replaced(app.as_str(), work)?);
+        for cleanup in [Value::Null, json!(true)] {
+            record.detail_json["repository_admission"]["cleanup_required"] = cleanup;
+            engine.agent.db.upsert_operation(&record)?;
+            assert!(!engine.failed_capture_can_be_replaced(app.as_str(), work)?);
+        }
+        record.detail_json["repository_admission"]["cleanup_required"] = json!(false);
+        record.detail_json["completion"] = json!({"durable":true});
+        engine.agent.db.upsert_operation(&record)?;
+        assert!(!engine.failed_capture_can_be_replaced(app.as_str(), work)?);
+        record.detail_json["completion"] = Value::Null;
+        record.detail_json["finalization"] =
+            json!({"stages":{"publishing_manifest":{"outcome":"running"}}});
+        engine.agent.db.upsert_operation(&record)?;
+        assert!(!engine.failed_capture_can_be_replaced(app.as_str(), work)?);
+        record.detail_json["repository_admission"] = json!({"status":"RELEASED"});
+        record.detail_json["finalization"] = json!({
+            "stage":"publishing_manifest","stages":{"publishing_manifest":{"outcome":"failed"}}
+        });
+        record.last_error = Some("storage: provider disconnected".into());
+        engine.agent.db.upsert_operation(&record)?;
+        assert!(!engine.failed_capture_can_be_replaced(app.as_str(), work)?);
+        record.last_error = Some(
+            "conflict: native publication authorization was revoked or changed after capture"
+                .into(),
+        );
+        engine.agent.db.upsert_operation(&record)?;
+        assert!(engine.failed_capture_can_be_replaced(app.as_str(), work)?);
+        record.detail_json["finalization"]["stages"]["publishing_catalog"] =
+            json!({"outcome":"failed"});
+        engine.agent.db.upsert_operation(&record)?;
+        assert!(!engine.failed_capture_can_be_replaced(app.as_str(), work)?);
+        Ok(())
     }
 
     async fn fixture() -> Fixture {
@@ -3642,8 +3075,7 @@ mod tests {
             "performance_mode":"automatic","regenerable_caches":"include",
             "native_selection":fixture.native,
         });
-        let repository =
-            bound_session_identity(&fixture.private.session, &fixture.private.master).unwrap();
+        let repository = bound_session_identity(&fixture.private.session, &fixture.private.master);
         let binding = blake3::keyed_hash(
             &fixture.private.master.0,
             &serde_json::to_vec(&json!({
@@ -4277,8 +3709,7 @@ mod tests {
             "app_id":app,"mode":"custom","performance_mode":"automatic",
             "regenerable_caches":"include","native_selection":fixture.native,
         });
-        let repository =
-            bound_session_identity(&fixture.private.session, &fixture.private.master).unwrap();
+        let repository = bound_session_identity(&fixture.private.session, &fixture.private.master);
         let submission = blake3::keyed_hash(
             &fixture.private.master.0,
             &serde_json::to_vec(&json!({
@@ -4393,8 +3824,7 @@ mod tests {
     fn retain_actual_committed_manifest(fixture: &Fixture, manifest: &BundleManifest) {
         // The exact source SessionStorage MAC namespace, around actual
         // LocalStorage COMMITTED/AEAD bytes, never a manufactured result row.
-        let repository =
-            bound_session_identity(&fixture.private.session, &fixture.private.master).unwrap();
+        let repository = bound_session_identity(&fixture.private.session, &fixture.private.master);
         let repository_binding =
             repository_cache_digest(&repository, &fixture.private.master).unwrap();
         let app = &manifest.app.app_id;

@@ -1056,8 +1056,6 @@ struct SourceMetadataIndexOwner {
     scope: NativeIndexScope,
     protected: Vec<(u64, [u64; 2])>,
     frozen: Arc<quicksave_tracking::NativeMetadataIndex>,
-    #[cfg(unix)]
-    typed_nodes: Arc<Vec<quicksave_noland::capture_control::FrozenCaptureNode>>,
 }
 
 #[cfg(any(unix, windows))]
@@ -1069,16 +1067,12 @@ impl SourceMetadataIndexOwner {
         protected: Vec<(u64, [u64; 2])>,
         frozen: Arc<quicksave_tracking::NativeMetadataIndex>,
     ) -> Result<Self> {
-        #[cfg(unix)]
-        let typed_nodes = Arc::new(load_typed_frozen_nodes(&frozen, &scope)?);
         Ok(Self {
             store,
             tracker,
             scope,
             protected,
             frozen,
-            #[cfg(unix)]
-            typed_nodes,
         })
     }
 
@@ -1086,11 +1080,11 @@ impl SourceMetadataIndexOwner {
     /// mutation guards alive through checked DB commit and owner bookkeeping.
     /// The bridge callback must use the borrowed workspace admission instead
     /// of reentering this owner or the ordinary WorkspaceStore methods.
-    fn with_commit_admission(
+    fn with_admission<R>(
         &self,
         scope: &NativeIndexScope,
-        commit: &mut dyn FnMut(&Value, &quicksave_state::WorkspaceAdmission<'_>) -> Result<Value>,
-    ) -> Result<Value> {
+        commit: impl FnOnce(&Value, &Value, &quicksave_state::WorkspaceAdmission<'_>) -> Result<R>,
+    ) -> Result<R> {
         ensure!(
             scope == &self.scope,
             "native source requested a different frozen metadata scope"
@@ -1104,7 +1098,7 @@ impl SourceMetadataIndexOwner {
                 // The bridge performs the complete policy/root/sidecar verification
                 // once in the DB precommit callback. This layer only composes and
                 // retains the Tracker/workspace mutation guards through bookkeeping.
-                commit(authority, admission)
+                commit(record, authority, admission)
             })
         })
     }
@@ -1120,7 +1114,7 @@ impl NativeIndexOwner for SourceMetadataIndexOwner {
             &dyn quicksave_noland::observation_control::NativeIndexCommitAuthority,
         ) -> Result<Value>,
     ) -> Result<Value> {
-        SourceMetadataIndexOwner::with_commit_admission(self, scope, &mut |authority, admission| {
+        self.with_admission(scope, |_, authority, admission| {
             commit(authority, admission)
         })
     }
@@ -1131,43 +1125,23 @@ impl NativeIndexOwner for SourceMetadataIndexOwner {
     }
 
     fn verify_current(&self, scope: &NativeIndexScope) -> Result<()> {
-        ensure!(
-            scope == &self.scope,
-            "native source requested a different frozen metadata scope"
-        );
-        self.frozen.revalidate()?;
-        let record = self.tracker.bundle_record(&scope.software_id)?;
-        if record["bundleIndexSource"]["revisionId"] != scope.revision_id
-            || record["bundleIndexSource"]["snapshotIdentity"] != scope.snapshot_identity
-        {
-            // Classify only through the frozen owner's fresh authority checks.
-            // A changed root/grant/policy is not a retryable metadata race.
-            self.frozen.revalidate()?;
-        }
-        ensure!(
-            record["appId"] == scope.instance_id
-                && record["sourceIdentity"]["app_id"] == scope.app_id
-                && record["bundleIndexSource"]["revisionId"] == scope.revision_id
-                && record["bundleIndexSource"]["snapshotIdentity"] == scope.snapshot_identity
-                && record["bundleIndexSource"]["trackingScopeHash"] == scope.tracking_scope_hash,
-            "actual native Tracker index identity/revision changed"
-        );
-        let current = self
-            .store
-            .app_tracking_policy()?
-            .context("native source index policy is absent or revoked")?;
-        ensure!(
-            current["policyScope"] == record["autoEnrollment"]["policyScope"]
-                && current["policyGrant"] == record["autoEnrollment"]["policyGrant"],
-            "native source index policy changed"
-        );
-        let authority = self.tracker.root_authority(&scope.software_id)?;
-        ensure!(
-            self.store
-                .verify_grant("tracking", &authority["scope"], &authority["grant"])?,
-            "native source index tracking MAC is revoked"
-        );
-        Ok(())
+        // One pinned Tracker revision, one locked workspace document. Tracker
+        // classifies revision changes only after verifying original authority.
+        self.with_admission(scope, |record, authority, workspace| {
+            let current = workspace
+                .app_tracking_policy()?
+                .context("native source index policy is absent or revoked")?;
+            ensure!(
+                current["policyScope"] == record["autoEnrollment"]["policyScope"]
+                    && current["policyGrant"] == record["autoEnrollment"]["policyGrant"],
+                "native source index policy changed"
+            );
+            ensure!(
+                workspace.verify_grant("tracking", &authority["scope"], &authority["grant"])?,
+                "native source index tracking MAC is revoked"
+            );
+            Ok(())
+        })
     }
 
     fn protected_file_ids(&self) -> Result<Vec<(u64, [u64; 2])>> {
@@ -1181,7 +1155,7 @@ impl NativeIndexOwner for SourceMetadataIndexOwner {
         limit: usize,
     ) -> Result<Vec<quicksave_noland::capture_control::FrozenCaptureNode>> {
         ensure!(
-            scope == &self.scope && limit > 0 && limit <= 256 && offset <= scope.node_count,
+            scope == &self.scope && limit > 0 && limit <= 512 && offset <= scope.node_count,
             "native source metadata page exceeds its frozen scope"
         );
         #[cfg(windows)]
@@ -1212,7 +1186,7 @@ impl NativeIndexOwner for SourceMetadataIndexOwner {
                         path: node.path.to_owned(),
                         kind: kind.into(),
                         size: node.size,
-                        stamp: node.stamp.clone(),
+                        stamp: node.stamp.clone().into(),
                         link_target_hash: None,
                     })
                 })
@@ -1220,17 +1194,7 @@ impl NativeIndexOwner for SourceMetadataIndexOwner {
         }
         #[cfg(unix)]
         {
-            ensure!(
-                self.typed_nodes.len() == scope.node_count,
-                "typed frozen metadata count changed"
-            );
-            Ok(self
-                .typed_nodes
-                .iter()
-                .skip(offset)
-                .take(limit)
-                .cloned()
-                .collect())
+            load_typed_frozen_nodes(&self.frozen, scope, offset, limit)
         }
     }
 }
@@ -1239,89 +1203,50 @@ impl NativeIndexOwner for SourceMetadataIndexOwner {
 fn load_typed_frozen_nodes(
     frozen: &quicksave_tracking::NativeMetadataIndex,
     scope: &NativeIndexScope,
+    offset: usize,
+    limit: usize,
 ) -> Result<Vec<quicksave_noland::capture_control::FrozenCaptureNode>> {
-    const PAGE: usize = 500;
-    const MAX_RETAINED_BYTES: usize = 64 * 1024 * 1024;
-    let mut nodes = Vec::with_capacity(scope.node_count.min(4096));
-    let mut retained = 0usize;
-    while nodes.len() < scope.node_count {
-        let offset = nodes.len();
-        let limit = PAGE.min(scope.node_count - offset);
-        let page = frozen.node_page(offset, limit)?;
-        ensure!(
-            page["revisionId"] == scope.revision_id
-                && page["metadataIdentity"] == scope.snapshot_identity
-                && page["nodeCount"].as_u64() == Some(scope.node_count as u64)
-                && page["offset"].as_u64() == Some(offset as u64)
-                && page["metadataOnly"] == true
-                && page["fileStateTrust"] == "VERIFY_REQUIRED"
-                && page["reconciliationRequired"] == true
-                && page["saved"] == false,
-            "actual frozen native Tracker page changed identity or trust"
-        );
-        let rows = page["nodes"]
-            .as_array()
-            .context("actual frozen native nodes are unavailable")?;
-        ensure!(
-            rows.len() == limit,
-            "actual frozen native page count changed"
-        );
-        for node in rows {
-            let text = |key: &str, bound: usize| -> Result<String> {
-                let text = node[key]
-                    .as_str()
-                    .context("actual frozen native node field is missing")?;
-                ensure!(
-                    !text.is_empty() && text.len() <= bound && !text.chars().any(char::is_control),
-                    "actual frozen native node field exceeds bounds"
-                );
-                Ok(text.into())
-            };
-            ensure!(
-                node.get("fileHash").is_none(),
-                "metadata import cannot accept a predicted content hash"
-            );
-            let root = text("rootId", 512)?;
-            let typed = quicksave_noland::capture_control::FrozenCaptureNode {
-                id: text("id", 512)?,
-                root_id: root.clone(),
-                logical_root: quicksave_noland::native_capture_root_token(&scope.app_id, &root)?,
-                path: text("path", 4096)?,
-                kind: text("kind", 32)?,
-                size: node["size"]
-                    .as_u64()
-                    .context("actual native metadata node size is missing")?,
-                stamp: serde_json::from_value(node["stamp"].clone())
-                    .context("actual native metadata node requires its full original stamp")?,
-                link_target_hash: node
-                    .get("linkTargetHash")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-            };
-            for length in [
-                typed.id.len(),
-                typed.root_id.len(),
-                typed.logical_root.len(),
-                typed.path.len(),
-                typed.kind.len(),
-                typed.link_target_hash.as_ref().map_or(0, String::len),
-                256,
-            ] {
-                retained = retained
-                    .checked_add(length)
-                    .filter(|bytes| *bytes <= MAX_RETAINED_BYTES)
-                    .context("typed frozen metadata retention bound exceeded")?;
-            }
-            nodes.push(typed);
-        }
-    }
+    use quicksave_tracking::NativeMetadataNodeKind;
+    let page = frozen.frozen_node_page_for_admission(offset, limit)?;
     ensure!(
-        frozen.node_page(scope.node_count, 1)?["nodes"]
-            .as_array()
-            .is_some_and(Vec::is_empty),
-        "actual frozen native index has undeclared terminal nodes"
+        page.node_count == scope.node_count
+            && page.revision_id == scope.revision_id
+            && page.metadata_identity == scope.snapshot_identity,
+        "native immutable metadata page scope changed"
     );
-    Ok(nodes)
+    page.nodes
+        .into_iter()
+        .map(|node| {
+            Ok(quicksave_noland::capture_control::FrozenCaptureNode {
+                id: node.id.to_owned(),
+                root_id: node.root_id.to_owned(),
+                logical_root: quicksave_noland::native_capture_root_token(
+                    &scope.app_id,
+                    node.root_id,
+                )?,
+                path: node.path.to_owned(),
+                kind: match node.kind {
+                    NativeMetadataNodeKind::File => "file",
+                    NativeMetadataNodeKind::Directory => "directory",
+                    NativeMetadataNodeKind::Symlink => "symlink",
+                }
+                .into(),
+                size: node.size,
+                stamp: quicksave_noland::capture_control::CaptureStamp {
+                    device: node.stamp.device,
+                    file_id: node.stamp.file_id,
+                    size: node.stamp.size,
+                    modified_seconds: node.stamp.modified_seconds,
+                    modified_nanoseconds: node.stamp.modified_nanoseconds,
+                    changed_seconds: node.stamp.changed_seconds,
+                    changed_nanoseconds: node.stamp.changed_nanoseconds,
+                },
+                link_target_hash: node
+                    .link_target_hash
+                    .map(|hash| blake3::Hash::from(hash).to_hex().to_string()),
+            })
+        })
+        .collect()
 }
 
 #[cfg(any(unix, windows))]
@@ -1448,28 +1373,9 @@ fn verified_source_policy(
         protected_native_files.len() <= MAX_EXCLUSIONS,
         "native metadata protection bound exceeded"
     );
-    let document = store.document()?;
-    ensure!(
-        document
-            .settings
-            .app_tracking
-            .as_ref()
-            .is_some_and(|policy| policy.policy_scope.enabled),
-        "native metadata import requires explicit enabled app tracking policy"
-    );
-    drop(document);
-    let policy = store
+    store
         .app_tracking_policy()?
-        .context("native metadata import policy is invalid or revoked")?;
-    ensure!(
-        store.verify_grant(
-            "app_tracking_policy",
-            &policy["policyScope"],
-            &policy["policyGrant"]
-        )?,
-        "native metadata import policy MAC is invalid"
-    );
-    Ok(policy)
+        .context("native metadata import policy is invalid or revoked")
 }
 
 #[cfg(unix)]
@@ -2632,6 +2538,44 @@ mod tests {
         initial_audit: SyncSender<String>,
     }
     impl TrackingStore for TestTrackingStore {
+        fn read_record(&self, id: &str) -> Result<Option<Value>> {
+            Ok(self.records.lock().unwrap().get(id).cloned())
+        }
+        fn supports_guarded_reconcile(&self) -> bool {
+            true
+        }
+        fn commit_reconcile(
+            &self,
+            expected: &Value,
+            is_current: &dyn Fn() -> bool,
+            build: &mut quicksave_tracking::ReconcileRecordBuilder<'_>,
+        ) -> Result<bool> {
+            let id = expected["id"]
+                .as_str()
+                .context("fixture record ID missing")?;
+            let mut rows = self.records.lock().unwrap();
+            if rows.get(id) != Some(expected) || !is_current() {
+                return Ok(false);
+            }
+            let patch = build(&|kind, scope| self.issue_grant(kind, scope))?;
+            if !is_current() {
+                return Ok(false);
+            }
+            let mut next = expected.clone();
+            next.as_object_mut()
+                .unwrap()
+                .extend(patch.as_object().unwrap().clone());
+            next.as_object_mut()
+                .unwrap()
+                .remove("previousBundleManifest");
+            let ready = next["status"] == "needs_backup"
+                && next["bundleIndexSource"]["contentState"] == "metadata_indexed";
+            rows.insert(id.to_owned(), next);
+            if ready {
+                let _ = self.initial_audit.try_send(id.to_owned());
+            }
+            Ok(true)
+        }
         fn load_records(&self) -> Result<Vec<Value>> {
             Ok(Vec::new())
         }
@@ -2640,11 +2584,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .insert(value["id"].as_str().unwrap().into(), value.clone());
-            // Observe the real startup metadata audit, not a fabricated clean
-            // transition. Notification is bounded/nonblocking while Tracker may
-            // hold its own state lock. Fixture-only, never a production guard.
-            if std::thread::current().name() == Some("quicksave-tracking")
-                && value["status"] == "needs_backup"
+            // Observe the real initial metadata index. An unchanged background
+            // audit need not persist it a second time just to wake this fixture.
+            // Notification is bounded/nonblocking; never a production guard.
+            if value["status"] == "needs_backup"
                 && value["dirty"] == true
                 && value["bundleIndexSource"]["contentState"] == "metadata_indexed"
             {
@@ -2691,6 +2634,7 @@ mod tests {
         software: String,
         app_id: String,
         initial_audit: Mutex<Receiver<String>>,
+        _startup_admission: Option<quicksave_tracking::StartupAdmission>,
     }
 
     fn stamp(path: &Path) -> FileStamp {
@@ -2708,6 +2652,15 @@ mod tests {
 
     impl Fixture {
         fn new(with_policy: bool, known_executable: bool, file_only: bool) -> Self {
+            Self::with_background(with_policy, known_executable, file_only, true)
+        }
+
+        fn with_background(
+            with_policy: bool,
+            known_executable: bool,
+            file_only: bool,
+            background: bool,
+        ) -> Self {
             let base = fs::canonicalize(std::env::temp_dir()).unwrap();
             let temp = tempfile::tempdir_in(base).unwrap();
             let applications = temp.path().join("Applications");
@@ -2732,9 +2685,25 @@ mod tests {
                 accepted_observations: Mutex::new(Vec::new()),
                 initial_audit: initial_audit_tx,
             });
-            let tracker = Arc::new(
-                Tracker::open(tracking.clone(), Arc::new(|_| Ok(())), policy.clone()).unwrap(),
-            );
+            let (tracker, startup_admission) = if background {
+                (
+                    Arc::new(
+                        Tracker::open(tracking.clone(), Arc::new(|_| Ok(())), policy.clone())
+                            .unwrap(),
+                    ),
+                    None,
+                )
+            } else {
+                let (tracker, admission) = Tracker::open_suspended_with_verification_progress(
+                    tracking.clone(),
+                    Arc::new(|_| Ok(())),
+                    policy.clone(),
+                    &|_, _| {},
+                    &mut |_, _, _| {},
+                )
+                .unwrap();
+                (tracker, Some(admission))
+            };
             let app_id = "steam:480@native-fixture-install".to_owned();
             let mut software = String::new();
             if with_policy {
@@ -2798,6 +2767,7 @@ mod tests {
                 software,
                 app_id,
                 initial_audit: Mutex::new(initial_audit_rx),
+                _startup_admission: startup_admission,
             }
         }
 
@@ -2807,12 +2777,16 @@ mod tests {
                 .lock()
                 .unwrap()
                 .recv_timeout(Duration::from_secs(10))
-                .expect(
-                    "real initial Tracker metadata audit did not finish within the fixture bound",
-                );
+                .expect("initial metadata audit did not complete");
             assert_eq!(software, self.software);
             let record = self.tracker.bundle_record(&software).unwrap();
-            assert_eq!(record["status"], "needs_backup");
+            // The initial metadata index is available before watch coverage.
+            // `checking` preserves the runtime reconciliation requirement; an
+            // import must not claim that metadata is a confirmed saved state.
+            assert!(matches!(
+                record["status"].as_str(),
+                Some("needs_backup" | "checking")
+            ));
             assert_eq!(record["dirty"], true);
             assert_eq!(
                 record["bundleIndexSource"]["contentState"],
@@ -3018,6 +2992,7 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
+        owner.verify_current(&scope).unwrap();
         let before = fixture.tracker.performance_counters();
         let vault_before = fixture.vault.access_log().unwrap();
         let page = owner.node_page(&scope, 0, 256).unwrap();
@@ -3026,7 +3001,6 @@ mod tests {
         let actual_stamp: FileStamp =
             serde_json::from_value(serde_json::to_value(&page[0].stamp).unwrap()).unwrap();
         assert_eq!(actual_stamp, stamp(&fixture.executable));
-        owner.verify_current(&scope).unwrap();
         assert!(owner
             .node_page(&scope, scope.node_count, 1)
             .unwrap()
@@ -3112,7 +3086,8 @@ mod tests {
 
     #[test]
     fn explicit_source_import_uses_actual_native_owner_and_never_hashes_content() {
-        let fixture = Fixture::new(true, true, false);
+        // Isolate explicit import counters from asynchronous watcher reconciliation.
+        let fixture = Fixture::with_background(true, true, false, false);
         let home = fixture._temp.path().join("source-home");
         fs::create_dir(&home).unwrap();
         let engine = Arc::new(

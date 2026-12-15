@@ -163,7 +163,7 @@ export function useBatchStatus(reference: BatchReference) {
 
 function BatchActivityRow({ reference, model }: { reference: BatchReference; model: QuickSave }) {
   const { status, issue, refresh } = useBatchStatus(reference)
-  async function control(action: 'cancel' | 'retry') {
+  async function control(action: 'cancel') {
     const result = await model.run(action, { operationId: reference.operationId })
     if (result !== undefined) refresh()
   }
@@ -191,8 +191,6 @@ function BatchActivityRow({ reference, model }: { reference: BatchReference; mod
           <Button variant="ghost" icon="refresh" onClick={refresh}>Check batch status</Button>
           {status?.canCancel && !status.cancelRequested && <Button variant="secondary" disabled={!usable(model)}
             onClick={() => { void control('cancel') }}>Cancel original app batch</Button>}
-          {status?.canRetry && <Button variant="secondary" disabled={!usable(model)}
-            onClick={() => { void control('retry') }}>Retry original app batch</Button>}
         </div>
       </div>
     </details>

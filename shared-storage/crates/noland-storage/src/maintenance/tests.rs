@@ -375,6 +375,30 @@ async fn interrupted_reader_allows_another_instance_but_still_blocks_exclusive_w
 }
 
 #[tokio::test]
+async fn upload_catalog_requires_exclusive_access_and_fences_other_writers() {
+    let provider = Provider::default();
+    let master = MasterKey::generate();
+    let mut read = reader(&provider, &master, "reader", Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(read.upload_catalog().await.is_err());
+    read.release().await.unwrap();
+    let mut writer = RepositoryGuard::acquire(&provider, &master, Uuid::new_v4(), "writer")
+        .await
+        .unwrap();
+    let view = writer.upload_catalog().await.unwrap();
+    for owner in ["another writer", "maintenance"] {
+        assert!(
+            RepositoryGuard::acquire(&provider, &master, Uuid::new_v4(), owner)
+                .await
+                .is_err()
+        );
+    }
+    assert!(view.document().is_none());
+    writer.release().await.unwrap();
+}
+
+#[tokio::test]
 async fn readers_and_exclusive_writers_block_each_other_in_both_orders() {
     for reader_first in [false, true] {
         let provider = Provider::default();

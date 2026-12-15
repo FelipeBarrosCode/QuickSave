@@ -1294,7 +1294,8 @@ impl StateDb {
             .prepare(
                 r#"SELECT operation_id, kind, app_id, state, created_at, updated_at,
                           last_error, detail_json
-                   FROM operations ORDER BY updated_at DESC, created_at DESC LIMIT ?1"#,
+                   FROM operations WHERE kind != 'native_backup_selection'
+                   ORDER BY updated_at DESC, created_at DESC LIMIT ?1"#,
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -1325,6 +1326,30 @@ impl StateDb {
         let rows = stmt
             .query_map(
                 params![app_id.as_str(), bounded_limit(limit)],
+                row_to_operation_record,
+            )
+            .map_err(db_err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows)
+    }
+
+    /// At most two rows, so a duplicate capture binding can fail closed.
+    pub fn backup_operations_for_capture(
+        &self,
+        app_id: &AppId,
+        work_id: Uuid,
+    ) -> Result<Vec<OperationRecord>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT operation_id, kind, app_id, state, created_at, updated_at, last_error, detail_json
+             FROM operations WHERE app_id=?1 AND kind='backup'
+             AND json_extract(detail_json, '$.native_selection.capture_scope.workId')=?2
+             LIMIT 2",
+        ).map_err(db_err)?;
+        let rows = stmt
+            .query_map(
+                params![app_id.as_str(), work_id.to_string()],
                 row_to_operation_record,
             )
             .map_err(db_err)?

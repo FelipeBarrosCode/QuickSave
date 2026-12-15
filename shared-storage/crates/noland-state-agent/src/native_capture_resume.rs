@@ -622,10 +622,7 @@ fn reattach_pending(
         .get_operation(operation)?
         .ok_or_else(|| StateError::NotFound("pending source operation missing".into()))?;
     if record.kind != "backup"
-        || !matches!(
-            record.state.as_str(),
-            "FAILED" | "CANCELLED" | "INTERRUPTED"
-        )
+        || !crate::rpc_handler::is_capture_retry_state(&record.state)
         || record.app_id.as_ref() != Some(&manifest.app.app_id)
         || manifest.source.instance_id != agent.config.instance_id
         || record.detail_json["client_operation_id"] != json!(operation)
@@ -723,8 +720,14 @@ fn reattach_pending(
         }
         (full, history)
     } else {
-        let full =
-            full_snapshot_with_roots(scope, app, sink.as_ref(), &approved, Some(&historical))?;
+        let full = full_snapshot_with_roots(
+            scope,
+            app,
+            sink.as_ref(),
+            &approved,
+            Some(&historical),
+            false,
+        )?;
         let history = NativeHistory {
             parent_bundle_id: manifest.parent_bundle_id,
             parent_manifest_hash: parent
@@ -1065,6 +1068,7 @@ fn original_full_snapshot(
         ));
     }
     for pin in approved {
+        let identity = noland_restore::NativeObjectId::from(pin.identity);
         pin.check()?; // Native root identity only, NOT today's mutable directory stamp.
         let capture = proof
             .root_captures
@@ -1074,8 +1078,7 @@ fn original_full_snapshot(
                 StateError::Integrity("original root capture omitted an approved root".into())
             })?;
         if capture.logical_root != pin.logical_root
-            || (capture.stamp.device, capture.stamp.file_id)
-                != (pin.identity.0, [pin.identity.1, 0])
+            || (capture.stamp.device, capture.stamp.file_id) != (identity.device, identity.file_id)
         {
             return Err(StateError::Integrity(
                 "original root capture has another native identity".into(),
@@ -1279,6 +1282,16 @@ mod tests {
         config.native_host = true;
         config.converge_complete_backups = false;
         let instance = config.instance_id;
+        // Native boot requires the host's private state/run roots to exist.
+        // Create only this isolated fixture's directories with the real modes.
+        use std::os::unix::fs::DirBuilderExt;
+        for directory in [&config.paths.state_root, &config.paths.run_root] {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(directory)
+                .unwrap();
+        }
         let agent = StateAgent::boot(config).unwrap();
         let root_id = std::fs::metadata(&app_path).unwrap();
         agent

@@ -70,8 +70,9 @@ export function catalogBackendFixture(): Record<string, unknown> {
   const size = fixture.match(/let bundles\s*=\s*\(0\.\.(\d+)\)/)?.[1]
   if (!size || Number(size) > 100) throw new Error('Actual catalog fixture range is missing or oversized.')
   const rawBundle = macroAfter(fixture, 'let bundles')
-  const bundles = Array.from({ length: Number(size) }, (_, index) => literalJson(rawBundle, {}, index))
-  const document = record(literalJson(macroAfter(fixture, 'let mut document'), { bundles }))
+  const provider = 'fixture-provider'
+  const bundles = Array.from({ length: Number(size) }, (_, index) => literalJson(rawBundle, { provider }, index))
+  const document = record(literalJson(macroAfter(fixture, 'let mut document'), { bundles, provider }))
   if (!document) throw new Error('Actual native catalog fixture is invalid.')
   return document
 }

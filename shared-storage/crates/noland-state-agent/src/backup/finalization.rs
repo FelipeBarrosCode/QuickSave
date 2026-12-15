@@ -389,6 +389,7 @@ mod tests {
         release_started: tokio::sync::Notify,
         release_continue: tokio::sync::Notify,
         stats: AtomicU64,
+        catalog_reads: AtomicU64,
     }
 
     impl BackupProbe {
@@ -407,6 +408,7 @@ mod tests {
                 release_started: tokio::sync::Notify::new(),
                 release_continue: tokio::sync::Notify::new(),
                 stats: AtomicU64::new(0),
+                catalog_reads: AtomicU64::new(0),
             }
         }
     }
@@ -435,6 +437,9 @@ mod tests {
         }
 
         async fn read_small(&self, key: &RemoteKey, limit: u64) -> Result<Vec<u8>> {
+            if key.as_str() == "catalog/LATEST" {
+                self.catalog_reads.fetch_add(1, Ordering::Relaxed);
+            }
             self.inner.read_small(key, limit).await
         }
 
@@ -573,6 +578,148 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires real rclone; isolated local upload timing"]
+    async fn measure_additive_rclone_uploads() {
+        let (root, mut agent, _, app, master) = backup_fixture("upload-timing");
+        Arc::get_mut(&mut agent)
+            .unwrap()
+            .config
+            .converge_complete_backups = false;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let helper =
+                std::path::PathBuf::from(std::env::var_os("QUICKSAVE_TEST_RCLONE").unwrap());
+            noland_storage::install_native_rclone_for_local_tests(&helper, &root).unwrap();
+        }
+        let cloud = root.join("cloud");
+        std::fs::create_dir_all(&cloud).unwrap();
+        let master = Arc::new(master);
+        let mut direct = 0;
+        for run in ["first", "direct-repeat", "pooled-repeat"] {
+            let id = Uuid::new_v4();
+            let session = noland_rclone_adapter::EphemeralRcloneSession {
+                operation_id: id.to_string(),
+                provider: "local".into(),
+                backend_type: "local".into(),
+                remote_name: "fixture".into(),
+                root: cloud.display().to_string(),
+                config_ini: "[fixture]\ntype = local\n".into(),
+                expires_at_unix: 0,
+                upload_concurrency: None,
+            };
+            let (config, guard) = noland_storage::write_guarded_ephemeral_session(
+                &agent.config.paths.run_root,
+                &session,
+            )
+            .unwrap();
+            let storage =
+                noland_storage::RcloneStorage::try_from_session(&session, &config).unwrap();
+            let storage = Arc::new(if run == "direct-repeat" {
+                storage
+            } else {
+                storage.with_reused_upload_reads()
+            });
+            let before = storage.operation_metrics();
+            let start = Instant::now();
+            let (send, done) = tokio::sync::oneshot::channel();
+            let worker = agent.clone();
+            let provider = storage.clone();
+            let key = master.clone();
+            let target = app.clone();
+            assert!(agent.operations.spawn_cancellable_on_lane(
+                id,
+                crate::operation_manager::OperationLane::Transfer,
+                async move {
+                    let result = super::super::run_backup(
+                        &worker,
+                        &target,
+                        BackupMode::CompleteApplication,
+                        BackupPerformanceMode::Full,
+                        provider.as_ref(),
+                        &key,
+                        Some(id),
+                    )
+                    .await;
+                    send.send(result).unwrap();
+                },
+                || {},
+                |_| {},
+            ));
+            done.await.unwrap().unwrap();
+            agent.operations.wait_idle().await;
+            let elapsed = start.elapsed();
+            let io = storage.operation_metrics().saturating_sub(before);
+            let op = agent.db.get_operation(id).unwrap().unwrap();
+            println!(
+                "admission_ms={} admission_commands={} capture_start={}",
+                op.detail_json["remote_metadata"]["repository_admission_ms"],
+                op.detail_json["remote_metadata"]["repository_admission_commands"],
+                op.detail_json["capture_start"]
+            );
+            println!(
+                "{run} wall_ms={} commands={} catalog={}",
+                elapsed.as_millis(),
+                io.rclone_invocations,
+                op.detail_json["catalog"]
+            );
+            for (name, stage) in op.detail_json["finalization"]["stages"]
+                .as_object()
+                .unwrap()
+            {
+                println!(
+                    "{name} ms={} commands={}",
+                    stage["elapsed_ms"], stage["storage_io"]["rclone_invocations"]
+                );
+            }
+            if run == "direct-repeat" {
+                direct = io.rclone_invocations;
+            } else if run == "pooled-repeat" {
+                assert!(io.rclone_invocations < direct);
+                let catalog = noland_storage::load_catalog(storage.as_ref(), &master)
+                    .await
+                    .unwrap();
+                assert_eq!(catalog.apps[0].bundles.len(), 3);
+            }
+            drop(storage);
+            guard.finish().unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn fresh_additive_backup_reuses_published_catalog_under_exclusive_claim() {
+        let (root, mut agent, inner, app, master) = backup_fixture("additive-catalog");
+        Arc::get_mut(&mut agent)
+            .unwrap()
+            .config
+            .converge_complete_backups = false;
+        for expected_reads in [2, 1] {
+            let operation = Uuid::new_v4();
+            let provider = BackupProbe::new(&agent, inner.clone(), operation);
+            super::super::run_backup(
+                &agent,
+                &app,
+                BackupMode::CompleteApplication,
+                BackupPerformanceMode::Full,
+                &provider,
+                &master,
+                Some(operation),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                provider.catalog_reads.load(Ordering::Relaxed),
+                expected_reads
+            );
+        }
+        let catalog = noland_storage::load_catalog(&inner, &master).await.unwrap();
+        assert_eq!(catalog.apps[0].bundles.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn actual_full_reuse_backup_archives_stages_only_after_authoritative_release() {
         let (root, agent, inner, app, master) = backup_fixture("finalization-reuse-release");
         super::super::run_backup(
@@ -652,6 +799,12 @@ mod tests {
                 .await
                 .is_err()
         );
+        let mut replaced_progress = agent.db.get_operation_progress(operation).unwrap().unwrap();
+        replaced_progress.detail_json["streaming_pipeline"] = serde_json::Value::Null;
+        agent
+            .db
+            .set_operation_progress(operation, Some(&replaced_progress))
+            .unwrap();
         provider.release_continue.notify_one();
         let manifest = tokio::time::timeout(Duration::from_secs(10), backup)
             .await
@@ -660,6 +813,10 @@ mod tests {
         assert_eq!(manifest.files.len(), 1);
         let completed = agent.db.get_operation(operation).unwrap().unwrap();
         assert_all_stages_archived(&completed, "completed");
+        assert_eq!(
+            completed.detail_json["streaming_pipeline"]["selected_files"],
+            1
+        );
         let metrics = agent.db.get_operation_metrics(operation).unwrap().unwrap();
         assert_eq!(metrics.num_files_rehashed, 1);
         assert_eq!(metrics.num_chunks_reused, 1);

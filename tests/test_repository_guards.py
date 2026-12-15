@@ -164,6 +164,14 @@ class RepositoryGuardTests(unittest.TestCase):
         self.record_fork_changes()
         self.assertEqual(guard.verify(self.root)["status"], "verified")
 
+    def test_exact_windows_state_agent_native_capture_platform_edge_is_confined_to_repository(self):
+        self.add_root_library("quicksave-platform")
+        with self.fork_manifest("noland-state-agent").open("a") as stream:
+            stream.write('\n[target.\'cfg(windows)\'.dependencies]\n'
+                'quicksave-platform = { path = "../../../crates/quicksave-platform" }\n')
+        self.record_fork_changes()
+        self.assertEqual(guard.verify(self.root)["status"], "verified")
+
     def test_reverse_platform_edge_cannot_be_borrowed_by_another_fork_crate(self):
         self.add_root_library("quicksave-platform")
         with self.fork_manifest("noland-cas").open("a") as stream:

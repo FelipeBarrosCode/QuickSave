@@ -6,6 +6,41 @@ in `shared-storage/`, derived from No Land commit
 `e81238a7536aae201540956ce76981364fd36595`. The immutable reference remains
 `upstream/no-land/`; it is not a runtime dependency or deployment directory.
 
+The desktop additive upload path adapts No Land's `backup.rs`, `commit.rs`
+and operation progress projection (reference `cc405b1b8cb5b40e6bc18337f446015ba2d02624`).
+Fresh complete additive captures reuse the authenticated published catalog
+under a single borrowed exclusive claim. Recovery, retries and partial uploads
+retain live reads. Admission overlaps the initial inventories and the claim
+readback with its listing. Desktop polling uses the existing lane start time.
+
+Unix upload inventory reuse adapts that revision's `rclone/pack_reader.rs`
+private session, process lease and config rotation to `operations/list` and
+`operations/stat` in `rclone/upload_inventory.rs`. The macOS socket path limit
+requires the private working directory and a relative socket name. Each upload
+uses its own authenticated Unix socket; the process closes before metadata
+publication. Literal metadata reads, supervised transfers and visibility writes
+use the existing source commands.
+
+The December 15 follow-up uses No Land `d333875` (`state-agent/crates/`):
+
+- `noland-state-agent/src/repository.rs` and `rpc_handler{,/execution}.rs`:
+  read-only OS admission probe. Desktop activity projects a fixed diagnostic;
+  it cannot assert liveness for another machine.
+- `noland-storage/src/reclamation/execution.rs`, `rclone.rs`, and the agent's
+  `session_storage.rs`, `deletion.rs`, `operation_diagnostics.rs`: deletion
+  phases, verified objects, timing and command deltas, terminal retention.
+  Keep native exact-claim release and the existing progress throttle.
+- `noland-state-agent/src/restore.rs`: source startup timings. The native
+  selection section of the derived agent now serves both hosts and execution.
+  `restore_preview.rs` projects the native plan. Recorded local removals use
+  `noland-restore`'s native rollback transaction and distinct desktop consent.
+- Shared capture retry states come from `rpc_handler.rs`. The native adapter
+  retains original-work grants and installation bindings. Tracker batches
+  frozen grant verification under one native workspace read; No Land's
+  container observer has no desktop vault or opt-in provider grant.
+- Native Linux disables the unused libbpf dependency at Cargo feature selection;
+  the source agent still enables it by default.
+
 - Capture, FastCDC/BLAKE3, CAS, compression, NLNE/NLZ1/NLPK, authenticated metadata,
   adaptive transfers and streaming restore come from the actual fork libraries.
 - Native controllers bind canonical product IDs separately from installation

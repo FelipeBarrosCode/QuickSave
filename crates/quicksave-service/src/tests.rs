@@ -5,6 +5,7 @@
 use super::*;
 use crate::interfaces::{NativeFuture, SourceGuard};
 use quicksave_state::ProviderAccess;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const SECRET: &str = "DO_NOT_EXPOSE_ACCESS_TOKEN_OR_MASTER_KEY";
@@ -107,8 +108,12 @@ impl ServiceStore for FakeStore {
     }
     fn disconnect_provider(&self, id: &str) -> Result<Value> {
         let mut document = self.document.lock().unwrap();
-        let profile = document["providers"].as_array_mut().unwrap().iter_mut()
-            .find(|row| row["id"] == id).context("missing fixture provider")?;
+        let profile = document["providers"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["id"] == id)
+            .context("missing fixture provider")?;
         profile["status"] = json!("disconnected");
         self.writable.store(false, Ordering::SeqCst);
         let profile = profile.clone();
@@ -329,14 +334,22 @@ impl SourceGuard for FakePin {
     }
 }
 impl ServiceTracking for FakeTracking {
-    fn disconnect_provider(&self, _provider: &str, commit: Box<dyn FnOnce() -> Result<Value> + '_>) -> Result<Value> {
+    fn disconnect_provider(
+        &self,
+        _provider: &str,
+        commit: Box<dyn FnOnce() -> Result<Value> + '_>,
+    ) -> Result<Value> {
         let result = commit()?;
         self.autosave_signed.store(false, Ordering::SeqCst);
         Ok(result)
     }
 
     #[cfg(any(unix, windows))]
-    fn review_manual_upload(&self, software: &str, provider: &str) -> Result<Option<interfaces::ManualUploadRevision>> {
+    fn review_manual_upload(
+        &self,
+        software: &str,
+        provider: &str,
+    ) -> Result<Option<interfaces::ManualUploadRevision>> {
         if self.require_indexed_capture.load(Ordering::SeqCst) {
             self.manual_upload_revision(software, provider).map(Some)
         } else {
@@ -553,6 +566,10 @@ impl FakeEngine {
     }
 }
 impl ServiceEngine for FakeEngine {
+    fn rich_catalog_supported(&self) -> bool {
+        true
+    }
+
     fn native_capture_supported(&self) -> bool {
         self.native_capture.load(Ordering::SeqCst)
     }
@@ -636,11 +653,18 @@ impl ServiceEngine for FakeEngine {
         }
         Box::pin(async move {
             guard()?;
-            ensure!(!access.read_only, "fixture requires an approved writable profile");
-            self.calls.lock().unwrap().push(("prepare_provider_destination".into(),
-                json!({"kind":access.session["provider"],"root":access.session["root"]})));
-            Ok(json!({"providerId":access.provider_id,"canList":true,"canRead":false,
-                "repositoryAccessible":true,"repositoryEmpty":true,"keyVerified":false,"error":null}))
+            ensure!(
+                !access.read_only,
+                "fixture requires an approved writable profile"
+            );
+            self.calls.lock().unwrap().push((
+                "prepare_provider_destination".into(),
+                json!({"kind":access.session["provider"],"root":access.session["root"]}),
+            ));
+            Ok(
+                json!({"providerId":access.provider_id,"canList":true,"canRead":false,
+                "repositoryAccessible":true,"repositoryEmpty":true,"keyVerified":false,"error":null}),
+            )
         })
     }
     fn create_drive_folder<'a>(
@@ -697,7 +721,10 @@ impl ServiceEngine for FakeEngine {
                 .push((method.to_owned(), input.clone()));
             match method {
                 "preflight" => {
-                    ensure!(!self.missing_rclone.load(Ordering::SeqCst), "bundled rclone executable is missing");
+                    ensure!(
+                        !self.missing_rclone.load(Ordering::SeqCst),
+                        "bundled rclone executable is missing"
+                    );
                     Ok(
                         json!({"available":true,"oauthRefreshPersistence":self.oauth_ready.load(Ordering::SeqCst)}),
                     )
@@ -735,7 +762,7 @@ impl ServiceEngine for FakeEngine {
                     self.started.notify_one();
                     Ok(json!({"operationId":id}))
                 }
-                "status" => {
+                "status" | "joined_status" => {
                     self.status_seen.notify_one();
                     ensure!(!self.unavailable_status.load(Ordering::SeqCst), SECRET);
                     self.statuses
@@ -777,7 +804,10 @@ impl ServiceEngine for FakeEngine {
                     Ok(json!({"operationId":id}))
                 }
                 "health_check" => {
-                    ensure!(!self.missing_rclone.load(Ordering::SeqCst), "bundled rclone executable is missing");
+                    ensure!(
+                        !self.missing_rclone.load(Ordering::SeqCst),
+                        "bundled rclone executable is missing"
+                    );
                     if let Some(failure) = *self.health_failure.lock().unwrap() {
                         return Err(anyhow!(failure).context(SECRET));
                     }
@@ -786,7 +816,7 @@ impl ServiceEngine for FakeEngine {
                         json!({"providerId":access.as_ref().map(|access| &access.provider_id),"canList":good,"canRead":good,"repositoryAccessible":good,"repositoryEmpty":false,"keyVerified":good,"credentials":SECRET}),
                     )
                 }
-                "preview_delete" => Ok(json!({"previewId":"preview-1","dependentBundles":[
+                "preview_delete" => Ok(json!({"previewId":Uuid::new_v4(),"dependentBundles":[
                         {"id":"dependent-1","appId":"app-1","commitId":"commit-1"},
                         {"id":"dependent-2","appId":"app-1","commitId":"commit-2"}],
                         "dependentBundleCount":2,"items":3,"logicalBytes":7,"physicalBytes":11,"names":["synthetic"]})),
@@ -806,9 +836,7 @@ impl ServiceEngine for FakeEngine {
                 "recover_restore_local" => {
                     Ok(json!({"operationId":input["operationId"],"retained":0,"recovered":true}))
                 }
-                "catalog" => Ok(
-                    json!({"bundles":[{"id":"bundle-1","appId":"stable.app.identity","name":"Synthetic backup","providerId":"provider-1","credentials":SECRET}]}),
-                ),
+                "catalog" => Ok(catalog::tests::provider_fixture("provider-1")),
                 "files" => Ok(json!({"files":[],"nextCursor":"2"})),
                 _ => bail!("unsupported synthetic engine method"),
             }
@@ -861,7 +889,11 @@ impl Fixture {
         self.tracker.acknowledge_revision(1);
         let mut params = upload();
         params["fileIds"] = json!(["file-a"]);
-        let approval = self.service.approval_scope("upload", &params).await.unwrap();
+        let approval = self
+            .service
+            .approval_scope("upload", &params)
+            .await
+            .unwrap();
         params["_scopeFingerprint"] = approval["scopeFingerprint"].clone();
         let operation = self
             .service
@@ -919,82 +951,6 @@ fn upload_trace_events(output: &Mutex<Vec<u8>>) -> Vec<String> {
             }
         })
         .collect()
-}
-
-#[tokio::test]
-async fn upload_authority_audit_does_not_block_status_or_overlap_and_latches_revocation() {
-    let (started, wait_started) = oneshot::channel();
-    let (release, blocked) = std::sync::mpsc::channel();
-    let started = Mutex::new(Some(started));
-    let blocked = Mutex::new(blocked);
-    let guard: PublishGuard = Arc::new(move || {
-        started
-            .lock()
-            .unwrap()
-            .take()
-            .expect("one authority check")
-            .send(())
-            .unwrap();
-        blocked
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap();
-        bail!("fixture revoked")
-    });
-    let now = Instant::now();
-    let mut audit = UploadAuthorityAudit::new(guard, now);
-    assert!(!audit.poll(now).await);
-    tokio::time::timeout(Duration::from_secs(5), wait_started)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!tokio::time::timeout(
-        Duration::from_secs(1),
-        audit.poll(now + 2 * UPLOAD_AUTHORITY_RECHECK)
-    )
-    .await
-    .unwrap());
-    release.send(()).unwrap();
-    assert!(audit.finish().await);
-    assert!(audit.poll(now + 3 * UPLOAD_AUTHORITY_RECHECK).await);
-    assert!(audit.task.is_none());
-}
-
-#[tokio::test]
-async fn upload_authority_audit_waits_between_successful_checks() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let guard: PublishGuard = {
-        let calls = calls.clone();
-        Arc::new(move || {
-            calls.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        })
-    };
-    let start = Instant::now();
-    let mut audit = UploadAuthorityAudit::new(guard, start);
-    assert!(!audit.poll(start).await);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !audit.task.as_ref().unwrap().is_finished() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    let observed = start + Duration::from_millis(250);
-    assert!(!audit.poll(observed).await);
-    for tick in 1..8 {
-        assert!(
-            !audit
-                .poll(observed + Duration::from_millis(250 * tick))
-                .await
-        );
-        assert!(audit.task.is_none());
-    }
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert!(!audit.poll(observed + UPLOAD_AUTHORITY_RECHECK).await);
-    assert!(!audit.finish().await);
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -1094,15 +1050,29 @@ fn capture_preparation_error_reports_fixed_actionable_reason_without_private_cau
 fn native_upload_admission_errors_keep_the_fixed_reason_without_private_details() {
     use NativeUploadFailure as Failure;
     let storage_full = anyhow!(std::io::Error::new(std::io::ErrorKind::StorageFull, SECRET));
-    assert_eq!(Failure::RetryStorageUnavailable.at_admission(&storage_full), Failure::LocalStorageFull);
-    assert_eq!(Failure::RetryStorageUnavailable.at_admission(&anyhow!(SECRET)), Failure::RetryStorageUnavailable);
+    assert_eq!(
+        Failure::RetryStorageUnavailable.at_admission(&storage_full),
+        Failure::LocalStorageFull
+    );
+    assert_eq!(
+        Failure::RetryStorageUnavailable.at_admission(&anyhow!(SECRET)),
+        Failure::RetryStorageUnavailable
+    );
     let (mut trace, output) = UploadTrace::recording();
     trace.stage("submit_native_transfer");
-    for failure in [Failure::RetryAuditExpired, Failure::RetryAuthorizationChanged,
-        Failure::LocalStorageFull, Failure::RetryRecordUnavailable, Failure::RetryStorageUnavailable,
-        Failure::SubmissionUnverified] {
+    for failure in [
+        Failure::RetryAuditExpired,
+        Failure::RetryAuthorizationChanged,
+        Failure::LocalStorageFull,
+        Failure::RetryRecordUnavailable,
+        Failure::RetryStorageUnavailable,
+        Failure::SubmissionUnverified,
+    ] {
         let error = anyhow!(SECRET).context(failure);
-        assert_eq!(Failure::RetryStorageUnavailable.at_admission(&error), failure);
+        assert_eq!(
+            Failure::RetryStorageUnavailable.at_admission(&error),
+            failure
+        );
         assert_eq!(dto::engine_error(&error), failure.message());
         assert_eq!(Failure::from_message(failure.message()), Some(failure));
         assert!(Failure::from_message(&format!("{} {SECRET}", failure.message())).is_none());
@@ -1517,7 +1487,11 @@ async fn tracking_reapproval_scope_binds_prior_policy_and_inherited_provider() {
     fixture.service.shutdown().await.unwrap();
 }
 
-async fn provider_ticket(service: &WorkspaceService, action: &str, mut params: Value) -> (Value, Value) {
+async fn provider_ticket(
+    service: &WorkspaceService,
+    action: &str,
+    mut params: Value,
+) -> (Value, Value) {
     let scope = service.approval_scope(action, &params).await.unwrap();
     params["_scopeFingerprint"] = scope["scopeFingerprint"].clone();
     (params, scope)
@@ -1527,34 +1501,103 @@ async fn provider_ticket(service: &WorkspaceService, action: &str, mut params: V
 async fn signed_credentials_connect_prepares_exact_native_destinations() {
     for (kind, bucket, path, fields, expected_prefix) in [
         ("amazon_s3", Some("fixture-bucket"), None, json!({}), ""),
-        ("backblaze_b2", Some("fixture-bucket"), Some("///"), json!({}), ""),
-        ("cloudflare_r2", Some("fixture-bucket"), Some("/Backups/"), json!({"account_id":"0123456789abcdef0123456789abcdef"}), "Backups"),
-        ("wasabi", Some("fixture-bucket"), Some("/Backup Data/"), json!({}), "Backup Data"),
-        ("digital_ocean_spaces", Some("fixture-bucket"), Some(""), json!({"region":"nyc3"}), ""),
-        ("generic_s3", Some("fixture-bucket"), Some("nested/exact/"), json!({"endpoint":"https://storage.invalid"}), "nested/exact"),
-        ("google_cloud_storage", Some("fixture-bucket"), Some("   "), json!({"project_number":"123456789"}), ""),
+        (
+            "backblaze_b2",
+            Some("fixture-bucket"),
+            Some("///"),
+            json!({}),
+            "",
+        ),
+        (
+            "cloudflare_r2",
+            Some("fixture-bucket"),
+            Some("/Backups/"),
+            json!({"account_id":"0123456789abcdef0123456789abcdef"}),
+            "Backups",
+        ),
+        (
+            "wasabi",
+            Some("fixture-bucket"),
+            Some("/Backup Data/"),
+            json!({}),
+            "Backup Data",
+        ),
+        (
+            "digital_ocean_spaces",
+            Some("fixture-bucket"),
+            Some(""),
+            json!({"region":"nyc3"}),
+            "",
+        ),
+        (
+            "generic_s3",
+            Some("fixture-bucket"),
+            Some("nested/exact/"),
+            json!({"endpoint":"https://storage.invalid"}),
+            "nested/exact",
+        ),
+        (
+            "google_cloud_storage",
+            Some("fixture-bucket"),
+            Some("   "),
+            json!({"project_number":"123456789"}),
+            "",
+        ),
         ("azure_blob", Some("fixture-bucket"), None, json!({}), ""),
-        ("sftp", None, None, json!({"remote_path":"/srv/backup///","host":"sftp.invalid"}), "/srv/backup"),
-        ("webdav", None, None, json!({"url":"https://storage.invalid"}), "QuickSave"),
+        (
+            "sftp",
+            None,
+            None,
+            json!({"remote_path":"/srv/backup///","host":"sftp.invalid"}),
+            "/srv/backup",
+        ),
+        (
+            "webdav",
+            None,
+            None,
+            json!({"url":"https://storage.invalid"}),
+            "QuickSave",
+        ),
     ] {
         let fixture = Fixture::new(false);
         let request = json!({"kind":kind,"name":"Synthetic", "bucket":bucket,"prefix":path,
             "fields":fields,"credentials":{"secret":SECRET}});
         let (params, scope) = provider_ticket(&fixture.service, "connect_provider", request).await;
-        let canonical = if kind == "digital_ocean_spaces" { "digitalocean_spaces" } else { kind };
-        assert_eq!(scope["providerSetup"], json!({"kind":canonical,"bucket":bucket,"prefix":expected_prefix}));
+        let canonical = if kind == "digital_ocean_spaces" {
+            "digitalocean_spaces"
+        } else {
+            kind
+        };
+        assert_eq!(
+            scope["providerSetup"],
+            json!({"kind":canonical,"bucket":bucket,"prefix":expected_prefix})
+        );
         assert!(!scope.to_string().contains(SECRET));
         assert_eq!(fixture.store.access_reads.load(Ordering::SeqCst), 0);
-        let accepted = fixture.service.execute_authorized("connect_provider", params).await.unwrap();
+        let accepted = fixture
+            .service
+            .execute_authorized("connect_provider", params)
+            .await
+            .unwrap();
         fixture.join().await;
-        assert_eq!(fixture.service.query("operation", accepted).await.unwrap()["state"], "completed", "{kind}");
+        assert_eq!(
+            fixture.service.query("operation", accepted).await.unwrap()["state"],
+            "completed",
+            "{kind}"
+        );
         let expected_root = match (bucket, expected_prefix) {
             (None, prefix) => prefix.to_owned(),
             (Some(bucket), "") => bucket.to_owned(),
             (Some(bucket), prefix) => format!("{bucket}/{prefix}"),
         };
-        assert!(fixture.engine.calls.lock().unwrap().iter().any(|(method, scope)|
-            method == "prepare_provider_destination" && *scope == json!({"kind":canonical,"root":expected_root})));
+        assert!(fixture
+            .engine
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(method, scope)| method == "prepare_provider_destination"
+                && *scope == json!({"kind":canonical,"root":expected_root})));
         assert_eq!(fixture.engine.count("health_check"), 0);
         assert_eq!(fixture.engine.count("upload"), 0);
         fixture.service.shutdown().await.unwrap();
@@ -1564,21 +1607,46 @@ async fn signed_credentials_connect_prepares_exact_native_destinations() {
 #[tokio::test]
 async fn setup_rejects_tampered_action_kind_destination_and_native_session_before_transport() {
     let fixture = Fixture::new(false);
-    let (params, _) = provider_ticket(&fixture.service, "connect_provider", json!({
-        "kind":"generic_s3","name":"Synthetic","bucket":"fixture-bucket","prefix":"approved",
-        "fields":{"endpoint":"https://storage.invalid"},"credentials":{"secret":SECRET},
-    })).await;
-    for (field, changed) in [("kind", "amazon_s3"), ("bucket", "wrong-bucket"), ("prefix", "changed")] {
+    let (params, _) = provider_ticket(
+        &fixture.service,
+        "connect_provider",
+        json!({
+            "kind":"generic_s3","name":"Synthetic","bucket":"fixture-bucket","prefix":"approved",
+            "fields":{"endpoint":"https://storage.invalid"},"credentials":{"secret":SECRET},
+        }),
+    )
+    .await;
+    for (field, changed) in [
+        ("kind", "amazon_s3"),
+        ("bucket", "wrong-bucket"),
+        ("prefix", "changed"),
+    ] {
         let mut tampered = params.clone();
         tampered[field] = json!(changed);
-        assert!(fixture.service.execute_authorized("connect_provider", tampered).await.is_err());
+        assert!(fixture
+            .service
+            .execute_authorized("connect_provider", tampered)
+            .await
+            .is_err());
     }
-    assert!(fixture.service.execute_authorized("verify_provider", json!({
-        "providerId":"provider-1","_scopeFingerprint":params["_scopeFingerprint"],
-    })).await.is_err());
+    assert!(fixture
+        .service
+        .execute_authorized(
+            "verify_provider",
+            json!({
+                "providerId":"provider-1","_scopeFingerprint":params["_scopeFingerprint"],
+            })
+        )
+        .await
+        .is_err());
     let mut injected = params.clone();
-    injected["_approvedProviderSetup"] = json!({"kind":"generic_s3","bucket":"wrong-bucket","prefix":"changed"});
-    assert!(fixture.service.execute_authorized("connect_provider", injected).await.is_err());
+    injected["_approvedProviderSetup"] =
+        json!({"kind":"generic_s3","bucket":"wrong-bucket","prefix":"changed"});
+    assert!(fixture
+        .service
+        .execute_authorized("connect_provider", injected)
+        .await
+        .is_err());
     assert_eq!(fixture.engine.count("preflight"), 0);
     assert_eq!(fixture.store.connected.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.store.access_reads.load(Ordering::SeqCst), 0);
@@ -1586,9 +1654,16 @@ async fn setup_rejects_tampered_action_kind_destination_and_native_session_befor
     *fixture.store.setup_session_override.lock().unwrap() = Some(json!({
         "provider":"generic_s3","backend_type":"s3","root":"wrong-bucket/approved",
     }));
-    let accepted = fixture.service.execute_authorized("connect_provider", params).await.unwrap();
+    let accepted = fixture
+        .service
+        .execute_authorized("connect_provider", params)
+        .await
+        .unwrap();
     fixture.join().await;
-    assert_eq!(fixture.service.query("operation", accepted).await.unwrap()["state"], "failed");
+    assert_eq!(
+        fixture.service.query("operation", accepted).await.unwrap()["state"],
+        "failed"
+    );
     assert_eq!(fixture.store.access_reads.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.engine.count("prepare_provider_destination"), 0);
     assert_eq!(fixture.engine.count("health_check"), 0);
@@ -1623,11 +1698,21 @@ async fn disconnect_returns_committed_provider_without_reading_dashboard() {
     let (started, _software_read) = oneshot::channel();
     let (resume, blocked) = std::sync::mpsc::channel();
     *fixture.tracker.software_read_pause.lock().unwrap() = Some((started, blocked));
-    let result = tokio::time::timeout(Duration::from_secs(2), fixture.service.execute_authorized(
-        "disconnect_provider", json!({"providerId":"provider-1"}),
-    )).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(2),
+        fixture
+            .service
+            .execute_authorized("disconnect_provider", json!({"providerId":"provider-1"})),
+    )
+    .await;
     let _ = resume.send(());
-    assert!(fixture.tracker.software_read_pause.lock().unwrap().take().is_some());
+    assert!(fixture
+        .tracker
+        .software_read_pause
+        .lock()
+        .unwrap()
+        .take()
+        .is_some());
     let receipt = result.unwrap().unwrap();
     assert_eq!(receipt["provider"]["id"], "provider-1");
     assert_eq!(receipt["provider"]["status"], "disconnected");
@@ -1721,6 +1806,34 @@ async fn dashboard_uses_verified_provider_state_when_connection_finishes_during_
     assert_eq!(dashboard["summary"]["connectedProviders"], 1);
     assert_eq!(fixture.engine.count("health_check"), 1);
     fixture.service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn restore_browses_catalog_and_previews_removal_without_root_listing() {
+    use quicksave_noland::{ProviderProbeClass, ProviderProbeFailure};
+    let fixture = Fixture::new(false);
+    fixture.store.document.lock().unwrap()["providers"][0]["kind"] = json!("google_drive");
+    *fixture.engine.health_failure.lock().unwrap() = Some(ProviderProbeFailure::RootListing(
+        ProviderProbeClass::Permanent,
+    ));
+    let service = &fixture.service;
+    let page = service
+        .query("bundles", json!({"providerId":"provider-1","limit":1}))
+        .await
+        .unwrap();
+    let backup = &page["bundles"][0];
+    assert_eq!(backup["name"], "Original Game");
+    let scope = json!({"providerId":"provider-1","appId":backup["appId"],"bundleId":backup["id"]});
+    service.query("bundle_files", scope.clone()).await.unwrap();
+    service
+        .execute_authorized("preview_delete", scope)
+        .await
+        .unwrap();
+    assert_eq!(fixture.engine.count("catalog"), 1);
+    assert_eq!(fixture.engine.count("health_check"), 0);
+    assert_eq!(fixture.engine.count("preview_delete"), 1);
+    assert_eq!(fixture.engine.count("delete"), 0);
+    service.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1849,7 +1962,10 @@ async fn drive_folder_check_creates_automatically_only_with_unchanged_native_con
         .approval_scope("verify_provider", &params)
         .await
         .unwrap();
-    assert_eq!(prepared["providerSetup"], json!({"kind":"google_drive","bucket":null,"prefix":"QuickSave"}));
+    assert_eq!(
+        prepared["providerSetup"],
+        json!({"kind":"google_drive","bucket":null,"prefix":"QuickSave"})
+    );
     let mut approved = params.clone();
     approved["_scopeFingerprint"] = prepared["scopeFingerprint"].clone();
     fixture.store.document.lock().unwrap()["providers"][0]["prefix"] = json!("Changed");
@@ -1896,12 +2012,42 @@ async fn provider_setup_checks_every_unverified_native_profile() {
     for (kind, bucket, raw_prefix, effective_prefix) in [
         ("amazon_s3", Some("fixture-bucket"), None, ""),
         ("backblaze_b2", Some("fixture-bucket"), Some("///"), ""),
-        ("cloudflare_r2", Some("fixture-bucket"), Some("/backups/"), "backups"),
-        ("wasabi", Some("fixture-bucket"), Some("/backups/"), "backups"),
-        ("digitalocean_spaces", Some("fixture-bucket"), Some("/backups/"), "backups"),
-        ("generic_s3", Some("fixture-bucket"), Some("/backups/"), "backups"),
-        ("google_cloud_storage", Some("fixture-bucket"), Some("/backups/"), "backups"),
-        ("azure_blob", Some("fixture-container"), Some("/backups/"), "backups"),
+        (
+            "cloudflare_r2",
+            Some("fixture-bucket"),
+            Some("/backups/"),
+            "backups",
+        ),
+        (
+            "wasabi",
+            Some("fixture-bucket"),
+            Some("/backups/"),
+            "backups",
+        ),
+        (
+            "digitalocean_spaces",
+            Some("fixture-bucket"),
+            Some("/backups/"),
+            "backups",
+        ),
+        (
+            "generic_s3",
+            Some("fixture-bucket"),
+            Some("/backups/"),
+            "backups",
+        ),
+        (
+            "google_cloud_storage",
+            Some("fixture-bucket"),
+            Some("/backups/"),
+            "backups",
+        ),
+        (
+            "azure_blob",
+            Some("fixture-container"),
+            Some("/backups/"),
+            "backups",
+        ),
         ("sftp", None, Some("/srv/backups///"), "/srv/backups"),
         ("webdav", None, Some("QuickSave"), "QuickSave"),
         ("google_drive", None, Some("/QuickSave/"), "QuickSave"),
@@ -1921,12 +2067,24 @@ async fn provider_setup_checks_every_unverified_native_profile() {
             profile["prefix"] = json!(raw_prefix);
         }
         let action = "verify_provider";
-        let (approved, scope) = provider_ticket(&fixture.service, action, json!({"providerId":"provider-1"})).await;
-        assert_eq!(scope["providerSetup"], json!({"kind":kind,"bucket":bucket,"prefix":effective_prefix}));
+        let (approved, scope) =
+            provider_ticket(&fixture.service, action, json!({"providerId":"provider-1"})).await;
+        assert_eq!(
+            scope["providerSetup"],
+            json!({"kind":kind,"bucket":bucket,"prefix":effective_prefix})
+        );
         assert_eq!(fixture.store.access_reads.load(Ordering::SeqCst), 0);
-        let dashboard = fixture.service.execute_authorized(action, approved).await.unwrap();
+        let dashboard = fixture
+            .service
+            .execute_authorized(action, approved)
+            .await
+            .unwrap();
         assert_eq!(dashboard["providers"][0]["status"], "connected", "{kind}");
-        let setup_method = if kind == "google_drive" { "create_drive_folder" } else { "prepare_provider_destination" };
+        let setup_method = if kind == "google_drive" {
+            "create_drive_folder"
+        } else {
+            "prepare_provider_destination"
+        };
         assert_eq!(fixture.engine.count(setup_method), 1, "{kind}");
         assert_eq!(fixture.engine.count("health_check"), 0);
         assert_eq!(fixture.store.connected.load(Ordering::SeqCst), 0);
@@ -1961,18 +2119,35 @@ async fn saved_object_setup_needs_an_eligible_unchanged_profile_and_explicit_app
         let unsigned = json!({"providerId":"provider-1"});
         let (approved, scope) = provider_ticket(&fixture.service, action, unsigned).await;
         if expected_setup {
-            assert_eq!(scope["providerSetup"], json!({"kind":"backblaze_b2","bucket":"synthetic","prefix":""}));
+            assert_eq!(
+                scope["providerSetup"],
+                json!({"kind":"backblaze_b2","bucket":"synthetic","prefix":""})
+            );
             fixture.store.document.lock().unwrap()["providers"][0]["bucket"] = json!("changed");
-            assert!(fixture.service.execute_authorized(action, approved.clone()).await.is_err());
+            assert!(fixture
+                .service
+                .execute_authorized(action, approved.clone())
+                .await
+                .is_err());
             assert_eq!(fixture.store.access_reads.load(Ordering::SeqCst), 0);
             fixture.store.document.lock().unwrap()["providers"][0]["bucket"] = json!("synthetic");
         } else {
             assert!(scope.get("providerSetup").is_none());
         }
-        let dashboard = fixture.service.execute_authorized(action, approved).await.unwrap();
+        let dashboard = fixture
+            .service
+            .execute_authorized(action, approved)
+            .await
+            .unwrap();
         assert_eq!(dashboard["providers"][0]["status"], "connected");
-        assert_eq!(fixture.engine.count("prepare_provider_destination"), usize::from(expected_setup));
-        assert_eq!(fixture.engine.count("health_check"), usize::from(!expected_setup));
+        assert_eq!(
+            fixture.engine.count("prepare_provider_destination"),
+            usize::from(expected_setup)
+        );
+        assert_eq!(
+            fixture.engine.count("health_check"),
+            usize::from(!expected_setup)
+        );
         fixture.service.shutdown().await.unwrap();
     }
 }
@@ -2086,7 +2261,10 @@ async fn manual_upload_readiness_rejects_pending_apps_stale_tickets_and_revoked_
     fixture.engine.native_capture.store(true, Ordering::SeqCst);
     fixture.engine.hold.store(true, Ordering::SeqCst);
     service.app_tracking.lock().unwrap()["scanning"] = json!(true);
-    fixture.tracker.require_indexed_capture.store(true, Ordering::SeqCst);
+    fixture
+        .tracker
+        .require_indexed_capture
+        .store(true, Ordering::SeqCst);
     assert!(service.approval_scope("upload", &params).await.is_err());
     fixture.tracker.acknowledge_revision(1);
     let stale_scope = service.approval_scope("upload", &params).await.unwrap();
@@ -2151,20 +2329,36 @@ async fn manual_upload_readiness_rejects_pending_apps_stale_tickets_and_revoked_
 }
 
 #[tokio::test]
-async fn missing_catalog_head_blocks_new_upload_before_capture() {
+async fn fresh_upload_uses_native_admission_without_separate_health_probe() {
     use quicksave_noland::ProviderProbeFailure::MissingCatalogHead;
     let fixture = Fixture::new(false);
     *fixture.engine.health_failure.lock().unwrap() = Some(MissingCatalogHead);
     let mut params = upload();
-    let approval = fixture.service.approval_scope("upload", &params).await.unwrap();
+    let approval = fixture
+        .service
+        .approval_scope("upload", &params)
+        .await
+        .unwrap();
+    assert!(!serde_json::to_string(&approval)
+        .unwrap()
+        .contains("retryStorage"));
     params["_scopeFingerprint"] = approval["scopeFingerprint"].clone();
-    let accepted = fixture.service.execute_authorized("upload", params).await.unwrap();
+    let accepted = fixture
+        .service
+        .execute_authorized("upload", params)
+        .await
+        .unwrap();
     fixture.join().await;
     let status = fixture.service.query("operation", accepted).await.unwrap();
-    assert_eq!(status["state"], "failed");
-    assert_eq!(status["error"], MissingCatalogHead.message());
-    assert_eq!(fixture.engine.count("upload"), 0);
-    assert_eq!(fixture.tracker.source_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(status["state"], "completed");
+    assert_eq!(fixture.engine.count("health_check"), 0);
+    assert_eq!(fixture.engine.count("upload"), 1);
+    for (method, selection) in fixture.engine.calls.lock().unwrap().iter() {
+        if method == "upload" {
+            assert!(selection.get("_nativeRetryPolicy").is_none());
+        }
+    }
+    assert_eq!(fixture.store.access_reads.load(Ordering::SeqCst), 1);
     fixture.service.shutdown().await.unwrap();
 }
 
@@ -2183,7 +2377,10 @@ async fn manual_selected_backup_does_not_depend_on_the_other_app_scan_phase() {
     params["_scopeFingerprint"] = approval["scopeFingerprint"].clone();
     let accepted = service.execute_authorized("upload", params).await.unwrap();
     fixture.join().await;
-    assert_eq!(service.query("operation", accepted).await.unwrap()["state"], "completed");
+    assert_eq!(
+        service.query("operation", accepted).await.unwrap()["state"],
+        "completed"
+    );
     assert!(service.inventory_scanning().unwrap());
     assert_eq!(fixture.engine.count("upload"), 1);
     assert!(fixture.tracker.dirty.lock().unwrap().contains("file-b"));
@@ -2199,7 +2396,10 @@ async fn manual_upload_and_retry_keep_the_approved_target_not_the_autosave_defau
         "enabled":true,"state":"ready","scanning":false,"canRefresh":true,
         "refreshRecommended":true,"phase":"saved_index_check_complete","diagnostics":[],
     });
-    assert_eq!(service.query("app_tracking", json!({})).await.unwrap()["refreshRecommended"], true);
+    assert_eq!(
+        service.query("app_tracking", json!({})).await.unwrap()["refreshRecommended"],
+        true
+    );
     fixture
         .tracker
         .autosave_signed
@@ -2356,7 +2556,10 @@ async fn accepted_native_upload_failure_reports_only_the_approved_reason_and_kee
         let events = upload_trace_events(&output);
         assert!(events.ends_with(&[
             "stage=native_transfer outcome=started".into(),
-            format!("stage=native_terminal outcome=failed reason={}", expected.reason()),
+            format!(
+                "stage=native_terminal outcome=failed reason={}",
+                expected.reason()
+            ),
             "stage=finalize_tracking outcome=started".into(),
             "stage=upload_result outcome=failed".into(),
         ]));
@@ -2373,7 +2576,10 @@ async fn accepted_native_upload_failure_reports_only_the_approved_reason_and_kee
         assert_eq!(fixture.engine.count("upload"), 1);
         assert_eq!(fixture.engine.count("cancel"), 0);
         assert_eq!(
-            fixture.tracker.completion_binding_reads.load(Ordering::SeqCst),
+            fixture
+                .tracker
+                .completion_binding_reads
+                .load(Ordering::SeqCst),
             0
         );
         {
@@ -2412,7 +2618,10 @@ async fn native_completion_without_a_capture_receipt_does_not_confirm_saved_gene
         "stage=upload_result outcome=failed".into(),
     ]));
     assert_eq!(
-        fixture.tracker.completion_binding_reads.load(Ordering::SeqCst),
+        fixture
+            .tracker
+            .completion_binding_reads
+            .load(Ordering::SeqCst),
         1
     );
     {
@@ -2831,7 +3040,10 @@ async fn unavailable_native_status_never_fakes_terminal_failure_or_releases_admi
 struct FakeOAuth(Arc<AtomicUsize>);
 impl ServiceOAuth for FakeOAuth {
     fn supports(&self, kind: &str) -> bool {
-        matches!(kind, "google_drive" | "microsoft_one_drive" | "microsoft_onedrive" | "dropbox" | "box")
+        matches!(
+            kind,
+            "google_drive" | "microsoft_one_drive" | "microsoft_onedrive" | "dropbox" | "box"
+        )
     }
     fn authorize<'a>(&'a self, mut input: Value) -> NativeFuture<'a, Value> {
         Box::pin(async move {
@@ -2841,7 +3053,10 @@ impl ServiceOAuth for FakeOAuth {
             object.remove("clientSecret");
             let fields = object.entry("fields").or_insert_with(|| json!({}));
             fields["client_id"] = client;
-            if matches!(input["kind"].as_str(), Some("microsoft_one_drive" | "microsoft_onedrive")) {
+            if matches!(
+                input["kind"].as_str(),
+                Some("microsoft_one_drive" | "microsoft_onedrive")
+            ) {
                 input["kind"] = json!("microsoft_onedrive");
                 input["fields"]["drive_id"] = json!("synthetic-drive");
                 input["fields"]["drive_type"] = json!("personal");
@@ -2857,36 +3072,72 @@ fn oauth_setup_fixture(oauth: Arc<dyn ServiceOAuth>) -> Fixture {
     let tracker = FakeTracking::new(store.clone());
     let engine = FakeEngine::new();
     let service = WorkspaceService::with_oauth_components(
-        store.clone(), engine.clone(), tracker.clone(), Arc::new(FakeDiscovery), oauth,
-    ).unwrap();
-    Fixture { service, store, tracker, engine }
+        store.clone(),
+        engine.clone(),
+        tracker.clone(),
+        Arc::new(FakeDiscovery),
+        oauth,
+    )
+    .unwrap();
+    Fixture {
+        service,
+        store,
+        tracker,
+        engine,
+    }
 }
 
 #[tokio::test]
 async fn signed_oauth_connect_prepares_normalized_paths_for_every_oauth_provider() {
     for (kind, field, canonical, prefix) in [
         ("google_drive", None, "google_drive", "QuickSave"),
-        ("microsoft_one_drive", Some("/My backups///"), "microsoft_onedrive", "My backups"),
-        ("dropbox", Some("/Backup/nested/"), "dropbox", "Backup/nested"),
+        (
+            "microsoft_one_drive",
+            Some("/My backups///"),
+            "microsoft_onedrive",
+            "My backups",
+        ),
+        (
+            "dropbox",
+            Some("/Backup/nested/"),
+            "dropbox",
+            "Backup/nested",
+        ),
         ("box", Some("QuickSave/"), "box", "QuickSave"),
         ("box", Some("///"), "box", ""),
     ] {
         let called = Arc::new(AtomicUsize::new(0));
         let fixture = oauth_setup_fixture(Arc::new(FakeOAuth(called.clone())));
-        let mut request = json!({"kind":kind,"name":"Synthetic OAuth","clientId":"synthetic-client"});
+        let mut request =
+            json!({"kind":kind,"name":"Synthetic OAuth","clientId":"synthetic-client"});
         if let Some(field) = field {
             request["fields"] = json!({"folder":field});
         }
         let (approved, scope) = provider_ticket(&fixture.service, "connect_oauth", request).await;
-        assert_eq!(scope["providerSetup"], json!({"kind":canonical,"bucket":null,"prefix":prefix}));
+        assert_eq!(
+            scope["providerSetup"],
+            json!({"kind":canonical,"bucket":null,"prefix":prefix})
+        );
         assert_eq!(called.load(Ordering::SeqCst), 0);
         let mut tampered = approved.clone();
         tampered["fields"] = json!({"folder":"different"});
-        assert!(fixture.service.execute_authorized("connect_oauth", tampered).await.is_err());
+        assert!(fixture
+            .service
+            .execute_authorized("connect_oauth", tampered)
+            .await
+            .is_err());
         assert_eq!(called.load(Ordering::SeqCst), 0);
-        let accepted = fixture.service.execute_authorized("connect_oauth", approved).await.unwrap();
+        let accepted = fixture
+            .service
+            .execute_authorized("connect_oauth", approved)
+            .await
+            .unwrap();
         fixture.join().await;
-        assert_eq!(fixture.service.query("operation", accepted).await.unwrap()["state"], "completed", "{kind}");
+        assert_eq!(
+            fixture.service.query("operation", accepted).await.unwrap()["state"],
+            "completed",
+            "{kind}"
+        );
         assert_eq!(called.load(Ordering::SeqCst), 1);
         if prefix.is_empty() {
             assert_eq!(fixture.engine.count("prepare_provider_destination"), 0);
@@ -2895,8 +3146,14 @@ async fn signed_oauth_connect_prepares_normalized_paths_for_every_oauth_provider
             assert_eq!(fixture.engine.count("create_drive_folder"), 1);
             assert_eq!(fixture.engine.count("health_check"), 0);
         } else {
-            assert!(fixture.engine.calls.lock().unwrap().iter().any(|(method, scope)|
-                method == "prepare_provider_destination" && *scope == json!({"kind":canonical,"root":prefix})));
+            assert!(fixture
+                .engine
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(method, scope)| method == "prepare_provider_destination"
+                    && *scope == json!({"kind":canonical,"root":prefix})));
             assert_eq!(fixture.engine.count("health_check"), 0);
         }
         fixture.service.shutdown().await.unwrap();
@@ -2907,7 +3164,9 @@ async fn signed_oauth_connect_prepares_normalized_paths_for_every_oauth_provider
 async fn oauth_setup_rejects_a_redirected_destination_before_saving_or_probing() {
     struct RedirectingOAuth(FakeOAuth);
     impl ServiceOAuth for RedirectingOAuth {
-        fn supports(&self, kind: &str) -> bool { self.0.supports(kind) }
+        fn supports(&self, kind: &str) -> bool {
+            self.0.supports(kind)
+        }
         fn authorize(&self, input: Value) -> NativeFuture<'_, Value> {
             Box::pin(async move {
                 let mut response = self.0.authorize(input).await?;
@@ -2918,12 +3177,24 @@ async fn oauth_setup_rejects_a_redirected_destination_before_saving_or_probing()
     }
     let called = Arc::new(AtomicUsize::new(0));
     let fixture = oauth_setup_fixture(Arc::new(RedirectingOAuth(FakeOAuth(called.clone()))));
-    let (approved, _) = provider_ticket(&fixture.service, "connect_oauth", json!({
-        "kind":"dropbox","name":"Synthetic OAuth","clientId":"synthetic-client",
-    })).await;
-    let accepted = fixture.service.execute_authorized("connect_oauth", approved).await.unwrap();
+    let (approved, _) = provider_ticket(
+        &fixture.service,
+        "connect_oauth",
+        json!({
+            "kind":"dropbox","name":"Synthetic OAuth","clientId":"synthetic-client",
+        }),
+    )
+    .await;
+    let accepted = fixture
+        .service
+        .execute_authorized("connect_oauth", approved)
+        .await
+        .unwrap();
     fixture.join().await;
-    assert_eq!(fixture.service.query("operation", accepted).await.unwrap()["state"], "failed");
+    assert_eq!(
+        fixture.service.query("operation", accepted).await.unwrap()["state"],
+        "failed"
+    );
     assert_eq!(called.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.store.connected.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.store.access_reads.load(Ordering::SeqCst), 0);
@@ -3019,7 +3290,10 @@ async fn oauth_drive_folder_is_provisioned_from_the_normal_connect_ticket() {
         .approval_scope("connect_oauth", &params)
         .await
         .unwrap();
-    assert_eq!(scope["providerSetup"], json!({"kind":"google_drive","bucket":null,"prefix":"QuickSave"}));
+    assert_eq!(
+        scope["providerSetup"],
+        json!({"kind":"google_drive","bucket":null,"prefix":"QuickSave"})
+    );
     params["_scopeFingerprint"] = scope["scopeFingerprint"].clone();
     let operation = fixture
         .service
@@ -3140,7 +3414,10 @@ async fn oauth_failure_and_missing_refresh_have_safe_distinct_messages_and_save_
     }
     for (failure, expected) in [
         (Some(SECRET), dto::OAUTH_SIGN_IN_FAILED),
-        (Some(dto::OAUTH_BROWSER_UNAVAILABLE), dto::OAUTH_BROWSER_UNAVAILABLE),
+        (
+            Some(dto::OAUTH_BROWSER_UNAVAILABLE),
+            dto::OAUTH_BROWSER_UNAVAILABLE,
+        ),
         (None, dto::OAUTH_REFRESH_TOKEN_REQUIRED),
     ] {
         let store = FakeStore::new(false);
@@ -3228,7 +3505,7 @@ async fn deletion_confirmation_uses_frozen_counts_and_never_invokes_delete() {
         .approval_scope("delete_cloud", &input)
         .await
         .unwrap();
-    assert_eq!(context["deletion"]["previewId"], "preview-1");
+    assert_eq!(context["deletion"]["previewId"], preview["previewId"]);
     assert_eq!(context["deletion"]["dependentBundleCount"], 2);
     let summary = context["deletion"]["summary"].as_str().unwrap();
     assert!(
@@ -3244,12 +3521,28 @@ async fn deletion_confirmation_uses_frozen_counts_and_never_invokes_delete() {
         .await
         .is_err());
     input["acknowledgeDependencies"] = json!(true);
-    fixture
+    let approved = fixture
+        .service
+        .approval_scope("delete_cloud", &input)
+        .await
+        .unwrap();
+    input["_scopeFingerprint"] = approved["scopeFingerprint"].clone();
+    // Removing a cloud backup does not depend on loading a local software index.
+    fixture.store.document.lock().unwrap()["software"] = Value::Null;
+    let submitted = fixture
+        .service
+        .execute_authorized("delete_cloud", input.clone())
+        .await
+        .unwrap();
+    assert_eq!(submitted["operationId"], preview["previewId"]);
+    fixture.join().await;
+    let status = fixture.service.query("operation", submitted).await.unwrap();
+    assert_eq!(status["state"], "completed");
+    assert!(fixture
         .service
         .execute_authorized("delete_cloud", input)
         .await
-        .unwrap();
-    fixture.join().await;
+        .is_err());
     assert_eq!(fixture.engine.count("delete"), 1);
     fixture.service.shutdown().await.unwrap();
 }

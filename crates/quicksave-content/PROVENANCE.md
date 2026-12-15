@@ -1,5 +1,8 @@
 # Content-layer provenance and security boundary
 
+Historical provenance retained after removal of this competing implementation.
+The CLI and desktop now use the active `shared-storage/` libraries.
+
 New QuickSave code is licensed **GPL-3.0-only**, pending owner/license review.
 The immutable upstream snapshot is No Land commit
 `e81238a7536aae201540956ce76981364fd36595`. Its source-root GPLv3 notice and

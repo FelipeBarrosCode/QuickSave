@@ -759,12 +759,16 @@ async fn commit_bundle_metadata(
     db: Option<&noland_state_db::StateDb>,
     operation_id: Option<Uuid>,
 ) -> Result<()> {
-    if crate::bundle_is_deleted(provider, master, manifest.bundle_id).await? {
+    let (deleted, retired) = tokio::join!(
+        crate::bundle_is_deleted(provider, master, manifest.bundle_id),
+        crate::retired_pack_ids(provider, master),
+    );
+    if deleted? {
         return Err(StateError::Conflict(
             "cannot republish an explicitly deleted backup".into(),
         ));
     }
-    let retired = crate::retired_pack_ids(provider, master).await?;
+    let retired = retired?;
     let references = match &pack_index {
         Some(PackIndexInput::Entries(entries)) => entries
             .iter()
@@ -850,20 +854,123 @@ pub async fn update_catalog_with_bundle(
     manifest: &BundleManifest,
     stored_incremental_size: u64,
 ) -> Result<CatalogDocument> {
-    let committed = provider
-        .stat(&RemoteKey::new(format!(
-            "{}/{COMMITTED_MARKER}",
-            bundle_dir(&manifest.app.app_id, manifest.bundle_id)
-        )))
-        .await?;
-    if committed.is_none() {
+    publish_bundle(
+        provider,
+        master,
+        manifest,
+        stored_incremental_size,
+        Publication::Live,
+    )
+    .await
+}
+
+enum Publication {
+    Live,
+    First,
+    Admitted(CatalogDocument),
+}
+
+/// A single-use catalog view borrowing the exclusive guard. It cannot be
+/// serialized, published to another destination, or carried across a retry.
+pub struct UploadCatalog<'a> {
+    provider: &'a dyn SharedStorageProvider,
+    master: &'a MasterKey,
+    view: Option<(CatalogDocument, CatalogEvidence)>,
+}
+
+impl crate::RepositoryGuard<'_> {
+    pub async fn upload_catalog(&mut self) -> Result<UploadCatalog<'_>> {
+        let (provider, master) = self.exclusive_storage()?;
+        let view = load_catalog_with_evidence(provider, master).await?;
+        Ok(UploadCatalog {
+            provider,
+            master,
+            view,
+        })
+    }
+}
+
+impl UploadCatalog<'_> {
+    pub fn document(&self) -> Option<&CatalogDocument> {
+        self.view.as_ref().map(|(doc, _)| doc)
+    }
+
+    pub async fn publish(
+        self,
+        manifest: &BundleManifest,
+        incremental: u64,
+    ) -> Result<CatalogDocument> {
+        let source = match self.view {
+            Some((doc, CatalogEvidence::Published)) => Publication::Admitted(doc),
+            None if manifest.parent_bundle_id.is_none() => Publication::First,
+            _ => Publication::Live,
+        };
+        publish_bundle(self.provider, self.master, manifest, incremental, source).await
+    }
+}
+
+/// The same exclusive writer observed no catalog or committed bundles before
+/// its first upload. Do not invoke disaster recovery on its own new manifest.
+pub async fn update_catalog_with_first_bundle(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    manifest: &BundleManifest,
+    stored_incremental_size: u64,
+) -> Result<CatalogDocument> {
+    publish_bundle(
+        provider,
+        master,
+        manifest,
+        stored_incremental_size,
+        Publication::First,
+    )
+    .await
+}
+
+async fn publish_bundle(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    manifest: &BundleManifest,
+    stored_incremental_size: u64,
+    source: Publication,
+) -> Result<CatalogDocument> {
+    let marker = RemoteKey::new(format!(
+        "{}/{COMMITTED_MARKER}",
+        bundle_dir(&manifest.app.app_id, manifest.bundle_id)
+    ));
+    // Allocate the revision before the reads so its immutable marker lookup
+    // doesn't add another round trip after the live catalog has loaded.
+    let revision = Uuid::new_v4();
+    let revision_marker = catalog_marker(revision);
+    let (committed, existing, catalog) = tokio::join!(
+        provider.stat(&marker),
+        provider.stat(&revision_marker),
+        async {
+            match source {
+                Publication::Admitted(doc) => return Ok(doc),
+                Publication::Live => {
+                    return load_catalog_or_empty(provider, master, Some(manifest)).await
+                }
+                Publication::First => {}
+            }
+            // No Land's LATEST -> committed catalog history -> empty path.
+            let (latest_present, published) = load_published_catalog(provider, master).await?;
+            let catalog = match published {
+                Some(catalog) => catalog,
+                None if !latest_present => CatalogDocument::empty(),
+                None => return Err(StateError::IncompleteCommit),
+            };
+            filter_catalog(provider, master, catalog).await
+        },
+    );
+    if committed?.is_none() {
         return Err(StateError::IncompleteCommit);
     }
 
     // Preserve recovered cloud history without projecting the just-published
     // bundle as historical data with an unknown transfer size.
-    let mut catalog = load_catalog_or_empty(provider, master, Some(manifest)).await?;
-    catalog.catalog_commit_id = Uuid::new_v4();
+    let mut catalog = catalog?;
+    catalog.catalog_commit_id = revision;
     catalog.created_at = chrono::Utc::now();
     catalog.upsert_bundle_from_manifest(
         &manifest.app,
@@ -878,8 +985,19 @@ pub async fn update_catalog_with_bundle(
             stored_incremental_size,
         },
     );
-    write_catalog(provider, master, &catalog).await?;
+    publish_catalog(
+        provider,
+        master,
+        &catalog,
+        revision_marker,
+        existing?.is_some(),
+    )
+    .await?;
     Ok(catalog)
+}
+
+fn catalog_marker(id: Uuid) -> RemoteKey {
+    RemoteKey::new(format!("catalog/commits/{id}.{COMMITTED_MARKER}"))
 }
 
 pub async fn write_catalog(
@@ -887,12 +1005,20 @@ pub async fn write_catalog(
     master: &MasterKey,
     catalog: &CatalogDocument,
 ) -> Result<()> {
+    let marker = catalog_marker(catalog.catalog_commit_id);
+    let existing = provider.stat(&marker).await?.is_some();
+    publish_catalog(provider, master, catalog, marker, existing).await
+}
+
+async fn publish_catalog(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    catalog: &CatalogDocument,
+    marker_key: RemoteKey,
+    existing: bool,
+) -> Result<()> {
     let commit_key = RemoteKey::new(catalog_commit_key(catalog.catalog_commit_id));
-    let marker_key = RemoteKey::new(format!(
-        "catalog/commits/{}.{}",
-        catalog.catalog_commit_id, COMMITTED_MARKER
-    ));
-    if provider.stat(&marker_key).await?.is_some() {
+    if existing {
         // A pointer-publication retry must not rewrite committed ciphertext or
         // let a different document reuse the same immutable history ID.
         let existing = fetch_catalog_commit(provider, master, catalog.catalog_commit_id).await?;
@@ -1305,6 +1431,36 @@ mod tests {
         let path = root.join(format!("{id}.pack"));
         std::fs::write(&path, bytes).unwrap();
         (id, path)
+    }
+
+    #[tokio::test]
+    async fn first_publication_does_not_download_its_own_manifest() {
+        let (root, _, _) = fixture();
+        let provider = InventoryProvider::new(&root);
+        let master = MasterKey::generate();
+        let manifest = BundleManifest::new(
+            ManifestApp::from(&AppIdentity::new(AppId::desktop("first"), "First")),
+            ManifestSource {
+                instance_id: Uuid::new_v4(),
+                image_id: "test".into(),
+                captured_at: chrono::Utc::now(),
+            },
+            BackupMode::CompleteApplication,
+        );
+        commit_bundle(&provider, &master, &manifest, &[], None)
+            .await
+            .unwrap();
+        provider.small_reads.store(0, Ordering::SeqCst);
+        provider.lists.store(0, Ordering::SeqCst);
+        update_catalog_with_first_bundle(&provider, &master, &manifest, 123)
+            .await
+            .unwrap();
+        assert_eq!(provider.small_reads.load(Ordering::SeqCst), 1); // LATEST only
+        assert_eq!(provider.lists.load(Ordering::SeqCst), 2); // catalog commits and deletions
+        let catalog = load_catalog(&provider, &master).await.unwrap();
+        assert_eq!(catalog.apps[0].latest_bundle_id, manifest.bundle_id);
+        assert_eq!(catalog.apps[0].bundles[0].stored_incremental_size, 123);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

@@ -6,6 +6,34 @@ use noland_state_core::{AppIdentity, BackupMode, BackupPerformanceMode, Operatio
 use noland_storage::LocalStorage;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+#[test]
+fn frozen_selection_allows_directory_entry_churn_but_preserves_root_authority() {
+    let fixture = Fixture::new();
+    let capture = || {
+        let metadata = std::fs::metadata(&fixture.source).unwrap();
+        RootCapture {
+            id: "approved-root".into(),
+            logical_root: "installation".into(),
+            stamp: NativeCaptureStamp::from_metadata(&metadata).unwrap(),
+            mode: metadata.mode(),
+            owner: metadata.uid(),
+            group: metadata.gid(),
+            link_count: metadata.nlink(),
+        }
+    };
+    let original = capture();
+    std::fs::create_dir(fixture.source.join("unregistered")).unwrap();
+    let live = capture();
+    assert!(original.matches_before_capture(&live, true));
+    assert!(!original.matches_before_capture(&live, false));
+    let mut changed_permissions = live;
+    changed_permissions.mode ^= 0o020;
+    assert!(!original.matches_before_capture(&changed_permissions, true));
+    changed_permissions.mode = original.mode;
+    changed_permissions.stamp.file_id[0] ^= 1;
+    assert!(!original.matches_before_capture(&changed_permissions, true));
+}
+
 struct Sink {
     node: NativeCaptureNode,
     epoch: Mutex<Option<String>>,
@@ -154,6 +182,14 @@ impl Fixture {
         self.agent
             .native_set_publication_guard(operation, Arc::new(|| Ok(())))
             .unwrap();
+        // Use the same authenticated, fsync-backed isolated authority as the
+        // native pipeline tests; production capture now requires this owner.
+        self.agent
+            .native_set_retry_authority(crate::backup::fixture_retry_authority(
+                &self.root.join(format!("retry-{operation}")),
+                operation,
+            ))
+            .unwrap();
         (operation, sink)
     }
     async fn capture(&self, operation: Uuid) -> BundleManifest {
@@ -248,7 +284,6 @@ async fn native_parity_unchanged_backup_rereads_deduplicates_and_checks_missing_
     assert_eq!(metrics.num_files_skipped_fast_identity, 0);
     assert_eq!(metrics.bytes_hashed, 1 << 20);
     assert_eq!(metrics.num_files_rehashed, 1);
-    assert!(metrics.num_chunks_reused > 0);
     assert_eq!(metrics.bytes_packed, 0);
     assert_eq!(reused.consistency, ConsistencyKind::BestEffort);
     assert!(has_stable_file_consistency(&reused));
@@ -267,6 +302,21 @@ async fn native_parity_unchanged_backup_rereads_deduplicates_and_checks_missing_
     )
     .await
     .unwrap();
+    // Streaming reuse is proved by the committed chunk-to-pack locations,
+    // not the older non-streaming chunk counter.
+    let original_index = noland_storage::read_pack_index(
+        &fixture.provider,
+        &fixture.master,
+        &fixture.app,
+        original.bundle_id,
+    )
+    .await
+    .unwrap();
+    assert!(!index.is_empty());
+    assert_eq!(
+        serde_json::to_value(&index).unwrap(),
+        serde_json::to_value(&original_index).unwrap()
+    );
     std::fs::remove_file(
         fixture
             .root

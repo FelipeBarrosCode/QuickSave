@@ -73,11 +73,6 @@ fn source_binding(path: PathBuf, allowed_files: Option<BTreeSet<String>>) -> Sof
         allowed_files,
         role: NativeRootRole::Save,
     };
-    let scope = if root.allowed_files.is_some() {
-        ScopeIds::default()
-    } else {
-        ScopeIds::from_root(&handle).unwrap()
-    };
     SoftwareBinding {
         id: "fixture".into(),
         app,
@@ -85,13 +80,7 @@ fn source_binding(path: PathBuf, allowed_files: Option<BTreeSet<String>>) -> Sof
         name: "Fixture".into(),
         identity_fingerprint: noland_storage::compact_json_hash(&identity).unwrap(),
         identity: Some(identity),
-        roots: vec![Arc::new(BoundRoot {
-            spec: root,
-            scope,
-            handle,
-        })],
-        index: Vec::new(),
-        index_revision: "fixture".into(),
+        roots: vec![Arc::new(BoundRoot { spec: root, handle })],
         source_revision: None,
     }
 }
@@ -121,7 +110,7 @@ fn tree_nodes(root: &BoundRoot) -> Vec<FrozenCaptureNode> {
                 path: entry.relative_path,
                 kind: kind.into(),
                 size,
-                stamp: entry.stamp,
+                stamp: entry.stamp.into(),
                 link_target_hash: entry
                     .link
                     .map(|link| blake3::hash(link.target.as_bytes()).to_hex().to_string()),
@@ -359,7 +348,7 @@ fn full_scope_manual_leaf_rejects_out_of_root_hard_links() {
         path: leaf.into(),
         kind: "file".into(),
         size: stamp.size,
-        stamp,
+        stamp: stamp.into(),
         link_target_hash: None,
     };
     let nodes = vec![node];
@@ -529,16 +518,12 @@ fn complete_inventory_is_independent_of_the_browse_index_and_cannot_predict_hash
         path: "data".into(),
         kind: "file".into(),
         size: stamp.size,
-        stamp,
+        stamp: stamp.into(),
         link_target_hash: None,
     }];
     let owner = controller(evidence(&binding, &nodes), nodes);
     let scope = frozen_scope(&owner);
     let (files, _, proof) = capture::freeze(&binding, &scope, &owner, "fixture").unwrap();
-    assert!(
-        binding.index.is_empty(),
-        "no metadata browser index can invent capture authority"
-    );
     assert_eq!(files.len(), 1);
     assert!(
         files[0].hash.is_empty(),
@@ -745,7 +730,7 @@ fn tombstones_keep_original_history(manual_leaves: bool) {
         );
         assert_eq!(decoded.tombstones.len(), 1);
         let mut restore_payload = decoded;
-        super::super::restore::select_payload(&mut restore_payload, None).unwrap();
+        super::super::restore::select_payload(&mut restore_payload, None, true).unwrap();
         assert_eq!(
             restore_payload.tombstones.len(),
             1,

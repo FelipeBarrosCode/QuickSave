@@ -64,8 +64,12 @@ const MAX_APP_BYTES: usize = 1024 * 1024;
 const MAX_DOCUMENT_BYTES: u64 = 1024 * 1024;
 const MAX_IO_KEYS: usize = 1024;
 
+#[path = "mock_speed_tests.rs"]
+mod mock_speed_tests;
 #[path = "pending_restart_tests.rs"]
 mod pending_restart_tests;
+#[path = "whole_folder_acceptance.rs"]
+mod whole_folder_acceptance;
 type SourceFuture<'a, T> = Pin<Box<dyn Future<Output = SourceResult<T>> + Send + 'a>>;
 
 #[derive(Clone, Default)]
@@ -346,6 +350,8 @@ struct PreparedWork {
 #[derive(Clone, Copy)]
 enum FixtureSource {
     App { session_leaf: bool },
+    DiscoveredSteam,
+    AppWithoutLink,
     PendingRestart,
     Unassigned { leaf: bool },
 }
@@ -359,7 +365,7 @@ struct Fixture {
     master: MasterKey,
     provider_id: String,
     app: AppId,
-    instance: &'static str,
+    instance: String,
     source: PathBuf,
     data: PathBuf,
     initial_files: BTreeMap<String, Vec<u8>>,
@@ -377,6 +383,14 @@ impl Fixture {
     }
 
     fn create_with_source(kind: FixtureSource) -> Result<Self> {
+        Self::create_with_extra_files(kind, BTreeMap::new())
+    }
+
+    fn create_with_extra_files(
+        kind: FixtureSource,
+        extra: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self> {
+        let benchmark = !extra.is_empty();
         let session_leaf = matches!(kind, FixtureSource::App { session_leaf: true });
         let unassigned = matches!(kind, FixtureSource::Unassigned { .. });
         let manual_leaf = matches!(kind, FixtureSource::Unassigned { leaf: true });
@@ -393,7 +407,10 @@ impl Fixture {
         fs::set_permissions(&base, fs::Permissions::from_mode(0o700))?;
         let data = base.join("workspace");
         let source_data = base.join("source-native-state");
-        let source = if session_leaf {
+        let discovered = matches!(kind, FixtureSource::DiscoveredSteam);
+        let source = if discovered {
+            base.join("Steam/steamapps/common/Isolated Fixture")
+        } else if session_leaf {
             base.join("editor-data/drafts")
         } else {
             base.join("Isolated Fixture.app")
@@ -405,26 +422,46 @@ impl Fixture {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
         }
         let restart = matches!(kind, FixtureSource::PendingRestart);
-        let byte_bound = if restart {
+        let byte_bound = if benchmark {
+            80 * 1024 * 1024
+        } else if restart {
             16 * 1024 * 1024
         } else {
             MAX_APP_BYTES
         };
-        let initial_files = BTreeMap::from([
+        let mut initial_files = BTreeMap::from([
             (
                 "save.dat".to_owned(),
                 vec![0x51; if restart { 9 * 1024 * 1024 } else { 8 * 1024 }],
             ),
             ("profile/slot.dat".to_owned(), vec![0x62; 4 * 1024]),
         ]);
+        for (path, bytes) in extra {
+            ensure!(
+                Path::new(&path)
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+                "fixture path must be relative and confined"
+            );
+            ensure!(
+                initial_files.insert(path, bytes).is_none(),
+                "duplicate fixture file"
+            );
+        }
         ensure!(
-            initial_files.len() <= MAX_APP_FILES
+            initial_files.len() <= if benchmark { 512 } else { MAX_APP_FILES }
                 && initial_files.values().map(Vec::len).sum::<usize>() <= byte_bound,
             "bounded synthetic application fixture"
         );
         fs::create_dir(source.join("profile"))?;
         fs::create_dir(source.join("profile/empty"))?;
         for (relative, bytes) in &initial_files {
+            fs::create_dir_all(
+                source
+                    .join(relative)
+                    .parent()
+                    .context("fixture file parent")?,
+            )?;
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -433,7 +470,9 @@ impl Fixture {
             file.write_all(bytes)?;
             file.sync_all()?;
         }
-        std::os::unix::fs::symlink("../save.dat", source.join("profile/current-save"))?;
+        if !matches!(kind, FixtureSource::AppWithoutLink) {
+            std::os::unix::fs::symlink("../save.dat", source.join("profile/current-save"))?;
+        }
 
         let vault = Arc::new(MemoryVault::default());
         let store = WorkspaceStore::open_with_vault(&data, vault.clone())
@@ -506,26 +545,73 @@ impl Fixture {
         assert!(tracking.engine.is_none());
         assert!(tracking.observation.lock().unwrap().is_none());
 
-        let name = "Synthetic native capture fixture";
-        let instance = if unassigned { MANUAL } else { INSTANCE };
+        let plan = if discovered {
+            use quicksave_integrations::{
+                bundles::FixtureBundleBackend, discover_software_bundles_with_backend,
+                BundleInventoryScope, Platform,
+            };
+            fs::write(
+                base.join("Steam/steamapps/appmanifest_480.acf"),
+                r#""AppState" { "appid" "480" "name" "Synthetic game" "installdir" "Isolated Fixture" }"#,
+            )?;
+            let scope = BundleInventoryScope {
+                steam_roots: vec![base.join("Steam")],
+                ..Default::default()
+            };
+            let mut backend = FixtureBundleBackend::new(&base, Platform::MacOs)?;
+            let mut report =
+                discover_software_bundles_with_backend(&mut backend, &scope, Default::default())?;
+            let plans = report["bundlePlans"]
+                .as_array_mut()
+                .context("discovery plans")?;
+            ensure!(plans.len() == 1, "expected one verified installation");
+            Some(plans.remove(0))
+        } else {
+            None
+        };
+        let name = match &plan {
+            Some(plan) => dto::text(plan, "displayName", 512)?,
+            None => "Synthetic native capture fixture",
+        };
+        let instance = match &plan {
+            Some(plan) => dto::id(plan, "appId")?,
+            None if unassigned => MANUAL,
+            None => INSTANCE,
+        };
         let app = if unassigned {
             AppId(instance.into())
         } else {
             AppId::steam(480)
         };
-        let identity = (!unassigned).then(|| {
+        let identity = if let Some(plan) = &plan {
+            Some(serde_json::from_value(plan["sourceIdentity"].clone())?)
+        } else if !unassigned {
             let mut identity = AppIdentity::new(app.clone(), name);
             identity.steam_app_id = Some(480);
             identity.launcher = Some(LauncherKind::Steam);
             identity.identity_confidence = 1.0;
-            identity
-        });
+            Some(identity)
+        } else {
+            None
+        };
         let root =
             SafeRoot::open(&source).context("fixture creation: open actual native consent root")?;
         let root_identity = root
             .identity()
             .context("fixture creation: obtain actual native root identity")?;
-        let (mut roots, mut proofs) = if manual_leaf {
+        let (mut roots, mut proofs) = if let Some(plan) = &plan {
+            let install = &plan["sourceRoots"][0];
+            assert_eq!(install["path"], json!(source));
+            assert_eq!(plan["installationIdentity"]["device"], root_identity.device);
+            assert_eq!(
+                plan["installationIdentity"]["inode"],
+                root_identity.file_id[0]
+            );
+            (
+                vec![json!({"path":install["path"],"role":"installation"})],
+                vec![json!({"path":install["path"],"kind":"directory","identity":root_identity})],
+            )
+        } else if manual_leaf {
             let stamp = root.file_metadata("save.dat")?;
             (
                 vec![json!({"path":source,"role":"manual","allowedFiles":["save.dat"]})],
@@ -551,6 +637,9 @@ impl Fixture {
                 "identity":quicksave_state::NativeFileStampID::from(&stamp),
                 "parentIdentity":handle.identity()?,"stamp":stamp}));
         }
+        // Let macOS deliver fixture creation before opening the watch lease.
+        #[cfg(target_os = "macos")]
+        std::thread::sleep(std::time::Duration::from_millis(100));
         // The actual Tracker signs the instance and exact roots. Evidence is
         // included only for the app fixture, never added to an Unassigned record.
         tracking
@@ -660,7 +749,7 @@ impl Fixture {
             master,
             provider_id,
             app,
-            instance,
+            instance: instance.to_owned(),
             source,
             data,
             initial_files,
@@ -726,10 +815,9 @@ impl Fixture {
                 .context("native node count")? as usize,
             full_scope: None,
         };
-        assert!(scope.node_count <= MAX_APP_FILES);
+        assert!(scope.node_count <= MAX_APP_FILES.max(self.initial_files.len() * 2));
         let full_evidence = match controller.full_scope_authority(&scope)? {
             Some(authority) => {
-                assert_ne!(self.instance, MANUAL);
                 authority.revalidate()?;
                 let evidence = authority.evidence()?;
                 let untouched = evidence.clone();
@@ -748,9 +836,13 @@ impl Fixture {
                 );
                 assert_eq!(
                     evidence["authorization"]["trackingScope"]["appId"],
-                    INSTANCE
+                    self.instance
                 );
-                assert_eq!(evidence["sourceIdentity"]["app_id"], CANONICAL);
+                if self.instance == MANUAL {
+                    assert!(evidence["sourceIdentity"].is_null());
+                } else {
+                    assert_eq!(evidence["sourceIdentity"]["app_id"], CANONICAL);
+                }
                 assert_eq!(
                     evidence, untouched,
                     "never rewrite an original signed digest/grant"
@@ -800,7 +892,7 @@ impl Fixture {
             if self.instance != MANUAL {
                 assert_ne!(
                     key.logical_root,
-                    quicksave_noland::native_capture_root_token(self.instance, &root_id)?,
+                    quicksave_noland::native_capture_root_token(&self.instance, &root_id)?,
                     "source logical roots bind the canonical app, not the installation ID"
                 );
             }
@@ -819,7 +911,7 @@ impl Fixture {
             } else {
                 NativeCoverage::SelectedNodes
             },
-            software_instance_id: Some(self.instance.into()),
+            software_instance_id: Some(self.instance.clone()),
         };
         let selection = NativeSelection::parse(&serde_json::to_value(selection)?).context(
             "fixture prepare: validate typed source selection with installation binding",
@@ -1186,7 +1278,16 @@ impl Fixture {
         assert!(self
             .store
             .verify_grant("tracking_baseline", &scope, &reference["grant"])?);
-        read_signed_json(&self.data.join("tracking-baselines"), reference)
+        let directory = if full {
+            assert_eq!(
+                reference["name"],
+                record["bundleIndexSource"]["index"]["name"]
+            );
+            "tracking-bundles"
+        } else {
+            "tracking-baselines"
+        };
+        read_signed_json(&self.data.join(directory), reference)
     }
 
     async fn read_payload(&self, manifest: &BundleManifest, relative: &str) -> Result<Vec<u8>> {
@@ -1336,6 +1437,30 @@ fn assert_marker_order(io: &FixtureIo) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_upload_typed_pages_match_original_without_vault_reads() -> Result<()> {
+    let fixture = Fixture::create()?;
+    let prepared = fixture.prepare(None)?;
+    let original = &prepared.retry_attempt.original;
+    let before = fixture.vault.access_log()?;
+    let count = original.header()?["nodeCount"].as_u64().unwrap() as usize;
+    let mut visited = 0;
+    while visited < count {
+        let page = original.typed_node_page(visited, 500)?;
+        let legacy = original.node_page(visited, 500)?;
+        assert_eq!(page.len(), legacy["nodes"].as_array().unwrap().len());
+        for (node, legacy) in page.iter().zip(legacy["nodes"].as_array().unwrap()) {
+            assert_eq!(node.id, legacy["id"].as_str().unwrap());
+            assert_eq!(node.path, legacy["path"].as_str().unwrap());
+            assert_eq!(serde_json::to_value(node.stamp)?, legacy["stamp"]);
+        }
+        visited += page.len();
+    }
+    assert!(original.typed_node_page(count, 1)?.is_empty());
+    assert_eq!(fixture.vault.access_log()?, before);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_retry_authority_hot_lease_binds_original_scope_without_vault_reads() -> Result<()> {
     use quicksave_noland::retry_control::NativeRetryApproval;
     let fixture = Fixture::create()?;
@@ -1411,7 +1536,9 @@ async fn retry_lease_has_no_elapsed_timeout_and_still_checks_publication_authori
     let fixture = Fixture::create()?;
     let prepared = fixture.prepare(None)?;
     let original = prepared.retry_attempt.original.clone();
-    let guard = prepared.retry_attempt.guard(Arc::new(move || original.revalidate()));
+    let guard = prepared
+        .retry_attempt
+        .guard(Arc::new(move || original.revalidate()));
     guard()?;
     tokio::time::sleep(std::time::Duration::from_secs(11)).await;
     assert!(!prepared.retry_attempt.is_revoked());
@@ -1422,7 +1549,9 @@ async fn retry_lease_has_no_elapsed_timeout_and_still_checks_publication_authori
     assert!(!prepared.retry_attempt.is_revoked());
     assert!(guard().is_err());
     prepared.retry_attempt.stop();
-    fixture.agent.native_clear_retry_authority(prepared.operation);
+    fixture
+        .agent
+        .native_clear_retry_authority(prepared.operation);
     Ok(())
 }
 
@@ -1491,11 +1620,14 @@ async fn actual_retry_approval_preserves_frozen_v4_budget_and_pack_target_matrix
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn actual_retry_authority_capture_commit_and_download() -> Result<()> {
+async fn source_streaming_capture_commit_and_download_without_retry_storage() -> Result<()> {
     let fixture = Fixture::create()?;
     let prepared = fixture.prepare(None)?;
+    fixture
+        .agent
+        .native_clear_retry_authority(prepared.operation);
     let committed = fixture.execute(&prepared).await?;
-    assert!(prepared.retry_owner.load()?.is_some());
+    assert!(prepared.retry_owner.load()?.is_none());
     for (relative, bytes) in &fixture.initial_files {
         assert_eq!(fixture.read_payload(&committed, relative).await?, *bytes);
     }
@@ -1510,9 +1642,61 @@ async fn actual_retry_authority_capture_commit_and_download() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn newly_approved_index_does_not_admit_unregistered_live_entries() -> Result<()> {
+    let fixture = Fixture::create()?;
+    let work = fixture.tracking.call(
+        "prepare_upload_scope",
+        &json!({
+            "softwareId": SOFTWARE, "providerId": fixture.provider_id,
+        }),
+    )?;
+    let controller = Arc::new(crate::capture::CaptureController::new(
+        fixture.tracking.clone(),
+        &work,
+    )?);
+    let mut scope = CaptureScope {
+        version: 1,
+        work_id: dto::id(&work, "workId")?.into(),
+        metadata_identity: dto::text(&work["captureSource"], "snapshotIdentity", 512)?.into(),
+        node_count: work["fileIds"]
+            .as_array()
+            .context("approved file IDs missing")?
+            .len(),
+        full_scope: None,
+    };
+    let authority = controller
+        .full_scope_authority(&scope)?
+        .context("full index evidence missing")?;
+    scope.full_scope = Some(NativeFullScopeBinding::from_evidence(
+        &authority.evidence()?,
+    )?);
+    std::fs::write(
+        fixture.source.join("after-approval"),
+        b"not in the approved index",
+    )?;
+    let operation = Uuid::new_v4();
+    let keys = capture_control::install_from_current_index(
+        &fixture.agent,
+        operation,
+        &fixture.app,
+        scope.clone(),
+        controller,
+    )?;
+    assert_eq!(keys.len(), scope.node_count);
+    assert!(keys.iter().all(|key| key.relative_path != "after-approval"));
+    assert_eq!(
+        native_capture::counters(&fixture.agent, operation)?
+            .unwrap()
+            .inventory_nodes,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_tracker_source_capture_confirms_original_work_and_additive_empty_history(
 ) -> Result<()> {
-    actual_full_capture_history(false).await
+    actual_full_capture_history(Fixture::create()?, false).await
 }
 
 #[cfg(target_os = "linux")]
@@ -1541,11 +1725,19 @@ async fn linux_split_state_capture_commits_a_leaf_and_tree_without_unapproved_si
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encrypted_state_migration_preserves_actual_capture_empty_history_and_source_optimizations(
 ) -> Result<()> {
-    actual_full_capture_history(true).await
+    actual_full_capture_history(Fixture::create()?, true).await
 }
 
-async fn actual_full_capture_history(encrypted_state: bool) -> Result<()> {
-    let fixture = Fixture::create()?;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn approved_whole_folder_preserves_empty_directories_and_additive_history() -> Result<()> {
+    actual_full_capture_history(
+        Fixture::create_with_source(FixtureSource::Unassigned { leaf: false })?,
+        false,
+    )
+    .await
+}
+
+async fn actual_full_capture_history(fixture: Fixture, encrypted_state: bool) -> Result<()> {
     if encrypted_state {
         fixture.store.migrate_to_encrypted_state()?;
         assert_eq!(
@@ -1565,9 +1757,13 @@ async fn actual_full_capture_history(encrypted_state: bool) -> Result<()> {
         fixture.tracking.tracker()?.performance_counters()["filesHashed"],
         0
     );
+    fixture
+        .agent
+        .native_clear_retry_authority(first_work.operation);
     let first = fixture.execute(&first_work).await?;
+    assert!(first_work.retry_owner.load()?.is_none());
     assert_eq!(first.mode, BackupMode::CompleteApplication);
-    assert_eq!(first.app.app_id.as_str(), "steam:480");
+    assert_eq!(first.app.app_id, fixture.app);
     assert_eq!(first.chunking.algorithm, "fastcdc");
     assert_eq!(first.hash.algorithm, "blake3");
     let first_operation = fixture
@@ -1583,9 +1779,16 @@ async fn actual_full_capture_history(encrypted_state: bool) -> Result<()> {
         "actual source hash input; not tracker prehash or fixture completion"
     );
     let layouts = &first.environment["quicksave_native_root_layouts"];
-    assert_eq!(layouts["app_id"], "steam:480");
-    assert_eq!(layouts["software_instance_id"], INSTANCE);
-    assert_eq!(layouts["roots"][0]["role"], "save");
+    assert_eq!(layouts["app_id"], fixture.app.as_str());
+    assert_eq!(layouts["software_instance_id"], first_work.work["appId"]);
+    assert_eq!(
+        layouts["roots"][0]["role"],
+        if fixture.instance == MANUAL {
+            "manual"
+        } else {
+            "save"
+        }
+    );
     assert_eq!(layouts["roots"][0]["leaf_name"], "Isolated Fixture.app");
     assert_eq!(first.files.len(), first_work.scope.node_count);
     let directory = first
@@ -1647,7 +1850,11 @@ async fn actual_full_capture_history(encrypted_state: bool) -> Result<()> {
         &evidence["baseline"]["scope"],
         &evidence["baseline"]["reference"]["grant"],
     )?);
+    fixture
+        .agent
+        .native_clear_retry_authority(second_work.operation);
     let second = fixture.execute(&second_work).await?;
+    assert!(second_work.retry_owner.load()?.is_none());
     assert_eq!(second.mode, BackupMode::CompleteApplication);
     assert_eq!(second.parent_bundle_id, Some(first.bundle_id));
     assert_eq!(second.tombstones.len(), 1);
@@ -1680,6 +1887,8 @@ async fn actual_full_capture_history(encrypted_state: bool) -> Result<()> {
     for directory in directories {
         fs::remove_dir(fixture.source.join(directory))?;
     }
+    #[cfg(target_os = "macos")]
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     fixture
         .tracking
         .call("scan_metadata", &json!({"softwareId":SOFTWARE}))?;
@@ -1702,7 +1911,11 @@ async fn actual_full_capture_history(encrypted_state: bool) -> Result<()> {
             quicksave_noland::capture_control::CaptureStamp::from_metadata(&held_root.metadata()?)?
         )?
     );
+    fixture
+        .agent
+        .native_clear_retry_authority(empty_work.operation);
     let empty = fixture.execute(&empty_work).await?;
+    assert!(empty_work.retry_owner.load()?.is_none());
     assert_eq!(empty.mode, BackupMode::CompleteApplication);
     assert!(empty.files.is_empty());
     assert_eq!(empty.parent_bundle_id, Some(second.bundle_id));
@@ -1786,8 +1999,10 @@ async fn unassigned_native_selections_commit_without_synthetic_app_evidence() ->
         let indexed = fixture
             .tracking
             .call("scan_metadata", &json!({"softwareId":SOFTWARE}))?;
-        assert_eq!(indexed["software"]["fullScopeCaptureBlocked"], true);
-        assert!(fixture.prepare(None).is_err());
+        assert_eq!(indexed["software"]["fullScopeCaptureBlocked"], leaf);
+        if leaf {
+            assert!(fixture.prepare(None).is_err());
+        }
         let relative = if leaf { "save.dat" } else { "profile/slot.dat" };
         let prepared = fixture.prepare(Some(&[fixture.file_id(relative)?]))?;
         assert!(prepared.scope.full_scope.is_none());
@@ -2145,13 +2360,26 @@ impl LocalCommitWitness {
                 && record["captureReceipt"]["scope"]["generation"] == prepared.work["generation"],
             "commit witness must use the actual original accepted work"
         );
-        Self::open_actual(&fixture.storage, &fixture.master, &fixture.app, bundle, prepared.operation).await
+        Self::open_actual(
+            &fixture.storage,
+            &fixture.master,
+            &fixture.app,
+            bundle,
+            prepared.operation,
+        )
+        .await
     }
 
-    async fn open_actual(storage: &FixtureStorage, master: &MasterKey, app: &AppId,
-        bundle: Uuid, operation: Uuid) -> Result<Arc<Self>> {
+    async fn open_actual(
+        storage: &FixtureStorage,
+        master: &MasterKey,
+        app: &AppId,
+        bundle: Uuid,
+        operation: Uuid,
+    ) -> Result<Arc<Self>> {
         let manifest = noland_storage::read_committed_manifest(storage, master, app, bundle)
-            .await.context("restart commit witness: actual source COMMITTED + manifest AEAD reader")?;
+            .await
+            .context("restart commit witness: actual source COMMITTED + manifest AEAD reader")?;
         let root = Arc::new(SafeRoot::open(&storage.inner.root)?);
         let prefix = bundle_dir(app, bundle);
         let marker = PinnedArtifact::open(root.clone(), &format!("{prefix}/COMMITTED"))?;
@@ -2454,7 +2682,11 @@ impl OriginalDeviceAuthority {
         Self::open_in(&fixture.store, &fixture.data, original)
     }
 
-    fn open_in(store: &WorkspaceStore, data: &Path, original: Arc<NativeFrozenWork>) -> Result<Arc<Self>> {
+    fn open_in(
+        store: &WorkspaceStore,
+        data: &Path,
+        original: Arc<NativeFrozenWork>,
+    ) -> Result<Arc<Self>> {
         original.revalidate()?;
         let work = original.work()?;
         let header = original.header()?;
@@ -2501,9 +2733,7 @@ impl OriginalDeviceAuthority {
         let root = Arc::new(SafeRoot::open(&data.join("tracking-bundles"))?);
         let (frame_pin, frame) = PinnedArtifact::reference(root.clone(), &reference, "work-")?;
         ensure!(
-            frame["request"] == work
-                && frame["record"] == original.record()?
-                && frame["acceptedReceipt"] == receipt
+            frame["acceptedReceipt"] == receipt
                 && reference["scope"]["stage"] == "source_receipt_accepted"
                 && reference["scope"]["captureReceiptHash"] == metadata_digest(&receipt)?
                 && reference["scope"]["trackingScopeHash"]
@@ -2526,7 +2756,14 @@ impl OriginalDeviceAuthority {
             PinnedArtifact::reference(root.clone(), initial_reference, "work-")?;
         ensure!(
             initial["request"] == work
-                && initial["metadata"] == frame["metadata"]
+                && initial["record"] == original.record()?
+                && initial["version"] == 2
+                && initial.get("metadata").is_none()
+                && initial["record"]["bundleIndexSource"]["index"]["hash"]
+                    == work["captureSource"]["snapshotIdentity"]
+                && initial["metadataBytes"] == reference["scope"]["metadataBytes"]
+                && frame.get("metadata").is_none()
+                && reference["scope"]["originalBytes"] == initial_reference["bytes"]
                 && initial["acceptedReceipt"].is_null(),
             "original frozen metadata was replaced rather than resumed"
         );
@@ -2659,7 +2896,12 @@ impl native_capture::NativeCaptureSink for OriginalRecoverySink {
             );
             let page = self.original.node_page(offset, limit)?;
             let record = self.original.record()?;
-            let app = dto::text(&record["sourceIdentity"], "app_id", 512)?;
+            let app = quicksave_tracking::capture_storage_key(
+                dto::text(&record, "appId", 512)?,
+                record
+                    .get("sourceIdentity")
+                    .filter(|identity| !identity.is_null()),
+            )?;
             let nodes = page["nodes"]
                 .as_array()
                 .context("original immutable native node page")?;

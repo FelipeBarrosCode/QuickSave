@@ -3,59 +3,21 @@
 //! verifies its original grants; this engine independently checks exact native
 //! roots, inventory and the CAS-produced manifest. A digest/empty list is never
 //! authority. Derived contract: No Land e81238a7536aae201540956ce76981364fd36595
-//! native_capture.rs; no StateAgent or collector is linked here.
+//! native_capture.rs. Windows metadata validation now comes from the shared
+//! state-agent; no collector or remote lifecycle is started.
 use super::*;
 use capture::{FrozenCaptureNode, NativeCaptureController, NativeFullScopeAuthority};
-use noland_snapshot::{NativeEntryKind, WindowsMetadata};
+use noland_snapshot::WindowsMetadata;
+use noland_state_agent::native_capture::windows_metadata::NativeMetadata;
 use noland_state_core::{ManifestFile, ManifestTombstone};
-use quicksave_platform::{NativeLinkStamp, WindowsMetadataEntry, WindowsNativeMetadata};
+use quicksave_platform::{NativeLinkStamp, WindowsMetadataEntry};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 #[cfg(test)]
 #[path = "full_scope_tests.rs"]
 mod tests;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FullScopeBinding {
-    pub version: u32,
-    pub evidence_hash: String,
-    pub root_count: usize,
-    pub deleted_count: usize,
-}
-
-impl FullScopeBinding {
-    /// Native-only evidence from the original tracker owner. No grant is
-    /// verified by constructing this compact header alone.
-    pub fn from_evidence(evidence: &Value) -> Result<Self> {
-        validate_tracker_digests(evidence)?;
-        let binding = Self {
-            version: 1,
-            evidence_hash: metadata_digest(evidence)?,
-            root_count: evidence["roots"]
-                .as_array()
-                .context("full scope root evidence is missing")?
-                .len(),
-            deleted_count: evidence["deletedNodes"]
-                .as_array()
-                .context("full scope deleted evidence is missing")?
-                .len(),
-        };
-        binding.validate()?;
-        Ok(binding)
-    }
-
-    pub(super) fn validate(&self) -> Result<()> {
-        ensure!(
-            self.version == 1
-                && raw_hash(&self.evidence_hash)
-                && (1..=128).contains(&self.root_count)
-                && self.deleted_count <= MAX_FILES,
-            "invalid native full-scope binding"
-        );
-        Ok(())
-    }
-}
+pub use noland_state_agent::native_capture::NativeFullScopeBinding as FullScopeBinding;
 
 pub(super) fn raw_hash(hash: &str) -> bool {
     hash.len() == 64
@@ -67,203 +29,11 @@ pub(super) fn raw_hash(hash: &str) -> bool {
 /// Tracker metadata hashes are RAW lowercase hex. Content hashes elsewhere in
 /// the No Land format remain blake3:...; never normalize a signed metadata field.
 pub(super) fn metadata_digest<T: Serialize + ?Sized>(value: &T) -> Result<String> {
-    struct LimitedHash {
-        hash: blake3::Hasher,
-        bytes: usize,
-    }
-    impl Write for LimitedHash {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(bytes.len())
-                .filter(|bytes| *bytes <= MAX_PLAN_BYTES)
-                .ok_or_else(|| {
-                    std::io::Error::other("native full-scope metadata exceeds its bound")
-                })?;
-            self.hash.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = LimitedHash {
-        hash: blake3::Hasher::new(),
-        bytes: 0,
-    };
-    serde_json::to_writer(&mut writer, value)?;
-    Ok(writer.hash.finalize().to_hex().to_string())
-}
-
-fn validate_tracker_digests(evidence: &Value) -> Result<()> {
-    let proof = &evidence["expectedFullScope"]["scope"];
-    for value in [
-        &evidence["metadataIdentity"],
-        &proof["metadataIdentity"],
-        &proof["trackingScopeHash"],
-        &proof["expectedNodeIdsHash"],
-        &proof["deletedNodeIdsHash"],
-    ] {
-        ensure!(value.as_str().is_some_and(raw_hash),
-            "native tracker metadata digests require exact lowercase 64-hex without content prefixes");
-    }
-    ensure!(
-        proof["metadataIdentity"] == evidence["metadataIdentity"]
-            && proof["baselineIdentity"] == evidence["baseline"]["snapshotIdentity"],
-        "signed full-scope metadata/baseline identities differ"
-    );
-    match evidence["baseline"]["kind"].as_str() {
-        Some("none") => ensure!(
-            proof["baselineIdentity"].is_null()
-                && evidence["baseline"]["reference"].is_null()
-                && evidence["baseline"]["scope"].is_null(),
-            "a missing baseline cannot authorize signed prior omissions"
-        ),
-        Some("full" | "partial") => {
-            for value in [
-                &proof["baselineIdentity"],
-                &evidence["baseline"]["reference"]["hash"],
-                &evidence["baseline"]["scope"]["hash"],
-            ] {
-                ensure!(
-                    value.as_str().is_some_and(raw_hash),
-                    "native baseline digests require exact lowercase 64-hex"
-                );
-            }
-            ensure!(
-                evidence["baseline"]["reference"]["hash"] == evidence["baseline"]["scope"]["hash"]
-                    && evidence["baseline"]["reference"]["name"]
-                        == evidence["baseline"]["scope"]["name"],
-                "native original baseline reference differs from its signed scope"
-            );
-        }
-        _ => bail!("invalid native tracker baseline schema"),
-    }
-    Ok(())
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Platform {
-    Windows,
-}
-
-/// Actual tracker Windows metadata, not fabricated mode/owner/group values.
-/// Atime is preserved but deliberately excluded from stable-state equality.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct NativeMetadata {
-    platform: Platform,
-    identity: RootIdentity,
-    kind: EntryKind,
-    size: u64,
-    creation_time: i64,
-    last_access_time: i64,
-    last_write_time: i64,
-    change_time: i64,
-    attributes: u32,
-    link_count: u32,
-    reparse_tag: u32,
-}
-
-impl NativeMetadata {
-    fn from_native(native: &WindowsMetadata) -> Self {
-        Self {
-            platform: Platform::Windows,
-            identity: RootIdentity {
-                device: native.identity.volume,
-                file_id: native.identity.file_id,
-            },
-            kind: match native.kind {
-                NativeEntryKind::File => EntryKind::File,
-                NativeEntryKind::Directory => EntryKind::Directory,
-                NativeEntryKind::Symlink => EntryKind::Symlink,
-            },
-            size: native.size,
-            creation_time: native.creation_time,
-            last_access_time: native.last_access_time,
-            last_write_time: native.last_write_time,
-            change_time: native.change_time,
-            attributes: native.attributes,
-            link_count: native.number_of_links,
-            reparse_tag: native.reparse_tag,
-        }
-    }
-
-    fn from_census(native: &WindowsNativeMetadata) -> Self {
-        Self {
-            platform: Platform::Windows,
-            identity: RootIdentity {
-                device: native.stamp.device,
-                file_id: native.stamp.file_id,
-            },
-            kind: native.kind,
-            size: native.stamp.size,
-            creation_time: native.creation_time,
-            last_access_time: native.last_access_time,
-            last_write_time: native.last_write_time,
-            change_time: native.change_time,
-            attributes: native.attributes,
-            link_count: native.link_count,
-            reparse_tag: native.reparse_tag,
-        }
-    }
-
-    fn same_state(&self, other: &Self) -> bool {
-        self.platform == other.platform
-            && self.identity == other.identity
-            && self.kind == other.kind
-            && self.size == other.size
-            && self.creation_time == other.creation_time
-            && self.last_write_time == other.last_write_time
-            && self.change_time == other.change_time
-            && self.attributes == other.attributes
-            && self.link_count == other.link_count
-            && self.reparse_tag == other.reparse_tag
-    }
-
-    fn stamp(&self) -> Result<FileStamp> {
-        let time = |ticks: i64| -> Result<(i64, u32)> {
-            Ok((
-                ticks
-                    .div_euclid(10_000_000)
-                    .checked_sub(11_644_473_600)
-                    .context("native Windows timestamp is out of range")?,
-                ticks.rem_euclid(10_000_000) as u32 * 100,
-            ))
-        };
-        let modified = time(self.last_write_time)?;
-        let changed = time(self.change_time)?;
-        Ok(FileStamp {
-            device: self.identity.device,
-            file_id: self.identity.file_id,
-            size: self.size,
-            modified_seconds: modified.0,
-            modified_nanoseconds: modified.1,
-            changed_seconds: changed.0,
-            changed_nanoseconds: changed.1,
-        })
-    }
-
-    fn validate(&self, stamp: &FileStamp, kind: EntryKind) -> Result<()> {
-        ensure!(
-            self.identity.file_id != [0; 2]
-                && self.link_count > 0
-                && self.kind == kind
-                && &self.stamp()? == stamp
-                && self.attributes & 0x40 == 0
-                && if kind == EntryKind::Symlink {
-                    self.reparse_tag == 0xa000000c && self.attributes & 0x400 != 0
-                } else {
-                    self.reparse_tag == 0
-                        && self.attributes & 0x400 == 0
-                        && (self.attributes & 0x10 != 0) == (kind == EntryKind::Directory)
-                },
-            "full-scope metadata lacks its exact real native kind/128-bit identity/stamp"
-        );
-        mtime_ns_from_stamp(stamp)?;
-        Ok(())
-    }
+    Ok(noland_state_core::compact_json::hex(
+        value,
+        MAX_PLAN_BYTES as u64,
+        "native full-scope metadata exceeds its bound",
+    )?)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -442,6 +212,7 @@ fn verify_census_node(
 }
 
 impl FullSnapshot {
+    #[cfg(test)]
     pub(super) fn prepare(
         binding: &SoftwareBinding,
         scope: &CaptureScope,
@@ -606,7 +377,13 @@ impl FullSnapshot {
                 && evidence["metadataIdentity"] == scope.metadata_identity
                 && evidence["softwareId"] == software
                 && evidence["providerId"] == provider
-                && evidence["sourceIdentity"]["app_id"].as_str() == Some(app.as_str())
+                && noland_state_core::native_scope::native_source_identity_matches(
+                    app.as_str(),
+                    instance,
+                    &evidence["sourceIdentity"]
+                )
+                && (!evidence["sourceIdentity"].is_null()
+                    || roots.iter().all(|root| root.allowed_files.is_none()))
                 && evidence["fullScope"] == true
                 && evidence["completeFileList"] == true
                 && evidence["keepsVersionHistory"] == true
@@ -762,6 +539,7 @@ impl FullSnapshot {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn verify_nodes(
         &self,
         roots: &[Arc<BoundRoot>],
@@ -953,8 +731,13 @@ impl FullSnapshot {
                     == self.evidence["authorization"]["trackingScope"]["softwareId"]
                 && manifest.environment["quicksave_native"]["rootsFingerprint"]
                     == roots_fingerprint
-                && self.evidence["sourceIdentity"]["app_id"].as_str()
-                    == Some(manifest.app.app_id.as_str()),
+                && noland_state_core::native_scope::native_source_identity_matches(
+                    manifest.app.app_id.as_str(),
+                    self.evidence["authorization"]["trackingScope"]["appId"]
+                        .as_str()
+                        .unwrap_or(""),
+                    &self.evidence["sourceIdentity"]
+                ),
             "native full-scope history lost its original source context"
         );
         let actual = manifest

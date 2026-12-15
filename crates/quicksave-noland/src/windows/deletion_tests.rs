@@ -261,7 +261,7 @@ async fn unguarded_or_revoked_deletion_cannot_consume_preview_discover_helper_or
         .is_err());
     assert!(engine.inner.previews.lock().unwrap().contains_key(&id));
     assert!(engine.inner.db.get_operation(id).unwrap().is_none());
-    assert!(engine.inner.active.lock().unwrap().is_empty());
+    assert!(engine.inner.operations.running_snapshots().is_empty());
     assert!(engine.inner.runtime.get().is_none());
     assert!(check_guard(&plan, None).is_err());
     assert!(check_guard(&plan, Some(&revoked)).is_err());
@@ -270,12 +270,12 @@ async fn unguarded_or_revoked_deletion_cannot_consume_preview_discover_helper_or
         "the existing checked session must reject a revoked operation guard despite global provider permission");
     assert!(
         engine
-            .enqueue(plan, access(), None, true, None, None)
+            .enqueue(plan, access(), None, true, None, None, None)
             .is_err(),
         "unguarded retry must not fall back to global provider write authority"
     );
     assert!(engine.inner.db.get_operation(id).unwrap().is_none());
-    assert!(engine.inner.active.lock().unwrap().is_empty());
+    assert!(engine.inner.operations.running_snapshots().is_empty());
 }
 
 #[tokio::test]

@@ -267,7 +267,10 @@ fn metadata_node_kind(node: &model::Node) -> NativeMetadataNodeKind {
     }
 }
 
-fn typed_metadata_node<'a>(id: &'a str, node: &'a model::Node) -> Result<NativeMetadataNode<'a>> {
+pub(crate) fn typed_metadata_node<'a>(
+    id: &'a str,
+    node: &'a model::Node,
+) -> Result<NativeMetadataNode<'a>> {
     let stamp = node
         .stamp
         .as_ref()
@@ -359,8 +362,8 @@ impl NativeMetadataIndex {
         limit: usize,
     ) -> Result<NativeMetadataNodePage<'_>> {
         ensure!(
-            limit > 0 && limit <= MAX_PAGE,
-            "native metadata index page limit must be 1..=500"
+            limit > 0 && limit <= 512,
+            "native metadata admission page limit must be 1..=512"
         );
         let count = self.snapshot.nodes.len();
         ensure!(
@@ -1118,6 +1121,7 @@ mod tests {
                 version: 1,
                 revision_id: format!("fixture-revision-{number}"),
                 snapshot_identity: snapshot_identity.clone(),
+                snapshot_bytes: None,
                 indexed_at: "2026-11-21T00:00:00Z".into(),
                 content_state: "metadata_indexed".into(),
                 file_count,

@@ -6,9 +6,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use noland_crypto::{derive_keys, MasterKey};
-use noland_state_core::{
-    AppId, AppIdentity, BundleManifest, LogicalRoot, ManifestApp, PersistenceClass, SemanticRole,
-};
+use noland_state_core::{AppId, AppIdentity, BundleManifest, LogicalRoot, ManifestApp};
 use quicksave_platform::{FileStamp, NativeLinkStamp, RootIdentity};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,30 +20,8 @@ pub(super) const MAX_PLAN_BYTES: usize = 128 * 1024 * 1024;
 const PLAN_AAD: &[u8] = b"quicksave-native-windows-frozen-plan-v1";
 const PLAN_MAC: &[u8] = b"QuickSave Windows native operation binding v1\0";
 
-/// Portable equivalent of the audited agent's NativeRootRole. No Linux agent
-/// dependency is introduced merely to reuse this classification contract.
-#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum NativeRootRole {
-    Installation,
-    Installer,
-    Save,
-    Config,
-    Runtime,
-    Container,
-    GroupContainer,
-    Data,
-    Manual,
-}
-
-#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum NativeCoverage {
-    #[default]
-    LegacyExactSelection,
-    FullApprovedScope,
-    SelectedNodes,
-}
+pub use noland_state_agent::native_capture::NativeCaptureScope as CaptureScope;
+pub(super) use noland_state_agent::native_host::{NativeCoverage, NativeRootRole};
 pub(super) fn capture_coverage(selection: &Value) -> Result<NativeCoverage> {
     Ok(
         match selection
@@ -57,84 +33,6 @@ pub(super) fn capture_coverage(selection: &Value) -> Result<NativeCoverage> {
             Some(_) => bail!("unknown authenticated native capture coverage"),
         },
     )
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CaptureScope {
-    pub version: u32,
-    pub work_id: String,
-    pub metadata_identity: String,
-    pub node_count: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub full_scope: Option<super::full_scope::FullScopeBinding>,
-}
-impl CaptureScope {
-    pub fn full_scope_from_evidence(
-        evidence: &Value,
-    ) -> Result<super::full_scope::FullScopeBinding> {
-        super::full_scope::FullScopeBinding::from_evidence(evidence)
-    }
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.version == 1
-                && self.node_count <= MAX_FILES
-                && (self.node_count > 0 || self.full_scope.is_some()),
-            "native metadata capture scope version/count is invalid"
-        );
-        bounded_text(&self.work_id, 128)?;
-        bounded_text(&self.metadata_identity, 512)?;
-        if let Some(full) = &self.full_scope {
-            full.validate()?;
-            ensure!(
-                self.node_count.saturating_add(full.deleted_count) <= MAX_FILES,
-                "native live/deleted capture node bound exceeded"
-            );
-        }
-        Ok(())
-    }
-}
-impl NativeRootRole {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Installation => "installation",
-            Self::Installer => "installer",
-            Self::Save => "save",
-            Self::Config => "config",
-            Self::Runtime => "runtime",
-            Self::Container => "container",
-            Self::GroupContainer => "group_container",
-            Self::Data => "data",
-            Self::Manual => "manual",
-        }
-    }
-    pub fn parse(value: &str) -> Result<Self> {
-        Ok(match value {
-            "installation" => Self::Installation,
-            "installer" => Self::Installer,
-            "save" => Self::Save,
-            "config" => Self::Config,
-            "runtime" => Self::Runtime,
-            "container" => Self::Container,
-            "group_container" => Self::GroupContainer,
-            "data" => Self::Data,
-            "manual" => Self::Manual,
-            _ => bail!("unknown native application root role"),
-        })
-    }
-    pub fn classification(self) -> (PersistenceClass, SemanticRole) {
-        match self {
-            Self::Installation | Self::Installer => (
-                PersistenceClass::ReconstructableApp,
-                SemanticRole::AppContent,
-            ),
-            Self::Runtime => (PersistenceClass::SharedState, SemanticRole::SharedRuntime),
-            Self::GroupContainer => (PersistenceClass::SharedState, SemanticRole::UserState),
-            Self::Save | Self::Config | Self::Container | Self::Data | Self::Manual => {
-                (PersistenceClass::PersistentState, SemanticRole::UserState)
-            }
-        }
-    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -180,6 +78,16 @@ pub(super) struct CaptureOrigin {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Work {
+    SourceUpload {
+        software: String,
+        software_instance_id: String,
+        app: AppId,
+        name: String,
+        source_identity: Option<AppIdentity>,
+        roots: Vec<RootSpec>,
+        scope: CaptureScope,
+        origin: CaptureOrigin,
+    },
     Upload {
         software: String,
         software_instance_id: String,
@@ -255,6 +163,35 @@ impl FrozenPlan {
         validate_id(&self.provider)?;
         bounded_text(&self.storage, 4096)?;
         match &self.work {
+            Work::SourceUpload {
+                software,
+                software_instance_id,
+                app,
+                name,
+                source_identity,
+                roots,
+                scope,
+                origin,
+            } => {
+                validate_id(software)?;
+                bounded_text(software_instance_id, 512)?;
+                validate_app_id(app.as_str())?;
+                bounded_text(name, 256)?;
+                scope.validate()?;
+                ensure!(
+                    !roots.is_empty() && roots.len() <= 128,
+                    "invalid source root count"
+                );
+                ensure!(
+                    source_identity.as_ref().map_or_else(
+                        || !origin.automatic
+                            && quicksave_tracking::capture_storage_key(software_instance_id, None,)
+                                .is_ok_and(|key| key == app.as_str()),
+                        |identity| identity.app_id == *app,
+                    ),
+                    "source upload application identity changed"
+                );
+            }
             Work::Upload {
                 software,
                 software_instance_id,
@@ -609,7 +546,7 @@ impl FrozenPlan {
 
     pub fn kind(&self) -> &'static str {
         match self.work {
-            Work::Upload { .. } => "backup",
+            Work::SourceUpload { .. } | Work::Upload { .. } => "backup",
             Work::Download { .. } => "restore",
             Work::Delete { .. } => "delete",
         }
@@ -617,7 +554,9 @@ impl FrozenPlan {
 
     pub fn app(&self) -> Option<AppId> {
         match &self.work {
-            Work::Upload { app, .. } | Work::Download { app, .. } => Some(app.clone()),
+            Work::SourceUpload { app, .. }
+            | Work::Upload { app, .. }
+            | Work::Download { app, .. } => Some(app.clone()),
             Work::Delete { .. } => None,
         }
     }
@@ -688,44 +627,12 @@ pub(super) fn manifest_app(app: &AppId, name: &str, identity: Option<&AppIdentit
 }
 
 pub(super) fn logical_token(app: &str, root: &str) -> String {
-    fn hex(text: &str) -> String {
-        text.as_bytes()
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
-    }
-    LogicalRoot::NolandCustomRoot {
-        id: format!("quicksave-v1-{}-{}", hex(app), hex(root)),
-    }
-    .as_token()
+    noland_state_agent::native_host::native_root_token(&AppId(app.into()), root)
 }
 
-fn tracking_root(token: &str) -> Option<String> {
-    let LogicalRoot::NolandCustomRoot { id } = LogicalRoot::parse(token)? else {
-        return None;
-    };
-    let (_, root) = id.strip_prefix("quicksave-v1-")?.split_once('-')?;
-    if root.is_empty() || root.len() > 1024 || !root.len().is_multiple_of(2) || !root.is_ascii() {
-        return None;
-    }
-    let bytes = (0..root.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&root[i..i + 2], 16))
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .ok()?;
-    let root = String::from_utf8(bytes).ok()?;
-    (!root.chars().any(char::is_control)).then_some(root)
-}
-
-pub(super) fn file_id(root: &str, relative: &str) -> String {
-    let root = tracking_root(root).unwrap_or_else(|| root.to_owned());
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"QuickSave logical file v1\0");
-    hash.update(&(root.len() as u64).to_le_bytes());
-    hash.update(root.as_bytes());
-    hash.update(relative.as_bytes());
-    format!("file-{}", hash.finalize().to_hex())
-}
+pub(super) use noland_state_agent::native_host::native_file_id as file_id;
+#[cfg(test)]
+use noland_state_agent::native_host::native_tracking_root_id as tracking_root;
 
 /// Shared v3 native-root contract: actual root kind, conservative original leaf,
 /// role and complete native identity are part of both receipts and publication.
@@ -790,39 +697,22 @@ pub(super) fn frozen_root_layouts_value(
 }
 
 pub(super) fn native_roots_fingerprint(app: &AppId, roots: &[RootSpec]) -> Result<String> {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"quicksave-native-roots-v3\0");
-    hash.update(app.as_str().as_bytes());
+    let mut hash = noland_state_agent::native_host::NativeRootFingerprint::new(app);
     for root in roots {
-        hash.update(&(root.id.len() as u64).to_le_bytes());
-        hash.update(root.id.as_bytes());
-        hash.update(root.role.as_str().as_bytes());
-        hash.update(&[0]);
-        hash.update(b"directory\0");
-        let leaf = root_leaf(root)?;
-        hash.update(&(leaf.len() as u64).to_le_bytes());
-        hash.update(leaf.as_bytes());
-        hash.update(
-            root.path
-                .to_str()
-                .context("native root path must be Unicode")?
-                .as_bytes(),
-        );
-        hash.update(&root.identity.device.to_le_bytes());
-        for word in root.identity.file_id {
-            hash.update(&word.to_le_bytes());
-        }
-        if let Some(leaves) = &root.allowed_files {
-            hash.update(b"allowed-files\0");
-            for leaf in leaves {
-                hash.update(&(leaf.len() as u64).to_le_bytes());
-                hash.update(leaf.as_bytes());
-            }
-        } else {
-            hash.update(b"whole-root\0");
-        }
+        hash.append(
+            &root.id,
+            root.role,
+            &root.path,
+            true,
+            noland_restore::NativeObjectId {
+                device: root.identity.device,
+                file_id: root.identity.file_id,
+            },
+            root.allowed_files.as_ref(),
+        )
+        .map_err(super::source_error)?;
     }
-    Ok(hash.finalize().to_hex().to_string())
+    Ok(hash.finish())
 }
 
 pub(super) fn validate_id(id: &str) -> Result<()> {
@@ -913,37 +803,8 @@ pub(super) fn mtime_ns_from_stamp(stamp: &FileStamp) -> Result<i64> {
 }
 
 pub(super) fn validate_relative(path: &str) -> Result<()> {
-    ensure!(
-        !path.is_empty()
-            && path.len() <= 32768
-            && !path.contains(['\\', '\0', ':'])
-            && path.split('/').count() <= 128,
-        "invalid native relative path"
-    );
-    for part in path.split('/') {
-        ensure!(
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && part.len() <= 255
-                && !part.ends_with(['.', ' '])
-                && !part
-                    .chars()
-                    .any(|c| c < ' ' || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')),
-            "invalid Windows path component"
-        );
-        let stem = part.split('.').next().unwrap().to_ascii_uppercase();
-        ensure!(
-            !matches!(
-                stem.as_str(),
-                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-            ) && !(stem.len() == 4
-                && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                && matches!(stem.as_bytes()[3], b'1'..=b'9')),
-            "reserved Windows device path"
-        );
-    }
-    Ok(())
+    noland_state_core::validate_windows_relative_path(path)
+        .map_err(|_| anyhow::anyhow!("invalid Windows relative path"))
 }
 
 pub(super) fn file_item(root: &str, relative: &str, kind: &str, size: u64) -> Result<Value> {

@@ -5,12 +5,65 @@ use quicksave_state::{MemoryVault, WorkspaceStore};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[test]
+fn drive_oauth_refresh_changes_legacy_retry_identity_without_changing_key() -> Result<()> {
+    let access = |token: &str, expiry: i64| quicksave_state::ProviderAccess {
+        provider_id: "synthetic-drive".into(),
+        repository_key: [7; 32],
+        read_only: false,
+        session: json!({
+            "operation_id": "synthetic-operation",
+            "provider": "google_drive",
+            "backend_type": "drive",
+            "remote_name": "synthetic",
+            "root": "backups",
+            "config_ini": format!(
+                "[synthetic]\ntype = drive\ntoken = {}\n",
+                json!({"access_token": token, "refresh_token": "synthetic-refresh"})
+            ),
+            "expires_at_unix": expiry,
+        }),
+    };
+    let before = retry_provider_binding(&access("synthetic-before", 1_800_000_000))?;
+    let after = retry_provider_binding(&access("synthetic-after", 1_800_003_600))?;
+    assert_eq!(before.key_binding, after.key_binding);
+    assert_ne!(before.provider_identity, after.provider_identity);
+    assert_ne!(before.repository, after.repository);
+
+    let pinned = |token, account: &str, folder: &str| -> Result<_> {
+        let mut access = access(token, 1_800_000_000);
+        let mut session: noland_rclone_adapter::EphemeralRcloneSession =
+            serde_json::from_value(access.session.clone())?;
+        session.pin_drive_destination(&noland_rclone_adapter::VerifiedDriveDestination {
+            account_id: account.into(),
+            folder_id: folder.into(),
+        })?;
+        assert!(session.root.is_empty());
+        assert!(session
+            .config_ini
+            .contains(&format!("root_folder_id = {folder}")));
+        access.session = serde_json::to_value(&session)?;
+        retry_provider_binding(&access)
+    };
+    let original = pinned("synthetic-before", "account_1", "folder_1")?;
+    let refreshed = pinned("synthetic-after", "account_1", "folder_1")?;
+    assert!(original == refreshed);
+    assert!(original != before);
+    assert!(original != pinned("synthetic-after", "account_2", "folder_1")?);
+    assert!(original != pinned("synthetic-after", "account_1", "folder_2")?);
+    Ok(())
+}
+
 struct Lease {
+    restart_only: bool,
     allowed: AtomicBool,
     revision: u64,
     pack_target: u64,
 }
 impl NativeRetryLease for Lease {
+    fn restart_only(&self) -> bool {
+        self.restart_only
+    }
     fn revision(&self) -> u64 {
         self.revision
     }
@@ -178,6 +231,7 @@ impl Fixture {
             vault,
             scope,
             lease: Arc::new(Lease {
+                restart_only: false,
                 allowed: AtomicBool::new(true),
                 revision: 42,
                 pack_target: noland_state_core::constants::PACK_TARGET,
@@ -196,7 +250,7 @@ impl Fixture {
             &self.parent,
             self.scope.clone(),
             self.binding()?,
-            Arc::new(move |bytes| store.operation_mac_existing(bytes)),
+            Arc::new(move |messages| store.retry_owner_macs_existing(messages)),
             self.lease.clone(),
             fresh,
         )
@@ -220,6 +274,56 @@ fn header(scope: &HeaderScope, revision: u64) -> Result<rs::Header> {
         replay_policy: scope.replay_policy,
         limits: scope.limits.clone(),
     })
+}
+
+#[test]
+fn fresh_start_policy_is_authenticated_and_survives_owner_reopen() -> Result<()> {
+    let mut f = Fixture::new()?;
+    Arc::get_mut(&mut f.lease).unwrap().restart_only = true;
+    let owner = f.open(true)?;
+    assert!(owner.restart_only());
+    owner.verify_never_prepared()?;
+    owner.authorize(&f.header()?)?;
+    owner.store(None, b"ownership barrier")?;
+    drop(owner);
+    // Today's caller cannot reinterpret an old fresh-start capture as resumable.
+    Arc::get_mut(&mut f.lease).unwrap().restart_only = false;
+    let owner = f.open(false)?;
+    assert!(owner.restart_only());
+    assert_eq!(owner.load()?.unwrap(), b"ownership barrier");
+    let marker = owner.receipts.path().join("restart-only");
+    drop(owner);
+    std::fs::write(marker, b"forged mode")?;
+    assert!(f.open(false).is_err());
+    Ok(())
+}
+
+#[test]
+fn fresh_progress_keeps_revocation_scope_and_full_durable_namespace_checks() -> Result<()> {
+    let mut f = Fixture::new()?;
+    Arc::get_mut(&mut f.lease).unwrap().restart_only = true;
+    let owner = f.open(true)?;
+    let header = f.header()?;
+    assert!(
+        owner.authorize_progress(&header).is_err(),
+        "no progress before full admission"
+    );
+    owner.authorize(&header)?;
+    owner.authorize_progress(&header)?;
+    let mut other = header.clone();
+    other.scope_digest = [99; 32];
+    assert!(owner.authorize_progress(&other).is_err());
+    f.lease.allowed.store(false, Ordering::Release);
+    assert!(owner.authorize_progress(&header).is_err());
+    f.lease.allowed.store(true, Ordering::Release);
+    std::fs::write(owner.receipts.path().join("foreign"), b"retain")?;
+    assert!(owner.authorize(&header).is_err());
+    assert!(owner.store(None, b"must not publish").is_err());
+    assert_eq!(
+        std::fs::read(owner.receipts.path().join("foreign"))?,
+        b"retain"
+    );
+    Ok(())
 }
 
 #[test]
@@ -355,6 +459,7 @@ fn early_v4_single_reader_32mib_policy_reopens_without_key_or_header_drift() -> 
     owner.store(None, b"original early-v4 checkpoint")?;
     assert!(owner.authorize(&f.header()?).is_err());
     let replacement = Arc::new(Lease {
+        restart_only: false,
         allowed: AtomicBool::new(true),
         revision: f.lease.revision(),
         pack_target: noland_state_core::constants::PACK_TARGET,
@@ -414,14 +519,38 @@ fn retry_authority_device_cas_reopens_without_journal_and_does_not_read_vault_pe
 }
 
 #[test]
+fn retry_authority_compressed_checkpoint_reopens_with_original_cas_digest() -> Result<()> {
+    let f = Fixture::new()?;
+    let owner = f.open(true)?;
+    owner.authorize(&f.header()?)?;
+    let bytes = br#"{"completed":"synthetic-receipt","inventory":[]}"#.repeat(20000);
+    owner.store(None, &bytes)?;
+    let stored = std::fs::metadata(owner.receipts.path().join(slot(1)))?.len();
+    assert!(stored < bytes.len() as u64 / 10);
+    assert_eq!(owner.load()?.unwrap(), bytes);
+    drop(owner);
+    let reopened = f.open(false)?;
+    assert_eq!(reopened.load()?.unwrap(), bytes);
+    assert!(reopened.store(Some(hash(b"wrong")), b"next").is_err());
+    reopened.store(Some(hash(&bytes)), b"next")?;
+    assert_eq!(reopened.load()?.unwrap(), b"next");
+    Ok(())
+}
+
+#[test]
 fn retry_authority_prepared_ticket_mac_survives_reopen_and_binds_original_owner() -> Result<()> {
     let mut fixture = Fixture::new()?;
     let ticket = b"synthetic bounded native start ticket";
     let owner = fixture.open(true)?;
-    let tag = owner.prepared_boundary_mac(ticket)?.context("Device ticket MAC is required")?;
+    let tag = owner
+        .prepared_boundary_mac(ticket)?
+        .context("Device ticket MAC is required")?;
     assert_ne!(owner.prepared_boundary_mac(b"different ticket")?, Some(tag));
     assert!(owner.prepared_boundary_mac(&[0; 16 * 1024 + 1]).is_err());
-    assert!(owner.load()?.is_none(), "Signing the start ticket must not initialize a capture checkpoint");
+    assert!(
+        owner.load()?.is_none(),
+        "Signing the start ticket must not initialize a capture checkpoint"
+    );
     drop(owner);
     let reopened = fixture.open(false)?;
     assert_eq!(reopened.prepared_boundary_mac(ticket)?, Some(tag));
@@ -463,7 +592,7 @@ fn retry_authority_rejects_checkpoint_replay_missing_anchor_and_missing_device_k
         &other.parent,
         other.scope.clone(),
         other.binding()?,
-        Arc::new(move |bytes| absent.operation_mac_existing(bytes)),
+        Arc::new(move |messages| absent.retry_owner_macs_existing(messages)),
         other.lease.clone(),
         true
     )
@@ -602,6 +731,7 @@ async fn retry_authority_native_engine_installs_device_owner_only_with_explicit_
         .install_native_retry(id, &app, &native, &private, true)
         .is_err());
     let lease = Arc::new(Lease {
+        restart_only: false,
         allowed: AtomicBool::new(true),
         revision: 17,
         pack_target: noland_state_core::constants::PACK_TARGET,

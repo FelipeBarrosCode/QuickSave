@@ -40,6 +40,16 @@ pub async fn bundle_is_deleted(
 }
 
 pub(crate) fn validate_deletable_key(key: &RemoteKey) -> Result<()> {
+    // Native transport for No Land's prepare_shared_storage_destination.sh.
+    // Only its generated probe leaf is eligible, never a healthcheck subtree.
+    if key
+        .as_str()
+        .strip_prefix(".noland-healthcheck/noland-")
+        .and_then(|leaf| leaf.strip_suffix(".txt"))
+        .is_some_and(|id| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id))
+    {
+        return Ok(());
+    }
     let parts = key.as_str().split('/').collect::<Vec<_>>();
     if parts.len() == 3 && parts[0] == "packs" {
         if let Some(id) = parts[2].strip_suffix(".pack") {
@@ -355,11 +365,16 @@ mod tests {
             "bundles/../00000000-0000-0000-0000-000000000000/manifest.enc",
             "bundles/game/../manifest.enc",
             "catalog/LATEST",
+            ".noland-healthcheck",
+            ".noland-healthcheck/noland-../catalog/LATEST.txt",
+            ".noland-healthcheck/noland-not-a-uuid.txt",
         ] {
             assert!(
                 validate_deletable_key(&RemoteKey::new(key)).is_err(),
                 "{key}"
             );
         }
+        let probe = format!(".noland-healthcheck/noland-{}.txt", Uuid::new_v4());
+        assert!(validate_deletable_key(&RemoteKey::new(probe)).is_ok());
     }
 }

@@ -23,9 +23,10 @@ use crate::{
     boundary as dto,
     interfaces::ServiceTracking,
     operations::{
-        CompletionReceipt, FrozenChildPlan, FrozenJobPlan, FrozenPlanSet, FrozenRootBinding,
-        OperationBindings, OperationKind, SelectionIntent, StoreSigner, MAX_APPS_PER_PLAN,
-        MAX_CONTROL_RECORDS, MAX_JOBS_PER_PLAN, MAX_RETRY_ADMISSIONS, MAX_STORED_PLANS,
+        CompletionReceipt, ControlRecord, DesiredState, FrozenChildPlan, FrozenPlanSet,
+        FrozenRootBinding, OperationBindings, OperationKind, SelectionIntent, StoreSigner,
+        MAX_APPS_PER_PLAN, MAX_CONTROL_RECORDS, MAX_JOBS_PER_PLAN, MAX_RETRY_ADMISSIONS,
+        MAX_STORED_PLANS,
     },
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -64,9 +65,11 @@ impl WorkspaceOperationSigner {
         Self { store }
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(all(test, any(unix, windows)))]
     pub(crate) fn seal_existing(&self, scope: &Value) -> Result<Value> {
-        let mac = self.store.operation_mac_existing(&canonical(scope, MAX_NATIVE_PLAN_BYTES)?)?;
+        let mac = self
+            .store
+            .operation_mac_existing(&canonical(scope, MAX_NATIVE_PLAN_BYTES)?)?;
         Ok(json!({"version":1,"algorithm":"hmac-sha256","mac":hex(&mac)}))
     }
 }
@@ -121,15 +124,62 @@ pub struct FrozenNativePlan {
     pub retry_storage_policy: Option<Value>,
 }
 
+/// One provider and software lookup table per native group snapshot.
+pub(super) struct GroupSnapshot<'a> {
+    provider_digest: String,
+    software: BTreeMap<&'a str, &'a Value>,
+}
+
+impl<'a> GroupSnapshot<'a> {
+    pub(super) fn new(snapshot: &'a Value, provider_id: &str) -> Result<Self> {
+        let provider = dto::provider_record(snapshot, provider_id)?;
+        ensure!(
+            provider["status"] != "disconnected",
+            "Frozen batch provider configuration changed or was disconnected"
+        );
+        let provider_digest = fingerprint(&provider_scope(provider)?)?;
+        let mut software = BTreeMap::new();
+        for record in snapshot["software"]
+            .as_array()
+            .context("Tracked software was not found")?
+        {
+            if let Some(id) = record["id"].as_str() {
+                software.entry(id).or_insert(record);
+            }
+        }
+        Ok(Self {
+            provider_digest,
+            software,
+        })
+    }
+
+    pub(super) fn verify(&self, plan: &FrozenNativePlan) -> Result<()> {
+        ensure!(
+            self.provider_digest == plan.provider_digest,
+            "Frozen batch provider configuration changed or was disconnected"
+        );
+        plan.verify_software(
+            self.software
+                .get(plan.software_id.as_str())
+                .context("Tracked software was not found")?,
+        )
+    }
+}
+
 impl FrozenNativePlan {
     /// Membership only. Native grant and root verification are still required.
-    pub(super) fn is_app_candidate(record: &Value, provider: &str) -> bool {
+    pub(super) fn is_scope_candidate(record: &Value, provider: &str) -> bool {
         record["tracked"] == true
             && record["providerId"] == provider
-            && !quicksave_tracking::is_unassigned_source(
+            && (!quicksave_tracking::is_unassigned_source(
                 record["appId"].as_str(),
                 !record["sourceIdentity"].is_null() || !record["autoEnrollment"].is_null(),
-            )
+            ) || (record["appId"]
+                .as_str()
+                .is_some_and(|key| quicksave_tracking::capture_storage_key(key, None).is_ok())
+                && record["roots"].as_array().is_some_and(|roots| {
+                    !roots.is_empty() && roots.iter().all(|root| root["allowedFiles"].is_null())
+                })))
     }
 
     /// `record` is native state already verified/pinned by the tracker, not a
@@ -138,18 +188,18 @@ impl FrozenNativePlan {
         let provider_scope = provider_scope(provider)?;
         let provider_id = dto::id(provider, "id")?.to_owned();
         ensure!(
-            Self::is_app_candidate(record, &provider_id),
-            "Only tracked applications bound to this provider can enter an upload group"
+            Self::is_scope_candidate(record, &provider_id),
+            "Only tracked applications or approved whole folders bound to this provider can enter an upload group"
         );
         let software_id = dto::id(record, "id")?.to_owned();
-        let tracker_app_id = dto::id(record, "appId")?.to_owned();
+        let tracker_app_id = dto::catalog_id(record, "appId")?.to_owned();
         let source_identity = record
             .get("sourceIdentity")
             .filter(|value| !value.is_null())
             .map(source_identity)
             .transpose()?;
         let canonical_app_id = match &source_identity {
-            Some(identity) => dto::id(identity, "app_id")?.to_owned(),
+            Some(identity) => dto::catalog_id(identity, "app_id")?.to_owned(),
             None => tracker_app_id.clone(),
         };
         let roots = authority_roots(record)?;
@@ -187,22 +237,19 @@ impl FrozenNativePlan {
             tracking_grant,
             auto_enrollment,
             root_authority_revision,
-            retry_storage_policy: {
-                #[cfg(unix)]
-                {
-                    Some(quicksave_noland::retry_control::native_retry_policy())
-                }
-                #[cfg(not(unix))]
-                {
-                    None
-                }
-            },
+            // Fresh source-streaming captures do not allocate QuickSave retry
+            // storage. The optional field is read only for historical plans.
+            retry_storage_policy: None,
         };
         result.validate()?;
         Ok(result)
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validated_value().map(drop)
+    }
+
+    fn validated_value(&self) -> Result<Value> {
         ensure!(self.version == 1, "Unsupported native batch plan version");
         #[cfg(unix)]
         ensure!(
@@ -213,12 +260,11 @@ impl FrozenNativePlan {
         );
         for (name, value) in [
             ("softwareId", &self.software_id),
-            ("appId", &self.tracker_app_id),
-            ("sourceAppId", &self.canonical_app_id),
             ("providerId", &self.provider_id),
         ] {
             checked_id(name, value)?;
         }
+        dto::catalog_id(&json!({"appId":self.tracker_app_id}), "appId")?;
         ensure!(
             !self.name.is_empty()
                 && self.name.len() <= 512
@@ -258,13 +304,24 @@ impl FrozenNativePlan {
                 && root_authority_revision(&record)? == self.root_authority_revision,
             "Native batch root/identity/grant binding changed"
         );
-        dto::bounded(&serde_json::to_value(self)?, MAX_NATIVE_PLAN_BYTES - 8192)?;
-        Ok(())
+        let value = serde_json::to_value(self)?;
+        dto::bounded(&value, MAX_NATIVE_PLAN_BYTES - 8192)?;
+        Ok(value)
     }
 
     pub fn digest(&self) -> Result<String> {
-        self.validate()?;
-        fingerprint(&serde_json::to_value(self)?)
+        self.measured_digest().map(|(digest, _)| digest)
+    }
+
+    fn measured_digest(&self) -> Result<(String, usize)> {
+        let mut value = self.validated_value()?;
+        value.sort_all_objects();
+        let (hash, bytes) = quicksave_noland::compact_json::hash(
+            &value,
+            MAX_NATIVE_PLAN_BYTES as u64,
+            "Native plan exceeds its bound",
+        )?;
+        Ok((hash.to_hex().to_string(), bytes as usize))
     }
 
     pub fn registration_record(&self) -> Value {
@@ -283,7 +340,10 @@ impl FrozenNativePlan {
     }
 
     pub fn child(&self) -> Result<FrozenChildPlan> {
-        self.validate()?;
+        self.child_with_digest(self.digest()?)
+    }
+
+    fn child_with_digest(&self, native_plan_digest: String) -> Result<FrozenChildPlan> {
         let roots = self
             .roots
             .as_array()
@@ -302,7 +362,7 @@ impl FrozenNativePlan {
         Ok(FrozenChildPlan {
             source_id: self.source_id,
             native_plan_id: self.native_plan_id,
-            native_plan_digest: self.digest()?,
+            native_plan_digest,
             app_id: self.canonical_app_id.clone(),
             software_id: Some(self.software_id.clone()),
             source_revision: self.root_authority_revision.clone(),
@@ -322,7 +382,10 @@ impl FrozenNativePlan {
                 && provider["status"] != "disconnected",
             "Frozen batch provider configuration changed or was disconnected"
         );
-        let record = dto::software_record(snapshot, &self.software_id)?;
+        self.verify_software(dto::software_record(snapshot, &self.software_id)?)
+    }
+
+    fn verify_software(&self, record: &Value) -> Result<()> {
         ensure!(
             record["tracked"] == true
                 && record["providerId"] == self.provider_id
@@ -614,10 +677,8 @@ pub struct NativeHistoryChild {
     pub source_id: Uuid,
     pub app_id: String,
     pub software_id: Option<String>,
-    pub native_plan_id: Uuid,
     pub native_plan_digest: String,
     pub roots_fingerprint: String,
-    pub frozen_child_digest: String,
     pub completed: bool,
     pub captured: bool,
 }
@@ -634,7 +695,6 @@ pub struct NativeHistoryMetadata {
     pub children: Vec<NativeHistoryChild>,
     pub completed: usize,
     pub captured: usize,
-    pub awaiting_finalization: usize,
     pub reconciliation_gaps: usize,
     pub settled_reconciliation_gaps: usize,
     pub cancel_requested: bool,
@@ -655,23 +715,14 @@ struct CachedHistory {
     completions: BTreeMap<Uuid, CompletionReceipt>,
     gaps: BTreeSet<Uuid>,
     settled_gaps: BTreeSet<Uuid>,
-    controls: BTreeMap<usize, HistoryControl>,
+    controls: BTreeMap<usize, ControlRecord>,
     provider_digest: String,
-    job_references: Value,
     retry_admissions: Vec<(usize, Uuid)>,
 }
 struct HistoryReader {
     ledger_path: PathBuf,
     ledger_root: SafeRoot,
     cache: BTreeMap<Uuid, CachedHistory>,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct HistoryControl {
-    sequence: usize,
-    previous_digest: String,
-    desired: String,
-    retry_source_ids: Vec<Uuid>,
 }
 
 pub struct FrozenNativePlanStore {
@@ -758,10 +809,31 @@ impl FrozenNativePlanStore {
         Ok(())
     }
 
+    /// The DB state and its existing display projection change together.
+    /// A history read already in progress must not reinstall the old state.
+    pub(super) fn with_group_transition<T>(
+        &self,
+        id: Uuid,
+        change: impl FnOnce() -> Result<(bool, T)>,
+    ) -> Result<T> {
+        let mut history = self
+            .history
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Native history metadata lock failed"))?;
+        let (cancelled, result) = change()?;
+        if let Some(entry) = history
+            .as_mut()
+            .and_then(|reader| reader.cache.get_mut(&id))
+        {
+            entry.metadata.cancel_requested = cancelled;
+        }
+        Ok(result)
+    }
+
     /// Incremental, read-only private-journal metadata. Existing files are
     /// immutable: changed/deleted stamps are errors, never permission to keep a
     /// stale successful projection. New records alone require another MAC read.
-    /// No software roots, file inventories, source DB rows or providers are read.
+    /// Initial load reads group membership, never file inventories or providers.
     pub fn history_metadata(
         &self,
         ledger: &OperationBindings,
@@ -779,7 +851,7 @@ impl FrozenNativePlanStore {
             .ledger_root
             .open_directory(&format!("operation-{id}"))?;
         let operation = SafeRoot::open(&reader.ledger_path.join(format!("operation-{id}")))?;
-        let anchored = history_file_stamp(&ledger_handle)?;
+        let anchored = quicksave_platform::directory_stamp(&ledger_handle)?;
         let actual = history_root_stamp(&operation)?;
         ensure!(
             anchored.device == actual.device && anchored.file_id == actual.file_id,
@@ -805,7 +877,7 @@ impl FrozenNativePlanStore {
             }
             cached
         } else {
-            let parent = ledger.load(id)?;
+            let (parent, source_selection) = ledger.load_with_origin(id)?;
             let header = self.header(&native, id)?;
             let expected_authority = fingerprint(&json!({
                 "provider":parent.provider_scope,
@@ -831,42 +903,56 @@ impl FrozenNativePlanStore {
                 "Native history frame is not bound to the original signed ledger/root digest"
             );
             chrono::DateTime::parse_from_rfc3339(&parent.created_at)?;
+            // Authenticate immutable plans once. Only new execution records
+            // remain to be read by the incremental history projection.
+            let mut children = Vec::with_capacity(parent.child_count());
+            let mut native_files = BTreeMap::new();
+            let mut ledger_files = BTreeMap::new();
+            native_files.insert(
+                "set.json".into(),
+                frame
+                    .native
+                    .get("set.json")
+                    .context("Missing native history header")?
+                    .clone(),
+            );
             for child in parent.children() {
-                self.plan(id, child)?;
+                let name = format!("plan-{}.json", child.native_plan_id);
+                let stamp = frame
+                    .native
+                    .get(&name)
+                    .context("Missing native history plan")?;
+                self.read_plan(&native, id, child)?;
+                native_files.insert(name, stamp.clone());
+                children.push(NativeHistoryChild {
+                    source_id: child.source_id,
+                    app_id: child.app_id.clone(),
+                    software_id: child.software_id.clone(),
+                    native_plan_digest: child.native_plan_digest.clone(),
+                    roots_fingerprint: child.roots_fingerprint.clone(),
+                    completed: false,
+                    captured: false,
+                });
             }
-            let children = parent
-                .children()
-                .map(|child| {
-                    Ok(NativeHistoryChild {
-                        source_id: child.source_id,
-                        app_id: child.app_id.clone(),
-                        software_id: child.software_id.clone(),
-                        native_plan_id: child.native_plan_id,
-                        native_plan_digest: child.native_plan_digest.clone(),
-                        roots_fingerprint: child.roots_fingerprint.clone(),
-                        frozen_child_digest: fingerprint(&serde_json::to_value(child)?)?,
-                        completed: false,
-                        captured: false,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let job_references = parent
-                .jobs
-                .iter()
-                .map(|job| {
-                    Ok(json!({
-                        "jobId":job.job_id,
-                        "digest":blake3::hash(&serde_json::to_vec(job)?).to_hex().to_string(),
-                        "children":job.children.len(),
-                    }))
-                })
-                .collect::<Result<Vec<Value>>>()?;
+            for name in std::iter::once("binding.json".to_owned()).chain(
+                parent
+                    .jobs
+                    .iter()
+                    .filter(|_| !source_selection)
+                    .map(|job| format!("job-{}.json", job.job_id)),
+            ) {
+                let stamp = frame
+                    .ledger
+                    .get(&name)
+                    .context("Missing signed history job")?;
+                ledger_files.insert(name, stamp.clone());
+            }
             CachedHistory {
                 frame: HistoryFrame {
                     native_root: frame.native_root.clone(),
                     ledger_root: frame.ledger_root.clone(),
-                    native: BTreeMap::new(),
-                    ledger: BTreeMap::new(),
+                    native: native_files,
+                    ledger: ledger_files,
                 },
                 metadata: NativeHistoryMetadata {
                     plan_set_id: id,
@@ -879,10 +965,9 @@ impl FrozenNativePlanStore {
                     children,
                     completed: 0,
                     captured: 0,
-                    awaiting_finalization: 0,
                     reconciliation_gaps: 0,
                     settled_reconciliation_gaps: 0,
-                    cancel_requested: false,
+                    cancel_requested: parent.source_cancelled.unwrap_or(false),
                 },
                 captures: BTreeMap::new(),
                 finalizations: BTreeMap::new(),
@@ -892,7 +977,6 @@ impl FrozenNativePlanStore {
                 controls: BTreeMap::new(),
                 provider_digest: parent.provider_scope.clone(),
                 retry_admissions: Vec::new(),
-                job_references: Value::Array(job_references),
             }
         };
         let new_native = frame
@@ -911,8 +995,19 @@ impl FrozenNativePlanStore {
             self.history_native_record(&native, id, name, &mut cached)?;
         }
         for name in &new_ledger {
-            let (kind, payload) = self.history_ledger_record(&operation, id, name)?;
-            history_ledger_payload(name, &kind, payload, &mut cached)?;
+            let kind = if name.starts_with("control-") {
+                "control"
+            } else if name.starts_with("completed-") {
+                "completion"
+            } else if name.starts_with("retry-") {
+                "retry_admission"
+            } else {
+                bail!("Unexpected record in the signed native operation history")
+            };
+            let payload = ledger
+                .read_signed(&operation, name, id, kind, MAX_NATIVE_PLAN_BYTES)?
+                .context("Signed operation history record disappeared")?;
+            history_ledger_payload(name, kind, payload, &mut cached)?;
         }
         history_finish(&mut cached)?;
         ensure!(
@@ -947,12 +1042,8 @@ impl FrozenNativePlanStore {
         name: &str,
         cached: &mut CachedHistory,
     ) -> Result<()> {
-        let kind = if name == "set.json" {
-            "set"
-        } else if name == "admitted.json" {
+        let kind = if name == "admitted.json" {
             "admission"
-        } else if name.starts_with("plan-") {
-            "plan"
         } else if name.starts_with("capture-") {
             "capture"
         } else if name.starts_with("finalized-") {
@@ -966,7 +1057,6 @@ impl FrozenNativePlanStore {
             .read(root, name, id, kind, MAX_NATIVE_PLAN_BYTES)?
             .context("A native history journal record disappeared")?;
         match kind {
-            "set" => {}
             "admission" => {
                 let admission: NativeSetAdmission = serde_json::from_value(payload)?;
                 ensure!(
@@ -977,22 +1067,6 @@ impl FrozenNativePlanStore {
                 );
                 chrono::DateTime::parse_from_rfc3339(&admission.started_at)?;
                 cached.metadata.admitted_at = Some(admission.started_at);
-            }
-            "plan" => {
-                let plan: FrozenNativePlan = serde_json::from_value(payload)?;
-                let child = cached
-                    .metadata
-                    .children
-                    .iter()
-                    .find(|child| child.source_id == plan.source_id)
-                    .context("Native history plan added an unapproved source child")?;
-                ensure!(
-                    name == format!("plan-{}.json", child.native_plan_id)
-                        && plan.plan_set_id == id
-                        && plan.native_plan_id == child.native_plan_id
-                        && plan.digest()? == child.native_plan_digest,
-                    "Native history plan differs from its original signed child"
-                );
             }
             "capture" => {
                 let capture: FrozenCaptureBinding = serde_json::from_value(payload)?;
@@ -1073,91 +1147,36 @@ impl FrozenNativePlanStore {
         Ok(())
     }
 
-    fn history_ledger_record(
-        &self,
-        root: &SafeRoot,
-        id: Uuid,
-        name: &str,
-    ) -> Result<(String, Value)> {
-        // Read the ACTUAL operations.rs SignedRecord/signing_scope wire format,
-        // with that store's existing device-MAC verifier, never a JSON flag.
-        const LEDGER_DOMAIN: &str = "quicksave-private-operation-bindings-v1";
-        let (mut file, stamp) = root.read_file(name)?;
-        verify_private_file(&file)?;
-        ensure!(
-            stamp.size <= MAX_NATIVE_PLAN_BYTES as u64,
-            "Native history ledger record exceeds its bound"
-        );
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(MAX_NATIVE_PLAN_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= MAX_NATIVE_PLAN_BYTES,
-            "Native history ledger record exceeds its bound"
-        );
-        root.verify_file(name, &stamp)?;
-        let record: Envelope = serde_json::from_slice(&bytes)
-            .context("Native operation history journal is corrupt")?;
-        dto::bounded(&record.scope, MAX_NATIVE_PLAN_BYTES)?;
-        let scope = &record.scope;
-        ensure!(
-            scope["domain"] == LEDGER_DOMAIN
-                && scope["operationId"] == id.to_string()
-                && scope["recordName"] == name
-                && scope.as_object().is_some_and(|scope| scope.len() == 5),
-            "Native operation history journal changed its original domain/identity"
-        );
-        signature_envelope(&record.signature)?;
-        let signing = json!({
-            "domain":LEDGER_DOMAIN,"operationId":scope["operationId"],
-            "recordType":scope["recordType"],"recordName":scope["recordName"],
-            "contentDigest":blake3::hash(&serde_json::to_vec(scope)?).to_hex().to_string(),
-        });
-        ensure!(
-            self.signer.verify(&signing, &record.signature)?,
-            "Native operation history journal authentication failed"
-        );
-        let kind = dto::text(scope, "recordType", 32)?.to_owned();
-        Ok((kind, scope["payload"].clone()))
-    }
-
     pub fn freeze(
         &self,
         id: Uuid,
         provider_id: &str,
         intent: SelectionIntent,
         plans: &[FrozenNativePlan],
-    ) -> Result<FrozenPlanSet> {
+    ) -> Result<(FrozenPlanSet, Value)> {
         ensure!(
             !plans.is_empty() && plans.len() <= MAX_APPS_PER_PLAN,
             "Select 1–4096 native software instances"
         );
         checked_id("providerId", provider_id)?;
-        let children = plans
-            .iter()
-            .map(FrozenNativePlan::child)
-            .collect::<Result<Vec<_>>>()?;
+        let mut children = Vec::with_capacity(plans.len());
         let provider_digest = plans[0].provider_digest.clone();
-        let mut instances = BTreeSet::new();
-        let mut native_ids = BTreeSet::new();
         let mut bytes = 0usize;
         let mut root_count = 0usize;
         let mut root_roles = BTreeMap::<String, usize>::new();
         let mut canonical_apps = BTreeSet::new();
         for plan in plans {
-            plan.validate()?;
             ensure!(
                 plan.plan_set_id == id
                     && plan.provider_id == provider_id
                     && plan.provider_digest == provider_digest
-                    && plan.retry_storage_policy == plans[0].retry_storage_policy
-                    && instances.insert(&plan.software_id)
-                    && native_ids.insert(plan.native_plan_id),
-                "Duplicate or cross-provider native batch scope"
+                    && plan.retry_storage_policy == plans[0].retry_storage_policy,
+                "Cross-provider native batch scope"
             );
+            let (digest, size) = plan.measured_digest()?;
+            children.push(plan.child_with_digest(digest)?);
             bytes = bytes
-                .checked_add(canonical(&serde_json::to_value(plan)?, MAX_NATIVE_PLAN_BYTES)?.len())
+                .checked_add(size)
                 .context("Native plan-set size overflow")?;
             ensure!(
                 bytes <= MAX_NATIVE_SET_BYTES,
@@ -1227,16 +1246,14 @@ impl FrozenNativePlanStore {
             authority_digest,
             created_at: ledger.created_at.clone(),
             intent,
-            plans: plans
-                .iter()
-                .map(|plan| {
-                    Ok(NativeReference {
-                        id: plan.native_plan_id,
-                        source_id: plan.source_id,
-                        digest: plan.digest()?,
-                    })
+            plans: ledger
+                .children()
+                .map(|child| NativeReference {
+                    id: child.native_plan_id,
+                    source_id: child.source_id,
+                    digest: child.native_plan_digest.clone(),
                 })
-                .collect::<Result<Vec<_>>>()?,
+                .collect(),
             sample_names: plans
                 .iter()
                 .take(16)
@@ -1252,7 +1269,23 @@ impl FrozenNativePlanStore {
             }),
         };
         self.write(&root, "set.json", id, "set", &header, MAX_SET_HEADER_BYTES)?;
-        Ok(ledger)
+        Ok((ledger, Self::header_summary(&header)))
+    }
+
+    pub fn verify_snapshot(&self, parent: &FrozenPlanSet, snapshot: &Value) -> Result<()> {
+        let _gate = self
+            .gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Native plan store lock failed"))?;
+        let set = parent.operation_id;
+        let root = self.set_root(set)?;
+        let header = self.header(&root, set)?;
+        let current = GroupSnapshot::new(snapshot, &parent.provider_id)?;
+        for child in parent.children() {
+            let plan = self.member_plan(&root, &header, set, child)?;
+            current.verify(&plan)?;
+        }
+        Ok(())
     }
 
     pub fn plan(&self, set: Uuid, child: &FrozenChildPlan) -> Result<FrozenNativePlan> {
@@ -1262,6 +1295,16 @@ impl FrozenNativePlanStore {
             .map_err(|_| anyhow::anyhow!("Native plan store lock failed"))?;
         let root = self.set_root(set)?;
         let header = self.header(&root, set)?;
+        self.member_plan(&root, &header, set, child)
+    }
+
+    fn member_plan(
+        &self,
+        root: &SafeRoot,
+        header: &CachedSetHeader,
+        set: Uuid,
+        child: &FrozenChildPlan,
+    ) -> Result<FrozenNativePlan> {
         ensure!(
             header
                 .references
@@ -1270,16 +1313,24 @@ impl FrozenNativePlanStore {
                     && reference.digest == child.native_plan_digest),
             "Native child is not in the approved exact plan set"
         );
+        self.read_plan(root, set, child)
+    }
+
+    fn read_plan(
+        &self,
+        root: &SafeRoot,
+        set: Uuid,
+        child: &FrozenChildPlan,
+    ) -> Result<FrozenNativePlan> {
         let plan: FrozenNativePlan = self
             .read(
-                &root,
+                root,
                 &format!("plan-{}.json", child.native_plan_id),
                 set,
                 "plan",
                 MAX_NATIVE_PLAN_BYTES,
             )?
             .context("Native frozen root plan is missing")?;
-        plan.validate()?;
         ensure!(
             plan.plan_set_id == set && plan.child()? == *child,
             "Native child differs from its signed root plan"
@@ -1303,8 +1354,12 @@ impl FrozenNativePlanStore {
                 && header.sample_names.len() <= 16,
             "Native batch summary is corrupt"
         );
-        Ok(json!({
-            "planSetId":id,"providerId":header.provider_id,"softwareCount":header.plans.len(),
+        Ok(Self::header_summary(header))
+    }
+
+    fn header_summary(header: &NativeSetHeader) -> Value {
+        json!({
+            "planSetId":header.plan_set_id,"providerId":header.provider_id,"softwareCount":header.plans.len(),
             "appCount":header.plans.len(),
             "canonicalAppCount":header.root_summary.as_ref().map(|summary|summary.canonical_app_count),
             "rootCount":header.root_summary.as_ref().map(|summary|summary.count),
@@ -1315,7 +1370,7 @@ impl FrozenNativePlanStore {
             "fileCapture":"at_each_child_first_execution",
             "retryStorage":header.retry_storage_policy,
             "selectionFrozen":"software_instances_source_identities_and_exact_approved_roots",
-        }))
+        })
     }
 
     pub fn admission(&self, id: Uuid) -> Result<Option<NativeSetAdmission>> {
@@ -1540,43 +1595,87 @@ impl FrozenNativePlanStore {
         )
     }
 
-    /// Read-only, fixed-size recovery reporting. No tracker call, provider
-    /// access or replacement work is necessary to display an original-work gap.
-    pub fn reconciliation(&self, plan: &FrozenNativePlan) -> Result<Option<ReconciliationGap>> {
+    pub fn group_reconciliation(&self, parent: &FrozenPlanSet) -> Result<(usize, bool)> {
         let _gate = self
             .gate
             .lock()
             .map_err(|_| anyhow::anyhow!("Native plan store lock failed"))?;
-        let root = self.set_root(plan.plan_set_id)?;
+        let root = self.set_root(parent.operation_id)?;
+        let names: BTreeSet<_> = root
+            .direct_names()?
+            .into_iter()
+            .filter(|name| name.starts_with("gap-"))
+            .collect();
+        let mut count = 0;
+        let mut settled = true;
+        if !names.is_empty() {
+            for child in parent.children() {
+                if let Some(gap) = self.read_gap(
+                    &root,
+                    parent.operation_id,
+                    child.source_id,
+                    &child.native_plan_digest,
+                    Some(&names),
+                )? {
+                    count += 1;
+                    settled &= gap.baseline_marked_dirty && gap.source_known_drained;
+                }
+            }
+        }
+        Ok((count, settled))
+    }
+
+    /// Read-only, fixed-size recovery reporting. No tracker call, provider
+    /// access or replacement work is necessary to display an original-work gap.
+    pub fn reconciliation(
+        &self,
+        set: Uuid,
+        child: &FrozenChildPlan,
+    ) -> Result<Option<ReconciliationGap>> {
+        let _gate = self
+            .gate
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Native plan store lock failed"))?;
+        let root = self.set_root(set)?;
+        self.read_gap(&root, set, child.source_id, &child.native_plan_digest, None)
+    }
+
+    fn read_gap(
+        &self,
+        root: &SafeRoot,
+        set: Uuid,
+        source: Uuid,
+        digest: &str,
+        present: Option<&BTreeSet<String>>,
+    ) -> Result<Option<ReconciliationGap>> {
         let names = [
-            format!("gap-settled-{}.json", plan.source_id),
+            format!("gap-settled-{source}.json"),
             format!(
                 "gap-{}-{:?}.json",
-                plan.source_id,
+                source,
                 ReconciliationGapKind::MissingOriginalWork
             ),
             format!(
                 "gap-{}-{:?}.json",
-                plan.source_id,
+                source,
                 ReconciliationGapKind::SourceAuthentication
             ),
             format!(
                 "gap-{}-{:?}.json",
-                plan.source_id,
+                source,
                 ReconciliationGapKind::TrackerFinalization
             ),
         ];
         for (index, name) in names.iter().enumerate() {
-            if let Some(gap) = self.read::<ReconciliationGap>(
-                &root,
-                name,
-                plan.plan_set_id,
-                "gap",
-                MAX_EXECUTION_BYTES,
-            )? {
+            if present.is_some_and(|files| !files.contains(name)) {
+                continue;
+            }
+            if let Some(gap) =
+                self.read::<ReconciliationGap>(root, name, set, "gap", MAX_EXECUTION_BYTES)?
+            {
                 ensure!(
-                    gap.source_id == plan.source_id
-                        && gap.native_plan_digest == plan.digest()?
+                    gap.source_id == source
+                        && gap.native_plan_digest == digest
                         && (index != 0 || gap.baseline_marked_dirty && gap.source_known_drained),
                     "Native reconciliation record changed its original child identity"
                 );
@@ -1588,12 +1687,8 @@ impl FrozenNativePlanStore {
 
     fn ids_locked(&self) -> Result<Vec<Uuid>> {
         let mut result = BTreeSet::new();
-        for entry in self.root.entries()? {
-            if entry.is_directory && !entry.relative_path.contains('/') {
-                let raw = entry
-                    .relative_path
-                    .strip_prefix("set-")
-                    .context("Unknown native batch plan directory")?;
+        for name in self.root.direct_names()? {
+            if let Some(raw) = name.strip_prefix("set-") {
                 let id = Uuid::parse_str(raw)?;
                 ensure!(id.to_string() == raw, "Noncanonical native plan set ID");
                 result.insert(id);
@@ -1800,52 +1895,24 @@ impl FrozenNativePlanStore {
     }
 }
 
-fn history_file_stamp(file: &File) -> Result<quicksave_platform::FileStamp> {
-    let metadata = file.metadata()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            (0..1_000_000_000).contains(&metadata.mtime_nsec())
-                && (0..1_000_000_000).contains(&metadata.ctime_nsec()),
-            "Native history metadata timestamp is invalid"
-        );
-        Ok(quicksave_platform::FileStamp {
-            device: metadata.dev(),
-            file_id: [metadata.ino(), 0],
-            size: metadata.len(),
-            modified_seconds: metadata.mtime(),
-            modified_nanoseconds: metadata.mtime_nsec() as u32,
-            changed_seconds: metadata.ctime(),
-            changed_nanoseconds: metadata.ctime_nsec() as u32,
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = metadata;
-        bail!("Native history metadata-frame validation is unsupported on this platform")
-    }
-}
 fn history_root_stamp(root: &SafeRoot) -> Result<quicksave_platform::FileStamp> {
-    history_file_stamp(&root.clone_root_directory_handle()?)
+    quicksave_platform::directory_stamp(&root.clone_root_directory_handle()?)
 }
 fn history_files(root: &SafeRoot) -> Result<BTreeMap<String, quicksave_platform::FileStamp>> {
-    let entries = root.entries()?;
+    let entries = root.direct_names()?;
     ensure!(
         entries.len() <= HISTORY_RECORD_LIMIT,
         "Native history journal exceeds its record bound"
     );
     let mut files = BTreeMap::new();
-    for entry in entries {
+    for name in entries {
         ensure!(
-            !entry.is_directory
-                && !entry.relative_path.contains('/')
-                && entry.relative_path.len() <= 160,
+            name.len() <= 160,
             "Native history contains an unexpected nested/oversized record"
         );
-        let (file, stamp) = root.read_file(&entry.relative_path)?;
+        let (file, stamp) = root.read_file(&name)?;
         verify_private_file(&file)?;
-        files.insert(entry.relative_path, stamp);
+        files.insert(name, stamp);
     }
     Ok(files)
 }
@@ -1884,60 +1951,15 @@ fn history_ledger_payload(
     cached: &mut CachedHistory,
 ) -> Result<()> {
     match kind {
-        "binding" => {
-            ensure!(
-                name == "binding.json"
-                    && payload["operationId"] == cached.metadata.plan_set_id.to_string()
-                    && payload["kind"] == "upload"
-                    && payload["intent"] == serde_json::to_value(cached.metadata.selection)?
-                    && payload["providerId"] == cached.metadata.provider_id
-                    && payload["providerScope"] == cached.provider_digest
-                    && payload["authorityRevision"] == cached.metadata.root_digest
-                    && payload["createdAt"] == cached.metadata.created_at
-                    && payload["jobs"] == cached.job_references,
-                "Native history metadata frame belongs to another signed ledger/root digest"
-            );
-        }
-        "job" => {
-            let job: FrozenJobPlan = serde_json::from_value(payload)?;
-            let reference = cached
-                .job_references
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|reference| reference["jobId"] == job.job_id.to_string())
-                .context("Native history journal added an unapproved job")?;
-            ensure!(
-                name == format!("job-{}.json", job.job_id)
-                    && reference["children"].as_u64() == Some(job.children.len() as u64)
-                    && reference["digest"]
-                        == blake3::hash(&serde_json::to_vec(&job)?)
-                            .to_hex()
-                            .to_string(),
-                "Native history job differs from its original signed binding"
-            );
-            for child in &job.children {
-                let expected = cached
-                    .metadata
-                    .children
-                    .iter()
-                    .find(|known| known.source_id == child.source_id)
-                    .context("Native history job added an unapproved source")?;
-                ensure!(
-                    fingerprint(&serde_json::to_value(child)?)? == expected.frozen_child_digest,
-                    "Native history job changed a frozen child/root/provider identity"
-                );
-            }
-        }
         "control" => {
-            let control: HistoryControl = serde_json::from_value(payload)?;
+            let control: ControlRecord = serde_json::from_value(payload)?;
             ensure!(
                 control.sequence > 0
                     && control.sequence <= MAX_CONTROL_RECORDS
                     && name == format!("control-{:04}.json", control.sequence)
-                    && matches!(control.desired.as_str(), "run" | "cancel")
                     && control.retry_source_ids.len() <= MAX_APPS_PER_PLAN
-                    && (control.desired != "cancel" || control.retry_source_ids.is_empty())
+                    && (control.desired != DesiredState::Cancel
+                        || control.retry_source_ids.is_empty())
                     && control
                         .retry_source_ids
                         .iter()
@@ -2011,7 +2033,7 @@ fn history_finish(cached: &mut CachedHistory) -> Result<()> {
             .get(sequence)
             .context("Native history retry admission lost its original signed control")?;
         ensure!(
-            control.desired == "run"
+            control.desired == DesiredState::Run
                 && control.retry_source_ids.contains(source)
                 && cached.captures.contains_key(source),
             "Native history retry lost its original capture/explicit retry scope"
@@ -2046,20 +2068,19 @@ fn history_finish(cached: &mut CachedHistory) -> Result<()> {
                 && cached.gaps.is_empty(),
         "Native work journal exists without its original signed group admission"
     );
-    cached.metadata.completed = cached.completions.len();
+    // Older groups also wrote completed-*.json. Authenticate those above,
+    // but the joined source/Tracker finalization is the actual receipt.
+    cached.metadata.completed = cached.finalizations.len();
     cached.metadata.captured = cached.captures.len();
-    cached.metadata.awaiting_finalization = cached.finalizations.len() - cached.completions.len();
     cached.metadata.reconciliation_gaps = cached.gaps.len();
     cached.metadata.settled_reconciliation_gaps = cached.settled_gaps.len();
     for child in &mut cached.metadata.children {
-        child.completed = cached.completions.contains_key(&child.source_id);
+        child.completed = cached.finalizations.contains_key(&child.source_id);
         child.captured = cached.captures.contains_key(&child.source_id);
     }
-    cached.metadata.cancel_requested = cached
-        .controls
-        .values()
-        .next_back()
-        .is_some_and(|control| control.desired == "cancel");
+    if let Some(control) = cached.controls.values().next_back() {
+        cached.metadata.cancel_requested = control.desired == DesiredState::Cancel;
+    }
     Ok(())
 }
 fn history_cache_size(cached: &CachedHistory) -> usize {
@@ -2079,7 +2100,6 @@ fn history_cache_size(cached: &CachedHistory) -> usize {
                 + child.software_id.as_ref().map_or(0, String::len)
                 + child.native_plan_digest.len()
                 + child.roots_fingerprint.len()
-                + child.frozen_child_digest.len()
                 + 384
         })
         .sum::<usize>();
@@ -2125,7 +2145,7 @@ pub fn provider_scope(provider: &Value) -> Result<Value> {
 }
 pub fn root_authority_revision(record: &Value) -> Result<String> {
     let mut scope = json!({
-        "softwareId":dto::id(record,"id")?,"appId":dto::id(record,"appId")?,
+        "softwareId":dto::id(record,"id")?,"appId":dto::catalog_id(record,"appId")?,
         "providerId":dto::id(record,"providerId")?,"roots":authority_roots(record)?,
         "trackingGrant":record.get("trackingGrant").context("Tracking grant missing")?,
     });
@@ -2222,15 +2242,19 @@ fn source_identity(identity: &Value) -> Result<Value> {
         object.keys().all(|key| allowed.contains(&key.as_str())),
         "Original source identity has unsupported/private fields"
     );
-    dto::id(identity, "app_id")?;
+    dto::catalog_id(identity, "app_id")?;
     dto::bounded(identity, 16 * 1024)?;
     non_secret(identity)?;
     Ok(identity.clone())
 }
 pub fn fingerprint(value: &Value) -> Result<String> {
-    Ok(blake3::hash(&canonical(value, MAX_NATIVE_SET_BYTES)?)
-        .to_hex()
-        .to_string())
+    canonical_digest(value, MAX_NATIVE_SET_BYTES)
+}
+fn canonical_digest(value: &Value, max: usize) -> Result<String> {
+    dto::bounded(value, max)?;
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    dto::fingerprint(&sorted)
 }
 pub fn checked_digest(value: &str) -> Result<()> {
     ensure!(
@@ -2284,10 +2308,10 @@ fn non_secret(value: &Value) -> Result<()> {
     visit(value)
 }
 fn signature_scope(value: &Value, max: usize) -> Result<Value> {
-    let bytes = canonical(value, max)?;
+    let digest = canonical_digest(value, max)?;
     Ok(
         json!({"domain":DOMAIN,"setId":value["setId"],"name":value["name"],"kind":value["kind"],
-        "digest":blake3::hash(&bytes).to_hex().to_string()}),
+        "digest":digest}),
     )
 }
 fn signature_envelope(value: &Value) -> Result<()> {
@@ -2333,21 +2357,9 @@ fn signature_envelope(value: &Value) -> Result<()> {
 }
 fn canonical(value: &Value, max: usize) -> Result<Vec<u8>> {
     dto::bounded(value, max)?;
-    fn sorted(value: &Value) -> Value {
-        match value {
-            Value::Object(object) => {
-                let mut result: serde_json::Map<String, Value> = object
-                    .iter()
-                    .map(|(key, value)| (key.clone(), sorted(value)))
-                    .collect();
-                result.sort_keys();
-                Value::Object(result)
-            }
-            Value::Array(values) => Value::Array(values.iter().map(sorted).collect()),
-            _ => value.clone(),
-        }
-    }
-    Ok(serde_json::to_vec(&sorted(value))?)
+    let mut sorted = value.clone();
+    sorted.sort_all_objects();
+    Ok(serde_json::to_vec(&sorted)?)
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()

@@ -1,5 +1,6 @@
 //! Local Unix-socket JSON-RPC. Never exposed to the public internet.
 
+#[cfg(unix)]
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -7,7 +8,9 @@ use chrono::{DateTime, Utc};
 use noland_state_core::metrics::MetricsSnapshot;
 use noland_state_core::*;
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use uuid::Uuid;
 
@@ -80,6 +83,7 @@ pub trait RpcHandler: Send + Sync {
 /// Calls one newline-framed RPC method over a Unix socket.
 ///
 /// The caller owns timeout policy and can wrap this future in `tokio::time::timeout`.
+#[cfg(unix)]
 pub async fn call(
     path: &Path,
     method: &str,
@@ -132,6 +136,7 @@ pub async fn call(
         .ok_or_else(|| StateError::Invalid("RPC response contained no result".into()))
 }
 
+#[cfg(unix)]
 pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
     if path.exists() {
         let _ = std::fs::remove_file(path);
@@ -148,6 +153,7 @@ pub async fn bind_socket(path: &Path) -> Result<UnixListener> {
     Ok(listener)
 }
 
+#[cfg(unix)]
 pub async fn serve_connection<H>(mut stream: UnixStream, handler: H) -> Result<()>
 where
     H: RpcHandler,

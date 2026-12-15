@@ -342,7 +342,7 @@ impl AdmissionFixture {
                 path: "save.dat".into(),
                 kind: "file".into(),
                 size: stamp.size,
-                stamp,
+                stamp: stamp.into(),
                 link_target_hash: None,
             }],
             calls: AtomicUsize::new(0),

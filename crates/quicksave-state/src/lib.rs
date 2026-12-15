@@ -46,8 +46,8 @@ pub use model::{
 pub use provider::ProviderSetup;
 pub use tracking_reconcile::{TrackingReconcileBuilder, TrackingReconcileSigner};
 pub use vault::{
-    CredentialVault, MemoryVault, NativeVault, DEVICE_KEY_ACCOUNT, QUICKSAVE_VAULT_SERVICE,
-    REPOSITORY_KEY_ACCOUNT,
+    fresh_mac_workspace, CredentialVault, MemoryVault, NativeVault, DEVICE_KEY_ACCOUNT,
+    QUICKSAVE_VAULT_SERVICE, REPOSITORY_KEY_ACCOUNT,
 };
 
 use anyhow::{bail, ensure, Context, Result};
@@ -593,15 +593,32 @@ impl WorkspaceStore {
         self.native_document_mac(b"QuickSave/native-operation-ledger/v1\0", bytes, false)
     }
 
+    /// Verify the native key once for the four independent same-owner retry
+    /// derivations. No key or authority is cached across operations.
+    pub fn retry_owner_macs_existing(&self, messages: [&[u8]; 4]) -> Result<[[u8; 32]; 4]> {
+        self.native_document_macs(b"QuickSave/native-operation-ledger/v1\0", messages, false)
+    }
+
     fn native_document_mac(
         &self,
         domain: &[u8],
         bytes: &[u8],
         create_key: bool,
     ) -> Result<[u8; 32]> {
+        Ok(self.native_document_macs(domain, [bytes], create_key)?[0])
+    }
+
+    fn native_document_macs<const N: usize>(
+        &self,
+        domain: &[u8],
+        messages: [&[u8]; N],
+        create_key: bool,
+    ) -> Result<[[u8; 32]; N]> {
         use hmac::{Hmac, Mac};
         ensure!(
-            bytes.len() <= 512 * 1024 * 1024,
+            messages
+                .iter()
+                .all(|bytes| bytes.len() <= 512 * 1024 * 1024),
             "native authority document exceeds 512 MiB"
         );
         // Native root identities bind a vault-shared device key to this exact
@@ -644,14 +661,16 @@ impl WorkspaceStore {
         mac.update(&identity.device.to_le_bytes());
         mac.update(&identity.file_id[0].to_le_bytes());
         mac.update(&identity.file_id[1].to_le_bytes());
-        mac.update(&(bytes.len() as u64).to_le_bytes());
-        mac.update(bytes);
+        let result = messages.map(|bytes| {
+            let mut message_mac = mac.clone();
+            message_mac.update(&(bytes.len() as u64).to_le_bytes());
+            message_mac.update(bytes);
+            message_mac.finalize().into_bytes().into()
+        });
         ensure!(
             self.inner.data_root.identity()? == identity,
             "native workspace identity changed during authentication"
         );
-        let mut result = [0u8; 32];
-        result.copy_from_slice(&mac.finalize().into_bytes());
         Ok(result)
     }
 
@@ -780,6 +799,7 @@ impl WorkspaceStore {
             repository_key_ref: record.repository_key_ref.clone(),
             credentials: credentials.clone(),
             provider_fields: fields,
+            verified_drive: None,
         };
         // Validate exact adapter/session shape locally, without provider I/O.
         let mut validation_session = secret.session("configure")?;
@@ -980,7 +1000,10 @@ impl WorkspaceStore {
             let mut grants = Vec::new();
             for software in &mut document.software {
                 if software.provider_id.as_deref() == Some(id) {
-                    grants.push(authority_account("autosave", &json!({"softwareId":software.id}))?);
+                    grants.push(authority_account(
+                        "autosave",
+                        &json!({"softwareId":software.id}),
+                    )?);
                     affected.push(software.id.clone());
                     software.autosave = false;
                     software.autosave_grant = None;
@@ -988,7 +1011,9 @@ impl WorkspaceStore {
             }
             if !grants.is_empty() {
                 let accounts = grants.iter().collect::<std::collections::BTreeSet<_>>();
-                self.inner.verified_grants.lock()
+                self.inner
+                    .verified_grants
+                    .lock()
                     .map_err(|_| anyhow::anyhow!("authority cache poisoned"))?
                     .retain(|_, (account, _)| !accounts.contains(account));
             }
@@ -1003,7 +1028,10 @@ impl WorkspaceStore {
     pub fn provider_record(&self, id: &str) -> Result<Value> {
         validate_id(id)?;
         let document = self.document()?;
-        let provider = document.providers.iter().find(|provider| provider.id == id)
+        let provider = document
+            .providers
+            .iter()
+            .find(|provider| provider.id == id)
             .context("provider not found")?;
         Ok(serde_json::to_value(provider)?)
     }
@@ -1075,6 +1103,7 @@ impl WorkspaceStore {
                     repository_key_ref: record.repository_key_ref.clone(),
                     credentials: std::mem::take(&mut import.credentials),
                     provider_fields: std::mem::take(&mut import.fields),
+                    verified_drive: None,
                 };
                 let mut validation_session = secret.session("import")?;
                 zeroize_json(&mut validation_session);
@@ -1089,6 +1118,46 @@ impl WorkspaceStore {
     /// Native bridge only. Includes guarded No Land session JSON, never a UI DTO.
     pub fn provider_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess> {
         self.provider_access_inner(id, operation_id, None)
+    }
+
+    /// Persist the folder resolved by the native Drive client under the exact
+    /// OAuth session that performed the lookup. A refresh or reauthorization
+    /// that races the lookup invalidates the write.
+    pub fn pin_verified_drive_destination(
+        &self,
+        access: &ProviderAccess,
+        destination: noland_rclone_adapter::VerifiedDriveDestination,
+    ) -> Result<()> {
+        let operation = access.session["operation_id"]
+            .as_str()
+            .context("Drive setup operation is missing")?;
+        self.transaction_with_secrets(|document, vault| {
+            let provider = document
+                .providers
+                .iter()
+                .find(|provider| {
+                    provider.id == access.provider_id
+                        && provider.kind == "google_drive"
+                        && provider.origin == "quicksave"
+                        && provider.source_profile_id.is_none()
+                        && provider.status != "disconnected"
+                        && !provider.read_only
+                })
+                .context("Approved Drive setup profile is missing")?;
+            let mut secret = self.read_secret_with_access(vault, provider)?;
+            let mut expected = secret.session(operation)?;
+            let matches = expected == access.session && !access.read_only;
+            zeroize_json(&mut expected);
+            ensure!(matches, "Drive setup authority changed during lookup");
+            ensure!(
+                secret.verified_drive.is_none(),
+                "Drive destination is already pinned"
+            );
+            secret.verified_drive = Some(destination);
+            let mut validation = secret.session(operation)?;
+            zeroize_json(&mut validation);
+            self.write_secret(vault, &provider.credential_ref, &secret)
+        })
     }
 
     /// Compare the approved profile under the same lock as the private session
@@ -1181,14 +1250,17 @@ impl WorkspaceStore {
     }
 
     pub fn provider_writable(&self, id: &str) -> Result<bool> {
-        let document = self.document()?;
-        let Some(provider) = document.providers.iter().find(|provider| provider.id == id) else {
-            return Ok(false);
-        };
-        if provider.status != "connected" || provider.read_only {
-            return Ok(false);
-        }
-        self.with_snapshot_secrets(&document, |vault| {
+        // Receipt publication and watcher writes may run concurrently. Resolve
+        // the profile and its vault binding under one lock, rather than comparing
+        // two whole workspace versions across an unlocked interval.
+        self.transaction_with_secrets(|document, vault| {
+            let Some(provider) = document.providers.iter().find(|provider| provider.id == id)
+            else {
+                return Ok(false);
+            };
+            if provider.status != "connected" || provider.read_only {
+                return Ok(false);
+            }
             Ok(!self.read_secret_with_access(vault, provider)?.read_only)
         })
     }
@@ -1249,7 +1321,9 @@ impl WorkspaceStore {
         let healthy = listed
             && accessible
             && report.get("error").is_none_or(Value::is_null)
-            && if empty {
+            && if report["connectionVerified"] == true {
+                can_read == Some(true) && report["canWrite"] == true
+            } else if empty {
                 // An actual readonly API list + absent repository head authenticates
                 // a new empty root without inventing a successful decrypt/read.
                 can_read == Some(false) && key_verified == Some(false)
@@ -1615,6 +1689,12 @@ impl WorkspaceStore {
     }
 
     pub fn verify_tracking_grant(&self, software_id: &str) -> Result<bool> {
+        Ok(self.verified_tracking_record(software_id)?.is_some())
+    }
+
+    /// Return the record covered by this admission, without reopening the
+    /// workspace and potentially handing back a different revision.
+    pub fn verified_tracking_record(&self, software_id: &str) -> Result<Option<StateSoftware>> {
         // Execution admission must not race a cooperating metadata writer
         // between snapshot verification and its end check. Hold one read scope,
         // without publishing state or relaxing the metadata-UI snapshot checks.
@@ -1626,21 +1706,22 @@ impl WorkspaceStore {
             .map_err(|_| anyhow::anyhow!("workspace state lock poisoned"))?;
         let locked = self.inner.file.lock()?;
         let bytes = locked.read()?.context("workspace state disappeared")?;
-        let document = decode_document(&bytes)?;
-        let software = document
+        let mut document = decode_document(&bytes)?;
+        let index = document
             .software
             .iter()
-            .find(|software| software.id == software_id)
+            .position(|software| software.id == software_id)
             .context("software not found")?;
+        let software = &document.software[index];
         let Some(signature) = &software.tracking_grant else {
-            return Ok(false);
+            return Ok(None);
         };
-        if software.authorization_pending
-            || !grant_signature_well_formed(signature)?
-            || grant::tracking_scope(software).is_err()
-        {
-            return Ok(false);
+        if software.authorization_pending || !grant_signature_well_formed(signature)? {
+            return Ok(None);
         }
+        let Ok(scope) = grant::tracking_scope(software) else {
+            return Ok(None);
+        };
         let binding = self.encrypted_workspace_binding()?;
         let encrypted = if document.encrypted_secrets.is_some() {
             Some(secret_store::LockedSecretAccess::new(
@@ -1659,7 +1740,7 @@ impl WorkspaceStore {
             Some(access) => access,
             None => &legacy,
         };
-        let verified = self.verify_tracking_in_document(vault, &document, software_id)?;
+        let verified = self.verify_tracking_scope(vault, &document, software, &scope, signature)?;
         // External writers that ignore the OS lock still cannot publish an
         // authority result for a replaced/edited document or workspace.
         ensure!(
@@ -1667,7 +1748,7 @@ impl WorkspaceStore {
                 && locked.read()?.as_deref() == Some(bytes.as_slice()),
             MetadataProjectionChanged
         );
-        Ok(verified)
+        Ok(verified.then(|| document.software.swap_remove(index)))
     }
 
     fn verify_tracking_in_document(
@@ -1690,7 +1771,18 @@ impl WorkspaceStore {
         let Ok(scope) = grant::tracking_scope(software) else {
             return Ok(false);
         };
-        if !self.verify_bound(vault, document, &scope, signature)? {
+        self.verify_tracking_scope(vault, document, software, &scope, signature)
+    }
+
+    fn verify_tracking_scope(
+        &self,
+        vault: &dyn SecretAccess,
+        document: &WorkspaceDocument,
+        software: &StateSoftware,
+        scope: &Value,
+        signature: &Value,
+    ) -> Result<bool> {
+        if !self.verify_bound(vault, document, scope, signature)? {
             return Ok(false);
         }
         if let Some(enrollment) = &software.auto_enrollment {
@@ -1795,6 +1887,26 @@ impl WorkspaceStore {
     }
 
     pub fn verify_autosave_grant(&self, software_id: &str, provider_id: &str) -> Result<bool> {
+        self.verify_autosave_binding(software_id, provider_id, None)
+    }
+
+    /// Compare the queued work to the same signed row and provider whose
+    /// authority we verify, without reopening the vault for each frozen MAC.
+    pub fn verify_frozen_autosave_grant(
+        &self,
+        software_id: &str,
+        provider_id: &str,
+        authorization: &Value,
+    ) -> Result<bool> {
+        self.verify_autosave_binding(software_id, provider_id, Some(authorization))
+    }
+
+    fn verify_autosave_binding(
+        &self,
+        software_id: &str,
+        provider_id: &str,
+        frozen: Option<&Value>,
+    ) -> Result<bool> {
         self.transaction_with_secrets(|document, vault| {
             let software = document
                 .software
@@ -1828,6 +1940,14 @@ impl WorkspaceStore {
             let Ok(scope) = grant::autosave_scope(software, provider) else {
                 return Ok(false);
             };
+            if frozen.is_some_and(|work| {
+                work["trackingScope"] != tracking_scope
+                    || work["autosaveScope"] != scope
+                    || &work["trackingGrant"] != tracking_signature
+                    || &work["autosaveGrant"] != signature
+            }) {
+                return Ok(false);
+            }
             if !self.verify_bound(vault, document, &scope, signature)? {
                 return Ok(false);
             }

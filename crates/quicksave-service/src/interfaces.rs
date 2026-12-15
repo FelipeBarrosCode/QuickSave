@@ -92,9 +92,22 @@ pub trait ServiceStore: Send + Sync + 'static {
 /// acceptance must return an operation ID with a retained native journal.
 pub trait ServiceEngine: Send + Sync + 'static {
     #[cfg(unix)]
-    fn retry_storage_supported(&self) -> bool { false }
+    fn register_group_child(
+        &self,
+        _child: uuid::Uuid,
+        registration: Value,
+    ) -> NativeFuture<'_, Value> {
+        self.call("register", None, registration)
+    }
     #[cfg(unix)]
-    fn retry_provider_binding(&self, access: &ProviderAccess) -> Result<quicksave_noland::retry_control::RetryProviderBinding> {
+    fn retry_storage_supported(&self) -> bool {
+        false
+    }
+    #[cfg(unix)]
+    fn retry_provider_binding(
+        &self,
+        access: &ProviderAccess,
+    ) -> Result<quicksave_noland::retry_control::RetryProviderBinding> {
         quicksave_noland::retry_control::retry_provider_binding(access)
     }
     #[cfg(unix)]
@@ -102,8 +115,11 @@ pub trait ServiceEngine: Send + Sync + 'static {
         anyhow::bail!("Native retry root authority unavailable")
     }
     #[cfg(unix)]
-    fn bind_retry_operation(&self, _operation: uuid::Uuid,
-        _approval: Arc<dyn quicksave_noland::retry_control::NativeRetryApproval>) -> Result<()> {
+    fn bind_retry_operation(
+        &self,
+        _operation: uuid::Uuid,
+        _approval: Arc<dyn quicksave_noland::retry_control::NativeRetryApproval>,
+    ) -> Result<()> {
         anyhow::bail!("Native retry operation authority unavailable")
     }
     #[cfg(unix)]
@@ -128,7 +144,9 @@ pub trait ServiceEngine: Send + Sync + 'static {
     }
     #[cfg(unix)]
     fn verify_ordinary_retry_commit<'a>(&'a self, _binding: &'a Value) -> NativeFuture<'a, ()> {
-        Box::pin(async { anyhow::bail!("Original ordinary capture commit verification unavailable") })
+        Box::pin(async {
+            anyhow::bail!("Original ordinary capture commit verification unavailable")
+        })
     }
     #[cfg(windows)]
     fn retry_windows_capture(
@@ -157,6 +175,10 @@ pub trait ServiceEngine: Send + Sync + 'static {
         _guard: PublishGuard,
     ) -> NativeFuture<'_, ()> {
         Box::pin(async { anyhow::bail!("Ordinary Unix completion recovery unavailable") })
+    }
+    #[cfg(windows)]
+    fn windows_capture_lookup(&self, _operation: uuid::Uuid) -> Result<Option<Value>> {
+        Ok(None)
     }
     #[cfg(windows)]
     fn original_windows_completion_ready(&self, _operation: uuid::Uuid) -> NativeFuture<'_, bool> {
@@ -285,7 +307,11 @@ pub trait ServiceTracking: Send + Sync + 'static {
     fn call(&self, method: &str, input: &Value) -> Result<Value>;
     /// Hold native Tracker ownership through the durable provider update, then
     /// invalidate affected in-memory autosave entries without saving them again.
-    fn disconnect_provider(&self, _provider: &str, commit: Box<dyn FnOnce() -> Result<Value> + '_>) -> Result<Value> {
+    fn disconnect_provider(
+        &self,
+        _provider: &str,
+        commit: Box<dyn FnOnce() -> Result<Value> + '_>,
+    ) -> Result<Value> {
         commit()
     }
     fn materialize_with_progress(
@@ -296,6 +322,10 @@ pub trait ServiceTracking: Send + Sync + 'static {
         self.call("materialize_bundles", input)
     }
     fn pin_scope(&self, record: &Value) -> Result<Arc<dyn SourceGuard>>;
+    #[cfg(unix)]
+    fn release_failed_upload(&self, _work: &str, _generation: u64) -> Result<()> {
+        Ok(())
+    }
     /// Verify this source's local index for review, independently of other scans.
     /// An exact source DB acknowledgement, when available, selects indexed
     /// capture; otherwise the worker uses the ordinary rooted reconciliation.
@@ -625,13 +655,16 @@ impl ServiceDiscovery for NativeDiscovery {
         let mut scope = self.scope.clone();
         if cfg!(target_os = "linux") {
             // Snap is optional and older policies do not include its launcher directory.
-            let snap = std::path::Path::new(quicksave_integrations::bundles::LINUX_SNAP_DESKTOP_DIRECTORY);
+            let snap =
+                std::path::Path::new(quicksave_integrations::bundles::LINUX_SNAP_DESKTOP_DIRECTORY);
             if !caps.iter().any(|base| base.path() == snap) {
                 scope.desktop_directories.retain(|path| path != snap);
             }
             // An optional Steam base must have its own consent pin. In
             // particular, don't reopen alias paths through a broader XDG base.
-            scope.steam_roots.retain(|path| caps.iter().any(|base| base.path() == path));
+            scope
+                .steam_roots
+                .retain(|path| caps.iter().any(|base| base.path() == path));
         }
         let exclusions = authority["excludedPaths"]
             .as_array()

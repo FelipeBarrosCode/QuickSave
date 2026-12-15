@@ -61,7 +61,16 @@ fn read_artifact(locator: &SourceLocator, artifact: &Artifact) -> Result<Value> 
 
 impl ReloadedSource {
     fn capture(h: &Harness, work: &Value, commit: bool) -> SourceLocator {
-        let actual = FixtureReceipt::capture(h, work); // The ONE actual source capture.
+        Self::capture_with_tracker(h, &h.tracker, work, commit)
+    }
+
+    fn capture_with_tracker(
+        h: &Harness,
+        tracker: &Tracker,
+        work: &Value,
+        commit: bool,
+    ) -> SourceLocator {
+        let actual = FixtureReceipt::capture_with_tracker(tracker, work);
         let provider = h
             .home
             .join(format!("isolated-provider-{}", uuid::Uuid::new_v4()));
@@ -239,7 +248,9 @@ fn original_native_work_survives_restart_and_confirms_old_bytes_without_recaptur
     let original = load(&h.tracker, &work).unwrap();
     let page = original.node_page(0, 500).unwrap();
     let full = original.full_scope_evidence().unwrap();
-    fs::write(root.join("slot"), b"new local bytes must stay dirty").unwrap();
+    h.mutate_root(&id, || {
+        fs::write(root.join("slot"), b"new local bytes must stay dirty").unwrap()
+    });
     h.tracker.scan_metadata(&id).unwrap(); // A REAL newer index, not removal of the mutation.
     assert_ne!(
         h.store.records.lock().unwrap()[&id]["bundleIndexSource"]["snapshotIdentity"],
@@ -312,11 +323,62 @@ fn original_native_work_survives_restart_and_confirms_old_bytes_without_recaptur
 }
 
 #[test]
-fn another_destination_completes_without_replacing_default_or_retained_work() {
+fn approved_fresh_capture_replaces_only_the_exact_idle_failed_work() {
     let h = full_harness();
     let root = h.root("source");
-    fs::write(root.join("save"), b"the same source for both providers").unwrap();
+    fs::write(root.join("save"), b"first selection").unwrap();
     let id = h.approve(&root);
+    let first = h
+        .tracker
+        .prepare_upload_scope(&id, "provider-a", None)
+        .unwrap();
+    let old = first["workId"].as_str().unwrap();
+    assert!(h
+        .tracker
+        .prepare_upload_scope_replacing_failed(&id, "provider-a", None, Some("different-work"),)
+        .is_err());
+    let reopened = restart(&h);
+    assert!(reopened
+        .prepare_upload_scope_replacing_failed(&id, "provider-a", None, Some("different-work"),)
+        .is_err());
+    let fresh = reopened
+        .prepare_upload_scope_replacing_failed(&id, "provider-a", None, Some(old))
+        .unwrap();
+    assert_ne!(fresh["workId"], first["workId"]);
+    assert!(load(&reopened, &first).is_err());
+    assert_eq!(load(&reopened, &fresh).unwrap().work().unwrap(), fresh);
+    let replacement = reopened
+        .prepare_upload_scope_replacing_failed(&id, "provider-a", None, fresh["workId"].as_str())
+        .unwrap();
+    assert_ne!(replacement["workId"], fresh["workId"]);
+    assert!(load(&reopened, &fresh).is_err());
+    reopened
+        .release_failed_upload(
+            replacement["workId"].as_str().unwrap(),
+            replacement["generation"].as_u64().unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        load(&reopened, &replacement).unwrap().work().unwrap(),
+        replacement
+    );
+}
+
+#[test]
+fn another_destination_completes_without_replacing_default_or_retained_work() {
+    let h = full_harness();
+    let base = h.root("apps");
+    let root = h.root("apps/Source.app");
+    fs::write(root.join("save"), b"the same source for both providers").unwrap();
+    let id = id_from(&materialize(
+        &h,
+        &base,
+        &[indexed_candidate(
+            "synthetic.destination",
+            "native:destination",
+            &root,
+        )],
+    ));
     h.tracker
         .configure_autosave(&id, "provider-a", true)
         .unwrap();
@@ -346,8 +408,9 @@ fn another_destination_completes_without_replacing_default_or_retained_work() {
         "provider-b"
     );
     assert_eq!(load(&reopened, &first).unwrap().work().unwrap(), first);
+    let locator = ReloadedSource::capture_with_tracker(&h, &reopened, &second, true);
     reopened
-        .accept_capture_receipt(work, actual_committed_fixture(&h, &second))
+        .accept_capture_receipt(work, ReloadedSource::reload(&locator).unwrap())
         .unwrap();
     assert_eq!(
         reopened.verify_capture_receipt(work).unwrap()["verified"],
@@ -511,6 +574,7 @@ fn prepared_checkpoint_recovery_is_not_a_json_completion_or_a_new_capture() {
 fn corrupt_frames_revoked_authority_provider_or_source_key_never_install_recovered_work() {
     for failure in [
         "frame",
+        "frozen_index",
         "tracking",
         "provider",
         "source_key",
@@ -529,6 +593,13 @@ fn corrupt_frames_revoked_authority_provider_or_source_key_never_install_recover
         let before = reopened.performance_counters();
         let before_baseline = h.store.records.lock().unwrap()[&id]["baseline"].clone();
         match failure {
+            "frozen_index" => {
+                let record = &h.store.records.lock().unwrap()[&id];
+                let name = record["bundleIndexSource"]["index"]["name"]
+                    .as_str()
+                    .unwrap();
+                fs::write(reopened.shared.policy.bundle_dir().join(name), b"{}").unwrap();
+            }
             "frame" => {
                 let name = h.store.records.lock().unwrap()[&id]["pendingWork"]["name"]
                     .as_str()
@@ -577,8 +648,12 @@ fn recovered_partial_work_preserves_unselected_baseline_and_original_selection()
     let id = h.approve(&root);
     let initial = h.tracker.begin_upload(&id, "provider-a", None).unwrap();
     h.finish(&initial, true);
-    fs::write(root.join("chosen"), b"original new chosen").unwrap();
-    fs::write(root.join("unselected"), b"new unselected dirt").unwrap();
+    h.mutate_root(&id, || {
+        fs::write(root.join("chosen"), b"original new chosen").unwrap()
+    });
+    h.mutate_root(&id, || {
+        fs::write(root.join("unselected"), b"new unselected dirt").unwrap()
+    });
     h.tracker.scan_metadata(&id).unwrap();
     let file = h.tracker.file_listing(&id, None, 10).unwrap()["files"]
         .as_array()
@@ -635,7 +710,9 @@ fn explicit_failed_metadata_only_work_retires_only_its_native_ref_and_preserves_
     let initial = h.tracker.begin_upload(&id, "provider-a", None).unwrap();
     h.finish(&initial, true);
     let previous = h.store.records.lock().unwrap()[&id].clone();
-    fs::write(root.join("data"), b"new bytes not yet captured by a source").unwrap();
+    h.mutate_root(&id, || {
+        fs::write(root.join("data"), b"new bytes not yet captured by a source").unwrap();
+    });
     let work = h
         .tracker
         .prepare_upload_scope(&id, "provider-a", None)

@@ -6,9 +6,13 @@ license.workspace = true
 autobins = false
 
 [features]
+default = ["noland-observer/linux-bpf"]
 # Native clients have explicit approved roots and a non-authoritative watcher.
 # The default remote agent retains its ordinary Linux observer.
 native-host = ["noland-observer/native-host"]
+# Fixture producers for records written before the streaming replacement.
+# Enabled only by downstream dev-dependencies, never by the desktop.
+historical-test-fixtures = []
 
 [dependencies]
 async-trait.workspace = true
@@ -42,6 +46,9 @@ zstd.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+quicksave-platform = { path = "../../../crates/quicksave-platform" }
 
 [dev-dependencies]
 sha2.workspace = true

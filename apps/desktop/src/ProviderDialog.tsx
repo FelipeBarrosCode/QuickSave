@@ -84,7 +84,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
     const credentials: Record<string, string> = Object.create(null)
     for (const field of selected.fields) {
       const raw = values[field.name] ?? ''
-      const value = ['bucket', 'account_id', 'region'].includes(field.name) ? raw.trim() : raw
+      const value = ['bucket', 'account_id', 'region', 'client_id'].includes(field.name) ? raw.trim() : raw
       if (!value && !field.required) continue
       if (field.credential) credentials[field.name] = value
       else fields[field.name] = value

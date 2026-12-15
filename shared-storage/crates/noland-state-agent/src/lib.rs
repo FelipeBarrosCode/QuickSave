@@ -23,6 +23,7 @@ pub mod rpc_handler;
 pub mod seal;
 mod session_storage;
 mod storage_scope;
+pub use storage_scope::{bound_session_identity, repository_cache_digest, verified_drive_identity};
 mod transfer_workload;
 
 use std::path::PathBuf;
@@ -526,6 +527,7 @@ impl StateAgent {
         collector::spawn_background(self);
     }
 
+    #[cfg(unix)]
     pub async fn serve_rpc(self: &Arc<Self>) -> Result<()> {
         let listener = noland_rpc::bind_socket(&self.config.paths.rpc_socket).await?;
         tracing::info!(socket = %self.config.paths.rpc_socket.display(), "rpc listening");

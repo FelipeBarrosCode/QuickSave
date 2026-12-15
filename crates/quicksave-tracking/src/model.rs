@@ -563,17 +563,12 @@ impl Snapshot {
     pub(crate) fn identity_and_size(&self) -> Result<(String, u64)> {
         #[cfg(test)]
         SNAPSHOT_IDENTITY_PASSES.set(SNAPSHOT_IDENTITY_PASSES.get() + 1);
-        // A bounded streaming writer avoids another whole serialized index.
-        let mut hash = blake3::Hasher::new();
-        let written = {
-            let mut writer = HashWriter {
-                hash: &mut hash,
-                written: 0,
-            };
-            serde_json::to_writer(&mut writer, self)?;
-            writer.written
-        };
-        Ok((hash.finalize().to_hex().to_string(), written))
+        let (hash, written) = noland_state_core::compact_json::hash(
+            self,
+            MAX_BASELINE_BYTES,
+            "tracking snapshot exceeds metadata guard",
+        )?;
+        Ok((hash.to_hex().to_string(), written))
     }
 
     pub(crate) fn validate_content(&self, roots: &[ApprovedRoot]) -> Result<()> {
@@ -647,30 +642,6 @@ impl Snapshot {
 #[cfg(test)]
 thread_local! {
     pub(crate) static SNAPSHOT_IDENTITY_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-struct HashWriter<'a> {
-    hash: &'a mut blake3::Hasher,
-    written: u64,
-}
-impl std::io::Write for HashWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        let next = self
-            .written
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| std::io::Error::other("tracking metadata size overflow"))?;
-        if next > MAX_BASELINE_BYTES {
-            return Err(std::io::Error::other(
-                "tracking snapshot exceeds metadata guard",
-            ));
-        }
-        self.hash.update(bytes);
-        self.written = next;
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -948,6 +919,16 @@ impl TrackedSoftware {
         )
     }
 
+    pub(crate) fn full_scope_capture_blocked(&self) -> bool {
+        (self.is_unassigned_source()
+            && (self.roots.is_empty()
+                || self.roots.iter().any(|root| root.allowed_files.is_some())))
+            || self
+                .auto_enrollment
+                .as_ref()
+                .is_some_and(crate::bundle::AutoEnrollment::has_failed_roots)
+    }
+
     pub(crate) fn tracking_scope(&self) -> Value {
         let mut scope = json!({
             "version": 1, "softwareId": self.id, "appId": self.app_id,
@@ -1029,8 +1010,7 @@ impl TrackedSoftware {
             "lastConfirmedUploadedGeneration": self.last_confirmed_uploaded_generation,
             "appRunning": self.app_running,
             "payloadReadability": "not_established",
-            "fullScopeCaptureBlocked": self.is_unassigned_source() || self.auto_enrollment.as_ref()
-                .is_some_and(crate::bundle::AutoEnrollment::has_failed_roots),
+            "fullScopeCaptureBlocked": self.full_scope_capture_blocked(),
             "bundle": self.bundle_index_source.as_ref().map(|source| source.sanitized())
         })
     }
@@ -1041,23 +1021,7 @@ pub fn is_unassigned_source(app_id: Option<&str>, has_app_evidence: bool) -> boo
     !has_app_evidence && app_id.is_some_and(is_manual_source_key)
 }
 
-fn is_manual_source_key(key: &str) -> bool {
-    let Some(suffix) = key.strip_prefix("quicksave.manual.") else {
-        return false;
-    };
-    let lowercase_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-    match suffix.len() {
-        64 => suffix.bytes().all(lowercase_hex),
-        36 => suffix.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                lowercase_hex(byte)
-            }
-        }),
-        _ => false,
-    }
-}
+use noland_state_core::native_scope::is_manual_source_key;
 
 /// Resolve a capture storage namespace from already-approved record fields.
 /// This validates the key, not the tracking grant. A manual key is not app evidence.
@@ -1080,14 +1044,7 @@ pub fn capture_storage_key<'a>(
     Ok(instance)
 }
 
-pub fn file_id(root_id: &str, relative_path: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(b"QuickSave logical file v1\0");
-    h.update(&(root_id.len() as u64).to_le_bytes());
-    h.update(root_id.as_bytes());
-    h.update(relative_path.as_bytes());
-    format!("file-{}", h.finalize().to_hex())
-}
+pub use noland_state_core::native_layout::tracking_file_id as file_id;
 
 pub(crate) fn validate_id(value: &str) -> Result<()> {
     ensure!(

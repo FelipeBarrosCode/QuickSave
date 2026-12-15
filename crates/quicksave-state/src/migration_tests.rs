@@ -124,6 +124,18 @@ fn missing_anchor_after_migration_never_generates_replacement_keys() {
         .delete(QUICKSAVE_VAULT_SERVICE, ENCRYPTED_VAULT_ACCOUNT)
         .unwrap();
     let before = vault.access_log().unwrap()["writes"].clone();
+    assert_eq!(
+        store.encrypted_storage_readiness().unwrap(),
+        json!({"ready": false, "issueCode": "missing_native_item"})
+    );
+    let approval = store.encrypted_vault_migration_scope().unwrap();
+    let error = store
+        .authorize_tracking_storage_scoped(
+            approval["generation"].as_u64().unwrap(),
+            approval["workspaceIdentity"].as_str().unwrap(),
+        )
+        .unwrap_err();
+    assert!(migration_error_message(&error).contains("encryption-key item could not be found"));
     assert!(store.grant_verify(&scope, &signature).is_err());
     assert!(store.grant_seal(&scope).is_err());
     assert_eq!(vault.access_log().unwrap()["writes"], before);

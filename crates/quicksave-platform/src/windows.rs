@@ -403,6 +403,19 @@ impl Root {
         Ok(directory)
     }
 
+    pub(crate) fn direct_names(&self) -> Result<Vec<String>> {
+        self.check()?;
+        Ok(directory_records(
+            &open_dot(self.file())?,
+            "",
+            &mut Budget::default(),
+            DirectoryRecordMode::Strict,
+        )?
+        .into_iter()
+        .map(|record| record.name)
+        .collect())
+    }
+
     pub(crate) fn entries(&self) -> Result<Vec<Entry>> {
         self.check()?;
         let mut entries = Vec::new();
@@ -544,7 +557,14 @@ impl Root {
         self.check()?;
         let mut entries = Vec::new();
         let mut budget = Budget::default();
-        self.walk_metadata(self.file(), "", 0, &mut entries, &mut budget, before_enumeration)?;
+        self.walk_metadata(
+            self.file(),
+            "",
+            0,
+            &mut entries,
+            &mut budget,
+            before_enumeration,
+        )?;
         self.check()?;
         entries.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
         Ok(entries)
@@ -595,7 +615,14 @@ impl Root {
                     EntryKind::File
                 };
                 if is_directory {
-                    self.walk_metadata(&child, &relative, depth + 1, output, budget, before_enumeration)?;
+                    self.walk_metadata(
+                        &child,
+                        &relative,
+                        depth + 1,
+                        output,
+                        budget,
+                        before_enumeration,
+                    )?;
                     ensure!(
                         metadata(&child, true)? == stamp,
                         "directory changed during metadata walk"
@@ -812,7 +839,7 @@ fn open_options_sharing(
     Ok(file)
 }
 
-fn metadata(file: &File, directory: bool) -> Result<FileStamp> {
+pub(crate) fn metadata(file: &File, directory: bool) -> Result<FileStamp> {
     Ok(rich_metadata(file, directory)?.stamp)
 }
 

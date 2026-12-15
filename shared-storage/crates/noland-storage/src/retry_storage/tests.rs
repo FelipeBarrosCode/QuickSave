@@ -17,6 +17,32 @@ fn master() -> MasterKey {
 fn key() -> JournalKey {
     JournalKey::from_native_secret(&[8; 32])
 }
+
+#[test]
+fn unused_creation_reservations_require_absence_and_never_release_observed_allocation() {
+    let budget = DiskBudget::new(Uuid::new_v4(), 4096, 8).unwrap();
+    let id = Uuid::new_v4();
+    let mut lease = budget.reserve(id, DiskKind::LocalPayload, 1024).unwrap();
+    assert!(lease
+        .release_uncreated(|| Err(noland_state_core::StateError::Conflict("present".into())))
+        .is_err());
+    assert_eq!(budget.usage().charged, 1024);
+    lease.reconcile(1).unwrap();
+    assert!(lease
+        .release_uncreated(|| panic!("allocated reservation must be rejected first"))
+        .is_err());
+    assert_eq!(budget.usage().charged, 1024);
+    let unused_id = Uuid::new_v4();
+    let mut unused = budget
+        .reserve(unused_id, DiskKind::LocalPayload, 512)
+        .unwrap();
+    // The native-absence callback is separately exercised by the pipeline tests.
+    unused.release_uncreated(|| Ok(())).unwrap();
+    assert_eq!(budget.usage().charged, 1024);
+    assert!(budget
+        .reserve(unused_id, DiskKind::LocalPayload, 512)
+        .is_err());
+}
 fn header() -> Header {
     Header {
         format: FORMAT.into(),

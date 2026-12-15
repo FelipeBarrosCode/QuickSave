@@ -83,8 +83,8 @@ Actions:
 - `add_folder` `{roots:[{path:string}],providerId?}` (exactly one native-picked folder; native confirmation pins and rechecks its directory identity)
 - `set_provider` `{softwareId,providerId}`
 - `set_autosave` `{softwareId,providerId,enabled}` (explicit persistent app scope; not available for Unassigned sources)
-- `upload` `{softwareId,providerId,fileIds?:string[]}` (absent list requests whole approved app scope only; Unassigned requires a nonempty exact selection and produces a `Custom` backup)
-- `preview_upload_all` `{providerId,softwareIds?:string[]}` freezes tracked app instances bound to that provider, excluding Unassigned even with explicit IDs; `upload_all` `{planSetId}` requires separate native confirmation
+- `upload` `{softwareId,providerId,fileIds?:string[]}` (absent list requests the whole approved app or directory scope; file-only approvals require a nonempty exact selection and produce a `Custom` backup)
+- `preview_upload_all` `{providerId,softwareIds?:string[]}` freezes tracked app instances and approved whole folders bound to that provider, excluding file-only sources; `upload_all` `{planSetId}` requires separate native confirmation
 - `download` `{providerId,bundleId,appId,destination,fileIds?:string[]}`
 - `preview_delete` `{providerId,bundleId,appId}` => frozen deletion preview
 - `delete_cloud` `{providerId,previewId,acknowledgeDependencies:boolean}`

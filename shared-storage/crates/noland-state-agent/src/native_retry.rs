@@ -11,6 +11,12 @@ use uuid::Uuid;
 /// The owner must hold its exclusive operation lock for this capability's life.
 /// Checkpoints are bounded opaque native state, NOT repository-key metadata.
 pub trait NativeRetryAuthority: Send + Sync + 'static {
+    /// Explicit operation-owned policy. In this mode intermediate capture state
+    /// is process-local; durable checkpoints are ownership/publication barriers,
+    /// never permission to resume an interrupted capture.
+    fn restart_only(&self) -> bool {
+        false
+    }
     fn operation(&self) -> Uuid;
     fn revision(&self) -> u64;
     /// Already approved, private, operation-exclusive directory; never an IPC path.
@@ -20,6 +26,13 @@ pub trait NativeRetryAuthority: Send + Sync + 'static {
     /// Recheck original revision, selection, root grants and provider consent,
     /// including the frozen remote replay policy and its network/disk limits.
     fn authorize(&self, header: &Header) -> Result<()>;
+    /// Process-local progress under an already admitted restart-only owner.
+    /// Must still enforce revocation and frozen scope. Durable publication,
+    /// allocation-batch admission and deletion intents use full `authorize`.
+    /// Historical embedders retain the full check by default.
+    fn authorize_progress(&self, header: &Header) -> Result<()> {
+        self.authorize(header)
+    }
     /// Return only the current device-authenticated authoritative checkpoint.
     /// Missing means never initialized, not permission to discard an old journal.
     fn load(&self) -> Result<Option<Vec<u8>>>;

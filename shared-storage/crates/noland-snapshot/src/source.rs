@@ -548,6 +548,104 @@ mod unix {
             self.remove_empty_directory()
         }
 
+        /// Retire a bounded set of regular children under one held parent.
+        /// A single quarantine preserves the same replacement protection as
+        /// `delete_leaf`; durability barriers apply to the entire set.
+        pub fn delete_owned_children(
+            parent: &File,
+            entries: &[(OsString, NativeIdentity)],
+        ) -> Result<()> {
+            Self::delete_owned_children_checked(parent, entries, |_| Ok(()))
+        }
+
+        pub(super) fn delete_owned_children_checked(
+            parent: &File,
+            entries: &[(OsString, NativeIdentity)],
+            after_rename: impl FnOnce(&File) -> Result<()>,
+        ) -> Result<()> {
+            if entries.is_empty() || entries.len() > 64 {
+                return Err(StateError::Invalid(
+                    "owned deletion batch must contain 1–64 entries".into(),
+                ));
+            }
+            let mut names = std::collections::BTreeSet::new();
+            let mut expected = Vec::with_capacity(entries.len());
+            for (leaf, identity) in entries {
+                let source = Self::child(parent, leaf.clone())?;
+                let metadata = source.metadata()?;
+                if !names.insert(leaf)
+                    || !metadata.is_file()
+                    || source.native_identity()? != *identity
+                {
+                    return Err(StateError::Conflict(
+                        "owned deletion batch identity changed".into(),
+                    ));
+                }
+                expected.push(metadata);
+            }
+            let quarantine = OsString::from(format!(".noland-delete-{}", uuid::Uuid::new_v4()));
+            let quarantine_c = name(&quarantine)?;
+            if unsafe { libc::mkdirat(parent.as_raw_fd(), quarantine_c.as_ptr(), 0o700) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let directory = open_at(parent, &quarantine, libc::O_RDONLY | libc::O_DIRECTORY)?;
+            for (index, (leaf, _)) in entries.iter().enumerate() {
+                let source = name(leaf)?;
+                let target = name(OsStr::new(&index.to_string()))?;
+                if unsafe {
+                    libc::renameat(
+                        parent.as_raw_fd(),
+                        source.as_ptr(),
+                        directory.as_raw_fd(),
+                        target.as_ptr(),
+                    )
+                } != 0
+                {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            parent.sync_all()?;
+            directory.sync_all()?;
+            after_rename(&directory)?;
+            // Validate the entire set before deleting any member. A raced
+            // replacement is retained in quarantine, never silently removed.
+            for (index, wanted) in expected.iter().enumerate() {
+                let observed =
+                    Self::child(&directory, OsString::from(index.to_string()))?.metadata()?;
+                if observed.dev() != wanted.dev()
+                    || observed.ino() != wanted.ino()
+                    || observed.len() != wanted.len()
+                    || observed.mtime_ns() != wanted.mtime_ns()
+                    || observed.mode() != wanted.mode()
+                    || observed.uid() != wanted.uid()
+                    || observed.gid() != wanted.gid()
+                {
+                    return Err(StateError::Conflict(
+                        "raced owned deletion batch retained in quarantine".into(),
+                    ));
+                }
+            }
+            for index in 0..entries.len() {
+                let entry = name(OsStr::new(&index.to_string()))?;
+                if unsafe { libc::unlinkat(directory.as_raw_fd(), entry.as_ptr(), 0) } != 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+            }
+            directory.sync_all()?;
+            if unsafe {
+                libc::unlinkat(
+                    parent.as_raw_fd(),
+                    quarantine_c.as_ptr(),
+                    libc::AT_REMOVEDIR,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            parent.sync_all()?;
+            Ok(())
+        }
+
         /// Move a leaf into a private, same-filesystem quarantine before unlink.
         /// A replacement racing the rename is retained there, never deleted.
         /// Directories and symlink traversal are deliberately unsupported.
@@ -778,6 +876,142 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn owned_batch_deletion_preserves_foreign_entries_and_retains_interrupted_quarantine() {
+        use std::ffi::OsString;
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("owned-delete-batch-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let parent = SourcePath::new(&root).unwrap().open_directory().unwrap();
+        let mut entries = Vec::new();
+        for index in 0..64 {
+            let leaf = format!("payload-{index}");
+            std::fs::write(root.join(&leaf), b"owned").unwrap();
+            entries.push((
+                OsString::from(&leaf),
+                SourcePath::new(&root.join(leaf))
+                    .unwrap()
+                    .native_identity()
+                    .unwrap(),
+            ));
+        }
+        std::fs::write(root.join("unselected"), b"keep").unwrap();
+        let mut wrong = entries.clone();
+        wrong[63].1 = SourcePath::new(&root.join("unselected"))
+            .unwrap()
+            .native_identity()
+            .unwrap();
+        assert!(SourcePath::delete_owned_children(&parent, &wrong).is_err());
+        assert!(entries.iter().all(|(name, _)| root.join(name).is_file()));
+        assert!(SourcePath::delete_owned_children(
+            &parent,
+            &[entries[0].clone(), entries[0].clone()]
+        )
+        .is_err());
+        assert!(
+            SourcePath::delete_owned_children_checked(&parent, &entries, |_| {
+                Err(StateError::Conflict(
+                    "injected interruption after durable rename".into(),
+                ))
+            })
+            .is_err()
+        );
+        assert!(entries.iter().all(|(name, _)| !root.join(name).exists()));
+        let quarantine = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".noland-delete-")
+            })
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&quarantine).unwrap().count(), 64);
+        assert_eq!(std::fs::read(root.join("unselected")).unwrap(), b"keep");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn owned_batch_deletion_rejects_post_rename_mutation_before_any_unlink() {
+        use std::ffi::OsString;
+        use std::io::Write;
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("owned-delete-race-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let parent = SourcePath::new(&root).unwrap().open_directory().unwrap();
+        let mut entries = Vec::new();
+        for leaf in ["first", "second"] {
+            std::fs::write(root.join(leaf), b"owned").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.join(leaf), std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            entries.push((
+                OsString::from(leaf),
+                SourcePath::new(&root.join(leaf))
+                    .unwrap()
+                    .native_identity()
+                    .unwrap(),
+            ));
+        }
+        assert!(
+            SourcePath::delete_owned_children_checked(&parent, &entries, |directory| {
+                let mut file = SourcePath::child(directory, OsString::from("1"))?
+                    .open_partial_private(false)?;
+                file.write_all(b"changed contents")?;
+                Ok(())
+            })
+            .is_err()
+        );
+        let quarantine = std::fs::read_dir(&root)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read(quarantine.join("0")).unwrap(), b"owned");
+        assert_eq!(
+            std::fs::read(quarantine.join("1")).unwrap(),
+            b"changed contents"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn owned_batch_deletion_removes_only_the_selected_regular_children() {
+        use std::ffi::OsString;
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("owned-delete-success-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let parent = SourcePath::new(&root).unwrap().open_directory().unwrap();
+        std::fs::write(root.join("selected"), b"remove").unwrap();
+        std::fs::write(root.join("other"), b"keep").unwrap();
+        let selected = SourcePath::new(&root.join("selected"))
+            .unwrap()
+            .native_identity()
+            .unwrap();
+        symlink(root.join("other"), root.join("link")).unwrap();
+        let link = SourcePath::new(&root.join("link"))
+            .unwrap()
+            .native_identity()
+            .unwrap();
+        assert!(
+            SourcePath::delete_owned_children(&parent, &[(OsString::from("link"), link)]).is_err()
+        );
+        SourcePath::delete_owned_children(&parent, &[(OsString::from("selected"), selected)])
+            .unwrap();
+        assert!(!root.join("selected").exists());
+        assert_eq!(std::fs::read(root.join("other")).unwrap(), b"keep");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn explicit_leaf_deletion_preserves_symlink_targets_and_rejects_replacements() {

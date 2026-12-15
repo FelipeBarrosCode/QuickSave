@@ -393,7 +393,11 @@ async fn retry_unix_capture_advances_and_refills_while_first_upload_is_held() ->
                         detail["disk_limit_bytes"],
                         RetryPolicy::new().limits.disk_bytes
                     );
-                    assert!(detail["waiting_on"].is_string());
+                    // An active capture can make progress while another upload
+                    // is held; that sample correctly has no waiting reason.
+                    assert!(detail
+                        .get("waiting_on")
+                        .is_some_and(|reason| reason.is_null() || reason.is_string()));
                     provider.release.add_permits(1);
                     return Ok::<(), StateError>(());
                 }
@@ -929,6 +933,41 @@ async fn seed_group(
         runtime.seal_pack(master).await?;
     }
     Ok(runtime.owner.lock().unwrap().checkpoint.sealed.clone())
+}
+
+#[tokio::test]
+async fn retry_unix_unaccepted_codec_output_is_released_before_reopening_inventory() -> Result<()> {
+    let root = std::fs::canonicalize(std::env::temp_dir())?
+        .join(format!("retry-unaccepted-codec-{}", Uuid::new_v4()));
+    let master = MasterKey::generate();
+    let operation = Uuid::new_v4();
+    let authority = TestAuthority::new(&root.join("native"), operation);
+    let provider = LocalStorage::new(root.join("remote"));
+    let binding = header(operation, &master, &provider);
+    let mut runtime = Runtime::open(authority.clone(), binding.clone(), BTreeMap::new())?;
+    let payload = [17; 80];
+    runtime.capture(0, 0, chunk(&payload), &payload)?;
+    let plan = runtime.freeze_seal(runtime.pending_pack_bytes())?;
+    let mut codecs = codec::Codecs::new(1);
+    codecs.submit(&runtime, plan, &master)?;
+    let sealed = codecs.next().await?;
+    let path = sealed.pack.path.clone();
+    assert!(path.is_file());
+    assert!(runtime.owner.lock().unwrap().checkpoint.sealed.is_empty());
+    drop(sealed); // The capture task ended before durable acceptance.
+    drop(codecs);
+    assert!(
+        !path.exists(),
+        "joined codec left an unregistered completed pack"
+    );
+    drop(runtime);
+    let reopened = Runtime::open(authority.clone(), binding, BTreeMap::new())?;
+    assert_eq!(reopened.journal.lock().unwrap().reference_count(), 1);
+    assert!(reopened.owner.lock().unwrap().checkpoint.sealed.is_empty());
+    drop(reopened);
+    drop(authority);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
 }
 
 #[tokio::test]

@@ -69,7 +69,7 @@ pub(super) fn summary(
         "items":frozen.targets.len(),"logicalBytes":frozen.logical_bytes,
         "physicalBytes":frozen.physical_bytes,"packCount":frozen.pack_count,
         "objectCount":frozen.pack_count.saturating_add(frozen.metadata_object_count),
-        "fullDeletion":true,"expiresInSeconds":600,
+        "fullDeletion":true,"expiresInSeconds":600,"retainsSharedPacks":plan.retains_shared_packs,
         "selectionHash":noland_storage::compact_json_hash(&plan.targets).map_err(source_error)?,
         "targetCount":frozen.targets.len(),"names":frozen.names,
     }))

@@ -11,7 +11,7 @@ fn cleanup_error() -> StateError {
     StateError::Storage(format!("{CLEANUP_CODE}: {CLEANUP_DETAIL}"))
 }
 
-pub(crate) struct AgentRepositoryGuard<'a> {
+pub struct AgentRepositoryGuard<'a> {
     remote: Option<RepositoryGuard<'a>>,
     agent: &'a StateAgent,
     operation_id: Uuid,
@@ -22,7 +22,11 @@ pub(crate) struct AgentRepositoryGuard<'a> {
     _local: std::fs::File,
 }
 
-impl AgentRepositoryGuard<'_> {
+impl<'a> AgentRepositoryGuard<'a> {
+    pub(crate) fn upload_guard(&mut self) -> Result<&mut RepositoryGuard<'a>> {
+        self.remote.as_mut().ok_or_else(cleanup_error)
+    }
+
     pub(crate) fn active_exclusive_claim_key(&self) -> Result<noland_storage::RemoteKey> {
         self.remote
             .as_ref()
@@ -35,7 +39,7 @@ impl AgentRepositoryGuard<'_> {
             })
     }
 
-    pub(crate) async fn release(mut self) -> Result<()> {
+    pub async fn release(mut self) -> Result<()> {
         // Keep self (and its OS lock) alive across the awaited remote release.
         // Dropping this future is uncertain cleanup, not a successful release.
         let result = self
@@ -61,7 +65,7 @@ impl AgentRepositoryGuard<'_> {
     /// Cleanup is a separate outcome from the transfer. A durable restore,
     /// committed backup/seal, or completed deletion must not become retryable
     /// just because releasing its claim failed; nor may cleanup hide its error.
-    pub(crate) async fn finish<T>(self, result: Result<T>) -> Result<T> {
+    pub async fn finish<T>(self, result: Result<T>) -> Result<T> {
         let _ = self.release().await;
         result
     }
@@ -95,6 +99,24 @@ struct Owner {
 }
 
 fn identity(agent: &StateAgent, master: &MasterKey) -> Result<Owner> {
+    #[cfg(windows)]
+    if agent.config.native_host {
+        // Windows already has a durable, privately pinned workspace instance.
+        // Preserve its pre-migration claim identity; creating another UUID here
+        // would strand that instance's authenticated interrupted claims.
+        let instance_id = agent.config.instance_id;
+        if instance_id.is_nil() {
+            return Err(StateError::Integrity(
+                "native repository owner is nil".into(),
+            ));
+        }
+        return Ok(Owner {
+            instance_id,
+            hash: blake3::keyed_hash(&master.0, instance_id.to_string().as_bytes())
+                .to_hex()
+                .to_string(),
+        });
+    }
     use std::io::Write;
     let path = agent.config.paths.state_root.join("repository-owner-id");
     let mut options = std::fs::OpenOptions::new();
@@ -152,7 +174,23 @@ pub(crate) async fn acquire_restore<'a>(
     acquire_scoped(agent, provider, master, id, RepositoryAccess::RestoreRead).await
 }
 
-async fn acquire_scoped<'a>(
+/// No Land d333875: never create the lock while observing admission. Unknown
+/// file state, including absence, is not proof that the repository is idle.
+pub(crate) fn admission_idle(agent: &StateAgent) -> Result<bool> {
+    let path = agent
+        .config
+        .paths
+        .state_root
+        .join("repository-admission.lock");
+    let file = noland_snapshot::SourcePath::new(&path)?.open_regular()?;
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+pub(crate) async fn acquire_scoped<'a>(
     agent: &'a StateAgent,
     provider: &'a dyn SharedStorageProvider,
     master: &'a MasterKey,
@@ -171,7 +209,20 @@ async fn acquire_scoped<'a>(
         StateError::Conflict("another local execution owns repository admission".into())
     })?;
     let owner = identity(agent, master)?;
-    for activity in noland_storage::repository_activities(provider, master).await? {
+    // Both inventories are read-only. Retain the original recovery order:
+    // no candidate is published until all owned stale claims are cleared.
+    let (activities, candidate) = tokio::join!(
+        noland_storage::repository_activities(provider, master),
+        RepositoryGuard::prepare_for_instance(
+            provider,
+            master,
+            id,
+            &owner.hash,
+            owner.instance_id,
+            access
+        ),
+    );
+    for activity in activities? {
         if activity.owner != owner.hash
             || activity
                 .instance_id
@@ -225,15 +276,10 @@ async fn acquire_scoped<'a>(
     guard.record("ACQUIRING", None);
     // A dropped/failed acquire may have published a claim, even if the provider
     // never returned an acknowledgement. Leave that uncertainty fail-closed.
-    let remote = RepositoryGuard::acquire_for_instance(
-        provider,
-        master,
-        id,
-        &owner.hash,
-        owner.instance_id,
-        access,
-    )
-    .await;
+    let remote = match candidate {
+        Ok(candidate) => candidate.acquire().await,
+        Err(error) => Err(error),
+    };
     guard.remote = Some(match remote {
         Ok(remote) => remote,
         Err(error) => {
@@ -321,7 +367,13 @@ fn record(
         if let Some(mut preview_diagnostic) = fallback {
             persist_detail(agent, &mut preview_diagnostic, &detail)?;
         }
-        if let Some(parent) = parent.filter(|parent| *parent != operation_id) {
+        // A native selection is immutable consent metadata. The owning child
+        // retains its claim/cleanup diagnostics; don't rewrite the selection.
+        if let Some(parent) = parent.filter(|parent| {
+            *parent != operation_id
+                && !(agent.config.native_host
+                    && operation.detail_json["native_selection"].is_object())
+        }) {
             if let Some(mut parent) = agent.db.get_operation(parent)? {
                 persist_detail(agent, &mut parent, &detail)?;
             }
@@ -378,12 +430,21 @@ mod tests {
         let storage = noland_storage::LocalStorage::new(root.join("cloud"));
         let master = MasterKey::generate();
         let id = Uuid::new_v4();
+        assert!(admission_idle(&agent).is_err());
+        assert!(!agent
+            .config
+            .paths
+            .state_root
+            .join("repository-admission.lock")
+            .exists());
         let guard = acquire(&agent, &storage, &master, id).await.unwrap();
+        assert!(!admission_idle(&agent).unwrap());
         assert!(
             acquire(&agent, &storage, &master, id).await.is_err(),
             "same operation is not proof that a worker has stopped"
         );
         drop(guard); // e.g. a cancelled preview: no OperationRecord exists
+        assert!(admission_idle(&agent).unwrap());
         assert!(agent.db.get_operation(id).unwrap().is_none());
         let preview_diagnostic = agent
             .db

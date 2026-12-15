@@ -67,6 +67,15 @@ fn committed_monitoring_finishes_while_writer_mutex_is_still_held() {
     let reader = f.db.clone();
     let id = f.id;
     let thread = std::thread::spawn(move || {
+        let recent = reader.recent_operation_progress(50).unwrap();
+        assert_eq!(recent[0].0.operation_id, id);
+        assert_eq!(recent[0].1.as_ref().unwrap().completed_units, 72192);
+        let group = reader
+            .group_operation_progress(&[Uuid::new_v4(), id])
+            .unwrap();
+        assert_eq!(group.len(), 1);
+        assert_eq!(group[0].0.operation_id, id);
+        assert_eq!(group[0].1.as_ref().unwrap().completed_units, 72192);
         send.send(reader.operation_monitoring_snapshot(id)).unwrap();
     });
     let result = receive.recv_timeout(Duration::from_secs(3));

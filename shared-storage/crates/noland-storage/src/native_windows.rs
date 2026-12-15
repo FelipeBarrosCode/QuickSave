@@ -247,7 +247,9 @@ pub(crate) fn replace_private_config(directory: &File) -> Result<()> {
     replace_private_file(directory, "rclone-native.tmp", "rclone.conf")
 }
 
-pub(crate) fn replace_private_file(directory: &File, temporary: &str, target: &str) -> Result<()> {
+/// Replace an existing private leaf using held Windows directory/file handles.
+/// The staged file must already be flushed and all ordinary writers closed.
+pub fn replace_private_file(directory: &File, temporary: &str, target: &str) -> Result<()> {
     let _validated_target = SourcePath::child(directory, target.into())?;
     super::native_fs::verify_private_directory(directory)?;
     native_metadata::flush_directory(directory)?;

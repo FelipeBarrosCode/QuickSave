@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Bounded input validation and allowlisted, non-secret UI projections.
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use quicksave_noland::NativeUploadFailure;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -324,9 +324,14 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
             "destination",
             "fileIds",
             "mode",
+            "applyDeletionState",
         ],
-        "download" => &["restorePreviewId", "overwriteAcknowledgement"],
-        "preview_delete" => &["providerId", "bundleId", "appId"],
+        "download" => &[
+            "restorePreviewId",
+            "overwriteAcknowledgement",
+            "deletionAcknowledgement",
+        ],
+        "preview_delete" => &["providerId", "bundleId", "appId", "entireApplication"],
         "delete_cloud" => &["providerId", "previewId", "acknowledgeDependencies"],
         "cancel" | "retry" | "recover_restore" => &["operationId"],
         _ => bail!("This workspace action is not supported"),
@@ -474,11 +479,29 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
         }
         "preview_restore" | "preview_delete" => {
             id(input, "providerId")?;
-            id(input, "bundleId")?;
+            if action == "preview_delete" && input["entireApplication"] == true {
+                ensure!(
+                    input.get("bundleId").is_none(),
+                    "Choose an application or an exact backup"
+                );
+            } else {
+                id(input, "bundleId")?;
+            }
+            if action == "preview_delete" && input.get("entireApplication").is_some() {
+                boolean(input, "entireApplication")?;
+            }
             id(input, "appId")?;
             if action == "preview_restore" {
                 absolute(text(input, "destination", 32_768)?)?;
                 file_ids(input)?;
+                if input.get("applyDeletionState").is_some() {
+                    ensure!(
+                        boolean(input, "applyDeletionState")?
+                            && input["mode"] == "replace"
+                            && input.get("fileIds").is_none(),
+                        "Deletion state requires a whole-backup replace preview"
+                    );
+                }
                 ensure!(
                     matches!(
                         input["mode"].as_str(),
@@ -491,6 +514,9 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
         "download" => {
             id(input, "restorePreviewId")?;
             boolean(input, "overwriteAcknowledgement")?;
+            if input.get("deletionAcknowledgement").is_some() {
+                boolean(input, "deletionAcknowledgement")?;
+            }
         }
         "preview_upload_all" => {
             id(input, "providerId")?;
@@ -612,19 +638,11 @@ pub fn absolute(path: &str) -> Result<()> {
 }
 
 pub fn fingerprint(value: &Value) -> Result<String> {
-    struct HashWriter(blake3::Hasher);
-    impl std::io::Write for HashWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = HashWriter(blake3::Hasher::new());
-    serde_json::to_writer(&mut writer, value)?;
-    Ok(writer.0.finalize().to_hex().to_string())
+    Ok(quicksave_noland::compact_json::hex(
+        value,
+        u64::MAX,
+        "JSON size overflow",
+    )?)
 }
 
 fn clean_text(value: Option<&Value>, max: usize) -> Option<Value> {
@@ -659,7 +677,7 @@ pub fn provider(value: &Value, verified: bool) -> Result<Value> {
 pub fn software(value: &Value) -> Result<Value> {
     id(value, "id")?;
     text(value, "name", 512)?;
-    if value["verificationPending"] == true {
+    if value["verificationPending"] == true || value["authorizationPending"] == true {
         let mut output = json!({"id":value["id"],"name":value["name"],"status":"checking",
             "verificationPending":true,"tracked":false,"autosave":false,"dirty":false});
         if let Some(previously_indexed) = value["previouslyIndexed"].as_bool() {
@@ -683,7 +701,12 @@ pub fn software(value: &Value) -> Result<Value> {
     });
     // Only the tracker can provide attribution; an appId is also used as a
     // storage key for manually approved scopes and does not establish ownership.
-    if tracked && matches!(value["attribution"].as_str(), Some("software" | "unassigned")) {
+    if tracked
+        && matches!(
+            value["attribution"].as_str(),
+            Some("software" | "unassigned")
+        )
+    {
         output["attribution"] = value["attribution"].clone();
     }
     if tracked && value["startupReadOnly"] == true {
@@ -816,6 +839,11 @@ fn project_activity(value: &Value, allow_completion_only: bool) -> Result<Value>
             "syncing",
             "committing",
             "releasing_repository",
+            "inventory",
+            "validating",
+            "publishing_deletions",
+            "unpublishing",
+            "deleting_metadata",
             "deleting_packs",
             "finalizing",
             "finalized",
@@ -956,16 +984,27 @@ fn display_file_owner(owner: &Value) -> Option<Value> {
     // Windows registry identities are legitimate native IDs but not public
     // action keys. Preserve the display label without exposing the registry path.
     let raw = text(owner, "id", 512).ok()?;
+    registry_product(raw)?;
+    let id = format!("registry-owner-{}", blake3::hash(raw.as_bytes()).to_hex());
+    Some(json!({"id": id, "name": name}))
+}
+
+pub(crate) fn registry_product(raw: &str) -> Option<&str> {
     let (hive, key) = raw.strip_prefix("windows-registry:")?.split_once(':')?;
     let registry = quicksave_integrations::bundles::WindowsProductIdentity::UninstallRegistry {
         hive: hive.to_owned(),
         key: key.to_owned(),
     };
-    if registry.stable_key().ok()?.as_str() != raw {
-        return None;
+    (registry.stable_key().ok()?.as_str() == raw).then_some(raw)
+}
+
+/// Catalog keys are private and never used as public action or path IDs.
+pub(crate) fn catalog_id<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
+    let raw = text(value, field, 512)?;
+    if raw.starts_with("windows-registry:") {
+        return registry_product(raw).context("Invalid registry product identity");
     }
-    let id = format!("registry-owner-{}", blake3::hash(raw.as_bytes()).to_hex());
-    Some(json!({"id": id, "name": name}))
+    id(value, field)
 }
 
 pub fn files(value: &Value, requested_limit: usize) -> Result<Value> {
@@ -1149,6 +1188,21 @@ pub fn noland_discovery(raw: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deletion_scope_never_widens_an_omitted_or_mixed_backup_selection() {
+        use serde_json::json;
+        let app = json!({"providerId":"fixture-provider","appId":"fixture-app"});
+        assert!(super::validate_action("preview_delete", &app).is_err());
+        let mut selected = app;
+        selected["entireApplication"] = json!(true);
+        assert!(super::validate_action("preview_delete", &selected).is_ok());
+        selected["bundleId"] = json!("fixture-bundle");
+        assert!(super::validate_action("preview_delete", &selected).is_err());
+        selected["entireApplication"] = json!(false);
+        assert!(super::validate_action("preview_delete", &selected).is_ok());
+        selected["entireApplication"] = json!("true");
+        assert!(super::validate_action("preview_delete", &selected).is_err());
+    }
     use super::*;
 
     #[test]
@@ -1168,10 +1222,13 @@ mod tests {
         });
         let projected = activity(&input).unwrap();
         assert_eq!(projected["phase"], "capturing_and_uploading");
-        assert_eq!(projected["diagnostics"], json!({
-            "capture":{"read_bytes":0,"replay_read_bytes":128,"reader_limit":4},
-            "restore":{"file_syncs":2,"readback_bytes":0}
-        }));
+        assert_eq!(
+            projected["diagnostics"],
+            json!({
+                "capture":{"read_bytes":0,"replay_read_bytes":128,"reader_limit":4},
+                "restore":{"file_syncs":2,"readback_bytes":0}
+            })
+        );
         assert!(projected.get("detail_json").is_none());
         assert_eq!(activity(&projected).unwrap(), projected);
         let mut empty = input.clone();
@@ -1179,15 +1236,22 @@ mod tests {
         assert!(activity(&empty).unwrap().get("diagnostics").is_none());
         empty["phase"] = json!("private provider error");
         assert!(activity(&empty).unwrap().get("phase").is_none());
-        for phase in ["snapshotting", "packing_and_uploading", "verifying_packs",
-            "publishing_manifest", "publishing_catalog", "syncing"] {
+        for phase in [
+            "snapshotting",
+            "packing_and_uploading",
+            "verifying_packs",
+            "publishing_manifest",
+            "publishing_catalog",
+            "syncing",
+        ] {
             empty["phase"] = json!(phase);
             assert_eq!(activity(&empty).unwrap()["phase"], phase);
         }
     }
 
     #[test]
-    fn activity_accepts_completion_only_from_service_for_retryable_completed_backups() -> Result<()> {
+    fn activity_accepts_completion_only_from_service_for_retryable_completed_backups() -> Result<()>
+    {
         let mut row = json!({"id":"synthetic-upload","kind":"upload","state":"completed",
             "canRetry":true,"completionOnly":true});
         for kind in ["upload", "autosave"] {
@@ -1235,7 +1299,10 @@ mod tests {
             json!({"roots":[{"path":path}],"attribution":"software"}),
             json!({"roots":[{"path":path}],"providerId":null}),
         ] {
-            assert!(validate_action("add_folder", &invalid).is_err(), "{invalid}");
+            assert!(
+                validate_action("add_folder", &invalid).is_err(),
+                "{invalid}"
+            );
         }
 
         let mut params = params;
@@ -1320,7 +1387,9 @@ mod tests {
             "id":"fixture-node", "name":"save.dat", "path":"save.dat", "size":10,
             "directory":false, "kind":"file", "status":"new", "appId":"storage-key-only",
         }]});
-        assert!(files(&listing, 1)?["files"][0].get("softwareOwner").is_none());
+        assert!(files(&listing, 1)?["files"][0]
+            .get("softwareOwner")
+            .is_none());
         listing["files"][0]["softwareOwner"] = Value::Null;
         assert_eq!(
             files(&listing, 1)?["files"][0].get("softwareOwner"),
@@ -1341,7 +1410,9 @@ mod tests {
             listing["files"][0]["directory"] = json!(directory);
             listing["files"][0]["kind"] = json!(kind);
             listing["files"][0]["status"] = json!(status);
-            assert!(files(&listing, 1)?["files"][0].get("softwareOwner").is_none());
+            assert!(files(&listing, 1)?["files"][0]
+                .get("softwareOwner")
+                .is_none());
         }
         listing["files"][0]["kind"] = json!("file");
         for malformed in [
@@ -1352,7 +1423,9 @@ mod tests {
             json!({"id":"desktop:fixture", "name":"x".repeat(513)}),
         ] {
             listing["files"][0]["softwareOwner"] = malformed;
-            assert!(files(&listing, 1)?["files"][0].get("softwareOwner").is_none());
+            assert!(files(&listing, 1)?["files"][0]
+                .get("softwareOwner")
+                .is_none());
         }
         Ok(())
     }
@@ -1372,8 +1445,11 @@ mod tests {
         assert_ne!(display_id, registry_id);
         assert!(!page.to_string().contains("HKEY_LOCAL_MACHINE"));
         assert_eq!(files(&listing, 1)?, page, "display ID must be stable");
-        listing["files"][0]["softwareOwner"]["id"] = json!(r"windows-registry:HKEY_LOCAL_MACHINE:software\private\fixture");
-        assert!(files(&listing, 1)?["files"][0].get("softwareOwner").is_none());
+        listing["files"][0]["softwareOwner"]["id"] =
+            json!(r"windows-registry:HKEY_LOCAL_MACHINE:software\private\fixture");
+        assert!(files(&listing, 1)?["files"][0]
+            .get("softwareOwner")
+            .is_none());
         Ok(())
     }
 
@@ -1406,6 +1482,27 @@ mod tests {
         assert_eq!(software(&native)?["previouslyIndexed"], false);
         native["previouslyIndexed"] = json!("true");
         assert!(software(&native)?.get("previouslyIndexed").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn authorization_pending_apps_remain_visible_without_exposing_source_authority() -> Result<()> {
+        let projected = software(&json!({
+            "id":"indexed-app", "name":"Indexed app",
+            "tracked":false, "status":"needs_authorization",
+            "authorizationPending":true, "previouslyIndexed":true,
+            "manualUploadReady":true, "autosave":true,
+            "roots":[{"id":"private-root","path":"/private/source"}],
+            "bundle":{"private":"index"}, "fileCount":100, "logicalBytes":9000,
+        }))?;
+        assert_eq!(
+            projected,
+            json!({
+                "id":"indexed-app", "name":"Indexed app", "status":"checking",
+                "verificationPending":true, "previouslyIndexed":true,
+                "tracked":false, "autosave":false, "dirty":false,
+            })
+        );
         Ok(())
     }
 

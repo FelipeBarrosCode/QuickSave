@@ -197,7 +197,8 @@ impl WorkspaceStore {
                 let roots_changed = tracking["roots"] != old_tracking["roots"];
                 let projects_installation = cfg!(windows) && roots_changed;
                 if tracking == old_tracking
-                    || (roots_changed && !cfg!(any(target_os = "linux", windows)))
+                    || (roots_changed
+                        && !cfg!(any(target_os = "linux", target_os = "macos", windows)))
                     || !policy.policy_scope.enabled
                     || serde_json::to_value(&policy.policy_scope)? != enrollment.policy_scope
                     || policy.policy_grant != enrollment.policy_grant
@@ -230,7 +231,7 @@ impl WorkspaceStore {
                 {
                     return Ok(None);
                 }
-                let linux_roots = if cfg!(target_os = "linux") {
+                let native_roots = if cfg!(any(target_os = "linux", target_os = "macos")) {
                     // Superseded enrollment grants may fail, but the old index
                     // and manifest must still authenticate under the old scope.
                     let Some(old_source) = &row.bundle_index_source else {
@@ -250,7 +251,7 @@ impl WorkspaceStore {
                     {
                         return Ok(None);
                     }
-                    let Some(roots) = retain_linux_policy_roots(
+                    let Some(roots) = retain_native_policy_roots(
                         &row.roots,
                         &replacement.roots,
                         &policy.policy_scope,
@@ -324,7 +325,7 @@ impl WorkspaceStore {
                     return Ok(None);
                 }
                 let mut next = row.clone();
-                if let Some(roots) = linux_roots {
+                if let Some(roots) = native_roots {
                     next.roots = roots;
                 } else {
                     for (root, replacement_root) in next.roots.iter_mut().zip(&replacement.roots) {
@@ -423,7 +424,7 @@ impl WorkspaceStore {
     }
 }
 
-fn retain_linux_policy_roots(
+fn retain_native_policy_roots(
     old_roots: &[StateRoot],
     proposed_roots: &[StateRoot],
     policy: &AppTrackingPolicyScope,
@@ -577,7 +578,16 @@ fn seal_with_active_sidecar_nonce(
     key: impl FnOnce() -> Result<Zeroizing<[u8; 32]>>,
 ) -> Result<Option<Value>> {
     let account = authority_account(kind, scope)?;
-    let Some(encoded) = vault.read(QUICKSAVE_VAULT_SERVICE, &account)? else {
+    let encoded = match vault.read(QUICKSAVE_VAULT_SERVICE, &account) {
+        Ok(encoded) => encoded,
+        // Explicit native reenrollment can issue a new local metadata slot.
+        // A deferred slot is never evidence for authenticating old metadata.
+        Err(error) if allow_renewal && crate::is_legacy_credential_deferred(&error) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(encoded) = encoded else {
         return Ok(None);
     };
     let registry: Value =
@@ -775,7 +785,11 @@ mod tests {
         }
 
         fn with_installation(encrypted: bool, installation: bool) -> Result<Self> {
-            Self::with_policy(encrypted, installation, cfg!(target_os = "linux"))
+            Self::with_policy(
+                encrypted,
+                installation,
+                cfg!(any(target_os = "linux", target_os = "macos")),
+            )
         }
 
         fn with_policy(encrypted: bool, installation: bool, replace_policy: bool) -> Result<Self> {
@@ -932,8 +946,8 @@ mod tests {
             })
         }
 
-        #[cfg(target_os = "linux")]
-        fn add_linux_roots(&mut self) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        fn add_installation_roots(&mut self) -> Result<()> {
             let roots = self.replacement["roots"].as_array_mut().unwrap();
             for (index, role, allowed_files) in [
                 (0, "installation", Value::Null),
@@ -1095,7 +1109,7 @@ mod tests {
             store.commit_metadata_reenrollment(&expected, &replacement, &|| true, &mut |seal| {
                 metadata_source(&new_scope, "missing-slot", seal)
             });
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
             assert!(result?.is_none(), "the old source no longer verifies");
         } else {
             assert!(result
@@ -1115,11 +1129,11 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn linux_policy_reenrollment_expands_metadata_without_rotating_slots() -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn native_policy_reenrollment_expands_metadata_without_rotating_slots() -> Result<()> {
         for encrypted in [false, true] {
             let mut fixture = ReenrollmentFixture::new(encrypted)?;
-            fixture.add_linux_roots()?;
+            fixture.add_installation_roots()?;
             let ReenrollmentFixture {
                 store,
                 vault,
@@ -1190,10 +1204,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn linux_policy_reenrollment_refuses_root_changes_and_capture_history() -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn native_policy_reenrollment_refuses_root_changes_and_capture_history() -> Result<()> {
         let mut fixture = ReenrollmentFixture::new(false)?;
-        fixture.add_linux_roots()?;
+        fixture.add_installation_roots()?;
         let ReenrollmentFixture {
             store,
             vault,
@@ -1255,8 +1269,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
-    fn linux_reenrollment_requires_a_different_active_policy_even_for_exact_roots() -> Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn native_reenrollment_requires_a_different_active_policy_even_for_exact_roots() -> Result<()> {
         let ReenrollmentFixture {
             store,
             vault,

@@ -318,7 +318,7 @@ async fn finish_and_restore(fixture: &FrozenCapture, transport: &LocalTransport,
     let access = access(fixture, restore_id);
     let stop = Arc::new(AtomicBool::new(false));
     let manifest_hash = noland_storage::compact_json_hash(&manifest).unwrap();
-    restore::select_payload(&mut manifest, None).unwrap();
+    restore::select_payload(&mut manifest, None, false).unwrap();
     let layout = native_layout::native_restore_layout(&manifest, &destination).unwrap();
     let mappings = native_layout::logical_root_map(&layout.roots).unwrap();
     let preview = NativeRestorePreview::prepare_for_mode(

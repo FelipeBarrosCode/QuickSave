@@ -57,6 +57,32 @@ it('does not reread an idle dashboard in a loop for pending index rows', async (
 })
 
 describe('bounded activity polling', () => {
+  it('refreshes completed inventory revisions even when the scan finished between observations', async () => {
+    let revision = 1
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      if (record(args)?.query === 'app_tracking') return {
+        ...appTracking, scanning: false, state: 'ready', softwareRevision: revision,
+      }
+      if (record(args)?.query === 'dashboard') return {
+        ...dashboard, software: revision === 1 ? dashboard.software : [
+          ...dashboard.software,
+          { id: 'retained-index', name: 'Previously indexed app', status: 'checking',
+            tracked: false, verificationPending: true, previouslyIndexed: true },
+        ],
+      }
+      return respond(command, args as Record<string, unknown>)
+    })
+    const { result } = await ready()
+    expect(result.current.trackedSoftware.some((app) => app.id === 'retained-index')).toBe(false)
+    revision = 2
+    await act(async () => { await result.current.refreshTracking() })
+    expect(result.current.trackedSoftware.find((app) => app.id === 'retained-index')?.verificationPending).toBe(true)
+    const reads = () => vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'dashboard').length
+    const settledReads = reads()
+    await act(async () => { await result.current.refreshTracking() })
+    expect(reads()).toBe(settledReads)
+  })
+
   it('does not queue tracking or activity reads while startup waits for Keychain consent', async () => {
     let finish!: (value: unknown) => void
     vi.mocked(invoke).mockImplementation(async (command, args) => {

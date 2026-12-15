@@ -12,6 +12,7 @@ use noland_state_core::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use crate::repository::AgentRepositoryGuard as NativeRepositoryGuard;
 use crate::StateAgent;
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,7 +31,7 @@ pub struct NativeSelection {
     pub file_keys: Option<Vec<NativeFileKey>>,
     pub roots_fingerprint: String,
     pub destination: Option<PathBuf>,
-    pub destination_identity: Option<(u64, u64)>,
+    pub destination_identity: Option<NativeRootIdentity>,
     #[serde(default)]
     pub snapshot_identity: Option<String>,
     #[serde(default)]
@@ -66,7 +67,7 @@ pub type NativePublicationGuard = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 impl NativeSelection {
     pub fn parse(value: &serde_json::Value) -> Result<Self> {
-        let mut selected: Self = serde_json::from_value(value.clone())?;
+        let mut selected = Self::deserialize(value)?;
         if selected.version != 1 || selected.roots_fingerprint.len() != 64 {
             return Err(StateError::Invalid(
                 "invalid native selection binding".into(),
@@ -184,32 +185,17 @@ pub fn validate_native_relative(relative: &str) -> Result<()> {
 
 /// Hash identities are opaque browse handles, never authority or absolute paths.
 pub fn native_file_id(root: &str, relative: &str) -> String {
-    let tracking_root = native_tracking_root_id(root).unwrap_or_else(|| root.to_owned());
-    let mut hash = blake3::Hasher::new();
-    // Exact shared UI identity contract with quicksave_tracking::file_id. The
-    // custom logical token retains the stable approved root ID, not host paths.
-    hash.update(b"QuickSave logical file v1\0");
-    hash.update(&(tracking_root.len() as u64).to_le_bytes());
-    hash.update(tracking_root.as_bytes());
-    hash.update(relative.as_bytes());
-    format!("file-{}", hash.finalize().to_hex())
-}
-
-fn hex_text(value: &str) -> String {
-    value
-        .as_bytes()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let tracking_root = native_tracking_root_id(root);
+    noland_state_core::native_layout::tracking_file_id(
+        tracking_root.as_deref().unwrap_or(root),
+        relative,
+    )
 }
 
 /// Lossless logical mapping only; constructing a token does not authorize the
 /// corresponding root. Registration and native capture still pin real handles.
 pub fn native_root_token(app: &AppId, root: &str) -> String {
-    LogicalRoot::NolandCustomRoot {
-        id: format!("quicksave-v1-{}-{}", hex_text(app.as_str()), hex_text(root)),
-    }
-    .as_token()
+    noland_state_core::native_layout::native_logical_root(app.as_str(), root).as_token()
 }
 
 pub fn native_tracking_root_id(token: &str) -> Option<String> {
@@ -297,7 +283,7 @@ pub struct ApprovedNativeRoot {
     pub path: PathBuf,
     /// Parent-directory manual-file authority. Never enumerate that parent.
     pub allowed_files: Option<BTreeSet<String>>,
-    pub expected_identity: Option<(u64, u64)>,
+    pub expected_identity: Option<NativeRootIdentity>,
     pub role: NativeRootRole,
 }
 
@@ -307,9 +293,8 @@ struct RootBinding {
     logical: LogicalRoot,
     base: PathBuf,
     handle: File,
-    device: u64,
-    inode: u64,
-    parent: (u64, u64),
+    identity: NativeRootIdentity,
+    parent: NativeRootIdentity,
     directory: bool,
     allowed_files: Option<BTreeSet<String>>,
     role: NativeRootRole,
@@ -324,8 +309,8 @@ pub(crate) struct NativeApprovedPin {
     pub directory: bool,
     pub allowed_files: Option<BTreeSet<String>>,
     pub role: NativeRootRole,
-    pub identity: (u64, u64),
-    parent: (u64, u64),
+    pub identity: NativeRootIdentity,
+    parent: NativeRootIdentity,
     pub handle: File,
 }
 
@@ -410,18 +395,118 @@ pub(crate) fn root_layouts_from_pins(
     }))
 }
 
+// Native OS boundary: retain full Windows FILE_ID_128 values. The Unix wire
+// representation remains unchanged for existing approved selections.
+#[cfg(unix)]
+pub type NativeRootIdentity = (u64, u64);
+#[cfg(windows)]
+pub type NativeRootIdentity = noland_restore::NativeObjectId;
+
+/// The same wire identity is used for live pins and device-signed frozen roots.
+/// Callers supply roots in their original canonical order, without reopening
+/// paths when the operation is historical.
+pub struct NativeRootFingerprint(blake3::Hasher);
+
+impl NativeRootFingerprint {
+    pub fn new(app: &AppId) -> Self {
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"quicksave-native-roots-v3\0");
+        hash.update(app.as_str().as_bytes());
+        Self(hash)
+    }
+
+    pub fn append<T: AsRef<str>>(
+        &mut self,
+        id: &str,
+        role: NativeRootRole,
+        path: &Path,
+        directory: bool,
+        identity: NativeRootIdentity,
+        allowed_files: Option<&BTreeSet<T>>,
+    ) -> Result<()> {
+        let hash = &mut self.0;
+        hash.update(&(id.len() as u64).to_le_bytes());
+        hash.update(id.as_bytes());
+        hash.update(role.as_str().as_bytes());
+        hash.update(&[0]);
+        let leaf = native_root_leaf_name(path)?;
+        hash.update(if directory { b"directory\0" } else { b"file\0" });
+        hash.update(&(leaf.len() as u64).to_le_bytes());
+        hash.update(leaf.as_bytes());
+        hash.update(
+            path.to_str()
+                .ok_or_else(|| StateError::UnsafePath("native root path must be Unicode".into()))?
+                .as_bytes(),
+        );
+        #[cfg(unix)]
+        {
+            hash.update(&identity.0.to_le_bytes());
+            hash.update(&identity.1.to_le_bytes());
+        }
+        #[cfg(windows)]
+        {
+            hash.update(&identity.device.to_le_bytes());
+            for word in identity.file_id {
+                hash.update(&word.to_le_bytes());
+            }
+        }
+        if let Some(leaves) = allowed_files {
+            hash.update(b"allowed-files\0");
+            for leaf in leaves {
+                let leaf = leaf.as_ref();
+                hash.update(&(leaf.len() as u64).to_le_bytes());
+                hash.update(leaf.as_bytes());
+            }
+        } else {
+            hash.update(b"whole-root\0");
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> String {
+        self.0.finalize().to_hex().to_string()
+    }
+}
+
+pub(crate) fn root_identity(
+    metadata: &noland_snapshot::SourceMetadata,
+) -> Result<NativeRootIdentity> {
+    let identity = metadata
+        .native_identity()
+        .ok_or_else(|| StateError::UnsafePath("native root identity is unavailable".into()))?;
+    #[cfg(unix)]
+    return Ok((identity.volume, identity.file_id[0]));
+    #[cfg(windows)]
+    return Ok(noland_restore::NativeObjectId {
+        device: identity.volume,
+        file_id: identity.file_id,
+    });
+}
+
+fn parent_identity(source: &SourcePath) -> Result<NativeRootIdentity> {
+    #[cfg(unix)]
+    return source.parent_identity();
+    #[cfg(windows)]
+    {
+        let identity = source.parent_native_identity()?;
+        Ok(noland_restore::NativeObjectId {
+            device: identity.volume,
+            file_id: identity.file_id,
+        })
+    }
+}
+
 impl NativeApprovedPin {
     pub fn check(&self) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
         let source = SourcePath::new(&self.path)?;
         let current = source.metadata()?;
-        let held = self.handle.metadata()?;
+        let held = noland_snapshot::SourceMetadata::from_file(&self.handle)?;
         if current.is_symlink()
             || current.is_dir() != self.directory
             || !(current.is_dir() || current.is_file())
-            || (current.dev(), current.ino()) != self.identity
-            || (held.dev(), held.ino()) != self.identity
-            || source.parent_identity()? != self.parent
+            || root_identity(&current)? != self.identity
+            || root_identity(&held)? != self.identity
+            || parent_identity(&source)? != self.parent
         {
             return Err(StateError::Conflict(
                 "approved native root authority changed".into(),
@@ -433,17 +518,14 @@ impl NativeApprovedPin {
 
 impl RootBinding {
     fn validate(&self) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
         let source = SourcePath::new(&self.path)?;
         let current = source.metadata()?;
-        let held = self.handle.metadata()?;
+        let held = noland_snapshot::SourceMetadata::from_file(&self.handle)?;
         if current.is_symlink()
             || current.is_dir() != self.directory
-            || current.dev() != self.device
-            || current.ino() != self.inode
-            || held.dev() != self.device
-            || held.ino() != self.inode
-            || source.parent_identity()? != self.parent
+            || root_identity(&current)? != self.identity
+            || root_identity(&held)? != self.identity
+            || parent_identity(&source)? != self.parent
         {
             return Err(StateError::Conflict(
                 "approved native root identity changed".into(),
@@ -482,8 +564,8 @@ pub(crate) struct NativeBindings {
     apps: BTreeMap<AppId, Vec<RootBinding>>,
     publication_guards: BTreeMap<Uuid, NativePublicationGuard>,
     pub(crate) captures: crate::native_capture::NativeCaptures,
-        #[cfg(unix)]
-        pub(crate) retry: BTreeMap<Uuid, Arc<dyn crate::native_retry::NativeRetryAuthority>>,
+    #[cfg(unix)]
+    pub(crate) retry: BTreeMap<Uuid, Arc<dyn crate::native_retry::NativeRetryAuthority>>,
 }
 
 impl StateAgent {
@@ -610,10 +692,24 @@ impl StateAgent {
             })?;
         // Never hold the binding mutex while the service revalidates vault/state
         // grants, root handles, provider scope and autosave authority.
-        guard().map_err(|_| {
-            StateError::Conflict(
-                "native publication authorization was revoked or changed after capture".into(),
-            )
+        guard().map_err(|error| {
+            // Callbacks may contain private provider details. Only carry fixed
+            // failure categories into the operation journal.
+            let reason = match &error {
+                StateError::Conflict(message) => match message.as_str() {
+                    "Native credential refresh could not be durably finalized"
+                    | "Original-capture native credential finalization failed"
+                    | "native credential rotation could not be durably finalized before publication"
+                    | "native refreshed credentials could not be durably finalized before retry publication" =>
+                        "native publication credential checkpoint failed",
+                    "Native tracking authority refused the actual source capture receipt"
+                    | "Original Tracker capture receipt/grants changed" =>
+                        "native publication receipt verification failed",
+                    _ => "native publication authorization was revoked or changed after capture",
+                },
+                _ => "native publication authorization was revoked or changed after capture",
+            };
+            StateError::Conflict(reason.into())
         })
     }
 
@@ -624,18 +720,118 @@ impl StateAgent {
             .contains_key(&id)
     }
 
+    /// Native provider/consent adapters use the source's claim and recovery owner.
+    /// A caller must retain the returned lease until all borrowed work drains.
+    pub async fn native_repository_admission<'a>(
+        &'a self,
+        provider: &'a dyn noland_storage::SharedStorageProvider,
+        master: &'a noland_crypto::MasterKey,
+        operation: Uuid,
+        access: noland_storage::RepositoryAccess,
+    ) -> Result<NativeRepositoryGuard<'a>> {
+        if !self.config.native_host {
+            return Err(StateError::Invalid(
+                "native repository adapter requires a native host".into(),
+            ));
+        }
+        crate::repository::acquire_scoped(self, provider, master, operation, access).await
+    }
+
+    pub fn native_repository_owner(&self, master: &noland_crypto::MasterKey) -> Result<String> {
+        if !self.config.native_host {
+            return Err(StateError::Invalid(
+                "native repository adapter requires a native host".into(),
+            ));
+        }
+        crate::repository::owner(self, master)
+    }
+
+    /// Execute only the caller's already approved frozen cloud plan, through
+    /// the same source claim/progress/finalization path used by deletion RPC.
+    pub async fn native_execute_deletion(
+        &self,
+        provider: &dyn noland_storage::SharedStorageProvider,
+        master: &noland_crypto::MasterKey,
+        plan: &noland_storage::FullDeletionPlan,
+        operation: Uuid,
+        preview: &serde_json::Value,
+    ) -> Result<()> {
+        if !self.config.native_host || operation != plan.operation_id {
+            return Err(StateError::Invalid(
+                "native deletion lost its frozen operation identity".into(),
+            ));
+        }
+        crate::deletion::execute_cloud(self, provider, master, plan, operation, preview).await
+    }
+
+    /// Availability only. The original capture and publication evidence must
+    /// still be authenticated by the caller before replay or acknowledgement.
+    pub fn native_drained_capture_state(&self, id: Uuid) -> Result<Option<String>> {
+        let row = self.db.operation_monitoring_snapshot(id)?;
+        Ok(row
+            .map(|snapshot| snapshot.operation)
+            .filter(|op| op.kind == "backup" && !self.operations.is_running(id))
+            .map(|op| op.state))
+    }
+
+    /// A new native approval may supersede only an exact failed, drained capture
+    /// that stopped before COMMITTED. This is a source lifecycle observation,
+    /// not permission to reuse its selection or discard recovery artifacts.
+    pub fn native_failed_capture_can_be_replaced(&self, app: &AppId, work: Uuid) -> Result<bool> {
+        if !self.config.native_host {
+            return Err(StateError::Invalid(
+                "native capture replacement requires a native host".into(),
+            ));
+        }
+        let records = self.db.backup_operations_for_capture(app, work)?;
+        let [record] = records.as_slice() else {
+            return Ok(false);
+        };
+        let detail = &record.detail_json;
+        let finalization = &detail["finalization"];
+        let manifest = &finalization["stages"]["publishing_manifest"];
+        // The manifest step begins before the first guard. Both guard sites in
+        // this step precede COMMITTED, including the one after metadata I/O.
+        // A transport error, missing outcome or catalog attempt is ambiguous.
+        let refused_before_commit = finalization["stage"] == "publishing_manifest"
+            && manifest["outcome"] == "failed"
+            && detail["repository_admission"]["status"] == "RELEASED"
+            && matches!(record.last_error.as_deref(),
+                Some("conflict: native publication authorization was revoked or changed after capture"
+                    | "conflict: native publication credential checkpoint failed"
+                    | "conflict: native publication receipt verification failed"));
+        Ok(record.state == "FAILED"
+            && detail["client_operation_id"] == record.operation_id.to_string()
+            && !self.operations.is_running(record.operation_id)
+            && (detail["repository_admission"].is_null()
+                || detail["repository_admission"]["status"] == "RELEASED"
+                || (detail["repository_admission"]["status"] == "NOT_ADMITTED"
+                    && detail["repository_admission"]["cleanup_required"] == false))
+            && detail["completion"]["durable"] != true
+            && (manifest.is_null() || refused_before_commit)
+            && finalization["stages"]["publishing_catalog"].is_null())
+    }
+
     pub fn native_register(
         &self,
         identity: AppIdentity,
         approved: Vec<ApprovedNativeRoot>,
     ) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
+        self.native_register_for_child(identity, approved, None)
+    }
+
+    pub fn native_register_for_child(
+        &self,
+        identity: AppIdentity,
+        approved: Vec<ApprovedNativeRoot>,
+        child: Option<Uuid>,
+    ) -> Result<()> {
         if !self.config.native_host || approved.is_empty() || approved.len() > 128 {
             return Err(StateError::Invalid(
                 "native registration requires 1–128 approved roots".into(),
             ));
         }
-        if !self.operations.running_snapshots().is_empty() {
+        if self.operations.registration_busy(child) {
             return Err(StateError::Conflict(
                 "cannot change native roots during a storage operation".into(),
             ));
@@ -667,7 +863,7 @@ impl StateAgent {
             }
             let directory = metadata.is_dir();
             if let Some(expected) = root.expected_identity {
-                if expected != (metadata.dev(), metadata.ino()) {
+                if expected != root_identity(&metadata)? {
                     return Err(StateError::Conflict(
                         "approved native root no longer matches its persistent identity".into(),
                     ));
@@ -701,19 +897,16 @@ impl StateAgent {
             } else {
                 source.open_regular()?
             };
-            let held = handle.metadata()?;
-            if held.dev() != metadata.dev() || held.ino() != metadata.ino() {
+            let held = noland_snapshot::SourceMetadata::from_file(&handle)?;
+            if root_identity(&held)? != root_identity(&metadata)? {
                 return Err(StateError::Conflict(
                     "native root changed during approval binding".into(),
                 ));
             }
-            let logical = LogicalRoot::NolandCustomRoot {
-                id: format!(
-                    "quicksave-v1-{}-{}",
-                    hex_text(identity.app_id.as_str()),
-                    hex_text(&root.id)
-                ),
-            };
+            let logical = noland_state_core::native_layout::native_logical_root(
+                identity.app_id.as_str(),
+                &root.id,
+            );
             let base = if directory {
                 root.path.clone()
             } else {
@@ -728,9 +921,8 @@ impl StateAgent {
                 logical,
                 base,
                 handle,
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                parent: source.parent_identity()?,
+                identity: root_identity(&metadata)?,
+                parent: parent_identity(&source)?,
                 directory,
                 allowed_files: root.allowed_files,
                 role: root.role,
@@ -783,37 +975,19 @@ impl StateAgent {
             .apps
             .get(app)
             .ok_or_else(|| StateError::Invalid("software has no approved native roots".into()))?;
-        let mut hash = blake3::Hasher::new();
-        hash.update(b"quicksave-native-roots-v3\0");
-        hash.update(app.as_str().as_bytes());
+        let mut hash = NativeRootFingerprint::new(app);
         for root in roots {
             root.validate()?;
-            hash.update(&(root.id.len() as u64).to_le_bytes());
-            hash.update(root.id.as_bytes());
-            hash.update(root.role.as_str().as_bytes());
-            hash.update(&[0]);
-            let leaf = native_root_leaf_name(&root.path)?;
-            hash.update(if root.directory {
-                b"directory\0"
-            } else {
-                b"file\0"
-            });
-            hash.update(&(leaf.len() as u64).to_le_bytes());
-            hash.update(leaf.as_bytes());
-            hash.update(root.path.to_str().unwrap().as_bytes());
-            hash.update(&root.device.to_le_bytes());
-            hash.update(&root.inode.to_le_bytes());
-            if let Some(leaves) = &root.allowed_files {
-                hash.update(b"allowed-files\0");
-                for leaf in leaves {
-                    hash.update(&(leaf.len() as u64).to_le_bytes());
-                    hash.update(leaf.as_bytes());
-                }
-            } else {
-                hash.update(b"whole-root\0");
-            }
+            hash.append(
+                &root.id,
+                root.role,
+                &root.path,
+                root.directory,
+                root.identity,
+                root.allowed_files.as_ref(),
+            )?;
         }
-        Ok(hash.finalize().to_hex().to_string())
+        Ok(hash.finish())
     }
 
     pub(crate) fn native_capture_root_pins(
@@ -835,7 +1009,7 @@ impl StateAgent {
                 directory: root.directory,
                 allowed_files: root.allowed_files.clone(),
                 role: root.role,
-                identity: (root.device, root.inode),
+                identity: root.identity,
                 parent: root.parent,
                 handle: root.handle.try_clone()?,
             });

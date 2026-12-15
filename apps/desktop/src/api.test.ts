@@ -41,6 +41,8 @@ describe('workspace gateway and native consent', () => {
     expect(await api.vaultReadiness()).toEqual({ ready: true })
     expect(calls).toEqual([{ command: 'workspace_query', args: { query: 'vault_readiness', params: {} } }])
     expect(normalizeVaultReadiness({ ready: false, issue: 'sensitive backend detail' }).issue).not.toContain('sensitive')
+    expect(normalizeVaultReadiness({ ready: false, issueCode: 'missing_native_item', issue: 'sensitive backend detail' }).issue)
+      .toBe('The QuickSave encryption-key item could not be found. No replacement key was created.')
     expect(() => normalizeVaultReadiness({ ready: 'true' })).toThrow()
     expect(() => normalizeVaultReadiness({ format: 'encrypted_state' })).toThrow()
   })
@@ -299,6 +301,16 @@ describe('bounded, sanitized workspace DTOs', () => {
     expect(() => normalizeDeletePreview({ ...preview, dependentBundleCount: 0 })).toThrow('counts do not match')
     expect(() => normalizeDeletePreview({ files: 100 })).toThrow()
   })
+  it('keeps whole-application deletion distinct from an exact backup preview', () => {
+    const application = { ...preview, bundleId: null, entireApplication: true }
+    const scope = { providerId: preview.providerId, appId: preview.appId, entireApplication: true as const }
+    expect(normalizeDeletePreview(application, scope).entireApplication).toBe(true)
+    expect(() => normalizeDeletePreview(application, {
+      providerId: preview.providerId, appId: preview.appId, bundleId: preview.bundleId,
+    })).toThrow('different backup scope')
+    expect(() => normalizeDeletePreview(preview, scope)).toThrow('different backup scope')
+    expect(() => normalizeDeletePreview({ ...application, bundleId: preview.bundleId }, scope)).toThrow('mixes')
+  })
   it('preserves only actual local roots, file roles and reported counts without inventing a file index', () => {
     const parsed = normalizeDashboard({
       ...dashboard,
@@ -486,6 +498,14 @@ describe('bounded, sanitized workspace DTOs', () => {
     expect(() => normalizeRestorePreview({
       ...restorePreview, conflicts: Array.from({ length: 257 }, () => ({ path: 'settings.json' })),
     })).toThrow('bounded')
+  })
+  it('only accepts local removals for an opted-in whole-backup replace preview', () => {
+    const plan: RestorePlan = { providerId: provider.id, bundleId: 'test-bundle', appId: 'test-app',
+      destination: paths.destination, mode: 'replace' }
+    const preview = { ...restorePreview, removalCount: 1, conflictCount: 2 }
+    expect(() => normalizeRestorePreview(preview, plan)).toThrow()
+    expect(() => normalizeRestorePreview(preview, { ...plan, applyDeletionState: true, fileIds: ['one'] })).toThrow()
+    expect(normalizeRestorePreview(preview, { ...plan, applyDeletionState: true }).removalCount).toBe(1)
   })
   it('rejects any mismatched native restore scope echo, including the selected file IDs', () => {
     const plan: RestorePlan = {

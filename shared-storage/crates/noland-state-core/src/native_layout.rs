@@ -22,6 +22,22 @@ pub const NATIVE_ROOT_LAYOUTS_KEY: &str = "quicksave_native_root_layouts";
 pub const MAX_NATIVE_LAYOUT_ROOTS: usize = 64;
 pub const MAX_NATIVE_LAYOUT_BYTES: usize = 512 * 1024;
 
+pub fn native_logical_root(app: &str, root: &str) -> LogicalRoot {
+    LogicalRoot::NolandCustomRoot {
+        id: format!("quicksave-v1-{}-{}", hex::encode(app), hex::encode(root)),
+    }
+}
+
+/// Original tracking root ID and relative path, never an absolute host path.
+pub fn tracking_file_id(root: &str, relative: &str) -> String {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"QuickSave logical file v1\0");
+    hash.update(&(root.len() as u64).to_le_bytes());
+    hash.update(root.as_bytes());
+    hash.update(relative.as_bytes());
+    format!("file-{}", hash.finalize().to_hex())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NativeLayoutPlatform {
@@ -201,11 +217,7 @@ fn selected_tokens(manifest: &BundleManifest) -> Result<BTreeSet<&str>> {
                     .ok_or_else(|| {
                         StateError::Integrity("native root capture ID is invalid".into())
                     })?;
-                let expected = format!(
-                    "$NOLAND_CUSTOM_ROOT:quicksave-v1-{}-{}",
-                    hex::encode(manifest.app.app_id.as_str()),
-                    hex::encode(id)
-                );
+                let expected = native_logical_root(manifest.app.app_id.as_str(), id).as_token();
                 canonical_logical(token)?;
                 if expected != token || !captured_tokens.insert(token) {
                     return Err(StateError::Integrity(
@@ -303,11 +315,7 @@ pub fn native_root_layouts(manifest: &BundleManifest) -> Result<Option<NativeRoo
                 "duplicate or invalid native layout root identity".into(),
             ));
         }
-        let expected_token = format!(
-            "$NOLAND_CUSTOM_ROOT:quicksave-v1-{}-{}",
-            hex::encode(layouts.app_id.as_bytes()),
-            hex::encode(layout.root_id.as_bytes())
-        );
+        let expected_token = native_logical_root(&layouts.app_id, &layout.root_id).as_token();
         if layout.logical_root != expected_token {
             return Err(StateError::Integrity(
                 "native layout does not match its original app/root identity".into(),

@@ -38,6 +38,59 @@ struct RawSnapshot {
 }
 
 impl StateDb {
+    /// Desktop activity needs the same committed header and progress as a
+    /// single status request, without per-operation pack journal summaries.
+    pub fn recent_operation_progress(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(OperationRecord, Option<OperationProgress>)>> {
+        self.progress_rows(
+            "FROM operations o LEFT JOIN operation_runtime r ON r.operation_id=o.operation_id
+             WHERE o.kind != 'native_backup_selection'
+             ORDER BY o.updated_at DESC, o.created_at DESC LIMIT ?1",
+            limit.min(50) as i64,
+        )
+    }
+
+    /// One committed read for a fixed group page. Missing IDs are omitted;
+    /// unreadable pages propagate errors rather than reporting absence.
+    pub fn group_operation_progress(
+        &self,
+        ids: &[Uuid],
+    ) -> Result<Vec<(OperationRecord, Option<OperationProgress>)>> {
+        self.progress_rows(
+            "FROM json_each(?1) ids CROSS JOIN operations o ON o.operation_id=ids.value
+             LEFT JOIN operation_runtime r ON r.operation_id=o.operation_id",
+            serde_json::to_string(ids)?,
+        )
+    }
+
+    fn progress_rows(
+        &self,
+        source: &'static str,
+        selection: impl rusqlite::ToSql,
+    ) -> Result<Vec<(OperationRecord, Option<OperationProgress>)>> {
+        let conn = self.browse_lock()?;
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT o.kind, o.app_id, o.state, o.created_at, o.updated_at, o.last_error,
+             CASE WHEN length(CAST(r.progress_json AS BLOB)) <= ?2 THEN r.progress_json END,
+             COALESCE(length(CAST(r.progress_json AS BLOB)), 0), o.operation_id {source}",
+            ))
+            .map_err(db_err)?;
+        let mut rows = stmt
+            .query(params![selection, MAX_PROGRESS_BYTES])
+            .map_err(db_err)?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next().map_err(db_err)? {
+            let id: String = row.get(8).map_err(db_err)?;
+            let id = Uuid::parse_str(&id)
+                .map_err(|_| StateError::Database("invalid monitoring operation ID".into()))?;
+            result.push(decode_snapshot(id, raw_snapshot(row).map_err(db_err)?)?);
+        }
+        Ok(result)
+    }
+
     /// A display-only view of the last committed state, not execution authority.
     /// Database/JSON/size errors propagate: unavailable status is not empty or
     /// zero progress. In-memory fixtures retain their existing single connection.
@@ -66,24 +119,39 @@ fn read_snapshot(
              FROM operations o LEFT JOIN operation_runtime r ON r.operation_id=o.operation_id
              WHERE o.operation_id=?1",
             params![id.to_string(), MAX_PROGRESS_BYTES],
-            |row| {
-                Ok(RawSnapshot {
-                    kind: row.get(0)?,
-                    app: row.get(1)?,
-                    state: row.get(2)?,
-                    created: row.get(3)?,
-                    updated: row.get(4)?,
-                    error: row.get(5)?,
-                    progress: row.get(6)?,
-                    progress_bytes: row.get(7)?,
-                })
-            },
+            raw_snapshot,
         )
         .optional()
         .map_err(db_err)?;
     let Some(raw) = raw else {
         return Ok(None);
     };
+    let (operation, progress) = decode_snapshot(id, raw)?;
+    after_runtime();
+    Ok(Some(OperationMonitoringSnapshot {
+        operation,
+        progress,
+        pack_transfer: pack_summary(conn, id)?,
+    }))
+}
+
+fn raw_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawSnapshot> {
+    Ok(RawSnapshot {
+        kind: row.get(0)?,
+        app: row.get(1)?,
+        state: row.get(2)?,
+        created: row.get(3)?,
+        updated: row.get(4)?,
+        error: row.get(5)?,
+        progress: row.get(6)?,
+        progress_bytes: row.get(7)?,
+    })
+}
+
+fn decode_snapshot(
+    id: Uuid,
+    raw: RawSnapshot,
+) -> Result<(OperationRecord, Option<OperationProgress>)> {
     if raw.progress_bytes > MAX_PROGRESS_BYTES {
         return Err(StateError::Database(format!(
             "operation {id} monitoring progress exceeds {MAX_PROGRESS_BYTES} bytes"
@@ -94,15 +162,13 @@ fn read_snapshot(
         .as_deref()
         .map(|value| decode_progress(value, id))
         .transpose()?;
-    after_runtime();
-    let pack_transfer = pack_summary(conn, id)?;
     let timestamp = |value| {
         Utc.timestamp_opt(value, 0).single().ok_or_else(|| {
             StateError::Database(format!("invalid monitoring timestamp for operation {id}"))
         })
     };
-    Ok(Some(OperationMonitoringSnapshot {
-        operation: OperationRecord {
+    Ok((
+        OperationRecord {
             operation_id: id,
             kind: raw.kind,
             app_id: raw.app.map(AppId),
@@ -113,8 +179,7 @@ fn read_snapshot(
             detail_json: serde_json::json!({}),
         },
         progress,
-        pack_transfer,
-    }))
+    ))
 }
 
 fn decode_progress(raw: &str, id: Uuid) -> Result<OperationProgress> {

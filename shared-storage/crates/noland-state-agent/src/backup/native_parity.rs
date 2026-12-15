@@ -39,6 +39,46 @@ pub(super) fn validate_chunk_location(chunk: &ChunkRef, entry: &PackIndexEntry) 
     Ok(())
 }
 
+#[cfg(test)]
+mod live_receipt_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn live_receipts_skip_new_pack_inventory_but_never_inherited_packs() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("verified-pack-inventory-{}", Uuid::new_v4()));
+        let provider = noland_storage::LocalStorage::new(root.join("remote"));
+        let master = MasterKey::generate();
+        let packs = noland_pack::pack_chunks(
+            &root.join("packs"),
+            &master,
+            [(
+                format!("blake3:{}", blake3::hash(b"fixture")),
+                b"fixture".to_vec(),
+            )],
+            |_| false,
+        )
+        .unwrap();
+        let entries = &packs[0].entries;
+        let live = BTreeSet::from([packs[0].pack_id.clone()]);
+        assert!(verify_reused_packs(&provider, entries, &[]).await.is_err());
+        verify_reused_packs_with_receipts(&provider, entries, &[], &live)
+            .await
+            .unwrap();
+        let mut mixed = entries.clone();
+        let mut inherited = mixed[0].clone();
+        inherited.pack_id = Uuid::new_v4().to_string();
+        mixed.push(inherited);
+        assert!(
+            verify_reused_packs_with_receipts(&provider, &mixed, &[], &live)
+                .await
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 /// An authenticated index proves location, not continued payload availability.
 /// Check inherited packs once per native publication, not once per file/chunk.
 /// Newly uploaded packs keep their existing immutable upload receipt checks.
@@ -46,6 +86,15 @@ pub(super) async fn verify_reused_packs(
     provider: &dyn SharedStorageProvider,
     index: &[PackIndexEntry],
     uploaded: &[(String, PathBuf)],
+) -> Result<()> {
+    verify_reused_packs_with_receipts(provider, index, uploaded, &BTreeSet::new()).await
+}
+
+pub(super) async fn verify_reused_packs_with_receipts(
+    provider: &dyn SharedStorageProvider,
+    index: &[PackIndexEntry],
+    uploaded: &[(String, PathBuf)],
+    live_verified: &BTreeSet<String>,
 ) -> Result<()> {
     let uploaded = uploaded
         .iter()
@@ -57,7 +106,7 @@ pub(super) async fn verify_reused_packs(
             return Err(StateError::Integrity("invalid reused pack ID".into()));
         }
         let end = record_end(entry)?;
-        if !uploaded.contains(entry.pack_id.as_str()) {
+        if !uploaded.contains(entry.pack_id.as_str()) && !live_verified.contains(&entry.pack_id) {
             required
                 .entry(&entry.pack_id)
                 .and_modify(|size| *size = (*size).max(end))

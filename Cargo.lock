@@ -687,16 +687,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
-dependencies = [
- "libc",
- "winapi",
-]
-
-[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1208,29 +1198,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
-name = "libbpf-rs"
-version = "0.24.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93edd9cd673087fa7518fd63ad6c87be2cd9b4e35034b1873f3e3258c018275b"
-dependencies = [
- "bitflags",
- "libbpf-sys",
- "libc",
- "vsprintf",
-]
-
-[[package]]
-name = "libbpf-sys"
-version = "1.7.1+v1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "222dd409cbd4db5e9d40410d17a168e1f80446386ae7bafbefa9bd0c1183ff64"
-dependencies = [
- "cc",
- "nix 0.31.4",
- "pkg-config",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1340,18 +1307,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
-
-[[package]]
 name = "noland-attribution"
 version = "0.1.0"
 dependencies = [
@@ -1424,7 +1379,6 @@ name = "noland-observer"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "libbpf-rs",
  "libc",
  "noland-state-core",
  "parking_lot",
@@ -1537,6 +1491,7 @@ dependencies = [
  "noland-state-db",
  "noland-storage",
  "parking_lot",
+ "quicksave-platform",
  "serde",
  "serde_json",
  "tokio",
@@ -1918,42 +1873,15 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "quicksave-client",
+ "quicksave-control",
  "quicksave-integrations",
  "quicksave-platform",
- "serde_json",
-]
-
-[[package]]
-name = "quicksave-client"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "quicksave-content",
- "quicksave-engine",
- "quicksave-platform",
+ "quicksave-service",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "quicksave-content"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "chacha20poly1305",
- "hkdf",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "sha2",
- "static_assertions",
- "zeroize",
 ]
 
 [[package]]
@@ -1961,31 +1889,12 @@ name = "quicksave-control"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "quicksave-client",
  "quicksave-platform",
  "serde_json",
  "tempfile",
  "tokio",
  "uuid",
  "zeroize",
-]
-
-[[package]]
-name = "quicksave-engine"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "chrono",
- "fs2",
- "quicksave-content",
- "quicksave-platform",
- "serde",
- "serde_json",
- "tempfile",
- "unicode-casefold",
- "unicode-normalization",
- "uuid",
 ]
 
 [[package]]
@@ -2028,6 +1937,7 @@ dependencies = [
  "quicksave-platform",
  "quicksave-state",
  "quicksave-tracking",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -2035,6 +1945,7 @@ dependencies = [
  "tokio",
  "uuid",
  "windows-sys 0.61.2",
+ "zstd",
 ]
 
 [[package]]
@@ -2096,10 +2007,12 @@ dependencies = [
  "chrono",
  "noland-crypto",
  "noland-pack",
+ "noland-restore",
  "noland-rpc",
  "noland-snapshot",
  "noland-state-agent",
  "noland-state-core",
+ "noland-state-db",
  "noland-storage",
  "quicksave-integrations",
  "quicksave-noland",
@@ -2152,6 +2065,7 @@ dependencies = [
  "blake3",
  "chrono",
  "noland-snapshot",
+ "noland-state-core",
  "notify",
  "quicksave-platform",
  "rustix",
@@ -3058,12 +2972,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "unicode-casefold"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7f66b1c8f8caa2ab31dc6d3f35386f16efdab89668f93411e565ac368908e8f"
-
-[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3156,16 +3064,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "vsprintf"
-version = "2.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aec2f81b75ca063294776b4f7e8da71d1d5ae81c2b1b149c8d89969230265d63"
-dependencies = [
- "cc",
- "libc",
-]
 
 [[package]]
 name = "walkdir"
@@ -3291,22 +3189,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "winapi"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c839a674fcd7a98952e593242ea400abe93992746761e38641405d28b00f419"
-dependencies = [
- "winapi-i686-pc-windows-gnu",
- "winapi-x86_64-pc-windows-gnu",
-]
-
-[[package]]
-name = "winapi-i686-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3b87c63620426dd9b991e5ce0329eff545bccbbb34f3be09ff6fb6ab51b7b6"
-
-[[package]]
 name = "winapi-util"
 version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3314,12 +3196,6 @@ checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
  "windows-sys 0.61.2",
 ]
-
-[[package]]
-name = "winapi-x86_64-pc-windows-gnu"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "windows-core"
@@ -3609,7 +3485,7 @@ dependencies = [
  "futures-sink",
  "futures-util",
  "hex",
- "nix 0.29.0",
+ "nix",
  "ordered-stream",
  "rand 0.8.8",
  "serde",

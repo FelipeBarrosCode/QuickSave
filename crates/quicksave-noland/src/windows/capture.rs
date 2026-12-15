@@ -1,50 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Windows portable facade for the parent's native capture controller. No Linux
-//! StateAgent/collector is linked. The receipt constructor is engine-private.
+//! Historical Windows capture receipt adapter. Fresh capture uses StateAgent.
+//! Retired capture production below is limited to compatibility fixtures.
 use super::*;
+pub use crate::capture_control::{
+    full_scope_from_evidence, CaptureScope, FrozenCaptureNode, NativeCaptureController,
+    NativeFullScopeAuthority, PreparedCaptureReceipt,
+};
 use noland_snapshot::{NativeEntryKind, WindowsMetadata};
+#[cfg(test)]
 use quicksave_platform::NativeLinkStamp;
-use serde::{Deserialize, Serialize};
-
-pub use super::full_scope::FullScopeBinding;
-pub use super::full_scope::FullScopeBinding as NativeFullScopeBinding;
-pub use super::plan::CaptureScope;
-pub type CaptureStamp = FileStamp;
 pub(super) const EXPECTED_AAD: &[u8] = b"quicksave-native-expected-manifest-v1";
 const EXPECTED_ALGORITHM: &str = "source-xchacha20poly1305-metadata";
 
-/// Rust-only owner of the original signed tracker full-scope/baseline grants.
-/// JSON bindings never implement or substitute for this authority.
-pub trait NativeFullScopeAuthority: Send + Sync + 'static {
-    fn evidence(&self) -> Result<Value>;
-    fn revalidate(&self) -> Result<()>;
+#[cfg(test)]
+trait LegacyNode {
+    fn into_file(self) -> ExpectedFile;
+    fn into_metadata(self, directory: bool, link: Option<NativeLinkStamp>) -> FrozenMetadata;
 }
 
-pub fn full_scope_from_evidence(evidence: &Value) -> Result<FullScopeBinding> {
-    FullScopeBinding::from_evidence(evidence)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct FrozenCaptureNode {
-    pub id: String,
-    pub root_id: String,
-    pub logical_root: String,
-    pub path: String,
-    pub kind: String,
-    pub size: u64,
-    pub stamp: CaptureStamp,
-    #[serde(default)]
-    pub link_target_hash: Option<String>,
-}
-
-impl FrozenCaptureNode {
+#[cfg(test)]
+impl LegacyNode for FrozenCaptureNode {
     fn into_file(self) -> ExpectedFile {
         ExpectedFile {
             id: self.id,
             root: self.logical_root,
             relative: self.path,
-            stamp: self.stamp,
+            stamp: self.stamp.into(),
             size: self.size,
             hash: String::new(),
         }
@@ -55,56 +36,13 @@ impl FrozenCaptureNode {
             root: self.logical_root,
             relative: self.path,
             directory,
-            stamp: self.stamp,
+            stamp: self.stamp.into(),
             link,
         }
     }
 }
 
-pub trait NativeCaptureController: Send + Sync + 'static {
-    fn node_page(
-        &self,
-        scope: &CaptureScope,
-        offset: usize,
-        limit: usize,
-    ) -> Result<Vec<FrozenCaptureNode>>;
-    /// Observer uncertainty identity only. A stable notify epoch does not prove
-    /// launch-lock/write-audit or mmap coverage and cannot authorize hashless reuse.
-    fn reuse_epoch(&self, _scope: &CaptureScope) -> Result<Option<String>> {
-        Ok(None)
-    }
-    fn full_scope_authority(
-        &self,
-        _scope: &CaptureScope,
-    ) -> Result<Option<Arc<dyn NativeFullScopeAuthority>>> {
-        Ok(None)
-    }
-    fn accept(&self, receipt: Arc<PreparedCaptureReceipt>) -> Result<()>;
-    fn verify_publication(&self) -> Result<()>;
-}
-
-pub struct PreparedCaptureReceipt {
-    evidence: Arc<Value>,
-    revalidate: Arc<dyn Fn() -> Result<()> + Send + Sync>,
-}
-impl PreparedCaptureReceipt {
-    pub fn evidence(&self) -> Result<Value> {
-        Ok((*self.evidence).clone())
-    }
-    pub fn revalidate(&self) -> Result<()> {
-        (self.revalidate)()
-    }
-    pub(super) fn new(
-        evidence: Value,
-        revalidate: Arc<dyn Fn() -> Result<()> + Send + Sync>,
-    ) -> Self {
-        Self {
-            evidence: Arc::new(evidence),
-            revalidate,
-        }
-    }
-}
-
+#[cfg(test)]
 pub(super) fn freeze(
     binding: &SoftwareBinding,
     scope: &CaptureScope,
@@ -340,7 +278,7 @@ pub(super) fn accept(inner: &Arc<Inner>, job: &Job, manifest: &BundleManifest) -
             inner,
             job,
             manifest,
-            &receipt.evidence["sourceExpectedManifestAuth"],
+            &receipt.evidence()?["sourceExpectedManifestAuth"],
         )?;
         return controller.verify_publication();
     }
@@ -384,7 +322,7 @@ pub(super) fn accept(inner: &Arc<Inner>, job: &Job, manifest: &BundleManifest) -
     let original_plan = Arc::clone(&job.plan);
     let weak = Arc::downgrade(inner);
     let operation = job.plan.operation;
-    let receipt = Arc::new(PreparedCaptureReceipt::new(
+    let receipt = Arc::new(PreparedCaptureReceipt::from_windows_receipt(
         evidence,
         Arc::new(move || {
             let inner = weak
@@ -396,12 +334,7 @@ pub(super) fn accept(inner: &Arc<Inner>, job: &Job, manifest: &BundleManifest) -
             );
             inner._owner.check()?;
             ensure!(
-                !inner
-                    .active
-                    .lock()
-                    .map_err(poison)?
-                    .get(&operation)
-                    .is_some_and(|stop| stop.load(Ordering::Acquire)),
+                !inner.operations.cancel_requested(operation),
                 "native source capture was cancelled"
             );
             let observed = authority(&signed)?;
@@ -432,7 +365,7 @@ pub(super) fn accept(inner: &Arc<Inner>, job: &Job, manifest: &BundleManifest) -
         inner,
         job,
         manifest,
-        &receipt.evidence["sourceExpectedManifestAuth"],
+        &receipt.evidence()?["sourceExpectedManifestAuth"],
     )?;
     let mut accepted = inner.captures.lock().map_err(poison)?;
     if accepted.len() >= 128 {
@@ -599,34 +532,12 @@ pub(super) fn verify_source_auth(
 }
 
 fn bounded_digest(value: &Value) -> Result<Vec<u8>> {
-    struct Digest {
-        hash: blake3::Hasher,
-        count: usize,
-    }
-    impl Write for Digest {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.count = self
-                .count
-                .checked_add(bytes.len())
-                .filter(|count| *count <= MAX_PLAN_BYTES)
-                .ok_or_else(|| {
-                    std::io::Error::other(
-                        "native capture receipt exceeds its bounded document size",
-                    )
-                })?;
-            self.hash.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut digest = Digest {
-        hash: blake3::Hasher::new(),
-        count: 0,
-    };
-    serde_json::to_writer(&mut digest, value)?;
+    let (digest, _) = noland_state_core::compact_json::hash(
+        value,
+        MAX_PLAN_BYTES as u64,
+        "native capture receipt exceeds its bounded document size",
+    )?;
     let mut signed = b"QuickSave actual Windows capture receipt v1\0".to_vec();
-    signed.extend_from_slice(digest.hash.finalize().as_bytes());
+    signed.extend_from_slice(digest.as_bytes());
     Ok(signed)
 }

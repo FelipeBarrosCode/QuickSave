@@ -34,8 +34,8 @@ separate active library fork at `shared-storage/`; **it does not link or modify
 packs and provider/session representations rather than creating a second
 "compatible" implementation.
 
-The earlier `quicksave-engine` / `quicksave-content` / local CLI path is separate.
-It has a deliberately different QuickSave envelope and local repository format.
+The earlier `quicksave-engine` / `quicksave-content` / local CLI path is removed.
+It used a different QuickSave envelope and local repository format.
 Its tests, performance and restore limitations must not be presented as evidence
 of No Land format interoperability or of workspace-v2 cloud acceptance. No
 automatic conversion between these repositories is implemented or promised.
@@ -76,8 +76,8 @@ dev/build/target-specific dependencies, patches and replacements. Aliases must
 resolve to the actual package name. Path components must remain within the
 approved repository/fork boundary without symlinks or reparse points; absolute
 and external paths, upstream-reference dependencies, registry No Land packages,
-Git sources and binary-artifact dependencies are rejected. The active fork
-remains a separate Cargo workspace, not a member of the QuickSave workspace.
+  Git sources and binary-artifact dependencies are rejected. The active fork
+  remains a separate Cargo workspace, not a member of the QuickSave workspace.
 Remote-agent executable targets are excluded; retained `src/main.rs` sources
 must have automatic binary discovery disabled. No lifecycle package, deployment
 scripts, systemd or prebuilt tree belongs in the active fork.
@@ -93,6 +93,14 @@ scripts, systemd or prebuilt tree belongs in the active fork.
 | Observer/discovery policy | Native approved-root tracking must not infer backup permission from process names or Linux runtime paths |
 | Deletion/retry/cancellation | Reuse exact source protocols; deletion requires a fresh frozen preview, native confirmation and separate dependency acknowledgement |
 | History convergence | **Disabled by QuickSave policy.** Version history is additive; no automatic cloud retirement or local source deletion |
+
+Three exact Windows-only reverse dependencies are reviewed and guarded: the
+state database uses QuickSave's native database boundary, the snapshot crate
+uses its volume-flush helper, and the state agent's Windows capture adapter
+uses `quicksave-platform` metadata types to preserve native file identities.
+They are each pinned to one manifest, target table, alias, and relative path in
+`scripts/verify_repository.py`; no other fork crate or dependency table inherits
+these exceptions.
 
 The guard verifies local declarations, provenance hashes, the original license
 copy and manifest license/authorship notices. It is not a transitive registry

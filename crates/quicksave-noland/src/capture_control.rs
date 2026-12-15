@@ -25,9 +25,7 @@ pub use noland_state_agent::native_capture::{
     NativeFullScopeBinding as FullScopeBinding,
 };
 
-/// Platform-neutral native Rust authority. There are no StateAgent, filesystem,
-/// controller-implementation or Deserialize types in this contract, so the
-/// Windows facade can provide the same boundary without depending on the agent.
+/// Platform-neutral native Rust authority shared by both native hosts.
 ///
 /// Obtain evidence from the SAME Tracker owner/work ID that issued its original
 /// full-scope and baseline grants. Revalidate their MACs, authorization, roots,
@@ -83,28 +81,62 @@ pub trait NativeCaptureController: Send + Sync + 'static {
 }
 
 pub struct PreparedCaptureReceipt {
-    source: Arc<NativeCaptureReceipt>,
+    owner: ReceiptOwner,
+}
+
+enum ReceiptOwner {
+    Source(Arc<NativeCaptureReceipt>),
+    // Explicit adapter for the existing Windows receipt format during execution
+    // migration. Only the Windows engine can construct this owner.
+    #[cfg(windows)]
+    Windows {
+        evidence: Arc<Value>,
+        revalidate: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    },
 }
 
 impl PreparedCaptureReceipt {
     /// Only an actual source-owned Rust receipt can enter this wrapper. The
     /// normal acceptance/publication paths still call its real revalidation.
     pub(crate) fn from_source_receipt(source: Arc<NativeCaptureReceipt>) -> Self {
-        Self { source }
+        Self {
+            owner: ReceiptOwner::Source(source),
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn from_windows_receipt(
+        evidence: Value,
+        revalidate: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Self {
+        Self {
+            owner: ReceiptOwner::Windows {
+                evidence: Arc::new(evidence),
+                revalidate,
+            },
+        }
     }
 
     pub fn evidence(&self) -> Result<Value> {
-        self.source
-            .evidence()
-            .context("read actual source capture evidence")
+        match &self.owner {
+            ReceiptOwner::Source(source) => source
+                .evidence()
+                .context("read actual source capture evidence"),
+            #[cfg(windows)]
+            ReceiptOwner::Windows { evidence, .. } => Ok((**evidence).clone()),
+        }
     }
 
     /// Never calls the service publication guard. That guard may itself call
     /// Tracker::verify_capture_receipt, so doing so would recurse/deadlock.
     pub fn revalidate(&self) -> Result<()> {
-        self.source
-            .revalidate()
-            .context("revalidate authenticated capture proof and native root identities")
+        match &self.owner {
+            ReceiptOwner::Source(source) => source
+                .revalidate()
+                .context("revalidate authenticated capture proof and native root identities"),
+            #[cfg(windows)]
+            ReceiptOwner::Windows { revalidate, .. } => revalidate(),
+        }
     }
 }
 
@@ -168,7 +200,9 @@ impl NativeCaptureSink for Sink {
 
     fn accept(&self, receipt: Arc<NativeCaptureReceipt>) -> noland_state_core::Result<()> {
         self.controller
-            .accept(Arc::new(PreparedCaptureReceipt { source: receipt }))
+            .accept(Arc::new(PreparedCaptureReceipt::from_source_receipt(
+                receipt,
+            )))
             .map_err(|_| {
                 StateError::Conflict(
                     "tracker refused the actual source capture receipt before publication".into(),
@@ -189,6 +223,23 @@ pub fn install(
 ) -> Result<Vec<NativeFileKey>> {
     native_capture::install(agent, operation, app, scope, Arc::new(Sink { controller }))
         .context("install exact native source capture coordinator")
+}
+
+pub fn install_from_current_index(
+    agent: &StateAgent,
+    operation: Uuid,
+    app: &AppId,
+    scope: CaptureScope,
+    controller: Arc<dyn NativeCaptureController>,
+) -> Result<Vec<NativeFileKey>> {
+    native_capture::install_from_current_index(
+        agent,
+        operation,
+        app,
+        scope,
+        Arc::new(Sink { controller }),
+    )
+    .context("install current native index selection")
 }
 
 /// Use only after the source has verified absence of any prepared boundary.
@@ -245,7 +296,7 @@ pub(super) fn install_pending_never_prepared(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use noland_state_agent::{

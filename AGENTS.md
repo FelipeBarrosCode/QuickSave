@@ -1,5 +1,9 @@
 # QuickSave implementation rules
 
+- Architecture directive (December 2026): replace QuickSave's parallel pipeline implementations with No Land's actual implementations. No Land is the authoritative reference for discovery/indexing, backup, transfer, restore, deletion, scheduling and operation persistence. Retain only necessary OS-specific adaptations and the desktop presentation/integration boundary. A local micro-optimization is not completion of this replacement.
+- Copy/reuse source code with provenance; do not recreate its algorithms in new QuickSave wrappers. Remove superseded implementations, callers and dependencies when a replacement is connected. Do not retain the old path as an automatic fallback.
+- Every retained pipeline divergence must identify the concrete OS requirement it serves. Extra scans, verification loops, journals, caches or state machines are not justified merely by being part of the existing QuickSave design.
+
 - This is a NEW repository. Never modify, move, delete or reset any No Land repository or worktree.
 - Do not use production cloud repositories, credentials, keys, remote machines or app state. Tests use isolated temporary directories only.
 - `upstream/no-land/` is an unmodified snapshot of No Land commit e81238a7536aae201540956ce76981364fd36595. Do not edit it. Record derived-code provenance.

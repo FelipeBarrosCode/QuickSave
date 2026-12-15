@@ -388,7 +388,8 @@ impl NativeApprovedBundleBackend {
                 .desktop_directories
                 .iter()
                 .any(|root| parent == root)
-                || (cfg!(target_os = "linux") && debian_steam_launcher(&self.scope).as_deref() == Some(path));
+                || (cfg!(target_os = "linux")
+                    && debian_steam_launcher(&self.scope).as_deref() == Some(path));
         }
         if name == ".com.apple.containermanagerd.metadata.plist" {
             return self.scope.home.as_ref().is_some_and(|home| {
@@ -518,9 +519,15 @@ impl SoftwareBundleBackend for NativeApprovedBundleBackend {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_linux_snap_current(&mut self, path: &Path) -> Result<quicksave_platform::NativeLinkStamp> {
+    fn read_linux_snap_current(
+        &mut self,
+        path: &Path,
+    ) -> Result<quicksave_platform::NativeLinkStamp> {
         let base = self.select(path)?;
-        ensure!(base.path() == path, "Snap revision requires its exact approved runtime base");
+        ensure!(
+            base.path() == path,
+            "Snap revision requires its exact approved runtime base"
+        );
         let result = base.root.read_link("current");
         base.check_current()?;
         result

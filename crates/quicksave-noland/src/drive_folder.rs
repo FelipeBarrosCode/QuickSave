@@ -59,8 +59,6 @@ mod supported {
         DestinationSetupError as Setup, DestinationSetupOptions, RemoteErrorClass,
     };
     use quicksave_state::{ProviderAccess, WorkspaceStore};
-    use serde_json::Value;
-    use std::future::Future;
 
     pub(crate) struct ApprovedSetupFields {
         region: Option<String>,
@@ -92,11 +90,21 @@ mod supported {
                 .trim_matches(|c: char| c == '/' || c.is_whitespace())
                 .is_empty()
         };
+        #[cfg(unix)]
+        let pinned_drive = kind == ProviderKind::GoogleDrive
+            && serde_json::from_value::<noland_rclone_adapter::EphemeralRcloneSession>(
+                access.session.clone(),
+            )
+            .ok()
+            .and_then(|session| session.verified_drive_destination())
+            .is_some();
+        #[cfg(windows)]
+        let pinned_drive = false;
         ensure!(
             !access.read_only
                 && kind != ProviderKind::Local
                 && access.session["backend_type"] == kind.backend_type()
-                && access.session["root"].as_str().is_some_and(named),
+                && (pinned_drive || access.session["root"].as_str().is_some_and(named)),
             Creation::InvalidScope
         );
         // The credential lifecycle also compares the exact current native-vault
@@ -140,38 +148,7 @@ mod supported {
         check().map_err(|_| Creation::AuthorityChanged.into())
     }
 
-    pub(crate) async fn prepare_setup<EnsureFuture, ProbeFuture, SetupFuture>(
-        check: &(dyn Fn() -> Result<()> + Sync),
-        ensure_destination: impl FnOnce() -> EnsureFuture,
-        probe: impl Fn() -> ProbeFuture,
-        empty_setup: impl FnOnce() -> SetupFuture,
-    ) -> Result<Value>
-    where
-        EnsureFuture: Future<Output = Result<(), Setup>>,
-        ProbeFuture: Future<Output = Result<Value, Probe>>,
-        SetupFuture: Future<Output = Result<bool, Setup>>,
-    {
-        check_authority(check)?;
-        let destination = ensure_destination().await;
-        check_authority(check)?;
-        destination.map_err(setup_error)?;
-        let report = probe().await;
-        check_authority(check)?;
-        let report = verified_report(report?)?;
-        if report["repositoryEmpty"] != true {
-            return Ok(report);
-        }
-        let setup = empty_setup().await;
-        check_authority(check)?;
-        if setup.map_err(setup_error)? {
-            let report = probe().await;
-            check_authority(check)?;
-            return verified_report(report?);
-        }
-        Ok(report)
-    }
-
-    fn setup_error(error: Setup) -> anyhow::Error {
+    pub(crate) fn setup_error(error: Setup) -> anyhow::Error {
         match error {
             Setup::InvalidScope => Creation::InvalidScope.into(),
             Setup::Revoked => Creation::AuthorityChanged.into(),
@@ -179,7 +156,6 @@ mod supported {
             Setup::RegionRequired => Creation::RegionRequired.into(),
             Setup::ProjectNumberRequired => Creation::ProjectNumberRequired.into(),
             Setup::UnsupportedCreation => Creation::UnsupportedCreation.into(),
-            Setup::Nonempty => Probe::MissingCatalogHead.into(),
             Setup::Unverified => Probe::ReportedUnverified.into(),
             Setup::Listing(class) => Probe::RootListing(match class {
                 RemoteErrorClass::Authentication => Class::Authentication,
@@ -192,31 +168,12 @@ mod supported {
             .into(),
         }
     }
-
-    fn verified_report(report: Value) -> Result<Value> {
-        let verified = report["canList"] == true
-            && report["repositoryAccessible"] == true
-            && report["error"].is_null()
-            && match report["repositoryEmpty"].as_bool() {
-                Some(true) => report["canRead"] == false && report["keyVerified"] == false,
-                Some(false) => report["canRead"] == true && report["keyVerified"] == true,
-                None => false,
-            };
-        ensure!(
-            verified,
-            match report["evidence"].as_str() {
-                Some("missing_catalog_head_with_existing_repository_objects") =>
-                    Probe::MissingCatalogHead,
-                Some("catalog_authentication_or_read_failed") => Probe::CatalogVerification,
-                _ => Probe::ReportedUnverified,
-            }
-        );
-        Ok(report)
-    }
 }
 
 #[cfg(any(unix, windows))]
-pub(crate) use supported::{authorize_scope, check_authority, prepare_setup};
+pub(crate) use supported::setup_error;
+#[cfg(any(unix, windows))]
+pub(crate) use supported::{authorize_scope, check_authority};
 
 #[cfg(all(test, any(unix, windows)))]
 #[path = "drive_folder_tests.rs"]

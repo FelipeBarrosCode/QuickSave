@@ -244,6 +244,16 @@ impl PrivateRoot {
         self.source(name)?.remove_file_owned(expected)?;
         self.check()
     }
+    #[cfg(unix)]
+    pub fn remove_files(&self, entries: &[(String, NativeIdentity)]) -> Result<()> {
+        self.check()?;
+        let entries = entries
+            .iter()
+            .map(|(name, identity)| (std::ffi::OsString::from(name), *identity))
+            .collect::<Vec<_>>();
+        SourcePath::delete_owned_children(&self.inner.directory, &entries)?;
+        self.check()
+    }
 
     pub fn lock(&self, exclusive: bool) -> Result<StoreLock> {
         let source = self.source(".cas.lock")?;

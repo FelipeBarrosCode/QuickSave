@@ -106,7 +106,11 @@ impl Drop for PrivateInput {
     }
 }
 
-pub(super) fn bind_provider_setup(summary: &mut Value, authority: &mut Value, setup: &ProviderSetup) {
+pub(super) fn bind_provider_setup(
+    summary: &mut Value,
+    authority: &mut Value,
+    setup: &ProviderSetup,
+) {
     let setup = json!(setup);
     summary["providerSetup"] = setup.clone();
     authority["providerSetup"] = setup;
@@ -125,7 +129,8 @@ pub(super) fn verify_provider_check_approval(
         consent["providerSetup"] = json!(setup);
     }
     ensure!(
-        profile["id"] == id && setup.as_ref() == approved_setup
+        profile["id"] == id
+            && setup.as_ref() == approved_setup
             && dto::fingerprint(&consent)? == expected,
         ProviderRootCreationFailure::AuthorityChanged
     );
@@ -184,9 +189,12 @@ impl WorkspaceService {
             let folder_root = setup.bucket.is_none()
                 && (setup.prefix.is_empty() || (setup.kind == "sftp" && setup.prefix == "/"));
             let report = if folder_root {
-                self.engine_call("health_check", Some(access), json!({})).await
+                self.engine_call("health_check", Some(access), json!({}))
+                    .await
             } else {
-                self.engine.prepare_provider_destination(access, guard.clone()).await
+                self.engine
+                    .prepare_provider_destination(access, guard.clone())
+                    .await
             }
             .map_err(|error| {
                 if let Some(failure) = error.downcast_ref::<ProviderProbeFailure>() {
@@ -205,7 +213,8 @@ impl WorkspaceService {
                 unverified_report(&report)
             );
             guard().map_err(|_| ProviderRootCreationFailure::AuthorityChanged)?;
-            self.persist_provider_health(provider_id, &profile, report).await?;
+            self.persist_provider_health(provider_id, &profile, report)
+                .await?;
             let provider = self.store.provider_profile(provider_id)?;
             ensure!(
                 provider["status"] == "connected" && provider_health_scope(&provider)? == scope,

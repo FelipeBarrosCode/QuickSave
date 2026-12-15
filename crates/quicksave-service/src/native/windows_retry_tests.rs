@@ -69,6 +69,18 @@ impl ServiceEngine for SourceBoundary {
     fn native_capture_supported(&self) -> bool {
         true
     }
+    fn windows_capture_lookup(&self, id: Uuid) -> Result<Option<Value>> {
+        Ok(self
+            .completed
+            .as_ref()
+            .filter(|_| *self.stopped.lock().unwrap() == Some(id))
+            .map(|fixture| {
+                dto::copy_fields(
+                    &fixture.seal["scope"],
+                    &["workId", "providerId", "softwareId"],
+                )
+            }))
+    }
     fn original_capture_retryable(&self, id: Uuid) -> NativeFuture<'_, bool> {
         Box::pin(async move {
             Ok(self.completed.is_none()
@@ -132,13 +144,13 @@ impl ServiceEngine for SourceBoundary {
                 "preflight" => Ok(json!({"available":true})),
                 "health_check" => Ok(json!({"canList":true,"canRead":true,
                     "repositoryAccessible":true,"repositoryEmpty":false,"keyVerified":true})),
-                "status" | "recent" => {
+                "status" | "joined_status" | "recent" => {
                     let id = self
                         .stopped
                         .lock()
                         .unwrap()
                         .context("No original fixture operation")?;
-                    if method == "status" {
+                    if method != "recent" {
                         ensure!(
                             input["operationId"] == id.to_string(),
                             "Not the exact original source ID"
@@ -327,6 +339,34 @@ async fn restart(automatic: bool, completion: Option<CompletionCase>) -> Result<
     let mut expected = initial.submitted.lock().unwrap()[0].clone();
     expected.as_object_mut().unwrap().remove("operationId");
     assert_eq!(expected["automatic"], automatic);
+    let path = data
+        .join("ordinary-retry-v1")
+        .join(format!("{operation}.json"));
+    assert!(
+        !path.exists(),
+        "fresh captures must not produce retry locators"
+    );
+    if completion.is_none() {
+        // Only the historical transfer fixtures predate source-owned selection.
+        let original = tracking.original_work(
+            &store.software_record(software)?,
+            dto::id(&expected, "workId")?,
+            expected["generation"].as_u64().unwrap(),
+        )?;
+        let mut params = json!({"softwareId":software,"providerId":provider});
+        let scope = WorkspaceService::source_scope_from(&service.snapshot()?, &params, !automatic)?;
+        if !automatic {
+            params["_manualUploadScope"] = json!(scope);
+        }
+        let plan = crate::RetryPlan {
+            action: "upload".into(),
+            params,
+            captured: None,
+            scope,
+        };
+        let locator = crate::windows_retry::Locator::freeze(operation, &plan, &original)?;
+        crate::ordinary_retry::Store::open(&data, store.clone())?.write(operation, &locator)?;
+    }
     let completed = if let Some(case) = completion {
         let work_id = dto::id(&expected, "workId")?;
         let generation = expected["generation"].as_u64().unwrap();
@@ -384,28 +424,29 @@ async fn restart(automatic: bool, completion: Option<CompletionCase>) -> Result<
         ..Default::default()
     });
     let (service, tracking) = isolated_service(&data, &home, store.clone(), reopened.clone())?;
-    let path = data
-        .join("ordinary-retry-v1")
-        .join(format!("{operation}.json"));
-    let bytes = std::fs::read(&path)?;
-    let wrong = Uuid::new_v4();
-    let locators = SafeRoot::open(&data.join("ordinary-retry-v1"))?;
-    locators.write_new(&format!("{wrong}.json"), |file| {
-        file.write_all(&bytes)?;
-        Ok(())
-    })?;
-    assert!(service
-        .confirmation_details("retry", &json!({"operationId":wrong}))
-        .await
-        .is_err());
-    let mut changed: Value = serde_json::from_slice(&bytes)?;
-    changed["scope"]["payload"]["binding"]["generation"] = json!(u64::MAX);
-    std::fs::write(&path, serde_json::to_vec(&changed)?)?;
-    assert!(service
-        .execute_authorized("retry", json!({"operationId":operation}))
-        .await
-        .is_err());
-    std::fs::write(&path, &bytes)?;
+    if completed.is_none() {
+        let bytes = std::fs::read(&path)?;
+        let wrong = Uuid::new_v4();
+        let locators = SafeRoot::open(&data.join("ordinary-retry-v1"))?;
+        locators.write_new(&format!("{wrong}.json"), |file| {
+            file.write_all(&bytes)?;
+            Ok(())
+        })?;
+        assert!(service
+            .confirmation_details("retry", &json!({"operationId":wrong}))
+            .await
+            .is_err());
+        let mut changed: Value = serde_json::from_slice(&bytes)?;
+        changed["scope"]["payload"]["binding"]["generation"] = json!(u64::MAX);
+        std::fs::write(&path, serde_json::to_vec(&changed)?)?;
+        assert!(service
+            .execute_authorized("retry", json!({"operationId":operation}))
+            .await
+            .is_err());
+        std::fs::write(&path, &bytes)?;
+    } else {
+        assert!(!path.exists());
+    }
     assert!(service
         .execute_authorized(
             "retry",

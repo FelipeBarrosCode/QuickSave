@@ -52,7 +52,7 @@ zstd = "0.14.3"
 
 noland-state-core = { path = "crates/noland-state-core" }
 noland-state-db = { path = "crates/noland-state-db" }
-noland-observer = { path = "crates/noland-observer" }
+noland-observer = { path = "crates/noland-observer", default-features = false }
 noland-discovery = { path = "crates/noland-discovery" }
 noland-attribution = { path = "crates/noland-attribution" }
 noland-classifier = { path = "crates/noland-classifier" }

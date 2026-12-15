@@ -1,15 +1,16 @@
-//! Explicit, non-destructive local backup CLI. Secrets are never arguments/output.
-use std::path::PathBuf;
+// SPDX-License-Identifier: GPL-3.0-only
+//! Terminal transport for the same native workspace used by the desktop.
+mod workspace;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
     name = "quicksave",
     version,
-    about = "Encrypted local backups for your own computer",
-    long_about = "QuickSave development preview. Local encrypted folder snapshots with explicit recovery keys. No SSH, remote machine, cloud deletion, automatic retention, or existing Noland repository access. Restore currently requires an empty destination. Close applications before capture; this is not an application-atomic snapshot."
+    about = "QuickSave shared-storage workspace"
 )]
 struct Arguments {
     #[command(subcommand)]
@@ -18,99 +19,59 @@ struct Arguments {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Report implemented native capabilities and explicit limitations.
+    /// Report the native platform and shared workspace entry point.
     Capabilities,
-    /// Show platform-specific QuickSave locations without creating them.
+    /// Show platform-specific locations without opening a workspace.
     Directories,
-    /// Read-only discovery; discovered applications are not automatically authorized.
+    /// Read-only application discovery.
     Discover,
-    /// Initialize an empty local repository and save a NEW external recovery-key file.
-    Init {
+    /// Open a persistent JSON-lines workspace session on stdin/stdout.
+    ///
+    /// Requests use query, prepare, execute, or shutdown. Provider keys remain
+    /// in the native vault. Keep the session open until operations finish.
+    Workspace {
         #[arg(long)]
-        repository: PathBuf,
+        data_dir: PathBuf,
         #[arg(long)]
-        key_file: PathBuf,
-    },
-    /// Capture a folder into an additive encrypted snapshot. Source stays untouched.
-    Backup {
+        home: PathBuf,
+        /// Use an isolated workspace with an ephemeral vault and no host discovery.
         #[arg(long)]
-        repository: PathBuf,
-        #[arg(long)]
-        source: PathBuf,
-        #[arg(long)]
-        key_file: PathBuf,
-    },
-    /// Authenticate and list immutable snapshot history.
-    List {
-        #[arg(long)]
-        repository: PathBuf,
-        #[arg(long)]
-        key_file: PathBuf,
-    },
-    /// Restore an authenticated snapshot into an existing EMPTY approved folder.
-    Restore {
-        #[arg(long)]
-        repository: PathBuf,
-        #[arg(long)]
-        snapshot: String,
-        #[arg(long)]
-        destination: PathBuf,
-        #[arg(long)]
-        key_file: PathBuf,
+        isolated: bool,
     },
 }
 
-fn run(arguments: Arguments) -> Result<serde_json::Value> {
-    match arguments.command {
-        Command::Capabilities => Ok(serde_json::json!({
-            "platform": quicksave_platform::capabilities(),
-            "integrations": quicksave_integrations::integration_capabilities(),
-            "engineLimits": quicksave_client::engine_limits(),
-            "localRepositorySupported": quicksave_client::local_repository_supported(),
-            "product": "QuickSave",
-            "releaseStage": "development-preview",
-            "nolandRepositoryCompatibility": false,
-            "restoreOverwrites": false,
-            "backgroundService": false,
-            "automaticRetention": false
-        })),
-        Command::Directories => quicksave_platform::app_directories(),
-        Command::Discover => quicksave_integrations::discover_applications(),
-        Command::Init {
-            repository,
-            key_file,
-        } => quicksave_client::initialize_repository(&repository, &key_file),
-        Command::Backup {
-            repository,
-            source,
-            key_file,
-        } => quicksave_client::backup_folder(&repository, &source, &key_file),
-        Command::List {
-            repository,
-            key_file,
-        } => quicksave_client::list_snapshots(&repository, &key_file),
-        Command::Restore {
-            repository,
-            snapshot,
-            destination,
-            key_file,
-        } => quicksave_client::restore_snapshot(&repository, &snapshot, &destination, &key_file),
-    }
-}
-
-fn main() -> std::process::ExitCode {
-    let arguments = Arguments::parse();
-    match run(arguments) {
-        Ok(value) => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&value).expect("JSON value serializes")
-            );
-            std::process::ExitCode::SUCCESS
-        }
+#[tokio::main]
+async fn main() -> std::process::ExitCode {
+    match run(Arguments::parse()).await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("QuickSave: {error:#}");
+            eprintln!("QuickSave: {error}");
             std::process::ExitCode::FAILURE
         }
     }
+}
+
+async fn run(arguments: Arguments) -> Result<()> {
+    let value = match arguments.command {
+        Command::Capabilities => serde_json::json!({
+            "platform": quicksave_platform::capabilities(),
+            "integrations": quicksave_integrations::integration_capabilities(),
+            "product": "QuickSave",
+            "workspaceProtocol": "json-lines-v1",
+            "storageImplementation": "noland-shared-storage",
+            "legacyLocalRepositorySupported": false,
+            "automaticRetention": false,
+        }),
+        Command::Directories => quicksave_platform::app_directories()?,
+        Command::Discover => quicksave_integrations::discover_applications()?,
+        Command::Workspace {
+            data_dir,
+            home,
+            isolated,
+        } => {
+            return workspace::run(&data_dir, &home, isolated).await;
+        }
+    };
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
 }

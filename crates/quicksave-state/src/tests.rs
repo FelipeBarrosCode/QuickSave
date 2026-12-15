@@ -85,12 +85,20 @@ fn encrypted_disconnect_batches_revocation_and_returns_only_affected_rows() -> R
     assert!(affected.contains(&json!("app-a")) && affected.contains(&json!("app-b")));
     let after = store.document()?;
     assert_eq!(after.generation, before.generation + 1);
-    assert_eq!(after.encrypted_secrets.as_ref().unwrap().current.revision,
-        before.encrypted_secrets.as_ref().unwrap().current.revision + 1);
-    assert!(store.provider_access(&first, "fixture-after-disconnect").is_err());
+    assert_eq!(
+        after.encrypted_secrets.as_ref().unwrap().current.revision,
+        before.encrypted_secrets.as_ref().unwrap().current.revision + 1
+    );
+    assert!(store
+        .provider_access(&first, "fixture-after-disconnect")
+        .is_err());
     assert!(store.provider_writable(&other)?);
     for old in &before.software {
-        let saved = before.providers.iter().find(|p| Some(&p.id) == old.provider_id.as_ref()).unwrap();
+        let saved = before
+            .providers
+            .iter()
+            .find(|p| Some(&p.id) == old.provider_id.as_ref())
+            .unwrap();
         let scope = grant::autosave_scope(old, saved)?;
         let valid = store.verify_grant("autosave", &scope, old.autosave_grant.as_ref().unwrap())?;
         let current = after.software.iter().find(|s| s.id == old.id).unwrap();
@@ -575,6 +583,31 @@ fn new_profiles_require_real_health_and_keep_secrets_out_of_state_and_dto() {
 }
 
 #[test]
+fn source_destination_roundtrip_connects_without_claiming_repository_authentication() {
+    let (_temp, _vault, store) = fixture();
+    let result = store
+        .connect_provider(&b2_input("Destination probe"))
+        .unwrap();
+    let id = result["providers"][0]["id"].as_str().unwrap();
+    let mut probe = json!({
+        "providerId":id,"canList":true,"canRead":true,"canWrite":true,
+        "connectionVerified":true,"repositoryAccessible":true,
+        "repositoryEmpty":null,"keyVerified":false,"error":null,
+    });
+    store.record_provider_health(id, &probe).unwrap();
+    assert_eq!(
+        store.sanitized().unwrap()["providers"][0]["status"],
+        "connected"
+    );
+    probe["canWrite"] = json!(false);
+    store.record_provider_health(id, &probe).unwrap();
+    assert_eq!(
+        store.sanitized().unwrap()["providers"][0]["status"],
+        "error"
+    );
+}
+
+#[test]
 fn actual_empty_repository_probe_connects_without_fabricating_can_read_or_authentication() {
     let (_temp, _vault, store) = fixture();
     let result = store
@@ -700,7 +733,10 @@ fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
         });
         let expected = ProviderSetup::from_connection(&input, kind.is_oauth()).unwrap();
         assert_eq!(expected.prefix, effective_prefix);
-        assert_eq!(expected.bucket.as_deref(), kind.uses_bucket_root().then_some("test-bucket"));
+        assert_eq!(
+            expected.bucket.as_deref(),
+            kind.uses_bucket_root().then_some("test-bucket")
+        );
         let result = store.connect_provider(&input).unwrap();
         let id = result["providers"].as_array().unwrap().last().unwrap()["id"]
             .as_str()
@@ -710,14 +746,26 @@ fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
         let profile = serde_json::to_value(record).unwrap();
         if kind == ProviderKind::GoogleCloudStorage {
             assert_eq!(profile["publicScope"]["project_number"], "123456789");
-            assert_eq!(store.read_secret(record).unwrap().provider_fields["project_number"], "123456789");
+            assert_eq!(
+                store.read_secret(record).unwrap().provider_fields["project_number"],
+                "123456789"
+            );
         }
-        assert_eq!(ProviderSetup::from_saved_profile(&profile).unwrap().as_ref(), Some(&expected));
-        let access = store.provider_setup_access(id, "test-operation", &profile).unwrap();
+        assert_eq!(
+            ProviderSetup::from_saved_profile(&profile)
+                .unwrap()
+                .as_ref(),
+            Some(&expected)
+        );
+        let access = store
+            .provider_setup_access(id, "test-operation", &profile)
+            .unwrap();
         assert!(expected.matches_access(&access));
         let mut stale = profile;
         stale["prefix"] = json!("another-destination");
-        assert!(store.provider_setup_access(id, "test-operation", &stale).is_err());
+        assert!(store
+            .provider_setup_access(id, "test-operation", &stale)
+            .is_err());
         let session: EphemeralRcloneSession =
             serde_json::from_value(access.session.clone()).unwrap();
         assert_eq!(session.provider, kind.as_str());
@@ -728,14 +776,22 @@ fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
             assert!(!session.config_ini.contains("project_number"));
         }
         assert_eq!(
-            session.config_ini.lines().any(|line| line == "no_check_bucket = true"),
+            session
+                .config_ini
+                .lines()
+                .any(|line| line == "no_check_bucket = true"),
             matches!(session.backend_type.as_str(), "s3" | "google cloud storage"),
-            "{} bucket check policy", kind.label(),
+            "{} bucket check policy",
+            kind.label(),
         );
         assert_eq!(
-            session.config_ini.lines().any(|line| line == "no_check_container = true"),
+            session
+                .config_ini
+                .lines()
+                .any(|line| line == "no_check_container = true"),
             session.backend_type == "azureblob",
-            "{} container check policy", kind.label(),
+            "{} container check policy",
+            kind.label(),
         );
         assert_eq!(
             session
@@ -1164,6 +1220,38 @@ fn grant_revocation_and_reissue_survive_restart_and_prevent_json_rollback() {
         !restarted.verify_grant("baseline", &scope, &second).unwrap(),
         "grant kinds are domain separated"
     );
+}
+
+#[test]
+fn frozen_autosave_rejects_substituted_scopes_and_revoked_work() {
+    let (_temp, _vault, store) = fixture();
+    let provider = connected(&store);
+    tracked(&store, &provider);
+    store.set_autosave("software-1", &provider, true).unwrap();
+    let record = store
+        .verified_tracking_record("software-1")
+        .unwrap()
+        .unwrap();
+    let tracking = grant::tracking_scope(&record).unwrap();
+    let frozen = json!({
+        "trackingScope":tracking, "trackingGrant":record.tracking_grant,
+        "autosaveScope":{"version":1,"tracking":tracking,"providerId":provider},
+        "autosaveGrant":record.autosave_grant,
+    });
+    let valid = |work: &Value| {
+        store
+            .verify_frozen_autosave_grant("software-1", &provider, work)
+            .unwrap()
+    };
+    assert!(valid(&frozen));
+    let mut substituted = frozen.clone();
+    substituted["autosaveScope"]["providerId"] = json!("other");
+    assert!(!valid(&substituted));
+    let mut substituted = frozen.clone();
+    substituted["trackingScope"]["roots"] = json!([]);
+    assert!(!valid(&substituted));
+    store.set_autosave("software-1", &provider, false).unwrap();
+    assert!(!valid(&frozen));
 }
 
 #[test]
@@ -1660,6 +1748,28 @@ fn native_document_macs_are_device_root_and_purpose_bound_without_state_or_repea
         other.recovery_mac(b"synthetic native journal").unwrap(),
         recovery
     );
+}
+
+#[test]
+fn retry_owner_batch_preserves_existing_macs_with_one_authority_read_sequence() {
+    let (_temp, vault, store) = fixture();
+    let messages = [b"journal".as_slice(), b"checkpoint", b"anchor", b"boundary"];
+    assert!(store.retry_owner_macs_existing(messages).is_err());
+    store.operation_mac(messages[0]).unwrap();
+    store.migrate_to_encrypted_state().unwrap();
+    let reads = || {
+        vault.access_log().unwrap()["reads"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    let before = reads();
+    let separate = messages.map(|message| store.operation_mac_existing(message).unwrap());
+    let separate_reads = reads() - before;
+    let before = reads();
+    assert_eq!(store.retry_owner_macs_existing(messages).unwrap(), separate);
+    assert!(separate_reads > 0);
+    assert_eq!((reads() - before) * messages.len(), separate_reads);
 }
 
 #[test]
@@ -2543,6 +2653,52 @@ fn provider_access_drop_zeroizes_session_and_key_via_shared_helper() {
     assert_eq!(value, Value::Null);
     // ProviderAccess has an unconditional Drop implementation calling this same
     // helper and Zeroize on its fixed key; it cannot derive Debug/Serialize.
+}
+
+#[test]
+fn verified_drive_folder_survives_refresh_but_not_explicit_reauthorization() -> Result<()> {
+    let (_temp, _vault, store) = fixture();
+    let id = connected_oauth(&store, ProviderKind::GoogleDrive);
+    let old = store.provider_access(&id, "verify-drive-folder")?;
+    let destination = noland_rclone_adapter::VerifiedDriveDestination {
+        account_id: "synthetic_account".into(),
+        folder_id: "synthetic_folder".into(),
+    };
+    store.pin_verified_drive_destination(&old, destination.clone())?;
+    assert!(store
+        .pin_verified_drive_destination(&old, destination.clone())
+        .is_err());
+    let pinned = store.provider_access(&id, "pinned-drive-folder")?;
+    let session: noland_rclone_adapter::EphemeralRcloneSession =
+        serde_json::from_value(pinned.session.clone())?;
+    assert!(session.verified_drive_destination().as_ref() == Some(&destination));
+    assert!(session.root.is_empty());
+    assert!(ProviderSetup::from_connection(
+        &json!({"kind":"google_drive", "prefix":"approved-cloud-root"}),
+        true,
+    )?
+    .matches_access(&pinned));
+    let generation = store.oauth_credential_generation_for_access(&pinned)?;
+    let next = store.update_oauth_tokens_cas(
+        &id,
+        generation,
+        "synthetic-refreshed",
+        Some("synthetic-rotated"),
+        2_000_000_000,
+    )?;
+    let refreshed = store.provider_access(&id, "refreshed-drive-folder")?;
+    let session: noland_rclone_adapter::EphemeralRcloneSession =
+        serde_json::from_value(refreshed.session.clone())?;
+    assert!(session.verified_drive_destination().as_ref() == Some(&destination));
+    assert!(!store.sanitized()?.to_string().contains("synthetic_folder"));
+    store.complete_provider_reauthorization(
+        &id,
+        next,
+        &oauth_credentials("synthetic-reauthorized", Some("synthetic-new-grant")),
+    )?;
+    let reauthorized = store.provider_access(&id, "reauthorized-drive-folder")?;
+    assert_eq!(reauthorized.session["root"], "approved-cloud-root");
+    Ok(())
 }
 
 #[test]

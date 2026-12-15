@@ -410,9 +410,13 @@ mod windows {
     fn if_present<T>(result: Result<T>) -> Result<Option<T>> {
         match result {
             Ok(value) => Ok(Some(value)),
-            Err(error) if error.downcast_ref::<io::Error>().is_some_and(|io| {
-                io.kind() == io::ErrorKind::NotFound
-            }) => Ok(None),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|io| io.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
             Err(error) => Err(error),
         }
     }
@@ -510,7 +514,9 @@ mod windows_tests {
         let path = temporary.path().join("missing");
         let vault = Arc::new(crate::MemoryVault::default());
         vault.deny_access(true)?;
-        assert!(WindowsStorageInspection::Format.read_existing(&path, Some(vault))?.is_none());
+        assert!(WindowsStorageInspection::Format
+            .read_existing(&path, Some(vault))?
+            .is_none());
         assert!(!path.try_exists()?);
         Ok(())
     }
@@ -527,10 +533,25 @@ mod windows_tests {
         let store = WorkspaceStore::open_with_vault(&path, vault.clone())?;
         store.migrate_to_encrypted_state()?;
         let before = store.document()?;
-        assert_eq!(WindowsStorageInspection::VaultReadiness.read_existing(&path, Some(vault.clone()))?.unwrap()["ready"], true);
+        assert_eq!(
+            WindowsStorageInspection::VaultReadiness
+                .read_existing(&path, Some(vault.clone()))?
+                .unwrap()["ready"],
+            true
+        );
         vault.deny_access(true)?;
-        assert_eq!(WindowsStorageInspection::Format.read_existing(&path, Some(vault.clone()))?.unwrap()["format"], "encrypted_state");
-        assert_eq!(WindowsStorageInspection::VaultReadiness.read_existing(&path, Some(vault))?.unwrap()["ready"], false);
+        assert_eq!(
+            WindowsStorageInspection::Format
+                .read_existing(&path, Some(vault.clone()))?
+                .unwrap()["format"],
+            "encrypted_state"
+        );
+        assert_eq!(
+            WindowsStorageInspection::VaultReadiness
+                .read_existing(&path, Some(vault))?
+                .unwrap()["ready"],
+            false
+        );
         assert!(store.document()? == before);
         Ok(())
     }

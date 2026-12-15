@@ -21,6 +21,14 @@ const PACK_BYTES: u64 = constants::PACK_TARGET;
 mod durability;
 #[cfg(unix)]
 mod retry;
+
+#[cfg(all(test, unix))]
+pub(super) fn fixture_authority(
+    path: &Path,
+    operation: Uuid,
+) -> Arc<dyn crate::native_retry::NativeRetryAuthority> {
+    retry::fixture_authority(path, operation)
+}
 mod scheduler;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -171,21 +179,7 @@ impl Plan {
     }
 }
 
-fn read<T: serde::de::DeserializeOwned>(
-    path: &Path,
-    master: &MasterKey,
-    aad: &str,
-) -> Result<Option<T>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(noland_storage::open_metadata(
-            &noland_crypto::derive_keys(master).manifest,
-            aad.as_bytes(),
-            bytes,
-        )?)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
-    }
-}
+use super::read_metadata as read;
 
 #[derive(Default)]
 struct Counters {
@@ -262,7 +256,7 @@ struct CaptureWorkers {
     receiver: tokio::sync::mpsc::Receiver<Result<Receipt>>,
     stop: Arc<AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
-    sources: Option<noland_cas::held::HeldProducer<(std::fs::File, std::fs::Metadata)>>,
+    sources: Option<noland_cas::held::HeldProducer<(std::fs::File, CaptureMetadata)>>,
 }
 impl Drop for CaptureWorkers {
     fn drop(&mut self) {
@@ -393,15 +387,15 @@ fn open_capture_source(
     state: &State,
     counters: &Counters,
     index: usize,
-) -> Result<(std::fs::File, std::fs::Metadata)> {
+) -> Result<(std::fs::File, CaptureMetadata)> {
     let (job, identity) = &state.jobs[index];
     let source = open_regular_nofollow(job.staged.as_deref().unwrap_or(&job.source))?;
     #[cfg(test)]
     counters.source_opens.fetch_add(1, Ordering::Relaxed);
     #[cfg(not(test))]
     let _ = counters;
-    let metadata = source.metadata()?;
-    if !identity.matches_current(&Identity::from_metadata(&metadata)) {
+    let metadata = capture_metadata(&source)?;
+    if !identity.matches_current(&Identity::from_capture_metadata(&metadata)?) {
         return Err(StateError::Conflict(
             "streaming source replaced before open".into(),
         ));
@@ -454,7 +448,7 @@ fn capture_work_with_sources(
     counters: &Counters,
     cancelled: &(dyn Fn() -> bool + Sync),
     sender: &tokio::sync::mpsc::Sender<Result<Receipt>>,
-    sources: &dyn Fn(usize) -> Result<(std::fs::File, std::fs::Metadata)>,
+    sources: &dyn Fn(usize) -> Result<(std::fs::File, CaptureMetadata)>,
 ) -> Result<()> {
     let range = state.ranges[work];
     let directory = directory.join("capture").join(work.to_string());
@@ -617,7 +611,7 @@ fn capture_work_with_sources(
             return Err(cancellation_error());
         }
         let (job, identity) = &state.jobs[index];
-        if !noland_snapshot::same_file_identity(&metadata, &source.metadata()?) {
+        if !noland_snapshot::same_file_identity(&metadata, &capture_metadata(&source)?) {
             return Err(StateError::Conflict(
                 "queued source changed before capture".into(),
             ));
@@ -648,7 +642,7 @@ fn capture_work_with_sources(
         };
         let captured_source = view_source.as_mut().unwrap_or(&mut source);
         let captured_identity = if view.is_some() {
-            captured_source.metadata()?
+            capture_metadata(captured_source)?
         } else {
             metadata.clone()
         };
@@ -742,15 +736,17 @@ fn capture_work_with_sources(
         }
         // For a non-CoW read, captured_source is the original held descriptor:
         // one post-read identity check covers both, without dup/fstat/fstat.
-        let captured_unchanged =
-            noland_snapshot::same_file_identity(&captured_identity, &captured_source.metadata()?);
+        let captured_unchanged = noland_snapshot::same_file_identity(
+            &captured_identity,
+            &capture_metadata(captured_source)?,
+        );
         let source_identity = Identity::read(job)?;
         #[cfg(test)]
         counters.source_opens.fetch_add(1, Ordering::Relaxed);
         if chunk_index < old.len()
             || !captured_unchanged
             || (view.is_some()
-                && !noland_snapshot::same_file_identity(&metadata, &source.metadata()?))
+                && !noland_snapshot::same_file_identity(&metadata, &capture_metadata(&source)?))
             || !identity.matches_current(&source_identity)
             || summary.size != identity.size
         {
@@ -772,7 +768,7 @@ fn capture_work_with_sources(
 
 fn file_result(
     job: HashJob,
-    metadata: &std::fs::Metadata,
+    metadata: &CaptureMetadata,
     summary: ChunkStreamResult,
     elapsed: u64,
 ) -> HashResult {
@@ -813,7 +809,9 @@ fn file_result(
     HashResult {
         snapshot_duration_ms: elapsed,
         consistency: ConsistencyKind::Snapshot,
-        native_stamp: crate::native_capture::NativeCaptureStamp::from_metadata(metadata).ok(),
+        // Use the checked pre-read observation, including for historical plans
+        // whose saved identity predates native receipt stamps. No extra stat.
+        native_stamp: capture_stamp(metadata).ok(),
         file_state,
         metrics: HashMetricsDelta {
             bytes_hashed: manifest_file.size,

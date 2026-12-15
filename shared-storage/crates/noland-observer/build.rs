@@ -11,6 +11,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BPF_CLANG");
     println!("cargo:rerun-if-env-changed=TARGET");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_NATIVE_HOST");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_LINUX_BPF");
 
     // Build scripts execute on the host, so cfg!(target_os) is insufficient for
     // cross builds. TARGET is the Cargo target whose artifact will contain BPF.
@@ -20,7 +21,9 @@ fn main() {
     }
     // Explicit desktop-library mode only. It never claims BPF observation and
     // requires full approved-root reconciliation before every fresh capture.
-    if env::var_os("CARGO_FEATURE_NATIVE_HOST").is_some() {
+    if env::var_os("CARGO_FEATURE_NATIVE_HOST").is_some()
+        || env::var_os("CARGO_FEATURE_LINUX_BPF").is_none()
+    {
         return;
     }
 

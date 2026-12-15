@@ -10,17 +10,23 @@ pub(crate) fn binding(
     identity: Option<ProviderRootIdentity>,
     master: &MasterKey,
 ) -> Option<String> {
-    let identity = identity?;
+    repository_cache_digest(&identity?, master).ok()
+}
+
+pub fn repository_cache_digest(
+    identity: &ProviderRootIdentity,
+    master: &MasterKey,
+) -> serde_json::Result<String> {
     // Hash the complete identity, not ProviderRootIdentity's short FNV cache key.
     let mut hash = blake3::Hasher::new_keyed(&master.0);
     hash.update(b"noland-repository-cache-v2\0");
-    hash.update(&serde_json::to_vec(&identity).ok()?);
-    Some(hash.finalize().to_hex().to_string())
+    hash.update(&serde_json::to_vec(identity)?);
+    Ok(hash.finalize().to_hex().to_string())
 }
 
 /// Preserve streaming's requirement for a provider identity without pretending
 /// a profile label identifies an OAuth account. Only a keyed digest is persisted.
-pub(crate) fn bound_session_identity(
+pub fn bound_session_identity(
     session: &EphemeralRcloneSession,
     master: &MasterKey,
 ) -> ProviderRootIdentity {
@@ -41,6 +47,9 @@ pub(crate) fn bound_session_identity(
 }
 
 pub(crate) fn session_identity(session: &EphemeralRcloneSession) -> Option<ProviderRootIdentity> {
+    if let Some(identity) = verified_drive_identity(session) {
+        return Some(identity);
+    }
     let mut fields = BTreeMap::new();
     let mut selected = false;
     let mut sections = 0;
@@ -161,6 +170,20 @@ pub(crate) fn session_identity(session: &EphemeralRcloneSession) -> Option<Provi
     let fingerprint = blake3::hash(&serde_json::to_vec(&(identity, namespace)).ok()?)
         .to_hex()
         .to_string();
+    Some(ProviderRootIdentity::new(
+        &session.provider,
+        &session.backend_type,
+        format!("namespace-v2-{fingerprint}"),
+        &session.root,
+    ))
+}
+
+/// Only native sessions with both a verified account and folder ID may use a
+/// stable Drive namespace. Legacy path-only sessions keep their exact binding.
+pub fn verified_drive_identity(session: &EphemeralRcloneSession) -> Option<ProviderRootIdentity> {
+    let destination = session.verified_drive_destination()?;
+    let identity = serde_json::to_vec(&("quicksave-verified-drive-v1", destination)).ok()?;
+    let fingerprint = blake3::hash(&identity).to_hex();
     Some(ProviderRootIdentity::new(
         &session.provider,
         &session.backend_type,

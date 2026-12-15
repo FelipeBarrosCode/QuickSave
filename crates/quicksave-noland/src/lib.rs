@@ -2,7 +2,10 @@
 //! In-process, private native-host bridge to the pinned No Land shared-storage
 //! engine. No socket, provisioning, SSH or lifecycle process is started.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+mod batch_binding;
+pub use noland_state_core::compact_json;
+#[cfg(any(unix, windows))]
 pub mod capture_control;
 pub mod catalog_control;
 mod drive_folder;
@@ -13,6 +16,14 @@ mod index_admission_control;
 mod native;
 pub mod operation_control;
 #[cfg(any(unix, windows))]
+mod restore_preview;
+#[cfg(any(unix, windows))]
+pub use noland_state_agent::backup::{
+    run_backup_all_targets, NativeGroupStore, SavedGroupSelection,
+};
+#[cfg(any(unix, windows))]
+pub use noland_state_agent::operation_manager::OperationManager;
+#[cfg(any(unix, windows))]
 pub mod provider_lifecycle;
 mod provider_probe;
 pub use provider_probe::{ProviderProbeClass, ProviderProbeFailure};
@@ -20,8 +31,6 @@ mod upload_failure;
 pub use upload_failure::NativeUploadFailure;
 #[cfg(windows)]
 mod windows;
-#[cfg(windows)]
-pub use windows::capture as capture_control;
 #[cfg(windows)]
 pub use windows::metadata_index as observation_control;
 #[cfg(windows)]

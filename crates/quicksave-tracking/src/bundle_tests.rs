@@ -38,7 +38,9 @@ fn cold_publication_retains_scan_watch_until_grant_and_durable_record_admission(
         fs::write(&file, b"before").unwrap();
         let plan = candidate("synthetic.retained-watch", &root);
         let sealed = authority(&h, &base, std::slice::from_ref(&plan), true);
-        let mutation: Box<dyn FnOnce() + Send> = Box::new(move || { fs::write(file, b"after!").unwrap(); });
+        let mutation: Box<dyn FnOnce() + Send> = Box::new(move || {
+            fs::write(file, b"after!").unwrap();
+        });
         if during_save {
             *h.store.after_save.lock().unwrap() = Some(mutation);
         } else {
@@ -394,14 +396,17 @@ struct FixtureReceipt {
 
 impl FixtureReceipt {
     fn capture(h: &Harness, work: &Value) -> Self {
+        Self::capture_with_tracker(&h.tracker, work)
+    }
+
+    fn capture_with_tracker(tracker: &Tracker, work: &Value) -> Self {
         let roots: Vec<ApprovedRoot> = serde_json::from_value(work["roots"].clone()).unwrap();
         let mut nodes = Vec::new();
         let mut source_bytes_read = 0_u64;
         let mut captured_files = BTreeMap::new();
         let mut cursor = None;
         loop {
-            let page = h
-                .tracker
+            let page = tracker
                 .prepared_node_listing(work["workId"].as_str().unwrap(), cursor.as_deref(), 2)
                 .unwrap();
             for value in page["nodes"].as_array().unwrap() {
@@ -535,6 +540,70 @@ fn accept(h: &Harness, work: &Value) -> Value {
 }
 
 #[test]
+#[cfg(unix)]
+fn enrolled_publication_with_busy_capture_handles() {
+    // Model a macOS GUI process while the source still owns its upload handles.
+    // Limit only this subprocess, never the parallel test runner.
+    if std::env::var_os("QS_TEST_PUBLICATION_FDS").is_none() {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "ulimit -n 256 && exec \"$1\" enrolled_publication_with_busy_capture_handles --nocapture", "sh"])
+            .arg(std::env::current_exe().unwrap())
+            .env("QS_TEST_PUBLICATION_FDS", "1")
+            .status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let h = full_harness();
+    let base = h.root("apps");
+    let root = h.root("apps/Steam.app");
+    fs::write(root.join("save"), b"capture").unwrap();
+    let plans = [indexed_candidate("synthetic.steam", "steam:480", &root)];
+    let mut policy = authority(&h, &base, &plans, true)["policyScope"].clone();
+    for i in 1..7 {
+        let dir = h.root(&format!("library/base{i}"));
+        let mut entry = policy["baseDirectories"][0].clone();
+        entry["id"] = json!(format!("base-{i}"));
+        entry["path"] = json!(dir);
+        entry["identity"] = json!(quicksave_platform::SafeRoot::open(&dir)
+            .unwrap()
+            .identity()
+            .unwrap());
+        policy["baseDirectories"]
+            .as_array_mut()
+            .unwrap()
+            .push(entry);
+    }
+    let sealed = sign_authority(&h, policy, &plans);
+    let id = id_from(&h.tracker.materialize_bundles(&plans, &sealed).unwrap());
+    let work = h
+        .tracker
+        .prepare_upload_scope(&id, "provider-a", None)
+        .unwrap();
+    accept(&h, &work);
+    let mut held = Vec::new();
+    for _ in 0..256 {
+        let Ok(file) = fs::File::open("/dev/null") else {
+            break;
+        };
+        held.push(file);
+    }
+    held.truncate(held.len() - 48);
+    let work_id = work["workId"].as_str().unwrap();
+    h.tracker.verify_capture_receipt(work_id).unwrap();
+    h.tracker.root_authority(&id).unwrap();
+    h.tracker.capture_completion_binding(work_id).unwrap();
+    let last = h.home.join("library/base6");
+    let moved = h.home.join("library/moved");
+    fs::rename(&last, &moved).unwrap();
+    assert!(h.tracker.verify_capture_receipt(work_id).is_err());
+    fs::rename(&moved, &last).unwrap();
+    h.tracker.verify_capture_receipt(work_id).unwrap();
+    fs::rename(&root, base.join("old")).unwrap();
+    fs::create_dir(&root).unwrap();
+    assert!(h.tracker.verify_capture_receipt(work_id).is_err());
+}
+
+#[test]
 fn real_bundle_metadata_is_persisted_without_reading_installation_contents() {
     let h = Harness::new();
     let base = h.root("approved-applications");
@@ -567,12 +636,7 @@ fn real_bundle_metadata_is_persisted_without_reading_installation_contents() {
         .all(|node| node["metadata"].is_object()));
     assert_eq!(h.tracker.performance_counters()["bytesRead"], 0);
     assert_eq!(h.tracker.performance_counters()["filesHashed"], 0);
-    assert!(
-        h.tracker.performance_counters()["fsWalks"]
-            .as_u64()
-            .unwrap()
-            >= 2
-    );
+    assert_eq!(h.tracker.performance_counters()["fsWalks"], 1);
 }
 
 #[test]
@@ -817,6 +881,76 @@ fn manual_approval_stays_untracked_until_its_actual_index_is_persisted() {
 }
 
 #[test]
+fn explicit_refresh_rebuilds_missing_display_index_without_losing_backup_history() {
+    let h = full_harness();
+    let base = h.root("apps");
+    let root = h.root("apps/Recovered.app");
+    fs::write(root.join("save"), b"saved").unwrap();
+    let plans = [candidate("synthetic.rebuild", &root)];
+    let sealed = authority(&h, &base, &plans, true);
+    let id = id_from(&h.tracker.materialize_bundles(&plans, &sealed).unwrap());
+    let work = h
+        .tracker
+        .prepare_upload_scope(&id, "provider-a", None)
+        .unwrap();
+    accept(&h, &work);
+    assert_eq!(h.finish(&work, true)["sourceConfirmed"], true);
+    fs::write(root.join("new"), b"unsaved").unwrap();
+    h.tracker.scan_metadata(&id).unwrap();
+    let before = h.store.records.lock().unwrap()[&id].clone();
+    let name = before["bundleIndexSource"]["index"]["name"]
+        .as_str()
+        .unwrap();
+    assert_ne!(before["baseline"]["name"], name);
+    fs::remove_file(h.tracker.shared.policy.bundle_dir().join(name)).unwrap();
+    let reopen = || {
+        Tracker::open_impl(
+            h.store.clone(),
+            Arc::new(|_| Ok(())),
+            h.tracker.shared.policy.clone(),
+            false,
+        )
+        .unwrap()
+    };
+    let tracker = reopen();
+    assert_eq!(tracker.software().unwrap()[0]["previouslyIndexed"], true);
+    assert!(
+        tracker.materialize_bundles(&plans, &sealed).unwrap()["bundles"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    fs::write(root.join("later"), b"newer").unwrap();
+    let report = tracker.refresh_bundles(&plans, &sealed).unwrap();
+    assert_eq!(report["bundles"][0]["id"], id, "{report}");
+    let after = h.store.records.lock().unwrap()[&id].clone();
+    assert_eq!(after["authorizationPending"], false);
+    assert_eq!(after["fileCount"], 3);
+    assert_ne!(after["bundleIndexSource"], before["bundleIndexSource"]);
+    for key in [
+        "trackingGrant",
+        "baseline",
+        "captureReceipt",
+        "lastConfirmedUploadedGeneration",
+        "providerId",
+    ] {
+        assert_eq!(after[key], before[key], "{key}");
+    }
+    assert_eq!(tracker.performance_counters()["bytesRead"], 0);
+    #[cfg(unix)]
+    assert_eq!(tracker.performance_counters()["fsWalks"], 1);
+    let restarted = reopen();
+    assert_eq!(restarted.software().unwrap()[0]["localIndexReady"], true);
+    assert_eq!(
+        restarted.file_listing(&id, None, 10).unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
 fn authenticated_index_tampering_does_not_reappear_as_a_real_bundle_after_restart() {
     let h = Harness::new();
     let base = h.root("apps");
@@ -880,6 +1014,19 @@ fn real_capture_receipt_freezes_hashes_once_and_preserves_source_manifest_authen
         h.tracker.bundle_record(&id).unwrap()["bundleIndexSource"]["contentState"],
         "content_verified"
     );
+    let reopened = Tracker::open_impl(
+        h.store.clone(),
+        Arc::new(|_| Ok(())),
+        h.tracker.shared.policy.clone(),
+        false,
+    )
+    .unwrap();
+    let apps = reopened.shared.apps().unwrap();
+    let app = &apps[&id];
+    assert!(Arc::ptr_eq(
+        app.current.as_ref().unwrap(),
+        app.baseline.as_ref().unwrap()
+    ));
 }
 
 #[test]
@@ -1059,7 +1206,9 @@ fn changes_and_new_files_during_receipt_upload_require_followup_and_keep_local_b
         .prepare_upload_scope(&id, "provider-a", None)
         .unwrap();
     accept(&h, &work);
-    fs::write(root.join("new"), b"added during upload").unwrap();
+    h.mutate_root(&id, || {
+        fs::write(root.join("new"), b"added during upload").unwrap()
+    });
     native::inject_event(
         &h.tracker.shared,
         Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("new"))),
@@ -1088,6 +1237,7 @@ fn actual_source_receipt_with_wrong_selected_stamp_or_identity_is_rejected() {
         .prepare_upload_scope(&id, "provider-a", None)
         .unwrap();
     let mut receipt = FixtureReceipt::capture(&h, &work);
+    receipt.immutable = true;
     receipt.evidence["metadataIdentity"] = json!("not-the-original-native-scope");
     assert!(h
         .tracker
@@ -1146,30 +1296,22 @@ fn native_stamp_cache_hashes_only_changed_files_but_uncertainty_rehashes_every_f
         apps.get_mut(&id).unwrap().watch_ok = true; // Injected healthy native epoch.
     }
     let initial = h.tracker.performance_counters();
-    let trusted = {
-        let apps = h.tracker.shared.apps().unwrap();
-        scan::can_reuse_content_cache(
-            &apps[&id].record.roots,
-            apps[&id].current.as_deref().unwrap(),
-        )
-        .unwrap()
-    };
-    fs::write(root.join("one"), b"changed").unwrap();
+    h.mutate_root(&id, || fs::write(root.join("one"), b"changed").unwrap());
     {
         let mut apps = h.tracker.shared.apps().unwrap();
         h.tracker
             .shared
-            .reconcile(apps.get_mut(&id).unwrap(), false)
+            .reconcile(apps.get_mut(&id).unwrap(), scan::CaptureMode::Content)
             .unwrap();
     }
     let incremental = h.tracker.performance_counters();
     assert_eq!(
         incremental["filesHashed"].as_u64().unwrap() - initial["filesHashed"].as_u64().unwrap(),
-        if trusted { 1 } else { 2 }
+        2
     );
     assert_eq!(
         incremental["bytesRead"].as_u64().unwrap() - initial["bytesRead"].as_u64().unwrap(),
-        b"changed".len() as u64 + if trusted { 0 } else { b"two".len() as u64 }
+        (b"changed".len() + b"two".len()) as u64
     );
     h.tracker
         .shared
@@ -1179,7 +1321,7 @@ fn native_stamp_cache_hashes_only_changed_files_but_uncertainty_rehashes_every_f
         let mut apps = h.tracker.shared.apps().unwrap();
         h.tracker
             .shared
-            .reconcile(apps.get_mut(&id).unwrap(), false)
+            .reconcile(apps.get_mut(&id).unwrap(), scan::CaptureMode::Content)
             .unwrap();
     }
     let uncertain = h.tracker.performance_counters();
@@ -1473,10 +1615,13 @@ fn original_metadata_autosave_work_remains_valid_after_receipt_without_receipt_w
     let work = {
         let mut apps = h.tracker.shared.apps().unwrap();
         let app = apps.get_mut(&id).unwrap();
-        h.tracker.shared.reconcile_mode(app, false, false).unwrap();
         h.tracker
             .shared
-            .prepare_upload_mode(app, "provider-a", None, true, true)
+            .reconcile(app, scan::CaptureMode::tracking(false))
+            .unwrap();
+        h.tracker
+            .shared
+            .prepare_upload_mode(app, "provider-a", None, true, true, None)
             .unwrap()
     };
     assert_eq!(
@@ -1624,7 +1769,14 @@ fn autosave_freezes_the_entire_manifest_not_only_changed_files() {
     accept(&h, &initial);
     h.finish(&initial, true);
     let original_ids = initial["fileIds"].as_array().unwrap().clone();
-    fs::write(root.join("changed"), b"updated bytes").unwrap();
+    h.mutate_root(&id, || {
+        fs::write(root.join("changed"), b"updated bytes").unwrap()
+    });
+    let hints = native::route_test_event(
+        &h.tracker.shared,
+        notify::Event::new(notify::EventKind::Any).add_path(root.join("changed")),
+    );
+    assert!(native::tick(&h.tracker.shared, hints, false).is_empty());
     // Advance the injected worker clock, never sleep or wait for live notify.
     Arc::get_mut(&mut h.tracker.shared).unwrap().origin = Instant::now()
         .checked_sub(std::time::Duration::from_secs(30))
@@ -1661,7 +1813,12 @@ fn unsupported_autosave_deletion_stays_explicitly_pending_without_losing_the_bas
         .unwrap();
     accept(&h, &initial);
     h.finish(&initial, true);
-    fs::remove_file(root.join("removed")).unwrap(); // User/fixture action only.
+    h.mutate_root(&id, || fs::remove_file(root.join("removed")).unwrap());
+    let hints = native::route_test_event(
+        &h.tracker.shared,
+        notify::Event::new(notify::EventKind::Any).add_path(root.join("removed")),
+    );
+    assert!(native::tick(&h.tracker.shared, hints, false).is_empty());
     Arc::get_mut(&mut h.tracker.shared).unwrap().origin = Instant::now()
         .checked_sub(std::time::Duration::from_secs(30))
         .unwrap();
@@ -1677,6 +1834,61 @@ fn unsupported_autosave_deletion_stays_explicitly_pending_without_losing_the_bas
         .contains("deleted files require"));
     assert_eq!(apps[&id].baseline.as_ref().unwrap().nodes.len(), 2);
     assert_eq!(fs::read(root.join("kept")).unwrap(), b"local bytes stay");
+}
+
+#[test]
+fn immutable_capture_accepts_late_receipt_without_overwriting_newer_live_index() {
+    for rescan_before_acceptance in [false, true] {
+        let h = full_harness();
+        let root = h.root("source");
+        fs::write(root.join("data"), b"captured version A").unwrap();
+        let id = h.approve(&root);
+        let work = h
+            .tracker
+            .prepare_upload_scope(&id, "provider-a", None)
+            .unwrap();
+        let mut prepared = FixtureReceipt::capture(&h, &work);
+        prepared.immutable = true;
+        h.mutate_root(&id, || {
+            fs::write(root.join("data"), b"newer local version B").unwrap()
+        });
+        native::inject_event(
+            &h.tracker.shared,
+            Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("data"))),
+        );
+        if rescan_before_acceptance {
+            h.tracker.scan_metadata(&id).unwrap();
+        }
+        let newer = h.tracker.shared.apps().unwrap()[&id]
+            .current
+            .clone()
+            .unwrap();
+        h.tracker
+            .accept_capture_receipt(work["workId"].as_str().unwrap(), Arc::new(prepared))
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            h.tracker.shared.apps().unwrap()[&id]
+                .current
+                .as_ref()
+                .unwrap(),
+            &newer
+        ));
+        assert_eq!(
+            h.tracker
+                .verify_capture_receipt(work["workId"].as_str().unwrap())
+                .unwrap()["verified"],
+            true
+        );
+        assert_eq!(h.finish(&work, true)["sourceConfirmed"], false);
+        assert_eq!(
+            h.tracker.scan_metadata(&id).unwrap()["captureSource"]["changedDirty"],
+            true
+        );
+        assert_eq!(
+            fs::read(root.join("data")).unwrap(),
+            b"newer local version B"
+        );
+    }
 }
 
 #[test]
@@ -1698,14 +1910,17 @@ fn authenticated_immutable_old_generation_can_publish_but_newer_local_bytes_stay
     let confirmed = h.tracker.shared.apps().unwrap()[&id]
         .scheduler
         .last_confirmed_uploaded_generation;
-    fs::write(root.join("data"), b"version B").unwrap();
+    h.mutate_root(&id, || fs::write(root.join("data"), b"version B").unwrap());
     let work = {
         let mut apps = h.tracker.shared.apps().unwrap();
         let app = apps.get_mut(&id).unwrap();
-        h.tracker.shared.reconcile_mode(app, false, false).unwrap();
         h.tracker
             .shared
-            .prepare_upload_mode(app, "provider-a", None, true, true)
+            .reconcile(app, scan::CaptureMode::tracking(false))
+            .unwrap();
+        h.tracker
+            .shared
+            .prepare_upload_mode(app, "provider-a", None, true, true, None)
             .unwrap()
     };
     let mut prepared = FixtureReceipt::capture(&h, &work);
@@ -1714,7 +1929,9 @@ fn authenticated_immutable_old_generation_can_publish_but_newer_local_bytes_stay
     h.tracker
         .accept_capture_receipt(work["workId"].as_str().unwrap(), prepared.clone())
         .unwrap();
-    fs::write(root.join("data"), b"new local version C").unwrap();
+    h.mutate_root(&id, || {
+        fs::write(root.join("data"), b"new local version C").unwrap()
+    });
     native::inject_event(
         &h.tracker.shared,
         Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(root.join("data"))),
@@ -1793,7 +2010,7 @@ fn full_scope_evidence_uses_frozen_proof_real_root_stamps_and_authenticated_prio
         .unwrap();
     accept(&h, &initial);
     h.finish(&initial, true);
-    fs::remove_file(root.join("removed")).unwrap(); // Fixture/user action only.
+    h.mutate_root(&id, || fs::remove_file(root.join("removed")).unwrap());
     let work = h
         .tracker
         .prepare_upload_scope(&id, "provider-a", None)
@@ -2246,6 +2463,7 @@ fn metadata_commit_admission_serializes_concurrent_revision_until_bookkeeping_fi
     let id = id_from(&report);
     let frozen = h.tracker.freeze_metadata_index(&id).unwrap();
     let revision = frozen.header().unwrap()["revisionId"].clone();
+    let delivered = h.root_delivery(&id);
     let (attempting, attempted) = std::sync::mpsc::sync_channel(0);
     let (finished, completion) = std::sync::mpsc::sync_channel(1);
     std::thread::scope(|threads| {
@@ -2254,6 +2472,7 @@ fn metadata_commit_admission_serializes_concurrent_revision_until_bookkeeping_fi
                 assert_eq!(record["id"], id);
                 assert_eq!(authority["scope"]["softwareId"], id);
                 fs::write(root.join("data"), b"new native metadata revision").unwrap();
+                delivered();
                 let tracker = &h.tracker;
                 let id = &id;
                 let worker = threads.spawn(move || {
@@ -2337,10 +2556,8 @@ fn metadata_batch_admission_rejects_stale_members_and_serializes_bookkeeping() {
         let (finished, result) = std::sync::mpsc::sync_channel(1);
         let index = first.as_ref();
         let worker = threads.spawn(move || {
-            let duplicate = NativeMetadataIndex::with_metadata_admission_batch(
-                &[index, index],
-                |_| Ok(()),
-            );
+            let duplicate =
+                NativeMetadataIndex::with_metadata_admission_batch(&[index, index], |_| Ok(()));
             finished.send(duplicate).unwrap();
         });
         assert!(result
@@ -2355,7 +2572,9 @@ fn metadata_batch_admission_rejects_stale_members_and_serializes_bookkeeping() {
     assert!(NativeMetadataIndex::with_metadata_admission_batch(&[], |_| Ok(())).is_err());
 
     // A change to either member invalidates the entire admission before callback.
-    fs::write(second_root.join("data"), b"second changed revision").unwrap();
+    h.mutate_root(&second_id, || {
+        fs::write(second_root.join("data"), b"second changed revision").unwrap();
+    });
     h.tracker.scan_metadata(&second_id).unwrap();
     let mut called = false;
     assert!(NativeMetadataIndex::with_metadata_admission_batch(
@@ -2369,7 +2588,9 @@ fn metadata_batch_admission_rejects_stale_members_and_serializes_bookkeeping() {
     assert!(!called);
     second = h.tracker.freeze_metadata_index(&second_id).unwrap();
 
-    fs::write(first_root.join("data"), b"first changed revision").unwrap();
+    h.mutate_root(&first_id, || {
+        fs::write(first_root.join("data"), b"first changed revision").unwrap();
+    });
     h.tracker.scan_metadata(&first_id).unwrap();
     assert!(NativeMetadataIndex::with_metadata_admission_batch(
         &[first.as_ref(), second.as_ref()],
@@ -2385,6 +2606,11 @@ fn metadata_batch_admission_rejects_stale_members_and_serializes_bookkeeping() {
     let bookkeeping = Arc::new(Mutex::new(Vec::new()));
     let (attempting, attempted) = std::sync::mpsc::sync_channel(0);
     let (finished, completion) = std::sync::mpsc::sync_channel(1);
+    let approved = h.tracker.shared.apps().unwrap()[&second_id].record.roots[0].clone();
+    let session = h.tracker.shared.io.sessions.acquire(&approved);
+    let revision = session
+        .as_ref()
+        .map(|session| session.test_revision().unwrap());
     std::thread::scope(|threads| {
         let worker = NativeMetadataIndex::with_metadata_admission_batch(
             &[second.as_ref(), first.as_ref()],
@@ -2398,6 +2624,9 @@ fn metadata_batch_admission_rejects_stale_members_and_serializes_bookkeeping() {
                     assert!(!view.metadata_identity().is_empty());
                 }
                 fs::write(second_root.join("data"), b"mutation waits for bookkeeping").unwrap();
+                if let (Some(session), Some(revision)) = (&session, revision) {
+                    session.wait_for_test_revision(revision).unwrap();
+                }
                 let tracker = &h.tracker;
                 let second_id = &second_id;
                 let worker = threads.spawn(move || {
@@ -2506,7 +2735,11 @@ fn frozen_native_index_reuses_actual_metadata_arc_and_never_issues_capture_or_sa
     assert_eq!(typed.nodes.len(), 3);
     for node in &typed.nodes {
         assert!(!node.id.is_empty() && !node.root_id.is_empty() && !node.path.is_empty());
-        assert_eq!(node.stamp.size, node.size);
+        if node.kind == NativeMetadataNodeKind::File {
+            assert_eq!(node.stamp.size, node.size);
+        } else {
+            assert_eq!(node.size, 0, "metadata-only nodes have no payload bytes");
+        }
         match node.metadata {
             NativeNodeMetadata::Unix { link_count, .. } => assert!(link_count > 0),
             NativeNodeMetadata::Windows { .. } => panic!("Unix fixture returned Windows metadata"),
@@ -2734,7 +2967,9 @@ fn frozen_native_index_rejects_changed_revisions_and_original_mac_revocation() {
     let id = id_from(&report);
     let old = h.tracker.freeze_metadata_index(&id).unwrap();
     let header = old.header().unwrap();
-    fs::write(root.join("data"), b"actually changed native file").unwrap();
+    h.mutate_root(&id, || {
+        fs::write(root.join("data"), b"actually changed native file").unwrap()
+    });
     h.tracker.scan_metadata(&id).unwrap();
     assert!(old
         .header()
@@ -3141,7 +3376,7 @@ fn frozen_native_clock_isolates_cached_polls_without_disabling_required_source_r
         h.tracker.performance_counters()["fsWalks"]
             .as_u64()
             .unwrap(),
-        before["fsWalks"].as_u64().unwrap() + 2
+        before["fsWalks"].as_u64().unwrap() + 1
     );
     assert_eq!(h.tracker.performance_counters()["filesHashed"], 0);
     assert!(

@@ -377,7 +377,9 @@ fn chmod_zero_regular_payload_is_metadata_only_not_readability_or_saved_proof() 
         assert_ne!(raw["status"], "saved");
         assert_eq!(h.tracker.performance_counters()["bytesRead"], 0);
         assert_eq!(h.tracker.performance_counters()["filesHashed"], 0);
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        h.mutate_root(id, || {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap()
+        });
         h.tracker.shared.policy.faults.clear();
         h.tracker.scan(id).unwrap();
         let current = h.tracker.shared.apps().unwrap()[id]

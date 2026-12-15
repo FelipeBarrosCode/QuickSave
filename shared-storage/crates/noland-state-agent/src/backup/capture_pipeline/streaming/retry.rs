@@ -18,6 +18,14 @@ use pipeline::consume;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+pub(super) fn fixture_authority(
+    path: &Path,
+    operation: Uuid,
+) -> Arc<dyn crate::native_retry::NativeRetryAuthority> {
+    tests::TestAuthority::new(path, operation)
+}
+
 fn bad(message: &str) -> StateError {
     StateError::Integrity(format!("Unix retry storage: {message}"))
 }
@@ -40,9 +48,16 @@ struct Uploaded {
     pack: BuiltPack,
     receipt: rs::Digest,
 }
+#[path = "retry/capture_work.rs"]
+mod capture_work;
+#[path = "retry/completed_encoding.rs"]
+mod completed_encoding;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Checkpoint {
+    #[serde(default)]
+    restart_only: bool,
     header: rs::Header,
     root: files::ObjectId,
     journal: Uuid,
@@ -56,6 +71,7 @@ struct Checkpoint {
     releases: BTreeMap<Uuid, files::ReleaseIntent>,
     inventory: BTreeMap<Uuid, files::Artifact>,
     tails: BTreeMap<usize, (u64, u64)>,
+    #[serde(with = "completed_encoding")]
     completed: BTreeMap<usize, Vec<u8>>,
     uploads: Vec<Uploaded>,
     sealed: BTreeMap<Uuid, BuiltPack>,
@@ -68,8 +84,8 @@ struct Authority {
 }
 impl rs::BackingAuthority for Authority {
     fn verify(&self, header: &rs::Header, reference: &rs::ChunkReference) -> Result<()> {
-        let o = self.owner.lock().map_err(|_| bad("owner lock"))?;
-        o.check()?;
+        let mut o = self.owner.lock().map_err(|_| bad("owner lock"))?;
+        o.check_progress()?;
         if &o.checkpoint.header != header {
             return Err(bad("authority/header mismatch"));
         }
@@ -92,13 +108,23 @@ impl rs::BackingAuthority for Authority {
                     return Err(bad("local artifact kind mismatch"));
                 }
                 let mut held = Held::open(o.root.clone(), artifact)?;
-                if held.proof()? != local.native_proof
-                    || held.len()? != local.object_bytes
-                    || held.hash()? != local.seal
-                {
+                if held.proof()? != local.native_proof || held.len()? != local.object_bytes {
                     return Err(bad("local seal mismatch"));
                 }
-                held.sync()?;
+                let cached = o.checkpoint.restart_only
+                    && o.verified_local.get(&local.artifact)
+                        == Some(&(local.native_proof, local.seal));
+                if !cached && held.hash()? != local.seal {
+                    return Err(bad("local seal mismatch"));
+                }
+                if o.checkpoint.restart_only {
+                    // Cache only an actual readback under an unchanged native
+                    // identity/ctime/mtime/length proof. Mutation fails above.
+                    o.verified_local
+                        .insert(local.artifact, (local.native_proof, local.seal));
+                } else {
+                    held.sync()?;
+                }
             }
             rs::Backing::UploadedPack {
                 operation,
@@ -209,11 +235,15 @@ async fn parent_references(
 struct Runtime {
     owner: SharedOwner,
     journal: Arc<Mutex<rs::Journal>>,
-    io: files::JournalFile,
-    authority: Authority,
+    io: Arc<Mutex<files::JournalFile>>,
+    authority: Arc<Authority>,
     budget: rs::DiskBudget,
     leases: BTreeMap<Uuid, rs::DiskLease>,
     local_by_hash: BTreeMap<String, rs::LocalSlice>,
+    // Derived accelerator only. The append-only authenticated upload records
+    // remain authoritative; rebuild this index from them on every reopen.
+    uploaded_by_hash: HashMap<String, (usize, usize)>,
+    live_verified_packs: BTreeSet<String>,
     pending_bytes: u64,
     small_pending_bytes: u64,
     small_pending: HashSet<String>,
@@ -244,9 +274,15 @@ impl Runtime {
         }
         let previous = bytes.as_ref().map(|b| digest(b));
         let fresh = bytes.is_none();
+        if !fresh && authority.restart_only() {
+            return Err(bad(
+                "fresh-start capture cannot resume; approve a new upload",
+            ));
+        }
         let checkpoint: Checkpoint = match bytes {
             Some(bytes) => serde_json::from_slice(&bytes)?,
             None => Checkpoint {
+                restart_only: authority.restart_only(),
                 header: header.clone(),
                 root: root.native_identity().into(),
                 journal: Uuid::new_v4(),
@@ -263,6 +299,11 @@ impl Runtime {
                 remote_reserved: 0,
             },
         };
+        if !fresh && checkpoint.restart_only {
+            return Err(bad(
+                "fresh-start capture cannot resume; approve a new upload",
+            ));
+        }
         if checkpoint.header != header || checkpoint.root != root.native_identity().into() {
             return Err(bad("frozen native operation changed"));
         }
@@ -296,6 +337,15 @@ impl Runtime {
             metadata,
             poisoned: false,
             transfer_headroom: 0,
+            checkpoint_saves: 0,
+            checkpoint_deferred: 0,
+            checkpoint_size_walks: 0,
+            progress_bound: 0,
+            verified_local: HashMap::new(),
+            checkpoint_serialized_bytes: 0,
+            checkpoint_serialize_us: 0,
+            checkpoint_store_us: 0,
+            payload_pool: Vec::new(),
             #[cfg(test)]
             fault: None,
         }));
@@ -322,14 +372,27 @@ impl Runtime {
             .filter(|(hash, _)| !planned.contains(*hash))
             .map(|(_, local)| local.object_bytes)
             .sum();
+        let mut uploaded_by_hash = HashMap::new();
+        {
+            let o = owner.lock().map_err(|_| bad("owner lock"))?;
+            for (upload_index, upload) in o.checkpoint.uploads.iter().enumerate() {
+                for (entry_index, entry) in upload.pack.entries.iter().enumerate() {
+                    uploaded_by_hash
+                        .entry(entry.chunk_hash.clone())
+                        .or_insert((upload_index, entry_index));
+                }
+            }
+        }
         Ok(Self {
             owner: owner.clone(),
             journal: Arc::new(Mutex::new(journal)),
-            io,
-            authority: backing,
+            io: Arc::new(Mutex::new(io)),
+            authority: Arc::new(backing),
             budget,
             leases,
             local_by_hash,
+            uploaded_by_hash,
+            live_verified_packs: BTreeSet::new(),
             pending_bytes,
             small_pending_bytes: 0,
             small_pending: HashSet::new(),
@@ -402,6 +465,7 @@ impl Runtime {
     ) -> Result<()> {
         self.capture_in_lane(index, ordinal, chunk, payload, false)
     }
+    #[cfg(test)]
     fn capture_in_lane(
         &mut self,
         index: usize,
@@ -410,6 +474,22 @@ impl Runtime {
         payload: &[u8],
         small_save: bool,
     ) -> Result<()> {
+        if let Some(work) =
+            self.prepare_capture(index, ordinal, chunk.clone(), payload.to_vec(), small_save)?
+        {
+            let captured = work.run()?;
+            self.accept_capture(chunk.hash, small_save, captured);
+        }
+        Ok(())
+    }
+    fn prepare_capture(
+        &self,
+        index: usize,
+        ordinal: u64,
+        chunk: ChunkRef,
+        payload: Vec<u8>,
+        small_save: bool,
+    ) -> Result<Option<capture_work::Work>> {
         let operation = self
             .owner
             .lock()
@@ -434,22 +514,15 @@ impl Runtime {
             {
                 return Err(bad("replayed FastCDC boundary changed"));
             }
-            return Ok(());
+            return Ok(None);
         }
-        if ordinal != offset.0
-            || payload.len() as u64 != chunk.size
-            || format!("blake3:{}", blake3::hash(payload).to_hex()) != chunk.hash
-        {
-            return Err(bad("capture coordinates/payload mismatch"));
-        }
-        let mut new_local = None;
         let backing = if let Some(pack) = self.authority.parent.get(&chunk.hash) {
             if u64::from(pack.entry.plaintext_len) != chunk.size {
                 return Err(bad("parent chunk length mismatch"));
             }
             let o = self.owner.lock().map_err(|_| bad("owner lock"))?;
             files::remote_allocation(&o.checkpoint.header.limits, pack.ciphertext.bytes)?;
-            rs::Backing::ParentPack {
+            Some(rs::Backing::ParentPack {
                 parent: o
                     .checkpoint
                     .header
@@ -457,93 +530,84 @@ impl Runtime {
                     .clone()
                     .ok_or_else(|| bad("missing parent binding"))?,
                 pack: pack.clone(),
-            }
+            })
         } else if let Some(backing) = self.uploaded(&chunk.hash)? {
-            backing
+            Some(backing)
         } else if let Some(local) = self.local_by_hash.get(&chunk.hash) {
             if local.object_bytes != chunk.size {
                 return Err(bad("shared chunk length mismatch"));
             }
-            rs::Backing::LocalSlice {
+            Some(rs::Backing::LocalSlice {
                 local: local.clone(),
-            }
+            })
         } else {
             if !self.capture_fits_in_lane(&chunk, small_save)? {
                 return Err(bad("payload/seal would consume protected replay headroom"));
             }
-            let id = Uuid::new_v4();
-            let bound = files::allocation(chunk.size)?;
-            let mut lease = self.budget.reserve(id, rs::DiskKind::LocalPayload, bound)?;
-            let mut held = files::create_owned(&self.owner, id, 1, bound)?;
-            let written = held.write_all(payload);
-            let account = lease.reconcile(held.allocated()?);
-            written?;
-            account?;
-            held.sync()?;
-            let local = rs::LocalSlice {
-                artifact: id,
-                offset: 0,
-                object_bytes: chunk.size,
-                seal: digest(payload),
-                native_proof: held.proof()?,
-            };
-            self.leases.insert(id, lease);
-            self.pending_bytes += chunk.size;
-            if small_save {
-                self.small_pending_bytes += chunk.size;
-                self.small_pending.insert(chunk.hash.clone());
-            }
-            self.local_by_hash.insert(chunk.hash.clone(), local.clone());
-            new_local = Some(local.clone());
-            rs::Backing::LocalSlice { local }
+            None
         };
-        let reference = rs::ChunkReference {
-            file: file_id(operation, index),
-            ordinal,
-            file_offset: offset.1,
-            plaintext_len: chunk.size.try_into().map_err(|_| bad("chunk too large"))?,
-            chunk_hash: chunk.hash,
-            backing,
+        let batch_headroom = if backing.is_none() {
+            self.capture_spare(&chunk, small_save)?
+        } else {
+            0
         };
-        // Stage the prospective tail separately. Even an unrelated cache CAS
-        // must keep the old tail until the frame and its tip are durable.
-        self.io.stage(files::FrameMutation::Capture {
+        Ok(Some(capture_work::Work {
+            owner: self.owner.clone(),
+            journal: self.journal.clone(),
+            io: self.io.clone(),
+            authority: self.authority.clone(),
+            budget: self.budget.clone(),
+            operation,
             index,
-            count: ordinal
-                .checked_add(1)
-                .ok_or_else(|| bad("capture ordinal overflow"))?,
-            bytes: offset
-                .1
-                .checked_add(chunk.size)
-                .ok_or_else(|| bad("capture offset overflow"))?,
-            new_local,
-        })?;
-        self.journal
-            .lock()
-            .map_err(|_| bad("journal lock"))?
-            .capture(reference, &self.authority, &mut self.io)
+            ordinal,
+            offset,
+            chunk,
+            payload,
+            backing,
+            batch_headroom,
+        }))
+    }
+    fn accept_capture(&mut self, hash: String, small_save: bool, captured: capture_work::Captured) {
+        if let Some((local, lease)) = captured.local {
+            self.leases.insert(local.artifact, lease);
+            self.pending_bytes += local.object_bytes;
+            if small_save {
+                self.small_pending_bytes += local.object_bytes;
+                self.small_pending.insert(hash.clone());
+            }
+            self.local_by_hash.insert(hash, local);
+        }
     }
     fn uploaded(&self, hash: &str) -> Result<Option<rs::Backing>> {
+        let Some(&(upload_index, entry_index)) = self.uploaded_by_hash.get(hash) else {
+            return Ok(None);
+        };
         let o = self.owner.lock().map_err(|_| bad("owner lock"))?;
-        for upload in &o.checkpoint.uploads {
-            if let Some(entry) = upload.pack.entries.iter().find(|e| e.chunk_hash == hash) {
-                files::remote_allocation(&o.checkpoint.header.limits, upload.pack.bytes)?;
-                return Ok(Some(rs::Backing::UploadedPack {
-                    operation: o.checkpoint.header.operation,
-                    pack_plan: upload.plan,
-                    upload_receipt: upload.receipt,
-                    pack: rs::PackReference {
-                        repository: o.checkpoint.header.repository,
-                        entry: entry.clone().into(),
-                        ciphertext: rs::CiphertextIdentity {
-                            bytes: upload.pack.bytes,
-                            blake3: Some(checksum(&upload.pack.checksum)?),
-                        },
-                    },
-                }));
-            }
-        }
-        Ok(None)
+        let upload = o
+            .checkpoint
+            .uploads
+            .get(upload_index)
+            .ok_or_else(|| bad("upload index outside authenticated receipts"))?;
+        let entry = upload
+            .pack
+            .entries
+            .get(entry_index)
+            .filter(|entry| entry.chunk_hash == hash)
+            .ok_or_else(|| bad("upload index differs from authenticated receipt"))?;
+        files::remote_allocation(&o.checkpoint.header.limits, upload.pack.bytes)?;
+        Ok(Some(rs::Backing::UploadedPack {
+            operation: o.checkpoint.header.operation,
+            pack_plan: upload.plan,
+            upload_receipt: upload.receipt,
+            pack: rs::PackReference {
+                repository: o.checkpoint.header.repository,
+                entry: entry.clone().into(),
+                ciphertext: rs::CiphertextIdentity {
+                    bytes: upload.pack.bytes,
+                    blake3: Some(checksum(&upload.pack.checksum)?),
+                },
+            },
+        }))
     }
     fn local_tokens(&self) -> Result<Vec<rs::ReplayRef>> {
         let o = self.owner.lock().map_err(|_| bad("owner lock"))?;
@@ -592,6 +656,14 @@ impl Runtime {
         if !self.needs_payload(chunk)? {
             return Ok(true);
         }
+        let (needed, available) = self.capture_space(chunk, small_save)?;
+        Ok(needed <= available)
+    }
+    fn capture_spare(&self, chunk: &ChunkRef, small_save: bool) -> Result<u64> {
+        let (needed, available) = self.capture_space(chunk, small_save)?;
+        Ok(available.saturating_sub(needed))
+    }
+    fn capture_space(&self, chunk: &ChunkRef, small_save: bool) -> Result<(u64, u64)> {
         let future_pack = self
             .builder_bytes(small_save)
             .checked_add(chunk.size)
@@ -610,14 +682,13 @@ impl Runtime {
         // Journal growth is separately checked by JournalFile before resizing
         // its core lease. Leave one maximum frame of slack for this capture.
         let needed = needed
-            .checked_add(files::allocation(rs::MAX_FRAME_BYTES as u64)?)
+            .checked_add(files::journal_allocation(rs::MAX_FRAME_BYTES as u64)?)
             .ok_or_else(|| bad("capture/journal admission overflow"))?;
-        Ok(needed
-            <= self
-                .owner
-                .lock()
-                .map_err(|_| bad("owner lock"))?
-                .work_available()?)
+        let o = self.owner.lock().map_err(|_| bad("owner lock"))?;
+        Ok((
+            needed,
+            o.work_available()?.saturating_add(o.payload_credit()),
+        ))
     }
     fn transition_and_release(&mut self, completed_plan: Option<Uuid>) -> Result<()> {
         let mut eligible = BTreeSet::new();
@@ -631,14 +702,15 @@ impl Runtime {
                 let local = token.reference().backing.local().unwrap();
                 eligible.insert(local.artifact);
                 let r = token.reference();
-                self.io.stage(files::FrameMutation::Transition {
+                let mut io = self.io.lock().map_err(|_| bad("journal I/O lock"))?;
+                io.stage(files::FrameMutation::Transition {
                     file: r.file,
                     ordinal: r.ordinal,
                 })?;
                 self.journal
                     .lock()
                     .map_err(|_| bad("journal lock"))?
-                    .transition_uploaded(&token, uploaded, &self.authority, &mut self.io)?;
+                    .transition_uploaded(&token, uploaded, self.authority.as_ref(), &mut *io)?;
             }
         }
         if completed_plan.is_none() {
@@ -651,11 +723,74 @@ impl Runtime {
                 .collect::<BTreeSet<_>>();
             let o = self.owner.lock().map_err(|_| bad("owner lock"))?;
             eligible.extend(o.checkpoint.inventory.iter().filter_map(|(&id, a)| {
-                (a.kind == 1 && !a.retired && !still_local.contains(&id)).then_some(id)
+                (a.kind == 1 && a.identity.is_some() && !a.retired && !still_local.contains(&id))
+                    .then_some(id)
             }));
         }
         // Live completions only release their own inputs, after the codec's
         // pins and this transition's tokens are gone. Other pins fail closed.
+        if self
+            .owner
+            .lock()
+            .map_err(|_| bad("owner lock"))?
+            .checkpoint
+            .restart_only
+        {
+            if eligible.is_empty() {
+                if completed_plan.is_some() {
+                    self.owner
+                        .lock()
+                        .map_err(|_| bad("owner lock"))?
+                        .persist()?;
+                }
+                return Ok(());
+            }
+            let mut eligible = eligible.into_iter().peekable();
+            while eligible.peek().is_some() {
+                let mut releases = Vec::with_capacity(64);
+                for id in eligible.by_ref().take(64) {
+                    let permit = self
+                        .journal
+                        .lock()
+                        .map_err(|_| bad("journal lock"))?
+                        .release_permit(id)?;
+                    let mut o = self.owner.lock().map_err(|_| bad("owner lock"))?;
+                    let mut held = Held::open(o.root.clone(), &o.checkpoint.inventory[&id])?;
+                    o.insert_release(
+                        id,
+                        &mut held,
+                        files::ReleaseReason::Payload(permit.local().clone()),
+                    )?;
+                    releases.push((id, permit, held));
+                }
+                // Restart-only transitions are process-local. Commit the upload
+                // receipt and its deletion intents together, before any unlink.
+                let mut o = self.owner.lock().map_err(|_| bad("owner lock"))?;
+                o.persist()?;
+                if let Err(error) = o.inject(files::Fault::AfterReleaseIntent) {
+                    o.poisoned = true;
+                    return Err(error);
+                }
+                o.finish_release_batch(&mut releases)?;
+                drop(o);
+                // No charge is released until the entire quarantine transaction
+                // has synced and every allocation-holding descriptor is closed.
+                for (id, permit, held) in releases {
+                    self.leases
+                        .get_mut(&id)
+                        .ok_or_else(|| bad("missing payload charge"))?
+                        .release_owned(Some(&permit), || held.verify_released())?;
+                    self.leases.remove(&id);
+                    let hash = format!("blake3:{}", hex::encode(permit.local().seal));
+                    if let Some(local) = self.local_by_hash.remove(&hash) {
+                        if !self.planned.remove(&hash) {
+                            self.pending_bytes -= local.object_bytes;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         for id in eligible {
             let permit = self
                 .journal
@@ -739,6 +874,10 @@ impl Runtime {
         {
             return Err(bad("invalid pending pack bound"));
         }
+        self.owner
+            .lock()
+            .map_err(|_| bad("owner lock"))?
+            .release_unused_payloads()?;
         let mut pins = BTreeMap::new();
         for token in self.local_tokens()? {
             let hash = &token.reference().chunk_hash;
@@ -813,6 +952,7 @@ impl Runtime {
             plan,
             pack,
             artifact,
+            mut unpublished,
         } = sealed;
         let held = Held::open(plan.root.clone(), &artifact)?;
         if held.len()? != pack.bytes {
@@ -841,6 +981,7 @@ impl Runtime {
         }
         o.checkpoint.inventory.insert(plan.id, artifact);
         o.checkpoint.sealed.insert(plan.id, pack);
+        unpublished.handoff();
         o.save()?;
         // This plan alone drops its pins after the sealed checkpoint is durable.
         Ok(())
@@ -873,7 +1014,26 @@ impl Runtime {
                 receipt,
             });
             o.checkpoint.sealed.remove(&id);
-            o.save()?;
+            if o.checkpoint.restart_only {
+                // The following retirement transaction persists this receipt
+                // with all payload intents. No local bytes are removed first.
+                o.save()?;
+            } else {
+                o.persist()?;
+            }
+            let upload_index = o.checkpoint.uploads.len() - 1;
+            self.live_verified_packs
+                .insert(o.checkpoint.uploads[upload_index].pack.pack_id.clone());
+            for (entry_index, entry) in o.checkpoint.uploads[upload_index]
+                .pack
+                .entries
+                .iter()
+                .enumerate()
+            {
+                self.uploaded_by_hash
+                    .entry(entry.chunk_hash.clone())
+                    .or_insert((upload_index, entry_index));
+            }
         }
         self.transition_and_release(Some(id))?;
         self.release_uploaded_ciphertext(Some(id))
@@ -931,7 +1091,7 @@ enum Message {
 }
 struct Producer {
     threads: Vec<std::thread::JoinHandle<()>>,
-    sources: Option<noland_cas::held::HeldProducer<(std::fs::File, std::fs::Metadata)>>,
+    sources: Option<noland_cas::held::HeldProducer<(std::fs::File, CaptureMetadata)>>,
     stop: Arc<AtomicBool>,
 }
 impl Drop for Producer {
@@ -1109,7 +1269,10 @@ fn producer(
                         )?;
                         if summary.size != identity.size
                             || ordinal < count
-                            || !noland_snapshot::same_file_identity(&metadata, &source.metadata()?)
+                            || !noland_snapshot::same_file_identity(
+                                &metadata,
+                                &capture_metadata(&source)?,
+                            )
                             || !identity.matches_current(&Identity::read(job)?)
                         {
                             return Err(StateError::Conflict(
@@ -1168,11 +1331,12 @@ fn worker_admission(
         .limits
         .core_memory_bound()
         .and_then(|n| n.checked_add(4 * files::CHECKPOINT_MAX + bridge::MEMORY_BYTES + (2 << 20)))
+        .and_then(|n| n.checked_add(capture_work::STACK_BYTES as u64))
         .and_then(|n| {
             policy
                 .limits
                 .max_references
-                .checked_mul(512)
+                .checked_mul(640) // includes the derived uploaded-chunk lookup
                 .and_then(|map| n.checked_add(map))
         })
         .and_then(|n| {
@@ -1421,11 +1585,29 @@ pub(super) async fn run_with_repository_claim(
         s.active_upload_bytes = 0;
     })?;
     reporter.emit(agent, operation)?;
+    // A fresh-start journal was buffered during capture. Seal its final bytes
+    // once, before the final durable receipt/publication boundary.
+    runtime
+        .owner
+        .lock()
+        .map_err(|_| bad("owner lock"))?
+        .release_unused_payloads()?;
+    runtime
+        .io
+        .lock()
+        .map_err(|_| bad("journal I/O lock"))?
+        .held
+        .sync()?;
+    prepared
+        .live_verified_packs
+        .extend(runtime.live_verified_packs.iter().cloned());
     {
-        let o = runtime.owner.lock().map_err(|_| bad("owner lock"))?;
+        let mut o = runtime.owner.lock().map_err(|_| bad("owner lock"))?;
         if o.checkpoint.completed.len() != state.jobs.len() {
             return Err(bad("missing complete file receipts"));
         }
+        // Final capture and verified uploads must be durable before publication.
+        o.persist()?;
         for upload in &o.checkpoint.uploads {
             prepared.incremental += upload.pack.bytes;
             prepared

@@ -75,6 +75,7 @@ pub(super) struct Reporter {
     files: usize,
     source_bytes: u64,
     started: Instant,
+    last_snapshot: Mutex<Option<serde_json::Value>>,
 }
 impl Reporter {
     pub fn new(runtime: &Runtime, state: &State) -> Result<Self> {
@@ -92,6 +93,7 @@ impl Reporter {
                     .ok_or_else(|| bad("source total overflow"))
             })?,
             started: Instant::now(),
+            last_snapshot: Mutex::new(None),
         })
     }
     pub fn snapshot(&self) -> Result<serde_json::Value> {
@@ -107,7 +109,33 @@ impl Reporter {
             .replay
             .lock()
             .map_err(|_| bad("diagnostic replay lock"))?;
-        let o = self.owner.lock().map_err(|_| bad("owner lock"))?;
+        let o = match self.owner.try_lock() {
+            Ok(owner) => owner,
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(bad("owner lock")),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // The capture worker may be inside a durable checkpoint write.
+                // Never park the async network/progress driver behind it.
+                let mut detail = self
+                    .last_snapshot
+                    .lock()
+                    .map_err(|_| bad("diagnostic snapshot lock"))?
+                    .clone()
+                    .ok_or_else(|| bad("initial diagnostic snapshot unavailable"))?;
+                detail["checkpoint_busy"] = true.into();
+                detail["metadata_snapshot_stale"] = true.into();
+                detail["waiting_on"] = "checkpoint".into();
+                detail["elapsed_ms"] = elapsed_ms(self.started).into();
+                detail["fresh_source_bytes"] =
+                    self.live.counters.read_bytes.load(Ordering::Relaxed).into();
+                detail["active_readers"] = self
+                    .live
+                    .counters
+                    .active_readers
+                    .load(Ordering::Relaxed)
+                    .into();
+                return Ok(detail);
+            }
+        };
         let limits = &o.checkpoint.header.limits;
         let usage = self.budget.usage();
         let mut objects = [0usize; 4];
@@ -135,6 +163,15 @@ impl Reporter {
             "replay_queue_limit": limits.queued_requests,
             "remote_reserved": if o.poisoned { None } else { Some(o.checkpoint.remote_reserved) },
             "checkpoint_healthy": !o.poisoned,
+            "checkpoint_busy": false,
+            "metadata_snapshot_stale": false,
+            "checkpoint_saves": o.checkpoint_saves,
+            "checkpoint_deferred": o.checkpoint_deferred,
+            "checkpoint_size_walks": o.checkpoint_size_walks,
+            "restart_only": o.checkpoint.restart_only,
+            "checkpoint_serialized_bytes": o.checkpoint_serialized_bytes,
+            "checkpoint_serialize_us": o.checkpoint_serialize_us,
+            "checkpoint_store_us": o.checkpoint_store_us,
             "retained_disk_bytes": usage.charged, "retained_disk_allocated_bytes": usage.allocated,
             "reserved_unwritten_bytes": usage.reserved_unwritten, "retained_disk_peak": usage.peak,
             "retained_objects": usage.objects, "retained_payload_objects": objects[1],
@@ -145,7 +182,10 @@ impl Reporter {
             "working_disk_reserved_bytes": o.work_reserved()?,
             "selected_files": self.files, "source_total_bytes": self.source_bytes,
             "completed_files": o.checkpoint.completed.len(),
-            "durable_prefix_bytes": o.checkpoint.tails.values().map(|(_, bytes)| *bytes).sum::<u64>(),
+            "durable_prefix_bytes": if o.checkpoint.restart_only { None } else {
+                Some(o.checkpoint.tails.values().map(|(_, bytes)| *bytes).sum::<u64>())
+            },
+            "captured_prefix_bytes": o.checkpoint.tails.values().map(|(_, bytes)| *bytes).sum::<u64>(),
             "fresh_source_bytes": c.read_bytes.load(Ordering::Relaxed)
         });
         extend_details(
@@ -169,6 +209,10 @@ impl Reporter {
                 "resource_waiting": s.resource_waiting, "elapsed_ms": elapsed_ms(self.started)
             }),
         );
+        *self
+            .last_snapshot
+            .lock()
+            .map_err(|_| bad("diagnostic snapshot lock"))? = Some(detail.clone());
         Ok(detail)
     }
     pub fn emit(&self, agent: &StateAgent, operation: Uuid) -> Result<()> {

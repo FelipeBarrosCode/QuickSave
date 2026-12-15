@@ -60,7 +60,7 @@ impl UploadPreparationFailure {
         match self {
             Self::UnresolvedRoots => "Some app roots could not be verified. Refresh app tracking or select a partial backup of verified files.",
             Self::WorkPending => "A backup for this app is already in progress.",
-            Self::RetainedWork => "An interrupted backup must be recovered before starting another for this app. QuickSave kept the original plan.",
+            Self::RetainedWork => "QuickSave could not verify that the previous backup can be replaced safely. It kept the original plan.",
             Self::SourceChanged => "The app files changed during preparation. Close the app or its updater if possible, then try the backup again.",
             Self::TrackingApproval => "QuickSave could not verify this app's tracking approval. Refresh app tracking and review any native permission prompt.",
             Self::LocalIndex => "QuickSave could not reconcile this app's local file index. Check the app's tracking diagnostics before retrying.",

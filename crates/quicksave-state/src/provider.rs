@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Provider/session wire formats are produced by the active No Land adapter.
 
-use crate::{bounded_json, model::ProviderRecord, optional_str, validate_provider_root, validate_text, zeroize_json, ProviderAccess};
+use crate::{
+    bounded_json, model::ProviderRecord, optional_str, validate_provider_root, validate_text,
+    zeroize_json, ProviderAccess,
+};
 use anyhow::{bail, ensure, Context, Result};
 use noland_rclone_adapter::{
     default_storage_root, session_from_input, AdapterCredential, AdapterInput, ProviderKind,
-    RcloneRoot, TokenMode,
+    RcloneRoot, TokenMode, VerifiedDriveDestination,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -42,7 +45,10 @@ pub struct ProviderSetup {
 impl ProviderSetup {
     pub fn from_connection(input: &Value, oauth: bool) -> Result<Self> {
         let kind = parse_kind(crate::required_str(input, "kind")?)?;
-        ensure!(kind.is_oauth() == oauth, "Provider kind does not match its connection action");
+        ensure!(
+            kind.is_oauth() == oauth,
+            "Provider kind does not match its connection action"
+        );
         let fields = fields_from_value(input.get("fields"))?;
         let (bucket, prefix) = connection_root(input, kind, &fields)?;
         Self::from_root(kind, bucket, prefix, fields)
@@ -67,7 +73,9 @@ impl ProviderSetup {
         let bucket = optional_str(profile, "bucket")?;
         if kind.uses_bucket_root()
             && bucket.is_none()
-            && !["bucket", "space_name", "container"].iter().any(|key| fields.contains_key(*key))
+            && !["bucket", "space_name", "container"]
+                .iter()
+                .any(|key| fields.contains_key(*key))
         {
             return Ok(None);
         }
@@ -86,13 +94,17 @@ impl ProviderSetup {
         let input = GuardedInput(AdapterInput {
             provider: kind,
             remote_name: "scope".into(),
-            credentials: AdapterCredential::LocalPath { path: String::new() },
+            credentials: AdapterCredential::LocalPath {
+                path: String::new(),
+            },
             fields,
             bucket,
             prefix,
         });
         let remote = default_storage_root(&input.0)?.remote_path();
-        let root = remote.strip_prefix("scope:").context("Invalid provider root")?;
+        let root = remote
+            .strip_prefix("scope:")
+            .context("Invalid provider root")?;
         let (bucket, prefix) = if kind.uses_bucket_root() {
             let (bucket, prefix) = root.split_once('/').unwrap_or((root, ""));
             (Some(bucket), prefix)
@@ -114,8 +126,19 @@ impl ProviderSetup {
     /// Compare the exact routing of the operation-bound native session before
     /// handing it to transport. Do not parse or project its private config.
     pub fn matches_access(&self, access: &ProviderAccess) -> bool {
-        let Some(kind) = ProviderKind::parse(&self.kind) else { return false };
-        let Some(root) = access.session["root"].as_str() else { return false };
+        let Some(kind) = ProviderKind::parse(&self.kind) else {
+            return false;
+        };
+        let Some(root) = access.session["root"].as_str() else {
+            return false;
+        };
+        let root = if kind == ProviderKind::GoogleDrive && root.is_empty() {
+            access.session["native_drive_approved_root"]
+                .as_str()
+                .unwrap_or(root)
+        } else {
+            root
+        };
         let expected = match self.bucket.as_deref() {
             None => self.prefix.clone(),
             Some(bucket) if self.prefix.is_empty() => bucket.to_owned(),
@@ -124,7 +147,11 @@ impl ProviderSetup {
         !access.read_only
             && access.session["provider"] == self.kind
             && access.session["backend_type"] == kind.backend_type()
-            && (RcloneRoot { remote_name: "scope".into(), root: root.to_owned() }).remote_path()
+            && (RcloneRoot {
+                remote_name: "scope".into(),
+                root: root.to_owned(),
+            })
+            .remote_path()
                 == format!("scope:{expected}")
     }
 }
@@ -140,7 +167,9 @@ pub(crate) fn connection_root(
         .or_else(|| fields.get("container").cloned());
     if kind.uses_bucket_root() {
         ensure!(
-            bucket.as_ref().is_some_and(|value| !value.trim().is_empty()),
+            bucket
+                .as_ref()
+                .is_some_and(|value| !value.trim().is_empty()),
             "provider bucket/container is required"
         );
     }
@@ -243,6 +272,8 @@ pub(crate) struct SecretProfile {
     pub repository_key_ref: String,
     pub credentials: Value,
     pub provider_fields: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_drive: Option<VerifiedDriveDestination>,
 }
 
 impl Drop for SecretProfile {
@@ -302,11 +333,20 @@ impl SecretProfile {
                     "provider session cannot be constructed from its credential and field schema"
                 )
             })?;
+        let approved_drive_root = if let Some(destination) = &self.verified_drive {
+            let root = session.root.clone();
+            session.pin_drive_destination(destination)?;
+            Some(root)
+        } else {
+            None
+        };
         // The adapter can encode an explicit slash-only object prefix as
         // `bucket/`, even though every rclone command addresses `bucket`.
         // Keep the guarded session root identical to that effective destination.
         if kind.uses_bucket_root() && session.root.ends_with('/') {
-            session.root.truncate(session.root.trim_end_matches('/').len());
+            session
+                .root
+                .truncate(session.root.trim_end_matches('/').len());
         }
         // Like No Land's operation-scoped sessions, use the user's existing
         // bucket/container without rclone's extra bucket-level check or creation.
@@ -337,6 +377,9 @@ impl SecretProfile {
                             .and_then(|value| value.parse::<usize>().ok()),
                 });
                 value["native_authority_revision"] = json!(self.authority_revision);
+                if let Some(root) = approved_drive_root {
+                    value["native_drive_approved_root"] = json!(root);
+                }
                 value
             })
             .map_err(|_| anyhow::anyhow!("provider session serialization failed"));
@@ -561,13 +604,27 @@ pub(crate) fn validate_fields(
     }
     if new_connection && kind == ProviderKind::Webdav {
         if let Some(vendor) = fields.get("vendor") {
-            ensure!(matches!(vendor.as_str(), "fastmail" | "nextcloud" | "owncloud" | "infinitescale" | "sharepoint" | "sharepoint-ntlm" | "rclone" | "other"),
-                "unrecognized WebDAV vendor");
+            ensure!(
+                matches!(
+                    vendor.as_str(),
+                    "fastmail"
+                        | "nextcloud"
+                        | "owncloud"
+                        | "infinitescale"
+                        | "sharepoint"
+                        | "sharepoint-ntlm"
+                        | "rclone"
+                        | "other"
+                ),
+                "unrecognized WebDAV vendor"
+            );
         }
     }
     if let Some(project) = fields.get("project_number") {
         ensure!(
-            !project.is_empty() && project.len() <= 32 && project.bytes().all(|byte| byte.is_ascii_digit()),
+            !project.is_empty()
+                && project.len() <= 32
+                && project.bytes().all(|byte| byte.is_ascii_digit()),
             "Google Cloud project number must contain only digits"
         );
     }
@@ -598,12 +655,14 @@ pub(crate) fn validate_fields(
                 && account
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'),
-        "invalid Cloudflare account ID"
-    );
-    if new_connection {
-        ensure!(account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "Cloudflare account ID must be 32 hexadecimal characters");
-    }
+            "invalid Cloudflare account ID"
+        );
+        if new_connection {
+            ensure!(
+                account.len() == 32 && account.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "Cloudflare account ID must be 32 hexadecimal characters"
+            );
+        }
     }
     Ok(())
 }
@@ -713,10 +772,19 @@ pub(crate) fn validate_credentials(kind: ProviderKind, value: &Value) -> Result<
 // that the bucket exists or is accessible with these credentials.
 pub(crate) fn valid_b2_bucket(name: &str) -> bool {
     (6..=63).contains(&name.len())
-        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
-        && !name.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("b2-"))
-        && !name.starts_with('.') && !name.ends_with('.') && !name.contains("..")
-        && !(name.split('.').count() == 4 && name.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.'))
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.'))
+        && !name
+            .get(..3)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("b2-"))
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !(name.split('.').count() == 4
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.'))
 }
 
 fn field(key: &str, label: &str, kind: &str, required: bool, credential: bool) -> Value {

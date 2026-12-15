@@ -7,30 +7,134 @@ pub(super) struct Child {
     pub operation_id: Uuid,
 }
 
+fn save_selection(
+    operation: &mut OperationRecord,
+    children: serde_json::Value,
+    policy: RegenerableCachePolicy,
+) {
+    operation.detail_json["backup_children_v1"] = children;
+    operation.detail_json["regenerable_caches"] = serde_json::json!(policy.as_str());
+}
+
+/// Native consent fixes installation membership before transfer admission.
+/// This is a selection, not a running backup or a completed transfer.
+#[derive(Clone)]
+pub struct NativeGroupStore(noland_state_db::StateDb);
+
+impl NativeGroupStore {
+    pub fn new(db: noland_state_db::StateDb) -> Self {
+        Self(db)
+    }
+
+    pub fn freeze(&self, id: Uuid, children: Vec<serde_json::Value>) -> Result<()> {
+        let now = Utc::now();
+        let mut record = OperationRecord {
+            operation_id: id,
+            kind: "native_backup_selection".into(),
+            app_id: None,
+            state: "FROZEN".into(),
+            created_at: now,
+            updated_at: now,
+            last_error: None,
+            detail_json: serde_json::json!({}),
+        };
+        save_selection(
+            &mut record,
+            children.into(),
+            RegenerableCachePolicy::Include,
+        );
+        self.0.insert_operation(&record)
+    }
+
+    pub fn set_cancelled(&self, id: Uuid, cancelled: bool) -> Result<()> {
+        self.0.set_group_cancelled(id, cancelled)
+    }
+
+    pub fn children<T: serde::de::DeserializeOwned>(&self, id: Uuid) -> Result<(Vec<T>, bool)> {
+        let mut record = self
+            .0
+            .get_operation(id)?
+            .ok_or_else(|| StateError::NotFound(id.to_string()))?;
+        if record.kind != "native_backup_selection"
+            || !matches!(record.state.as_str(), "FROZEN" | "CANCELLED")
+        {
+            return Err(StateError::Integrity(
+                "invalid native backup selection".into(),
+            ));
+        }
+        let children = saved_children(&mut record)?
+            .ok_or_else(|| StateError::Integrity("missing native backup selection".into()))?;
+        Ok((children, record.state == "CANCELLED"))
+    }
+}
+
+fn saved_children<T: serde::de::DeserializeOwned>(
+    record: &mut OperationRecord,
+) -> Result<Option<Vec<T>>> {
+    record
+        .detail_json
+        .get_mut("backup_children_v1")
+        .map(|saved| serde_json::from_value(saved.take()).map_err(Into::into))
+        .transpose()
+}
+
+/// Saved group membership is fixed before admission. A native host can key an
+/// approved installation separately from its canonical application identity.
+pub struct SavedGroupSelection<K> {
+    apps: BTreeSet<K>,
+    ids: BTreeSet<Uuid>,
+}
+
+impl<K: Ord> SavedGroupSelection<K> {
+    pub fn new(parent: Option<Uuid>) -> Self {
+        Self {
+            apps: BTreeSet::new(),
+            ids: parent.into_iter().collect(),
+        }
+    }
+
+    pub fn insert(&mut self, operation: Uuid, app: K) -> Result<()> {
+        if !self.ids.insert(operation) || !self.apps.insert(app) {
+            return Err(StateError::Integrity(
+                "invalid all-app child selection".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn operation_ids(&self) -> &BTreeSet<Uuid> {
+        &self.ids
+    }
+}
+
+#[cfg(test)]
 pub(super) fn plan(
     agent: &StateAgent,
     parent: Option<Uuid>,
     policy: RegenerableCachePolicy,
 ) -> Result<Vec<Child>> {
-    let mut operation = parent
+    let operation = parent
         .map(|id| agent.db.get_operation(id))
         .transpose()?
         .flatten();
-    if let Some(saved) = operation
-        .as_ref()
-        .and_then(|op| op.detail_json.get("backup_children_v1"))
+    plan_from_record(agent, parent, operation, policy)
+}
+
+pub(super) fn plan_from_record(
+    agent: &StateAgent,
+    parent: Option<Uuid>,
+    mut operation: Option<OperationRecord>,
+    policy: RegenerableCachePolicy,
+) -> Result<Vec<Child>> {
+    if let Some(children) = operation
+        .as_mut()
+        .map(saved_children::<Child>)
+        .transpose()?
+        .flatten()
     {
-        let children: Vec<Child> = serde_json::from_value(saved.clone())?;
-        let mut apps = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        if children.iter().any(|child| {
-            Some(child.operation_id) == parent
-                || !ids.insert(child.operation_id)
-                || !apps.insert(child.app_id.as_str())
-        }) {
-            return Err(StateError::Integrity(
-                "invalid all-app child selection".into(),
-            ));
+        let mut selection = SavedGroupSelection::new(parent);
+        for child in &children {
+            selection.insert(child.operation_id, child.app_id.as_str())?;
         }
         return Ok(children);
     }
@@ -64,8 +168,7 @@ pub(super) fn plan(
         })
         .collect::<Vec<_>>();
     if let Some(operation) = operation.as_mut() {
-        operation.detail_json["backup_children_v1"] = serde_json::to_value(&children)?;
-        operation.detail_json["regenerable_caches"] = serde_json::json!(policy.as_str());
+        save_selection(operation, serde_json::to_value(&children)?, policy);
         agent.db.upsert_operation(operation)?;
     }
     Ok(children)
@@ -75,16 +178,12 @@ pub(super) async fn completed(
     agent: &StateAgent,
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
-    operation: Option<Uuid>,
+    operation: Option<OperationRecord>,
     app: &AppId,
     mode: BackupMode,
     policy: RegenerableCachePolicy,
 ) -> Result<Option<BundleManifest>> {
-    let Some(record) = operation
-        .map(|id| agent.db.get_operation(id))
-        .transpose()?
-        .flatten()
-    else {
+    let Some(record) = operation else {
         return Ok(None);
     };
     if record.kind != "backup" || record.app_id.as_ref() != Some(app) {
@@ -115,16 +214,27 @@ pub(super) async fn completed(
         Some(manifest) => manifest,
         None => read_committed_manifest(provider, master, app, bundle).await?,
     };
+    validate_completed(&manifest, app, bundle, mode.as_str(), policy)?;
+    Ok(Some(manifest))
+}
+
+pub(super) fn validate_completed(
+    manifest: &BundleManifest,
+    app: &AppId,
+    bundle: Uuid,
+    mode: &str,
+    policy: RegenerableCachePolicy,
+) -> Result<()> {
     if manifest.app.app_id != *app
         || manifest.bundle_id != bundle
-        || manifest.mode != mode
-        || !policy.matches_parent(&manifest)
+        || manifest.mode.as_str() != mode
+        || !policy.matches_parent(manifest)
     {
         return Err(StateError::Integrity(
             "completed child differs from its original selection".into(),
         ));
     }
-    Ok(Some(manifest))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -132,6 +242,41 @@ mod tests {
     use super::*;
 
     const PID: i32 = i32::MAX - 40;
+
+    #[test]
+    fn native_selection_survives_reopen_without_becoming_transfer_work() {
+        let root = crate::index_test_support::root("native-group-selection");
+        let path = root.join("state.db");
+        let id = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        {
+            let db = noland_state_db::StateDb::open(&path).unwrap();
+            let store = NativeGroupStore::new(db.clone());
+            store
+                .freeze(
+                    id,
+                    vec![serde_json::json!({
+                        "operation_id":child, "app_id":"steam:480", "softwareId":"installation-a",
+                    })],
+                )
+                .unwrap();
+            assert!(store.freeze(id, vec![]).is_err());
+            store.set_cancelled(id, true).unwrap();
+            assert_eq!(db.unfinished_operation_count().unwrap(), 0);
+            assert!(db.unfinished_operations().unwrap().is_empty());
+            assert!(db.recent_operation_progress(10).unwrap().is_empty());
+            assert!(db.recent_operations(10).unwrap().is_empty());
+        }
+        let db = noland_state_db::StateDb::open(&path).unwrap();
+        let store = NativeGroupStore::new(db);
+        let (children, cancelled) = store.children::<Child>(id).unwrap();
+        assert!(cancelled);
+        store.set_cancelled(id, false).unwrap();
+        assert!(!store.children::<Child>(id).unwrap().1);
+        assert_eq!(children[0].operation_id, child);
+        assert_eq!(children[0].app_id.as_str(), "steam:480");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     struct Fixture {
         root: PathBuf,

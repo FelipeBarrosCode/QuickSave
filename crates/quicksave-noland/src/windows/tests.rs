@@ -82,7 +82,7 @@ async fn native_windows_oauth_preflight_requires_a_workspace_refresh_lifecycle()
 }
 
 #[tokio::test]
-async fn native_windows_file_pages_use_actual_cached_metadata_not_poll_time_tree_scans() {
+async fn windows_registration_rejects_private_roots_and_payload_aliases() {
     let fixture = Fixture::new();
     let source_path = fixture.root.join("software");
     let source = SafeRoot::open(&source_path).unwrap();
@@ -101,28 +101,27 @@ async fn native_windows_file_pages_use_actual_cached_metadata_not_poll_time_tree
         "roots":[{"id":"save","path":source_path,"role":"save","identity":identity}],
     });
     engine.register(&software).await.unwrap();
-    let before = engine
-        .software_files(&json!({"softwareId":"fixture"}))
+    let mut overlapping = software.clone();
+    overlapping["roots"].as_array_mut().unwrap().push(json!({
+        "id":"leaf","path":source_path,"role":"save","identity":identity,
+        "allowedFiles":["one.dat"]
+    }));
+    assert!(engine
+        .register(&overlapping)
         .await
-        .unwrap();
-    source
-        .write_new("later.dat", |file| {
-            file.write_all(b"later")?;
-            Ok(())
-        })
-        .unwrap();
-    let after = engine
-        .software_files(&json!({"softwareId":"fixture"}))
+        .unwrap_err()
+        .to_string()
+        .contains("overlapping native roots"));
+    let private = fixture.root.join("data");
+    let mut denied = software;
+    denied["roots"][0]["path"] = json!(private);
+    denied["roots"][0]["identity"] = json!(SafeRoot::open(&private).unwrap().identity().unwrap());
+    assert!(engine
+        .register(&denied)
         .await
-        .unwrap();
-    assert_eq!(
-        before["files"], after["files"],
-        "a UI page must not silently rescan/widen source authority"
-    );
-    assert_eq!(
-        after["contentState"],
-        "metadata_index_not_capture_authority"
-    );
+        .unwrap_err()
+        .to_string()
+        .contains("private data"));
     engine.shutdown().await.unwrap();
 }
 
@@ -229,7 +228,7 @@ async fn metadata_only_capture_freezes_native_stamps_without_predicting_content_
             path: "payload.dat".into(),
             kind: "file".into(),
             size: 7,
-            stamp: stamp.clone(),
+            stamp: stamp.clone().into(),
             link_target_hash: None,
         }],
     };

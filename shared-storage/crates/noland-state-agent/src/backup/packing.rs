@@ -1096,6 +1096,7 @@ mod tests {
         }
         lease.sync_all().unwrap();
         let prepared = PreparedBackup {
+            live_verified_packs: Default::default(),
             version: 1,
             storage_id: provider
                 .storage_identity()

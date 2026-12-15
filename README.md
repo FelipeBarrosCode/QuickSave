@@ -45,11 +45,8 @@ acceptance of the new workspace revision.
 
 ```text
 apps/desktop/                 Tauri + React desktop application
-crates/quicksave-cli/         Explicit local CLI
-crates/quicksave-client/      Shared key-file and owned-operation control
+crates/quicksave-cli/         Persistent native workspace CLI
 crates/quicksave-control/     Exact-scope approvals and bounded native worker admission
-crates/quicksave-engine/      Encrypted repository, snapshot, backup and restore
-crates/quicksave-content/     Bounded chunking, hashing and authenticated encryption
 crates/quicksave-platform/    Native paths, identity and confined filesystem IO
 crates/quicksave-integrations/Read-only discovery and integration capability models
 crates/quicksave-state/       Workspace settings, provider references and native vault boundary
@@ -89,6 +86,14 @@ or Linux acceptance.
 
 The [desktop build/test pipeline](docs/DESKTOP-BUILD-PIPELINE.md) covers native
 Windows, macOS and Linux runners on x64 and ARM64, with unsigned package artifacts.
+
+## Contributing
+
+QuickSave welcomes focused bug fixes, tests, documentation improvements, and
+carefully scoped feature proposals. Start with
+[CONTRIBUTING.md](CONTRIBUTING.md); please read the
+[Code of Conduct](CODE_OF_CONDUCT.md),
+[Security Policy](SECURITY.md), and [Support Policy](SUPPORT.md) as well.
 
 The desktop exposes only `workspace_query`, `workspace_prepare` and
 `workspace_execute`. Legacy local-repository/discovery commands are not a UI
@@ -145,39 +150,24 @@ before relying on this preview.
 
 ## Explicit CLI workflow
 
-This is the **legacy local format**, not the provider workspace/No Land bundle
-flow. Its external key-file requirement does not describe the normal workspace
-UI, where secret keys remain native.
-
-Use dedicated test directories to begin with. The repository and recovery-key
-parent folders must exist. Paths must not traverse symlinks. On macOS, use
-resolved `/private/...` temporary paths rather than the `/tmp` alias.
-
-On macOS/Linux, an existing repository folder must already be owned by you with
-mode `0700` and without extended ACLs. QuickSave does not change existing folder
-permissions. The CLI can create a missing private repository directory. Key files
-require `0600`, one hard link, and native ACL verification. These are local CLI
-rules, not a repository/key-file setup form for workspace v2. Windows writes in
-this local engine remain explicitly unavailable in this preview.
+The CLI uses the same native workspace, provider vault and No Land storage
+implementation as the desktop. The competing local-format commands and engine
+have been removed. Existing local-preview repositories are not silently treated
+as No Land repositories.
 
 ```sh
 quicksave capabilities
 quicksave directories
 quicksave discover
 
-quicksave init --repository /absolute/test-repository --key-file /absolute/private/quicksave.key
-quicksave backup --repository /absolute/test-repository --source /absolute/source --key-file /absolute/private/quicksave.key
-quicksave list --repository /absolute/test-repository --key-file /absolute/private/quicksave.key
-quicksave restore --repository /absolute/test-repository --snapshot SNAPSHOT_ID --destination /absolute/empty-destination --key-file /absolute/private/quicksave.key
+quicksave workspace --data-dir /absolute/workspace --home /absolute/home
 ```
 
-The recovery key is a private, external 32-byte file. **Keep a second secure copy.**
-It is never printed, passed as a command-line value, or stored inside the
-repository. A lost key cannot be recovered by QuickSave.
-
-Restore refuses an occupied destination. This preview does not overwrite an
-installed application, migrate it into a sandbox, reinstall system services, or
-claim arbitrary cross-OS binary portability.
+Send JSON-lines requests on stdin; one response is written per line. `query`,
+`prepare`, `execute`, and `shutdown` share the desktop's validations and pinned
+scope tickets. Keep the process open for previews and asynchronous operations.
+See [the CLI protocol](docs/CLI-WORKSPACE.md). Tests use `--isolated`, an ephemeral
+vault and temporary directories; they never open real provider credentials.
 
 ## License and provenance
 

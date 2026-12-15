@@ -404,7 +404,7 @@ impl PinnedRoot {
         Ok(())
     }
 
-    fn check_approved(&self, root: &ApprovedRoot) -> Result<()> {
+    pub(crate) fn check_approved(&self, root: &ApprovedRoot) -> Result<()> {
         self.check_path(&root.path)?;
         ensure!(self.identity() == root.identity, AuthorityChanged);
         self.check()
@@ -432,18 +432,6 @@ impl PinnedRoot {
     pub(crate) fn root_stamp(&self) -> Result<FileStamp> {
         self.anchor.root_stamp()
     }
-}
-
-/// Native watchers plus ctime are not the Docker launch-lock/write-audit proof.
-/// In particular, repeated writes through an existing writable mapping need not
-/// advance ctime or emit inotify events. Keep index/metadata reuse separate from
-/// content reuse until a native writer-exclusion or complete write-audit proof
-/// can be supplied. Persisted capture receipts alone do not supply that proof.
-pub(crate) fn can_reuse_content_cache(
-    _roots: &[ApprovedRoot],
-    _previous: &Snapshot,
-) -> Result<bool> {
-    Ok(false)
 }
 
 pub(crate) fn qualified_change_stamps(roots: &[ApprovedRoot], previous: &Snapshot) -> Result<bool> {
@@ -657,9 +645,12 @@ fn audit_policy(
         if !lexical_preflight {
             reject_lexical_policy_overlap(path, denied, manual_leaves)?;
         }
-        if manual_leaves || !full_audit {
-            // No recursive scan of unapproved siblings. The actual selected
-            // leaves are opened as regular files only, never directories.
+        if manual_leaves || !full_audit || cfg!(target_os = "macos") {
+            // On macOS, excluded contents are not inventory inputs. Verify
+            // pinned ancestry without recursively enumerating protected trees.
+            // This deliberately does not perform a descendant directory-alias
+            // census. Selected roots still undergo their own capture checks.
+            // Manual leaves likewise never scan unapproved siblings.
             let excluded = match PolicyRootFailure::new(
                 path,
                 Some(denied),
@@ -1179,22 +1170,6 @@ pub(crate) fn capture_index_mode(
     stop: &AtomicBool,
     counters: &IoCounters,
 ) -> Result<Snapshot> {
-    capture_index_mode_with_pin(
-        roots, previous, force_hash, mode, policy, stop, counters, None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn capture_index_mode_with_pin(
-    roots: &[ApprovedRoot],
-    previous: Option<&Snapshot>,
-    force_hash: bool,
-    mode: CaptureMode,
-    policy: &TrackingPolicy,
-    stop: &AtomicBool,
-    counters: &IoCounters,
-    retained: Option<&PinnedRoot>,
-) -> Result<Snapshot> {
     capture_index_observed_with_pin(
         roots,
         previous,
@@ -1203,7 +1178,7 @@ pub(crate) fn capture_index_mode_with_pin(
         policy,
         stop,
         counters,
-        retained,
+        None,
         #[cfg(target_os = "linux")]
         None,
     )
@@ -1222,6 +1197,38 @@ pub(crate) fn capture_index_observed_with_pin(
     retained: Option<&PinnedRoot>,
     #[cfg(target_os = "linux")] _budget: Option<&crate::scan_watch::WatchBudget>,
 ) -> Result<(Snapshot, crate::scan_watch::ScanFence)> {
+    capture_inventory(
+        roots,
+        previous,
+        force_hash,
+        mode,
+        policy,
+        stop,
+        counters,
+        retained,
+        |snapshot| {
+            snapshot.validate(roots)?;
+            if !cfg!(unix) || matches!(mode, CaptureMode::Content) {
+                snapshot.identity()?;
+            }
+            Ok(())
+        },
+    )
+    .map(|(snapshot, fence, ())| (snapshot, fence))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capture_inventory<T>(
+    roots: &[ApprovedRoot],
+    previous: Option<&Snapshot>,
+    force_hash: bool,
+    mode: CaptureMode,
+    policy: &TrackingPolicy,
+    stop: &AtomicBool,
+    counters: &IoCounters,
+    retained: Option<&PinnedRoot>,
+    finish: impl FnOnce(&Snapshot) -> Result<T>,
+) -> Result<(Snapshot, crate::scan_watch::ScanFence, T)> {
     ensure!(
         retained.is_none() || roots.len() == 1,
         "retained pin requires one approved root"
@@ -1270,7 +1277,9 @@ pub(crate) fn capture_index_observed_with_pin(
         stopped(stop)?;
         handle.check()?;
         watches.push(crate::scan_watch::Lease::begin(watch)?);
-        let mut hash_content = hash_content || !watches.last().unwrap().covered();
+        // Initial inventory is metadata-only even without watcher coverage.
+        // Payload verification belongs to a subsequent content capture.
+        let mut hash_content = hash_content;
         let mut force_hash = force_hash || !watches.last().unwrap().covered();
         #[cfg(windows)]
         if let CaptureMode::Metadata(census) = mode {
@@ -1358,7 +1367,7 @@ pub(crate) fn capture_index_observed_with_pin(
                     handle.safe.metadata_entries()
                 })?;
             if !watches.last().unwrap().covered() {
-                hash_content = true;
+                hash_content = matches!(mode, CaptureMode::Content);
                 force_hash = true;
             }
             counters
@@ -1445,7 +1454,9 @@ pub(crate) fn capture_index_observed_with_pin(
                     }
                 }
             }
-            listings.push(CaptureListing::Tree(entries));
+            if !cfg!(unix) || hash_content {
+                listings.push(CaptureListing::Tree(entries));
+            }
         }
         if !watches.last().unwrap().covered() {
             counters.watch_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -1453,6 +1464,14 @@ pub(crate) fn capture_index_observed_with_pin(
         handle.check()?;
     }
     drop(capture_timing);
+    if cfg!(unix) && matches!(mode, CaptureMode::Metadata(_)) {
+        // Match No Land's inventory semantics: one metadata walk. This index
+        // remains VERIFY_REQUIRED, not a stable-file capture or saved backup.
+        let result = finish(&snapshot)?;
+        let fence = crate::scan_watch::ScanFence::from_watches(watches)?;
+        fence.retain(&counters.sessions);
+        return Ok((snapshot, fence, result));
+    }
     let verify_timing = crate::diagnostics::StageTimer::new(
         "tracking_capture_verify",
         roots.len(),
@@ -1546,15 +1565,12 @@ pub(crate) fn capture_index_observed_with_pin(
         roots.len(),
         snapshot.nodes.len(),
     );
-    snapshot.validate(roots)?;
-    // Establish the serialized-metadata bound before any service can enqueue a
-    // capture which could never have a durable tracking baseline.
-    snapshot.identity()?;
+    let result = finish(&snapshot)?;
     // Keep every root watched until all roots and the independent inventory
     // have been verified. Kernel silence is not a replacement for that pass.
     let fence = crate::scan_watch::ScanFence::from_watches(watches)?;
     fence.retain(&counters.sessions);
-    Ok((snapshot, fence))
+    Ok((snapshot, fence, result))
 }
 
 #[cfg(windows)]
@@ -1847,10 +1863,6 @@ mod isolated_capture_tests {
             &counters,
         )
         .unwrap();
-        assert!(
-            !can_reuse_content_cache(std::slice::from_ref(&root), &first).unwrap(),
-            "native event silence/ctime cannot stand in for Docker audit and launch exclusion"
-        );
         // Exercise the internal cache mechanism with an explicitly supplied
         // reuse gate; production capture_reconcile cannot grant this today.
         let before = counters.bytes_read.load(Ordering::Relaxed);
@@ -1898,7 +1910,7 @@ mod isolated_capture_tests {
     }
 
     #[test]
-    fn stable_capture_keeps_native_walks_and_rejects_authority_and_verification_failures() {
+    fn single_pass_inventory_rejects_authority_and_metadata_read_failures() {
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
         let path = base.join("source");
@@ -1927,7 +1939,7 @@ mod isolated_capture_tests {
         .unwrap();
         assert_eq!(
             counters.value(),
-            serde_json::json!({"bytesRead":0,"filesHashed":0,"fsWalks":2,"metadataNodes":1,
+            serde_json::json!({"bytesRead":0,"filesHashed":0,"fsWalks":1,"metadataNodes":1,
                             "watchWalks": 0, "watchDirectories":1, "watchFallbacks":0})
         );
         // Preserve incidental read/access time exactly as normal reconciliation does.
@@ -1942,12 +1954,12 @@ mod isolated_capture_tests {
         )
         .unwrap();
         assert_eq!(first.identity().unwrap(), second.identity().unwrap());
-        assert_eq!(counters.fs_walks.load(Ordering::Relaxed), 4);
-        for stage in ["verify_namespace", "verify_required_metadata"] {
+        assert_eq!(counters.fs_walks.load(Ordering::Relaxed), 2);
+        for stage in ["enumerate_metadata", "read_required_metadata"] {
             policy.faults.deny(
                 &root.path,
                 stage,
-                if stage == "verify_required_metadata" {
+                if stage == "read_required_metadata" {
                     Some("data")
                 } else {
                     None
@@ -1969,7 +1981,14 @@ mod isolated_capture_tests {
         let mut wrong = root.clone();
         wrong.identity.file_id[0] ^= 1;
         assert!(capture_index(&[wrong], None, true, false, &policy, &stop, &counters).is_err());
+        let session = counters.sessions.acquire(&root);
+        let revision = session
+            .as_ref()
+            .map(|session| session.test_revision().unwrap());
         std::fs::write(root.path.join("data"), b"changed fixture").unwrap();
+        if let (Some(session), Some(revision)) = (session, revision) {
+            session.wait_for_test_revision(revision).unwrap();
+        }
         let changed = capture_index(
             &[root],
             Some(&first),
@@ -2118,14 +2137,7 @@ fn add_file(
 // Same exclusions as the pinned Docker reusable_hash path, with native root
 // roles standing in for its installation/required-root classification.
 fn reusable_installation_path(root: &ApprovedRoot, relative: &str) -> bool {
-    root.role == "installation"
-        && !relative.split('/').any(|part| {
-            let lower = part.to_ascii_lowercase();
-            matches!(
-                lower.as_str(),
-                "save" | "saves" | "saved" | "savegames" | "config" | ".config"
-            ) || lower.ends_with(".sav")
-        })
+    noland_state_core::native_scope::reusable_installation_path(&root.role, relative)
 }
 
 fn cached_content_hash(
@@ -2134,9 +2146,12 @@ fn cached_content_hash(
     stamp: &FileStamp,
     force_hash: bool,
 ) -> Option<String> {
+    if force_hash {
+        return None;
+    }
     previous
         .and_then(|s| s.nodes.get(id))
-        .filter(|old| !force_hash && old.stamp.as_ref() == Some(stamp))
+        .filter(|old| old.stamp.as_ref() == Some(stamp))
         .and_then(|old| old.hash.clone())
 }
 
@@ -2202,6 +2217,15 @@ pub(crate) fn save_baseline(
         "tracking baseline exceeds metadata guard",
     )
     .context("write bounded tracking baseline")?;
+    bind_baseline(record, store, name, hash)
+}
+
+pub(crate) fn bind_baseline(
+    record: &TrackedSoftware,
+    store: &dyn TrackingStore,
+    name: String,
+    hash: String,
+) -> Result<BaselineReference> {
     let scope = record.baseline_scope(&name, &hash);
     let grant = store.issue_grant("tracking_baseline", &scope)?;
     ensure!(
@@ -2235,7 +2259,12 @@ pub(crate) fn load_baseline(
         "tracking baseline authority is invalid or revoked"
     );
     drop(grant_timing);
-    let root = SafeRoot::open(&policy.baseline_dir())?;
+    let directory = if reference.name.starts_with("index-") {
+        policy.bundle_dir()
+    } else {
+        policy.baseline_dir()
+    };
+    let root = SafeRoot::open(&directory)?;
     let (file, stamp) = root.read_file(&reference.name)?;
     ensure!(
         stamp.size <= MAX_BASELINE_BYTES,

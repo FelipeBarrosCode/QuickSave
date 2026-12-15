@@ -11,6 +11,9 @@ const DETAIL_KEYS: &[&str] = &[
     "transfer_plan",
     "catalog",
     "remote_metadata",
+    "restore_startup",
+    "native_restore_readiness",
+    "deletion",
     "remote_index_cache_us",
     "post_commit_cache_us",
     "complete_published_files",
@@ -30,6 +33,9 @@ pub(crate) fn retain(agent: &StateAgent, operation: &mut OperationRecord) -> Res
     }
     for &key in DETAIL_KEYS {
         if let Some(value) = progress.detail_json.get(key) {
+            if key == "streaming_pipeline" && !value.is_object() {
+                continue;
+            }
             operation.detail_json[key] = value.clone();
         }
     }
@@ -55,7 +61,11 @@ pub(crate) fn clear_completed_progress(
     operation: &OperationRecord,
 ) -> Result<()> {
     let admission = &operation.detail_json["repository_admission"];
-    if admission["cleanup_required"] != true {
+    let deletion = operation
+        .detail_json
+        .get("deletion")
+        .filter(|_| operation.kind == "delete");
+    if admission["cleanup_required"] != true && deletion.is_none() {
         return agent
             .db
             .set_operation_progress(operation.operation_id, None);
@@ -66,11 +76,16 @@ pub(crate) fn clear_completed_progress(
         .unwrap_or_else(|| OperationProgress::new(&operation.state, 0));
     progress.phase = operation.state.clone();
     progress.updated_at = chrono::Utc::now();
-    progress.message = Some("Operation completed; repository claim cleanup is required".into());
+    if admission["cleanup_required"] == true {
+        progress.message = Some("Operation completed; repository claim cleanup is required".into());
+    }
     if !progress.detail_json.is_object() {
         progress.detail_json = serde_json::json!({});
     }
     progress.detail_json["repository_admission"] = admission.clone();
+    if let Some(deletion) = deletion {
+        progress.detail_json["deletion"] = deletion.clone();
+    }
     agent
         .db
         .set_operation_progress(operation.operation_id, Some(&progress))
@@ -111,6 +126,13 @@ pub(crate) fn prepare_completion(
     progress.updated_at = operation.updated_at;
     if !progress.detail_json.is_object() {
         progress.detail_json = serde_json::json!({});
+    }
+    if let Some(pipeline) = operation
+        .detail_json
+        .get("streaming_pipeline")
+        .filter(|pipeline| pipeline.is_object())
+    {
+        progress.detail_json["streaming_pipeline"] = pipeline.clone();
     }
     progress.detail_json["completion"] = operation.detail_json["completion"].clone();
     agent.db.set_operation_progress(id, Some(&progress))
@@ -164,13 +186,19 @@ pub(crate) fn complete_after_repository_release(agent: &StateAgent, id: uuid::Uu
     operation.detail_json["completion"]["status"] = serde_json::json!("FINALIZED");
     progress.detail_json["completion"] = operation.detail_json["completion"].clone();
     if operation.kind == "restore" {
-        progress.detail_json["milestones"] = serde_json::json!(["READY_TO_LAUNCH", "COMPLETE"]);
+        progress.detail_json["milestones"] = if agent.config.native_host {
+            serde_json::json!(["DATA_RESTORED", "COMPLETE"])
+        } else {
+            serde_json::json!(["READY_TO_LAUNCH", "COMPLETE"])
+        };
     } else if operation.kind == "backup" {
-        if let Some(pipeline) = progress
-            .detail_json
-            .get_mut("streaming_pipeline")
-            .and_then(serde_json::Value::as_object_mut)
+        if !progress.detail_json["streaming_pipeline"].is_object()
+            && operation.detail_json["streaming_pipeline"].is_object()
         {
+            progress.detail_json["streaming_pipeline"] =
+                operation.detail_json["streaming_pipeline"].clone();
+        }
+        if let Some(pipeline) = progress.detail_json["streaming_pipeline"].as_object_mut() {
             pipeline.insert("waiting_on".into(), serde_json::json!("complete"));
         }
     }

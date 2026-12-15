@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! One-time native Saved barrier. Prepared files and unsigned DB state are not
-//! publication authority. Uses this Windows adapter's actual QSWREC1 + No Land
-//! metadata envelopes, never the Unix source agent's private envelope schema.
+//! Native credential retention and historical Windows Saved barrier.
+//! Fresh captures verify StateAgent's accepted receipt and committed cache.
+//! QSWREC1 commit/drain journals below apply only to historical frozen plans.
 use super::*;
+use crate::batch_binding::bounded;
 use noland_state_core::BundleManifest;
 use noland_storage::{read_committed_manifest_exact, SharedStorageProvider};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,7 @@ struct Accepted {
 
 struct Retained {
     access: Arc<PrivateAccess>,
+    source: Option<Arc<FrozenPlan>>,
     created: Instant,
     bytes: usize,
     verified: Option<(String, String)>,
@@ -77,7 +79,7 @@ pub(super) fn bind_workspace(inner: &Inner, store: WorkspaceStore) -> Result<()>
     Ok(())
 }
 
-fn workspace(inner: &Inner) -> Result<WorkspaceStore> {
+pub(super) fn workspace(inner: &Inner) -> Result<WorkspaceStore> {
     inner
         .completion
         .lock()
@@ -110,14 +112,22 @@ fn repository_binding(access: &PrivateAccess) -> Result<String> {
 fn upload_context(
     plan: &FrozenPlan,
 ) -> Result<(&str, &str, &AppId, &CaptureScope, &CaptureOrigin)> {
-    let Work::Upload {
+    let (Work::Upload {
         software,
         software_instance_id,
         app,
         capture_scope: Some(scope),
         capture_origin: Some(origin),
         ..
-    } = &plan.work
+    }
+    | Work::SourceUpload {
+        software,
+        software_instance_id,
+        app,
+        scope,
+        origin,
+        ..
+    }) = &plan.work
     else {
         bail!("original actual native capture scope/generation is unavailable; explicit reconciliation is required")
     };
@@ -289,7 +299,7 @@ fn capture_record(store: &WorkspaceStore, plan: &FrozenPlan) -> Result<Value> {
 
 /// Current settings only, not current file contents. A newer dirty generation
 /// remains dirty: this barrier never writes state or substitutes its generation.
-fn check_current(
+pub(super) fn check_current(
     store: &WorkspaceStore,
     plan: &FrozenPlan,
     access: &PrivateAccess,
@@ -619,13 +629,27 @@ pub(super) fn retain(inner: &Inner, job: &Job) -> Result<()> {
         Work::Upload {
             capture_scope: Some(_),
             ..
-        }
+        } | Work::SourceUpload { .. }
     ) {
         return Ok(());
     }
+    retain_access(
+        inner,
+        job.plan.operation,
+        Arc::clone(&job.access),
+        matches!(job.plan.work, Work::SourceUpload { .. }).then(|| Arc::clone(&job.plan)),
+    )
+}
+
+pub(super) fn retain_access(
+    inner: &Inner,
+    operation: Uuid,
+    access: Arc<PrivateAccess>,
+    source: Option<Arc<FrozenPlan>>,
+) -> Result<()> {
     // Account already bounded original strings without allocating another
     // plaintext credential/config serialization merely to measure retention.
-    let session = &job.access.session;
+    let session = &access.session;
     let bytes = [
         &session.operation_id,
         &session.provider,
@@ -642,8 +666,11 @@ pub(super) fn retain(inner: &Inner, job: &Job) -> Result<()> {
         "original native completion session exceeds its bound"
     );
     let mut state = inner.completion.lock().map_err(poison)?;
-    state.accepted.remove(&job.plan.operation);
-    state.pending.remove(&job.plan.operation);
+    state.accepted.remove(&operation);
+    state.pending.remove(&operation);
+    // An explicit retry can replace ownership for the same operation. Do not
+    // evict an unrelated child or charge both sessions against the budget.
+    state.retained.remove(&operation);
     while state.retained.len() >= MAX_RETAINED
         || state
             .retained
@@ -662,9 +689,10 @@ pub(super) fn retain(inner: &Inner, job: &Job) -> Result<()> {
         state.retained.remove(&oldest);
     }
     state.retained.insert(
-        job.plan.operation,
+        operation,
         Retained {
-            access: Arc::clone(&job.access),
+            access,
+            source,
             created: Instant::now(),
             bytes,
             verified: None,
@@ -700,6 +728,168 @@ pub(super) fn verified_hint(inner: &Inner, operation: Uuid) -> Result<bool> {
 }
 
 impl NativeEngine {
+    pub fn batch_source_verification_supported(&self) -> Result<()> {
+        ensure!(
+            self.inner.config.native_host && self.workspace.is_some(),
+            "Batch source verification requires this QuickSave native workspace"
+        );
+        self.inner._data.identity()?;
+        Ok(())
+    }
+
+    pub async fn batch_history_owners(
+        &self,
+        set: &str,
+        root: &str,
+        children: Value,
+    ) -> Result<Value> {
+        self.batch_source_verification_supported()?;
+        crate::batch_binding::history_owners(&self.inner, set, root, children, safe_phase)
+    }
+
+    pub async fn verify_batch_source(
+        &self,
+        access: Option<ProviderAccess>,
+        binding: Value,
+        purpose: &str,
+    ) -> Result<Value> {
+        use crate::batch_binding::{batch_state, verified_submission, ExpectedBinding};
+        self.batch_source_verification_supported()?;
+        let expected = ExpectedBinding::parse(&binding)?;
+        ensure!(
+            !expected.ordinary
+                && (purpose == "observation" || purpose == "cancellation" && access.is_none()),
+            "Invalid group authority"
+        );
+        let _submission = self.inner.submission.lock().await;
+        let id = expected.id;
+        let row = self
+            .inner
+            .db
+            .projected_operation(id, false)
+            .map_err(source_error)?;
+        let running = self.inner.operations.is_running(id);
+        let Some(row) = row else {
+            return Ok(expected.projection(
+                purpose,
+                if running { "unknown" } else { "absent" },
+                None,
+                running,
+                None,
+                None,
+                None,
+            ));
+        };
+        ensure!(
+            row.kind == "backup" && row.app_id.as_ref() == Some(&expected.app),
+            "Group source belongs to another operation"
+        );
+        let state = batch_state(&row.state);
+        if purpose == "cancellation" {
+            return Ok(expected.projection(
+                purpose,
+                "present",
+                Some(state),
+                running,
+                None,
+                None,
+                None,
+            ));
+        }
+        if running {
+            return Ok(expected.projection(purpose, "unknown", None, true, None, None, None));
+        }
+        let retained = {
+            let owner = self.inner.completion.lock().map_err(poison)?;
+            owner
+                .retained
+                .get(&id)
+                .map(|entry| (entry.access.clone(), entry.verified.clone()))
+        };
+        let (private, restored) = match retained {
+            Some((private, verified)) => {
+                if let Some((scope, proof)) = verified {
+                    if scope == expected.digest && state == "completed" {
+                        return Ok(expected.projection(
+                            purpose,
+                            "present",
+                            Some(state),
+                            false,
+                            None,
+                            Some(&scope),
+                            Some(&proof),
+                        ));
+                    }
+                }
+                (private, false)
+            }
+            None => {
+                let access = access.context("Explicit original provider reattachment required")?;
+                let mut private = self.private_access(&access, Some(id))?;
+                if let Some(lifecycle) = private.lifecycle.take() {
+                    lifecycle.invalidate()?;
+                }
+                if let Some(sink) = private._sink.take() {
+                    sink.invalidate().map_err(source_error)?;
+                }
+                (Arc::new(private), true)
+            }
+        };
+        let record = self
+            .inner
+            .db
+            .get_operation(id)
+            .map_err(source_error)?
+            .context("Original group source disappeared")?;
+        let (_, submission, _) = verified_submission(
+            &expected,
+            &record,
+            &private.provider,
+            &private.session,
+            &private.master,
+        )?;
+        let proof = if state == "completed" {
+            let manifest = self
+                .inner
+                .native_completed_record_manifest(&record, &private.session, &private.master)
+                .map_err(source_error)?;
+            let hash = crate::batch_binding::hash_serialized(
+                &manifest,
+                crate::batch_binding::MAX_SOURCE_DOCUMENT,
+            )?;
+            Some(full_scope::metadata_digest(&(
+                id,
+                &expected.digest,
+                submission,
+                hash,
+            ))?)
+        } else {
+            None
+        };
+        if restored && proof.is_some() {
+            retain_access(&self.inner, id, private, None)?;
+        }
+        if let Some(proof) = &proof {
+            self.inner
+                .completion
+                .lock()
+                .map_err(poison)?
+                .retained
+                .get_mut(&id)
+                .context("Original group ownership expired")?
+                .verified = Some((expected.digest.clone(), proof.clone()));
+        }
+        Ok(expected.projection(
+            purpose,
+            "present",
+            Some(state),
+            false,
+            None,
+            Some(&expected.digest),
+            proof.as_deref(),
+        ))
+    }
+
     /// Native-only barrier immediately before Saved, never a status-poll helper.
     /// No runtime discovery, provider/session command, provider credential/key
     /// fetch, live-file scan or JSON completed/saved flag can satisfy this method.
@@ -717,20 +907,21 @@ impl NativeEngine {
         ensure!(
             !self.inner.stopping.load(Ordering::Acquire)
                 && !self.inner.finalization_failed.load(Ordering::Acquire)
-                && !self
-                    .inner
-                    .active
-                    .lock()
-                    .map_err(poison)?
-                    .contains_key(&operation),
+                && !self.inner.operations.is_running(operation),
             "actual native worker/session has not drained"
         );
-        let access = self.inner.completion.lock().map_err(poison)?.retained.get(&operation)
-            .map(|entry|Arc::clone(&entry.access)).context(
+        let (access, source) = self.inner.completion.lock().map_err(poison)?.retained.get(&operation)
+            .map(|entry|(Arc::clone(&entry.access), entry.source.clone())).context(
                 "original operation-bound native crypto access is unavailable; explicit reconciliation is required")?;
         let store = workspace(&self.inner)?;
-        let plan = self.inner.read_plan(operation, &access.master)?;
-        check_access(&plan, &access, self.inner.instance)?;
+        let plan = match source {
+            Some(plan) => plan,
+            None => {
+                let historical = self.inner.read_plan(operation, &access.master)?;
+                check_access(&historical, &access, self.inner.instance)?;
+                Arc::new(historical)
+            }
+        };
         let (software, instance, app, capture, origin) = upload_context(&plan)?;
         ensure!(
             binding["softwareId"] == software
@@ -750,16 +941,54 @@ impl NativeEngine {
             store.verify_grant(kind, scope, grant)
         })?;
         let binding_hash = full_scope::metadata_digest(&binding)?;
-        let cached = self
-            .inner
-            .completion
-            .lock()
-            .map_err(poison)?
-            .retained
-            .get(&operation)
-            .and_then(|entry| entry.verified.as_ref())
-            .filter(|(expected, _)| expected == &binding_hash)
-            .map(|(_, proof)| proof.clone());
+        if matches!(&plan.work, Work::SourceUpload { .. }) {
+            ensure!(
+                receipt["scope"]["workId"] == capture.work_id
+                    && receipt["scope"]["metadataIdentity"] == capture.metadata_identity
+                    && receipt["scope"]["generation"].as_u64() == Some(origin.generation)
+                    && receipt["scope"]["immutablePreparedCapture"] == true
+                    && receipt["scope"]["sourceExpectedManifestAuthHash"]
+                        == full_scope::metadata_digest(source_auth)?,
+                "source completion receipt differs from its device-authenticated scope"
+            );
+            let manifest_hash = noland_state_agent::native_capture::verify_completed(
+                &self.inner,
+                operation,
+                &access.session,
+                &access.master,
+                source_auth,
+            )
+            .map_err(source_error)?;
+            ensure!(
+                capture_record(&store, &plan)? == current,
+                "native completion authority changed"
+            );
+            let authority = self
+                .inner
+                .operation_authority
+                .lock()
+                .map_err(poison)?
+                .clone()
+                .context("native device completion authority missing")?;
+            let proof = blake3::hash(&authority(&serde_json::to_vec(&json!({
+                "domain":"QuickSave/actual-source-capture-completion/v1",
+                "operation":operation, "bindingHash":binding_hash, "manifestHash":manifest_hash,
+            }))?)?)
+            .to_hex()
+            .to_string();
+            self.inner
+                .completion
+                .lock()
+                .map_err(poison)?
+                .retained
+                .get_mut(&operation)
+                .context("original completion access was evicted")?
+                .verified = Some((binding_hash, proof.clone()));
+            return Ok(
+                json!({"verified":true,"operationId":operation,"workId":capture.work_id,
+                "generation":origin.generation,"committedManifestAuth":proof}),
+            );
+        }
         let monitoring = self
             .inner
             .db
@@ -772,6 +1001,16 @@ impl NativeEngine {
                 && monitoring.state == "COMPLETED",
             "actual native capture is not a stopped completed operation"
         );
+        let cached = self
+            .inner
+            .completion
+            .lock()
+            .map_err(poison)?
+            .retained
+            .get(&operation)
+            .and_then(|entry| entry.verified.as_ref())
+            .filter(|(expected, _)| expected == &binding_hash)
+            .map(|(_, proof)| proof.clone());
         let proof = match cached {
             Some(proof) => proof,
             None => {
@@ -805,12 +1044,7 @@ impl NativeEngine {
             }
         };
         ensure!(
-            !self
-                .inner
-                .active
-                .lock()
-                .map_err(poison)?
-                .contains_key(&operation)
+            !self.inner.operations.is_running(operation)
                 && capture_record(&store, &plan)? == current,
             "native completion authority changed during verification"
         );
@@ -864,28 +1098,4 @@ fn validate_receipts(
         tracker_receipt,
         &expected_files_hash(&committed.manifest)?,
     )
-}
-
-fn bounded(value: &impl Serialize, limit: usize) -> Result<()> {
-    struct Bound {
-        bytes: usize,
-        limit: usize,
-    }
-    impl Write for Bound {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(bytes.len())
-                .filter(|bytes| *bytes <= self.limit)
-                .ok_or_else(|| {
-                    std::io::Error::other("native completion binding exceeds its bound")
-                })?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(&mut Bound { bytes: 0, limit }, value)?;
-    Ok(())
 }

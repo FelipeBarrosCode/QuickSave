@@ -17,7 +17,8 @@ const LIMIT_PACKS: usize = 200_000;
 
 mod execution;
 pub use execution::{
-    execute_full_deletion_observed, DeletionObserver, DeletionProgress, PrevalidatedDeletion,
+    execute_full_deletion_observed, DeletionCommandMetrics, DeletionObserver, DeletionPhaseMetrics,
+    DeletionProgress, PrevalidatedDeletion,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -37,6 +38,12 @@ pub struct FullDeletionPlan {
     pub requested_count: usize,
     pub packs: BTreeMap<String, u64>,
     pub metadata: BTreeMap<String, u64>,
+    #[serde(
+        default,
+        rename = "retains_hosted_parent_packs",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub retains_shared_packs: bool,
     target_hashes: BTreeMap<Uuid, (String, String)>,
     inventory_hash: String,
 }
@@ -98,6 +105,8 @@ impl FullDeletionPlan {
 struct InventoryBundle {
     target: DeletionTarget,
     packs: BTreeSet<String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    hosted_parent_packs: BTreeSet<String>,
     metadata: BTreeMap<String, u64>,
     manifest_hash: String,
     index_hash: String,
@@ -191,6 +200,8 @@ async fn inventory(
     }
     let mut output = Vec::new();
     let mut total_references = 0usize;
+    // No Land cc405b1b8cb5b40e6bc18337f446015ba2d02624:
+    // one authenticated bundle at a time, with its paired document reads.
     for entry in entries
         .iter()
         .filter(|e| !e.is_prefix && e.key.as_str().ends_with("/COMMITTED"))
@@ -311,6 +322,7 @@ async fn inventory(
             .take_while(|(key, _)| key.starts_with(&metadata_prefix))
             .map(|(k, v)| (k.clone(), *v))
             .collect();
+        let hosted_parent_packs = hosted_parent_packs(&manifest, &index);
         output.push(InventoryBundle {
             target: DeletionTarget {
                 deletion: BundleDeletion {
@@ -322,6 +334,7 @@ async fn inventory(
                 logical_bytes: manifest.logical_size(),
             },
             packs,
+            hosted_parent_packs,
             metadata,
             manifest_hash: crate::compact_json_hash(&manifest)?,
             index_hash: crate::compact_json_hash(&index)?,
@@ -330,6 +343,69 @@ async fn inventory(
     }
     output.sort_by_key(|b| b.target.deletion.bundle_id);
     Ok(output)
+}
+
+// Source: No Land cc405b1b8cb5b40e6bc18337f446015ba2d02624.
+fn hosted_parent_packs(
+    manifest: &BundleManifest,
+    index: &[noland_pack::PackIndexEntry],
+) -> BTreeSet<String> {
+    let parent_chunks = manifest
+        .files
+        .iter()
+        .filter(|file| manifest.is_hosted_parent_file(file))
+        .flat_map(|file| &file.chunks)
+        .map(|chunk| chunk.hash.as_str())
+        .collect::<BTreeSet<_>>();
+    if parent_chunks.is_empty() {
+        return BTreeSet::new();
+    }
+    let other_chunks = manifest
+        .files
+        .iter()
+        .filter(|file| !manifest.is_hosted_parent_file(file))
+        .flat_map(|file| &file.chunks)
+        .map(|chunk| chunk.hash.as_str())
+        .collect::<BTreeSet<_>>();
+    let private_packs = index
+        .iter()
+        .filter(|entry| {
+            !parent_chunks.contains(entry.chunk_hash.as_str())
+                || other_chunks.contains(entry.chunk_hash.as_str())
+        })
+        .map(|entry| entry.pack_id.as_str())
+        .collect::<BTreeSet<_>>();
+    index
+        .iter()
+        .map(|entry| &entry.pack_id)
+        .filter(|id| !private_packs.contains(id.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn shareable_parent_packs(items: &[InventoryBundle]) -> BTreeSet<&str> {
+    let private: BTreeSet<_> = items
+        .iter()
+        .flat_map(|bundle| {
+            bundle
+                .packs
+                .difference(&bundle.hosted_parent_packs)
+                .map(String::as_str)
+        })
+        .collect();
+    items
+        .iter()
+        .flat_map(|bundle| &bundle.hosted_parent_packs)
+        .map(String::as_str)
+        .filter(|id| !private.contains(id))
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeletionIntent {
+    ExplicitBundles,
+    SelectedApps,
+    SupersededBundles,
 }
 
 // Keep the exact inventory, admission identity and deletion intent explicit.
@@ -342,7 +418,7 @@ async fn build_plan(
     operation_id: Uuid,
     owner: &str,
     requested_count: usize,
-    automatic: bool,
+    intent: DeletionIntent,
 ) -> Result<FullDeletionPlan> {
     let mut packs = BTreeSet::new();
     let mut metadata = BTreeMap::new();
@@ -360,12 +436,25 @@ async fn build_plan(
             (bundle.manifest_hash.clone(), bundle.index_hash.clone()),
         );
     }
-    if automatic {
-        for bundle in items
-            .iter()
-            .filter(|b| !selected.contains(&b.target.deletion.bundle_id))
-        {
-            packs.retain(|id| !bundle.packs.contains(id));
+    let retained_parent = if intent == DeletionIntent::ExplicitBundles {
+        shareable_parent_packs(items)
+    } else {
+        BTreeSet::new()
+    };
+    let automatic = intent == DeletionIntent::SupersededBundles;
+    let mut retains_shared_packs = false;
+    for bundle in items
+        .iter()
+        .filter(|b| !selected.contains(&b.target.deletion.bundle_id))
+    {
+        for pack in &bundle.packs {
+            if (intent != DeletionIntent::ExplicitBundles
+                || retained_parent.contains(pack.as_str()))
+                && packs.remove(pack)
+                && !automatic
+            {
+                retains_shared_packs = true;
+            }
         }
     }
     if packs.len() > LIMIT_PACKS {
@@ -400,6 +489,7 @@ async fn build_plan(
         requested_count,
         packs: pack_sizes,
         metadata,
+        retains_shared_packs,
         target_hashes,
         inventory_hash: crate::compact_json_hash(items)?,
     };
@@ -462,6 +552,49 @@ pub async fn prepare_full_deletion_selected(
     expand_plan(provider, &items, selected, plan_id, owner).await
 }
 
+/// Delete every committed bundle for the exact selected applications. Other
+/// applications and any packs they still reference remain in the repository.
+pub async fn prepare_application_deletion(
+    provider: &dyn SharedStorageProvider,
+    master: &MasterKey,
+    apps: &BTreeSet<AppId>,
+    plan_id: Uuid,
+    owner: &str,
+) -> Result<FullDeletionPlan> {
+    if apps.is_empty() || apps.len() > LIMIT_BUNDLES {
+        return Err(StateError::Invalid(
+            "select at least one cloud application".into(),
+        ));
+    }
+    provider.check_full_deletion_support().await?;
+    let items = inventory(provider, master).await?;
+    let mut selected = BTreeSet::new();
+    let mut found = BTreeSet::new();
+    for bundle in &items {
+        let deletion = &bundle.target.deletion;
+        if apps.contains(&deletion.app_id) {
+            found.insert(&deletion.app_id);
+            selected.insert(deletion.bundle_id);
+        }
+    }
+    if found.len() != apps.len() {
+        return Err(StateError::NotFound(
+            "a selected application has no backups in the authenticated inventory".into(),
+        ));
+    }
+    build_plan(
+        provider,
+        &items,
+        &selected,
+        plan_id,
+        plan_id,
+        owner,
+        selected.len(),
+        DeletionIntent::SelectedApps,
+    )
+    .await
+}
+
 async fn expand_plan(
     provider: &dyn SharedStorageProvider,
     items: &[InventoryBundle],
@@ -487,9 +620,10 @@ async fn expand_plan(
     }
     let mut queue = std::collections::VecDeque::from_iter(selected.iter().copied());
     let mut visited_packs = BTreeSet::new();
+    let preserved = shareable_parent_packs(items);
     while let Some(id) = queue.pop_front() {
         for pack in &items[by_id[&id]].packs {
-            if !visited_packs.insert(pack.as_str()) {
+            if preserved.contains(pack.as_str()) || !visited_packs.insert(pack.as_str()) {
                 continue;
             }
             for other in &owners[pack.as_str()] {
@@ -507,7 +641,7 @@ async fn expand_plan(
         plan_id,
         owner,
         requested_count,
-        false,
+        DeletionIntent::ExplicitBundles,
     )
     .await
 }
@@ -709,7 +843,7 @@ pub async fn converge_application(
         operation_id,
         owner,
         selected.len(),
-        true,
+        DeletionIntent::SupersededBundles,
     )
     .await?;
     execute_full_deletion(provider, master, &plan).await
@@ -799,6 +933,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn application_deletion_includes_uncatalogued_history_and_keeps_other_apps() {
+        let (root, storage, key) = fixture();
+        let shared = pack(&root, &key, b"also used by another application");
+        let old_only = pack(&root, &key, b"only in old selected backup");
+        let old = bundle(&storage, &key, "selected", &[&old_only], None).await;
+        let current = bundle(&storage, &key, "selected", &[&shared], None).await;
+        let other = bundle(&storage, &key, "other", &[&shared], None).await;
+        for manifest in [&current, &other] {
+            crate::update_catalog_with_bundle(&storage, &key, manifest, 0)
+                .await
+                .unwrap();
+        }
+        let id = Uuid::new_v4();
+        let guard = RepositoryGuard::acquire(&storage, &key, id, "fixture")
+            .await
+            .unwrap();
+        let plan = prepare_application_deletion(
+            &storage,
+            &key,
+            &BTreeSet::from([current.app.app_id.clone()]),
+            id,
+            "fixture",
+        )
+        .await
+        .unwrap();
+        assert_eq!(plan.requested_count, 2);
+        assert_eq!(
+            plan.targets
+                .iter()
+                .map(|t| t.deletion.bundle_id)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([old.bundle_id, current.bundle_id]),
+        );
+        assert!(plan.retains_shared_packs);
+        assert_eq!(plan.packs.keys().collect::<Vec<_>>(), [&old_only.pack_id]);
+        execute_full_deletion(&storage, &key, &plan).await.unwrap();
+        guard.release().await.unwrap();
+        let catalog = crate::load_catalog(&storage, &key).await.unwrap();
+        assert_eq!(catalog.apps.len(), 1);
+        assert_eq!(catalog.apps[0].latest_bundle_id, other.bundle_id);
+        assert!(storage
+            .stat(&RemoteKey::new(pack_key(&old_only.pack_id)))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(storage
+            .stat(&RemoteKey::new(pack_key(&shared.pack_id)))
+            .await
+            .unwrap()
+            .is_some());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn matching_restore_operation_id_never_authorizes_destructive_execution() {
         let (root, storage, key) = fixture();
         let payload = pack(&root, &key, b"reader-protected payload");
@@ -855,6 +1043,58 @@ mod tests {
             .unwrap();
         execute_full_deletion(&storage, &key, &plan).await.unwrap();
         exclusive.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn absent_deletion_payloads_still_require_the_exact_deletion_to_finish() {
+        let (root, storage, key) = fixture();
+        let p = pack(&root, &key, b"stale deletion fixture");
+        let a = bundle(&storage, &key, "stale", &[&p], None).await;
+        let operation = Uuid::new_v4();
+        let plan = prepare_full_deletion(&storage, &key, &[target(&a)], operation, "fixture")
+            .await
+            .unwrap();
+        let deleting = RepositoryGuard::acquire(&storage, &key, operation, "fixture")
+            .await
+            .unwrap();
+        execute_full_deletion(&storage, &key, &plan).await.unwrap();
+        deleting.release().await.unwrap();
+        // Simulate interruption before receipt publication in the local fixture.
+        std::fs::remove_file(storage.root.join(done_key(plan.plan_id).as_str())).unwrap();
+        storage
+            .put_small_versioned(
+                Bytes::from(
+                    seal_metadata(
+                        &derive_keys(&key).catalog,
+                        b"pending-deletion-v1",
+                        &plan.plan_id,
+                    )
+                    .unwrap()
+                    .envelope,
+                ),
+                &pending_key(plan.plan_id),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending_deletions(&storage, &key).await.unwrap().len(), 1);
+        assert!(
+            RepositoryGuard::acquire(&storage, &key, Uuid::new_v4(), "fixture")
+                .await
+                .is_err()
+        );
+        // Match No Land: admission does not reconcile deletion history.
+        assert_eq!(pending_deletions(&storage, &key).await.unwrap().len(), 1);
+        let metadata = plan.metadata.keys().next().unwrap();
+        storage
+            .put_small_versioned(Bytes::from_static(b"reappeared"), &RemoteKey::new(metadata))
+            .await
+            .unwrap();
+        assert!(
+            RepositoryGuard::acquire(&storage, &key, Uuid::new_v4(), "fixture")
+                .await
+                .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

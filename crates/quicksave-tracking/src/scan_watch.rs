@@ -154,13 +154,7 @@ mod backend {
                     Ok(event) => event,
                 };
                 let flags = event.events();
-                if flags.intersects(
-                    inotify::ReadFlags::QUEUE_OVERFLOW
-                        | inotify::ReadFlags::IGNORED
-                        | inotify::ReadFlags::UNMOUNT
-                        | inotify::ReadFlags::MOVE_SELF
-                        | inotify::ReadFlags::DELETE_SELF,
-                ) {
+                if flags.bits() & noland_state_core::native_scope::WATCH_LOST != 0 {
                     bail!("native scan watch continuity was lost; retry reconciliation");
                 }
                 if let Some(selected) = &self.selected {
@@ -170,14 +164,7 @@ mod backend {
                         }
                     }
                 }
-                if flags.contains(inotify::ReadFlags::ISDIR)
-                    && flags.intersects(
-                        inotify::ReadFlags::CREATE
-                            | inotify::ReadFlags::DELETE
-                            | inotify::ReadFlags::MOVED_FROM
-                            | inotify::ReadFlags::MOVED_TO,
-                    )
-                {
+                if noland_state_core::native_scope::subtree_changed(flags.bits()) {
                     bail!("native subtree coverage changed; rebuild watches");
                 }
                 crate::increment_epoch(&self.revision)
@@ -325,6 +312,10 @@ mod backend {
                 },
                 notify::Config::default().with_follow_symlinks(false),
             )?;
+            // FSEvents can deliver the fixture's own mkdir batch to a stream
+            // opened immediately afterwards. Keep setup outside the test lease.
+            #[cfg(all(test, target_os = "macos"))]
+            std::thread::sleep(std::time::Duration::from_millis(100));
             watcher.watch(
                 &root.path,
                 if root.allowed_files.is_some() {
@@ -370,6 +361,31 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn test_revision(&self) -> Result<Option<u64>> {
+        self.checkpoint()
+    }
+
+    /// Synchronize fixtures with actual asynchronous OS delivery, never a
+    /// filesystem poll or a production freshness guarantee.
+    #[cfg(test)]
+    pub(crate) fn wait_for_test_revision(&self, before: Option<u64>) -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match self.checkpoint() {
+                Ok(after) if after == before => {}
+                // Loss is also a delivered invalidation. The subsequent real
+                // acquisition must replace the invalid session normally.
+                _ => return Ok(()),
+            }
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "native fixture event was not delivered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     pub(crate) fn new(root: &ApprovedRoot, watch: Option<ScanWatch>) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             root: root.clone(),
@@ -511,7 +527,10 @@ impl Sessions {
         })
     }
 
-    pub(crate) fn poll(&self, roots: &[ApprovedRoot]) -> (Vec<ApprovedRoot>, bool) {
+    pub(crate) fn poll<'a>(
+        &self,
+        roots: impl Iterator<Item = &'a ApprovedRoot> + Clone,
+    ) -> (Vec<ApprovedRoot>, bool) {
         let Ok(mut entries) = self.entries.lock() else {
             return (Vec::new(), true);
         };
@@ -520,7 +539,7 @@ impl Sessions {
         entries.retain(|entry| {
             // Unpublished cold scopes have no worker route yet. Their caller
             // owns the lease and defers rebuild/pruning until publication ends.
-            if !roots.contains(&entry.root) {
+            if !roots.clone().any(|root| root == &entry.root) {
                 return true;
             }
             let checkpoint = entry.checkpoint();
@@ -734,7 +753,7 @@ mod tests {
         assert_eq!(counters.watch_directories.load(Ordering::Acquire), 1);
         std::fs::write(path.join("file"), b"after!").unwrap();
         assert!(later.verify().is_err());
-        let (changed, lost) = counters.sessions.poll(std::slice::from_ref(&root));
+        let (changed, lost) = counters.sessions.poll(std::iter::once(&root));
         assert_eq!(changed, vec![root.clone()]);
         assert!(!lost);
         let (_, fresh) = capture_fixture(&root, &counters).unwrap();
@@ -757,11 +776,6 @@ mod tests {
         assert!(content.content_captured);
         assert_eq!(counters.bytes_read.load(Ordering::Acquire), 6);
         assert_eq!(counters.watch_directories.load(Ordering::Acquire), 1);
-        assert!(!crate::scan::can_reuse_content_cache(
-            std::slice::from_ref(&root),
-            &capture_fixture(&root, &counters).unwrap().0
-        )
-        .unwrap());
     }
 
     #[test]
@@ -799,7 +813,7 @@ mod tests {
         std::fs::create_dir(path.join("new")).unwrap();
         std::fs::write(path.join("new/file"), b"fixture").unwrap();
         assert!(old.verify().is_err());
-        assert!(counters.sessions.poll(std::slice::from_ref(&root)).1);
+        assert!(counters.sessions.poll(std::iter::once(&root)).1);
         let (_, fresh) = capture_fixture(&root, &counters).unwrap();
         assert!(fresh.verify().is_ok());
         assert_eq!(counters.watch_directories.load(Ordering::Acquire), 3);

@@ -1,0 +1,38 @@
+name: Feature request
+description: Propose a user-focused improvement.
+title: "[Feature]: "
+labels:
+  - enhancement
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Start with the user problem and constraints. QuickSave prioritizes data
+        safety, explicit consent, and honest platform/support claims.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What user need or limitation would this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed outcome
+      description: Describe the behavior you would like, not only an implementation.
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Data-safety and platform considerations
+      description: Note consent, encryption, restore, deletion, or OS-specific requirements.
+    validations:
+      required: false
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+    validations:
+      required: false

@@ -20,8 +20,8 @@ pub(crate) enum StatusOutage {
 
 pub(crate) enum NativeCancelCause {
     Requested,
+    #[cfg(test)]
     PublicationGuard,
-    SourcePin,
 }
 
 /// Native upload diagnostics only. Never emits selections, account IDs, or raw errors.
@@ -50,7 +50,11 @@ impl UploadTrace {
     }
 
     pub(crate) fn start_for_operation(action: &str, stage: &'static str, operation: &str) -> Self {
-        Self::start_with_id(action, stage, Uuid::parse_str(operation).unwrap_or_else(|_| Uuid::new_v4()))
+        Self::start_with_id(
+            action,
+            stage,
+            Uuid::parse_str(operation).unwrap_or_else(|_| Uuid::new_v4()),
+        )
     }
 
     fn start_with_id(action: &str, stage: &'static str, id: Uuid) -> Self {
@@ -131,8 +135,8 @@ impl UploadTrace {
                     "native_cancel_request",
                     match cause {
                         NativeCancelCause::Requested => "requested",
+                        #[cfg(test)]
                         NativeCancelCause::PublicationGuard => "publication_guard",
-                        NativeCancelCause::SourcePin => "source_pin",
                     },
                 );
             }

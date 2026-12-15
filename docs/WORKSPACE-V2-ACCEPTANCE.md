@@ -18,10 +18,10 @@ an end-to-end native backup.
   imported profiles start read-only in QuickSave.
 - The workspace bridge reuses `shared-storage/`, a provenance-tracked library
   fork of the pinned source. `upstream/no-land/` stays byte-for-byte unchanged.
-- The older local CLI uses `quicksave-engine` / `quicksave-content`, an external
-  recovery-key file and its **different QuickSave repository/envelope format**.
-  It is not a No Land bundle migration utility. Earlier local smoke results do
-  not prove workspace interoperability or cloud durability.
+- The CLI now uses the same native workspace through a persistent JSON-lines
+  session. The separate local-format engine/content/client crates are removed.
+  Historical local smoke results do not establish workspace interoperability;
+  the replacement does not silently migrate local-preview repositories.
 - Stable-file capture is not an app-wide atomic snapshot. Downloading a Linux
   bundle as files does not make its executable native to Windows or macOS.
 - Local files and additive cloud history remain. Automatic source deletion,

@@ -163,7 +163,7 @@ describe('explicit pre-worker vault migration', () => {
   })
 
   it('rejects every caller-supplied migration parameter before native IPC', async () => {
-    for (const action of ['migrate_vault', 'setup_local_tracking', 'authorize_tracking_storage'] as const) {
+    for (const action of ['migrate_vault', 'setup_local_tracking', 'authorize_tracking_storage', 'reconnect_workspace'] as const) {
       await expect(api.action(action, { generation: 1 } as never)).rejects.toThrow('no caller-supplied')
     }
     expect(calls).toEqual([])
@@ -227,6 +227,39 @@ describe('explicit pre-worker vault migration', () => {
     expect(queryNames().slice(0, 4)).toEqual(['vault_status', 'vault_readiness', 'vault_status', 'vault_readiness'])
   })
 
+  it('requires explicit reconnect and verified readiness for a relocated vault', async () => {
+    current = encrypted
+    storageReady = false
+    const original = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const result = await original(command, args)
+      if (record(args)?.query === 'vault_readiness' && !storageReady) {
+        return { ready: false, issueCode: 'different_workspace' }
+      }
+      return result
+    })
+    render(<App />)
+    const button = await screen.findByRole('button', { name: 'Reconnect this workspace' })
+    expect(preparations()).toEqual([])
+    expect(screen.queryByText('Desktop')).toBeNull()
+    storageReady = true
+    fireEvent.click(button)
+    await screen.findByText('Desktop')
+    expect(preparations().map(call => call.args.action)).toEqual(['reconnect_workspace'])
+    expect(queryNames().slice(0, 4)).toEqual(['vault_status', 'vault_readiness', 'vault_status', 'vault_readiness'])
+  })
+
+  it('offers reconnect separately if Keychain reveals the mismatch after authorization', async () => {
+    current = encrypted
+    storageReady = false
+    executeError = 'different_workspace'
+    render(<App />)
+    fireEvent.click(await screen.findByRole('button', { name: 'Authorize local tracking storage' }))
+    await screen.findByRole('button', { name: 'Reconnect this workspace' })
+    expect(preparations().map(call => call.args.action)).toEqual(['authorize_tracking_storage'])
+    expect(screen.queryByText('Desktop')).toBeNull()
+  })
+
   it('failed explicit authorization stays paused without automatic retries or reset', async () => {
     current = encrypted
     storageReady = false
@@ -236,6 +269,7 @@ describe('explicit pre-worker vault migration', () => {
     await screen.findByRole('alert')
     expect(preparations()).toHaveLength(1)
     expect(executions()).toHaveLength(0)
+    expect(screen.queryByRole('button', { name: 'Reconnect this workspace' })).toBeNull()
     expect(queryNames()).toEqual(['vault_status', 'vault_readiness'])
     expect(screen.queryByText('Desktop')).toBeNull()
   })

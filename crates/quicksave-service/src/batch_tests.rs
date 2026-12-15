@@ -536,10 +536,9 @@ impl ServiceTracking for FixtureTracking {
         Ok(Arc::new(RealRootPin(pins)))
     }
     fn shutdown(&self) -> Result<()> {
-        ensure!(
-            self.pending.lock().unwrap().is_empty(),
-            "Original fixture tracking work has not been released"
-        );
+        // Frozen work survives shutdown for historical recovery. This
+        // synchronous tracking fixture owns no worker; the engine's shutdown
+        // checks that actual source workers have drained.
         Ok(())
     }
     fn accept_capture_receipt(
@@ -700,7 +699,9 @@ impl ServiceEngine for FixtureEngine {
                     self.tracking.pin_scope(&input)?.verify()?;
                     Ok(json!({}))
                 }
-                "status" => self.activity(parse_id(dto::id(&input, "operationId")?)?),
+                "status" | "joined_status" => {
+                    self.activity(parse_id(dto::id(&input, "operationId")?)?)
+                }
                 "cancel" => {
                     let id = parse_id(dto::id(&input, "operationId")?)?;
                     if self.rows.lock().unwrap().contains_key(&id) {
@@ -961,6 +962,7 @@ impl FixtureVerifier {
             purpose,
             observation: NativeObservation::Present {
                 status: NativeChildStatus {
+                    finalized: false,
                     source_id: plan.source_id,
                     state,
                     worker_running: self.engine.owners.lock().unwrap().contains(&plan.source_id),
@@ -981,6 +983,18 @@ impl FixtureVerifier {
     }
 }
 impl BatchSourceVerifier for FixtureVerifier {
+    fn operation_manager(&self) -> quicksave_noland::OperationManager {
+        quicksave_noland::OperationManager::default()
+    }
+    fn wait_stopped(&self, id: Uuid) -> NativeFuture<'_, ()> {
+        Box::pin(async move {
+            ensure!(
+                !self.engine.owners.lock().unwrap().contains(&id),
+                "fixture cancellation did not drain the source"
+            );
+            Ok(())
+        })
+    }
     fn require_supported(&self) -> Result<()> {
         Ok(())
     }
@@ -1039,6 +1053,7 @@ impl BatchSourceVerifier for FixtureVerifier {
                     };
                     NativeObservation::Present {
                         status: NativeChildStatus {
+                            finalized: false,
                             source_id: child.source_id,
                             state,
                             worker_running: owners.contains(&child.source_id),
@@ -1229,6 +1244,9 @@ impl Fixture {
             &service,
             &base.join("batch"),
             signer.clone(),
+            quicksave_noland::NativeGroupStore::new(
+                noland_state_db::StateDb::open_in_memory().unwrap(),
+            ),
             Arc::new(FixtureVerifier::new(engine.clone(), false)),
             Arc::new(FixtureRecovery {
                 tracking: tracking.clone(),
@@ -1293,25 +1311,17 @@ impl Fixture {
     }
     async fn wait_finished_on(&self, runtime: &Arc<NativeBatchRuntime>, id: Uuid) -> Value {
         let owner = runtime.service().unwrap();
-        tokio::time::timeout(Duration::from_secs(12), async {
-            loop {
-                if let Some(value) = runtime
-                    .groups
-                    .lock()
-                    .unwrap()
-                    .get(&id)
-                    .filter(|group| {
-                        !group.running && owner.lifetime.outstanding.load(Ordering::SeqCst) == 0
-                    })
-                    .map(|group| group.activity.clone())
-                {
-                    return value;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
+        tokio::time::timeout(
+            Duration::from_secs(12),
+            runtime.backend.operations.wait_stopped(id),
+        )
         .await
-        .expect("Actual batch fixture worker did not finish")
+        .expect("Actual batch fixture worker did not finish");
+        assert_eq!(owner.lifetime.outstanding.load(Ordering::SeqCst), 0);
+        let activity = owner.operations.lock().unwrap()[&id.to_string()]
+            .activity
+            .clone();
+        activity
     }
     fn reopen(&self, requires_explicit: bool) -> ReopenedFixture {
         self.reopen_with_source(Arc::new(FixtureVerifier::new(
@@ -1538,9 +1548,38 @@ async fn cancellation_uses_real_child_ids_and_does_not_start_the_rest_of_the_gro
         "A fixture may not acknowledge shutdown while its real source owner is running"
     );
     let current = fixture.engine.submissions.lock().unwrap()[0].0;
+    let retained = fixture
+        .batch
+        .backend
+        .attempt(current)
+        .unwrap()
+        .unwrap()
+        .guard
+        .clone();
+    retained().unwrap();
+    assert!(
+        !fixture
+            .batch
+            .plans
+            .history_metadata(&fixture.batch.ledger, id)
+            .unwrap()
+            .cancel_requested
+    );
     fixture.batch.cancel(&id.to_string()).await.unwrap();
     let result = fixture.wait_finished(id).await;
+    assert!(
+        retained().is_err(),
+        "late source publication must not use the old callback"
+    );
     assert_eq!(result["state"], "cancelled", "{result}");
+    assert!(
+        fixture
+            .batch
+            .plans
+            .history_metadata(&fixture.batch.ledger, id)
+            .unwrap()
+            .cancel_requested
+    );
     assert_eq!(fixture.engine.submissions.lock().unwrap().len(), 1);
     assert!(
         fixture.engine.reauthentications.lock().unwrap().is_empty(),
@@ -1617,15 +1656,21 @@ async fn forged_source_json_is_not_authenticated_completion_or_a_saved_tracker_b
 
 #[cfg(unix)]
 #[tokio::test]
-async fn native_retry_policy_is_signed_and_legacy_absence_preserves_serialization() {
+async fn fresh_plans_omit_retry_storage_and_historical_policy_remains_validated() {
     let fixture = Fixture::new(1);
     let preview = fixture.preview(None).await;
     let id = parse_id(preview["planSetId"].as_str().unwrap()).unwrap();
     let child = fixture.batch.ledger.load(id).unwrap().jobs[0].children[0].clone();
     let plan = fixture.batch.plans.plan(id, &child).unwrap();
     let policy = quicksave_noland::retry_control::native_retry_policy();
-    assert_eq!(plan.retry_storage_policy.as_ref(), Some(&policy));
+    assert!(plan.retry_storage_policy.is_none());
+    assert!(serde_json::to_value(&plan)
+        .unwrap()
+        .get("retryStoragePolicy")
+        .is_none());
     let mut changed = plan.clone();
+    changed.retry_storage_policy = Some(policy);
+    changed.validate().unwrap();
     changed.retry_storage_policy.as_mut().unwrap()["limits"]["disk_bytes"] = json!(1);
     assert!(changed.validate().is_err());
     let mut legacy = serde_json::to_value(&plan).unwrap();
@@ -1664,7 +1709,7 @@ async fn native_plan_sidecars_use_real_workspace_mac_and_reject_unsigned_scope_c
 }
 
 #[tokio::test]
-async fn unassigned_folders_do_not_block_or_enter_app_batches() {
+async fn approved_whole_folders_enter_batches_but_leaf_approvals_do_not() {
     let fixture = Fixture::new(2);
     {
         let mut state = fixture.state.state.lock().unwrap();
@@ -1675,15 +1720,23 @@ async fn unassigned_folders_do_not_block_or_enter_app_batches() {
         record["trackingGrant"] = fixture.signer.seal(&tracking_scope(record)).unwrap();
     }
     let preview = fixture.preview(None).await;
-    assert_eq!(preview["softwareCount"], 1);
+    assert_eq!(preview["softwareCount"], 2);
     let id = parse_id(preview["planSetId"].as_str().unwrap()).unwrap();
     let plan = fixture.batch.ledger.load(id).unwrap();
     assert_eq!(
         plan.children()
             .map(|child| child.software_id.as_deref())
             .collect::<Vec<_>>(),
-        vec![Some("software-0")]
+        vec![Some("software-0"), Some("software-1")]
     );
+    {
+        let mut state = fixture.state.state.lock().unwrap();
+        let record = &mut state["software"][1];
+        record["roots"][0]["allowedFiles"] = json!(["selected.dat"]);
+        record["trackingGrant"] = fixture.signer.seal(&tracking_scope(record)).unwrap();
+    }
+    let leaf_preview = fixture.preview(None).await;
+    assert_eq!(leaf_preview["softwareCount"], 1);
     let error = fixture
         .batch
         .preview_upload_all(json!({
@@ -1691,7 +1744,7 @@ async fn unassigned_folders_do_not_block_or_enter_app_batches() {
         }))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("Unassigned"), "{error}");
+    assert!(error.to_string().contains("File-only"), "{error}");
     assert_eq!(fixture.state.provider_accesses.load(Ordering::SeqCst), 0);
     assert_eq!(fixture.tracking.prepared.load(Ordering::SeqCst), 0);
 }
@@ -2013,6 +2066,9 @@ async fn explicit_restart_marks_current_unknown_without_erasing_the_previous_bas
 
 struct UnsupportedExecutionVerifier(FixtureVerifier);
 impl BatchSourceVerifier for UnsupportedExecutionVerifier {
+    fn operation_manager(&self) -> quicksave_noland::OperationManager {
+        self.0.operation_manager()
+    }
     fn require_supported(&self) -> Result<()> {
         self.0.require_supported()
     }

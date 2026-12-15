@@ -12,7 +12,14 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap = { version = "4", features = ["derive"] }
-quicksave-client.workspace = true
+quicksave-control.workspace = true
+quicksave-service = { path = "../quicksave-service" }
 quicksave-platform.workspace = true
 quicksave-integrations.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
+tokio = { version = "1.41", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+tempfile.workspace = true

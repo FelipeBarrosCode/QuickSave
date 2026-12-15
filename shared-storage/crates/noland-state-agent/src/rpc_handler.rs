@@ -23,6 +23,7 @@ mod deletion;
 mod execution;
 mod retry;
 mod submission;
+pub use submission::{backup_details, submission_binding};
 
 #[cfg(all(test, unix))]
 mod frozen_retry_tests;
@@ -31,7 +32,7 @@ mod progress_tests;
 
 use retry::{overlay_retry_secrets, retry_descriptor_for, sanitize_retry_params};
 
-const AGENT_API_VERSION: u64 = 22;
+pub const AGENT_API_VERSION: u64 = 22;
 const DEFAULT_RECENT_OPERATION_LIMIT: usize = 50;
 const MAX_DIAGNOSTIC_OPERATION_LIMIT: usize = 1_000;
 
@@ -86,6 +87,9 @@ impl AgentRpc {
                 );
                 fields.insert("observer".into(), serde_json::to_value(observer)?);
                 Ok(health)
+            }
+            "GetRepositoryAdmissionStatus" => {
+                Ok(json!({"unlocked": crate::repository::admission_idle(agent)?}))
             }
             "ListApps" => {
                 // Browsing is a small committed-index read, not synchronous
@@ -270,7 +274,7 @@ impl AgentRpc {
                     "backup",
                     app_id.clone(),
                     BackupState::Queued.as_str(),
-                    submission::bind_details(detail, op_id, binding),
+                    backup_details(detail, op_id, binding, agent.operations.parent_of(op_id)),
                     retry_operation_id.is_some(),
                 )?;
                 remember_retry_request(agent, op_id, "StartBackup", &request.params)?;
@@ -1160,10 +1164,19 @@ fn serialize_matching_operation(
 fn serialize_operation_progress(
     agent: &StateAgent,
     operation: &OperationRecord,
-    progress: Option<OperationProgress>,
+    mut progress: Option<OperationProgress>,
     pack_transfer: SyncJournalSummary,
 ) -> Result<serde_json::Value> {
     let operation_id = operation.operation_id;
+    let worker = agent.operations.worker_started(operation_id);
+    // The worker opens the destination and acquires its repository claim
+    // before the next persisted backup phase. Project that interval in memory.
+    if operation.kind == "backup" && worker == Some(true) {
+        if let Some(p) = progress.as_mut().filter(|p| p.phase == "queued") {
+            p.phase = "preparing".into();
+            p.message = Some("Preparing backup".into());
+        }
+    }
     Ok(json!({
         "operation_id": operation_id,
         "kind": operation.kind,
@@ -1172,7 +1185,7 @@ fn serialize_operation_progress(
         "created_at": operation.created_at,
         "updated_at": operation.updated_at,
         "last_error": operation.last_error,
-        "running": agent.operations.is_running(operation_id),
+        "running": worker.is_some(),
         "cancel_requested": agent.operations.cancel_requested(operation_id),
         "progress": progress,
         "pack_transfer": pack_transfer,
@@ -1263,11 +1276,14 @@ fn is_terminal_state(state: &str) -> bool {
     )
 }
 
+/// Capture replay excludes restore rollback. Native hosts must still bind the
+/// original work, selection and provider before dispatch.
+pub fn is_capture_retry_state(state: &str) -> bool {
+    matches!(state, "FAILED" | "CANCELLED" | "INTERRUPTED")
+}
+
 fn is_retryable_state(state: &str) -> bool {
-    matches!(
-        state,
-        "FAILED" | "CANCELLED" | "ROLLED_BACK" | "INTERRUPTED"
-    )
+    is_capture_retry_state(state) || state == "ROLLED_BACK"
 }
 
 fn operation_metrics(agent: &StateAgent, operation: &OperationRecord) -> Result<OperationMetrics> {

@@ -5,21 +5,17 @@
 //! remain in noland-restore (audited No Land e81238a7536aae201540956ce76981364fd36595).
 use super::*;
 use noland_restore::{
-    NativeConflictMode, NativeExpectedGate, NativeObjectId, NativeRestoreAction,
-    NativeRestoreControl, NativeRestorePreview, NativeRestoreRecoveryReport,
+    NativeConflictMode, NativeExpectedGate, NativeObjectId, NativeRestoreControl,
+    NativeRestorePreview, NativeRestoreRecoveryReport,
 };
-use noland_state_core::{
-    native_layout::{native_root_layouts, project_native_root_layouts},
-    RestoreMode,
-};
+use noland_state_core::RestoreMode;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 #[path = "restore_tests.rs"]
 mod tests;
 
-const PREVIEW_TTL: Duration = Duration::from_secs(600);
+use crate::restore_preview::{needs_ack, summary, PREVIEW_TTL};
 const MAX_PREVIEWS: usize = 64;
-const MAX_ATTEMPTS: usize = 32;
 
 #[derive(Default)]
 pub(super) struct RestoreState {
@@ -124,56 +120,6 @@ fn storage_fingerprint(access: &PrivateAccess) -> Result<String> {
     .to_string())
 }
 
-fn needs_ack(preview: &NativeRestorePreview) -> bool {
-    preview
-        .entries
-        .iter()
-        .chain(&preview.tombstones)
-        .chain(&preview.root_entries)
-        .any(|entry| {
-            matches!(
-                entry.action,
-                NativeRestoreAction::Replace
-                    | NativeRestoreAction::Remove
-                    | NativeRestoreAction::Metadata
-            )
-        })
-}
-
-fn summary(preview: &NativeRestorePreview) -> Result<Value> {
-    let bytes = preview.entries.iter().try_fold(0u64, |total, entry| {
-        total
-            .checked_add(entry.size)
-            .context("native restore byte count overflow")
-    })?;
-    Ok(json!({
-        "operationId":preview.job_id,"fileCount":preview.entries.len(),
-        "logicalBytes":bytes,"tombstoneCount":preview.tombstones.len(),
-        "conflictCount":preview.entries.iter().chain(&preview.tombstones).chain(&preview.root_entries)
-            .filter(|entry| entry.action == NativeRestoreAction::Conflict).count(),
-        "replacementCount":preview.entries.iter().filter(|entry| entry.action == NativeRestoreAction::Replace).count(),
-        "metadataChangeCount":preview.entries.iter().chain(&preview.root_entries)
-            .filter(|entry| entry.action == NativeRestoreAction::Metadata).count(),
-        "rootChanges":preview.root_entries.iter().map(|entry| json!({
-            "destinationRelative":entry.destination_relative,"kind":"directory",
-            "action":entry.action,"requestedMode":entry.mode,"requestedMtimeNs":entry.mtime_ns,
-            "requestedUid":entry.uid,"requestedGid":entry.gid,
-        })).collect::<Vec<_>>(),
-        "mode":match preview.conflict_mode {
-            NativeConflictMode::CreateOnly=>"create_new",
-            NativeConflictMode::Merge=>"merge", NativeConflictMode::Overwrite=>"replace",
-        },
-        "selectionKind":if preview.entire_manifest {"full_manifest"} else {"selected_files"},
-        "sourceFullScope":preview.source_full_scope,"sourceAppName":preview.source_app_name,
-        "rootMappingFingerprint":preview.root_mapping_digest().map_err(source_error)?,
-        "reconstruction":if preview.root_layout.is_some() {"authenticated_native_layout"} else {"legacy_files_only"},
-        "sourcePlatform":preview.root_layout.as_ref().map(|layout| layout.platform),
-        "platformCompatible":preview.root_layout.as_ref().is_some_and(|layout| layout.platform.is_current()),
-        "readiness":if preview.reconstruction_eligible() {"reconstruction_unverified"} else {"files_only"},
-        "expiresInSeconds":PREVIEW_TTL.as_secs(),
-    }))
-}
-
 fn root_scope(preview: &NativeRestorePreview) -> Value {
     // The real full 128-bit native identity, never an ino64/time surrogate.
     json!([{"path":preview.destination,"kind":"directory","identity":{
@@ -195,58 +141,22 @@ fn scope(id: Uuid, frozen: &FrozenPreview) -> Result<Value> {
     }))
 }
 
-/// Exact same selection/layout projection used by preview AND execution.
-/// Tombstones describe authenticated history, not local deletion consent. Keep
-/// them for whole revisions so a manual last-leaf omission retains its proof.
+/// Manual last-leaf omissions retain their proof only in an explicit
+/// deletion-state preview. Ordinary restores are additive on every platform.
 pub(super) fn select_payload(
     manifest: &mut BundleManifest,
     selected: Option<&BTreeSet<(String, String)>>,
+    apply_omissions: bool,
 ) -> Result<()> {
-    native_root_layouts(manifest).map_err(source_error)?;
-    ensure!(
-        manifest
-            .files
-            .len()
-            .saturating_add(manifest.tombstones.len())
-            <= MAX_FILES,
-        "native restore manifest entry bound exceeded"
-    );
-    let mut present = BTreeSet::new();
-    for file in &manifest.files {
-        validate_relative(&file.relative_path)?;
-        ensure!(
-            present.insert((file.logical_root.clone(), file.relative_path.clone())),
-            "authenticated restore manifest has duplicate entries"
-        );
-        ensure!(
-            matches!(file.file_type.as_str(), "file" | "directory" | "symlink"),
-            "authenticated restore manifest has an unsupported entry kind"
-        );
-    }
-    if let Some(keys) = selected {
-        ensure!(
-            !keys.is_empty() && keys.len() <= MAX_FILES && keys.is_subset(&present),
-            "restore selection differs from its original authenticated manifest"
-        );
-    }
-    if let Some(keys) = selected {
-        manifest
-            .files
-            .retain(|file| keys.contains(&(file.logical_root.clone(), file.relative_path.clone())));
-        manifest.tombstones.clear();
-    }
-    manifest.environment["quicksave_native_download"] = json!({
-        "whole_bundle":selected.is_none(),
-    });
-    project_native_root_layouts(manifest).map_err(source_error)?;
-    ensure!(
-        !manifest.files.is_empty()
-            || native_root_layouts(manifest)
-                .map_err(source_error)?
-                .is_some_and(|layout| !layout.roots.is_empty()),
-        "native restore has neither selected entries nor authenticated empty roots"
-    );
-    Ok(())
+    noland_state_agent::restore::select_native_payload(
+        manifest,
+        selected.map(|keys| {
+            keys.iter()
+                .map(|(root, path)| (root.as_str(), path.as_str()))
+        }),
+        apply_omissions,
+    )
+    .map_err(source_error)
 }
 
 impl NativeEngine {
@@ -309,7 +219,11 @@ impl NativeEngine {
         let manifest_hash = noland_storage::compact_json_hash(&payload).map_err(source_error)?;
         let selected = selected_manifest(&payload, &selection)?;
         let mut payload = payload;
-        select_payload(&mut payload, selected.as_ref())?;
+        select_payload(
+            &mut payload,
+            selected.as_ref(),
+            crate::restore_preview::apply_omissions(&selection)?,
+        )?;
         let layout =
             noland_state_core::native_layout::native_restore_layout(&payload, &destination)
                 .map_err(source_error)?;
@@ -421,6 +335,10 @@ impl NativeEngine {
             access.provider_id == frozen.provider,
             "native restore provider changed after preview"
         );
+        crate::restore_preview::check_removal_ack(
+            &frozen.preview,
+            selection["deletionAcknowledgement"] == true,
+        )?;
         check_ack(
             &frozen.preview,
             selection["overwriteAcknowledgement"].as_bool() == Some(true),
@@ -495,7 +413,7 @@ impl NativeEngine {
                 },
             },
         };
-        self.submit_owned(plan, private, Some(gate), None, Some(control))
+        self.submit_owned(plan, private, Some(gate), Some(control))
     }
 
     fn persist_restore_document(&self, mut document: RestoreDocumentRef<'_>) -> Result<()> {
@@ -524,19 +442,13 @@ impl NativeEngine {
     }
 
     fn read_restore_document(&self, id: Uuid) -> Result<RestoreDocument> {
-        let name = plan_name(id);
-        let (file, stamp) = self.inner.plans.read_file(&name)?;
-        verify_private_file(&file)?;
-        let plan: RestoreDocument = read_document(file, stamp.size)?;
-        self.inner.plans.verify_file(&name, &stamp)?;
-        validate_description(&plan, id, self.inner.instance)?;
-        Ok(plan)
+        read_restore_document(&self.inner, id)
     }
 
     /// Non-authoritative UI hint: only the fixed private filename's native
     /// metadata and operation projection. No plan deserialization or vault I/O.
     pub fn restore_recovery_available(&self, id: Uuid) -> Result<bool> {
-        if self.inner.active.lock().map_err(poison)?.contains_key(&id) {
+        if self.inner.operations.is_running(id) {
             return Ok(false);
         }
         let Some(operation) = self
@@ -566,7 +478,7 @@ impl NativeEngine {
             return Ok(false);
         }
         Ok(self.inner.plans.verify_file(&name, &stamp).is_ok()
-            && !self.inner.active.lock().map_err(poison)?.contains_key(&id))
+            && !self.inner.operations.is_running(id))
     }
 
     /// Descriptive metadata, not authorization. Spend separately verifies the
@@ -605,7 +517,7 @@ impl NativeEngine {
             .try_lock()
             .context("native restore submission or recovery is busy")?;
         ensure!(
-            !self.inner.active.lock().map_err(poison)?.contains_key(&id),
+            !self.inner.operations.is_running(id),
             "original native restore worker has not stopped"
         );
         ensure!(!self.inner.finalization_failed.load(Ordering::Acquire),
@@ -625,34 +537,44 @@ impl NativeEngine {
                 ),
             "local recovery requires a stopped original native restore"
         );
-        let stop = Arc::new(AtomicBool::new(false));
-        {
-            let mut owners = self.inner.active.lock().map_err(poison)?;
-            ensure!(
-                !owners.contains_key(&id),
-                "original native restore worker has not stopped"
-            );
-            owners.insert(id, Arc::clone(&stop));
-        }
-        let _owner = LocalRecoveryOwner {
-            inner: Arc::clone(&self.inner),
-            id,
-        };
-        let active = Arc::new(AtomicBool::new(true));
-        let _lease = LocalConsentLease(Arc::clone(&active));
-        let expected_gate = local_gate(&self.inner, gate, active, stop);
-        expected_gate().map_err(source_error)?;
-        let document = self.read_restore_document(id)?;
+        let admission = self.admission.lock().map_err(poison)?;
         ensure!(
-            selection["filePlanDigest"].as_str() == Some(document_digest(&document)?.as_str())
-                && selection["frozenPlanFingerprint"].as_str()
-                    == Some(document.fingerprint.as_str()),
-            "local recovery plan changed after native approval"
+            !self.inner.stopping.load(Ordering::Acquire),
+            "native engine is stopping"
         );
-        check_approved_root(&selection, &document.preview)?;
-        let control = authenticate_control(&self.inner, document, expected_gate)?;
-        let reports = recover_recorded(&self.inner, id, &control)?;
-        Ok(public_recovery(id, &reports))
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        let cancelled = reply.clone();
+        let terminated = reply.clone();
+        let inner = Arc::clone(&self.inner);
+        let failed = Arc::clone(&self.inner);
+        let _runtime = self.executor.enter();
+        ensure!(
+            self.inner.operations.spawn_cancellable_on_lane(
+                id,
+                OperationLane::Transfer,
+                async move {
+                    // The source's joined blocking lane owns this synchronous native
+                    // transaction. Its gate observes source cancellation between
+                    // filesystem steps, including rollback.
+                    let result = recover_local(&inner, id, selection, gate);
+                    let _ = reply.send(result);
+                },
+                move || {
+                    let _ =
+                        cancelled.send(Err(anyhow::anyhow!("local restore recovery cancelled")));
+                },
+                move |_| {
+                    failed.finalization_failed.store(true, Ordering::Release);
+                    let _ = terminated.send(Err(anyhow::anyhow!(
+                        "local restore recovery terminated; artifacts retained"
+                    )));
+                },
+            ),
+            "original native restore worker has not stopped"
+        );
+        drop(_runtime);
+        drop(admission);
+        result.recv().context("native recovery owner terminated")?
     }
 
     /// Provider-backed retry remains a different action from local cleanup.
@@ -669,7 +591,7 @@ impl NativeEngine {
         let id = Uuid::parse_str(original_id).context("invalid original native restore ID")?;
         let _submission = self.inner.submission.lock().await;
         ensure!(
-            !self.inner.active.lock().map_err(poison)?.contains_key(&id),
+            !self.inner.operations.is_running(id),
             "original native restore worker has not stopped"
         );
         let private = self.private_access(&access, Some(id))?;
@@ -693,8 +615,43 @@ impl NativeEngine {
             true,
             None,
             Some(control),
+            None,
         )
     }
+}
+
+fn read_restore_document(inner: &Inner, id: Uuid) -> Result<RestoreDocument> {
+    let name = plan_name(id);
+    let (file, stamp) = inner.plans.read_file(&name)?;
+    verify_private_file(&file)?;
+    let plan: RestoreDocument = read_document(file, stamp.size)?;
+    inner.plans.verify_file(&name, &stamp)?;
+    validate_description(&plan, id, inner.instance)?;
+    Ok(plan)
+}
+
+fn recover_local(
+    inner: &Arc<Inner>,
+    id: Uuid,
+    selection: Value,
+    gate: PublishGuard,
+) -> Result<Value> {
+    let active = Arc::new(AtomicBool::new(true));
+    let _lease = LocalConsentLease(Arc::clone(&active));
+    let expected_gate = local_gate(inner, gate, active, id);
+    expected_gate().map_err(source_error)?;
+    let document = read_restore_document(inner, id)?;
+    ensure!(
+        selection["filePlanDigest"].as_str() == Some(document_digest(&document)?.as_str())
+            && selection["frozenPlanFingerprint"].as_str() == Some(document.fingerprint.as_str()),
+        "local recovery plan changed after native approval"
+    );
+    check_approved_root(&selection, &document.preview)?;
+    let control = authenticate_control(inner, document, expected_gate)?;
+    let reports = inner
+        .native_recover_restore_with_control(id, control)
+        .map_err(source_error)?;
+    Ok(public_recovery(id, &reports))
 }
 
 fn owned_gate(
@@ -709,13 +666,10 @@ fn owned_gate(
         let inner = inner
             .upgrade()
             .ok_or_else(|| StateError::Conflict("native restore owner is unavailable".into()))?;
-        let stop = inner
-            .active
-            .lock()
-            .map_err(|_| StateError::Conflict("native restore owner lock failed".into()))?
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        if inner.operations.cancel_requested(id) {
+            return Err(StateError::Conflict("native restore cancelled".into()));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
         inner.check(provider.clone(), false, Some(Arc::clone(&gate)), stop)()
     })
 }
@@ -724,12 +678,12 @@ fn local_gate(
     inner: &Arc<Inner>,
     gate: PublishGuard,
     active: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
+    operation: Uuid,
 ) -> NativeExpectedGate {
     let inner = Arc::clone(inner);
     Arc::new(move || {
         if !active.load(Ordering::Acquire)
-            || stop.load(Ordering::Acquire)
+            || inner.operations.cancel_requested(operation)
             || inner.stopping.load(Ordering::Acquire)
             || inner.finalization_failed.load(Ordering::Acquire)
         {
@@ -752,22 +706,6 @@ impl Drop for LocalConsentLease {
     }
 }
 
-struct LocalRecoveryOwner {
-    inner: Arc<Inner>,
-    id: Uuid,
-}
-impl Drop for LocalRecoveryOwner {
-    fn drop(&mut self) {
-        if let Ok(mut owners) = self.inner.active.lock() {
-            owners.remove(&self.id);
-        } else {
-            self.inner
-                .finalization_failed
-                .store(true, Ordering::Release);
-        }
-    }
-}
-
 fn check_ack(preview: &NativeRestorePreview, acknowledged: bool) -> Result<()> {
     ensure!(
         !needs_ack(preview) || acknowledged,
@@ -783,6 +721,7 @@ fn validate_download_request(value: &Value) -> Result<()> {
             "restorePreviewId",
             "previewId",
             "overwriteAcknowledgement",
+            "deletionAcknowledgement",
             "operationId",
             "_approvedPaths",
         ],
@@ -1064,166 +1003,6 @@ fn missing(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-}
-
-/// Only fixed UUID hints from our DB are considered, never a caller-supplied
-/// recovery path. Hints are not authority: the shared journals authenticate every
-/// scope/entry/native ownership ID against this exact in-process control.
-pub(super) fn recover_recorded(
-    inner: &Inner,
-    id: Uuid,
-    control: &Arc<NativeRestoreControl>,
-) -> Result<Vec<NativeRestoreRecoveryReport>> {
-    control.check_gate().map_err(source_error)?;
-    let operation = inner
-        .db
-        .get_operation(id)
-        .map_err(source_error)?
-        .context("original native restore operation is unavailable")?;
-    ensure!(
-        operation.kind == "restore",
-        "local recovery requires the original restore job"
-    );
-    let attempts = attempts(&operation)?;
-    if operation.state == "COMPLETED"
-        || operation.detail_json["native_restore_committed_attempt"].is_string()
-    {
-        control.require_committed_recovery();
-    }
-    // Only newest attempt. Older rolled-back attempts are immutable audit
-    // history, and must not be re-audited against a later committed destination.
-    let Some(attempt) = attempts.last() else {
-        return Ok(Vec::new());
-    };
-    let operation_root = SafeRoot::open(&inner.paths.restore)?;
-    let path = format!("{id}/{attempt}");
-    let directory = operation_root.open_directory(&path)?;
-    drop(directory); // Native recovery immediately reopens and pins all ancestors.
-    let workspace = inner
-        .paths
-        .restore
-        .join(id.to_string())
-        .join(attempt.to_string());
-    Ok(vec![noland_restore::recover_native_restore(
-        &workspace,
-        Arc::clone(control),
-    )
-    .map_err(source_error)?])
-}
-
-fn attempts(operation: &OperationRecord) -> Result<Vec<Uuid>> {
-    let Some(values) = operation.detail_json.get("native_restore_attempts") else {
-        return Ok(Vec::new());
-    };
-    let values = values
-        .as_array()
-        .context("native restore attempt history is malformed")?;
-    ensure!(
-        values.len() <= MAX_ATTEMPTS,
-        "native restore attempt history is at capacity"
-    );
-    let mut seen = BTreeSet::new();
-    let mut output = Vec::new();
-    for value in values {
-        let attempt = Uuid::parse_str(
-            value
-                .as_str()
-                .context("invalid native restore attempt ID")?,
-        )?;
-        ensure!(
-            !attempt.is_nil() && attempt != operation.operation_id && seen.insert(attempt),
-            "native restore attempt IDs are invalid/duplicated"
-        );
-        output.push(attempt);
-    }
-    Ok(output)
-}
-
-pub(super) fn install_recorders(
-    inner: &Arc<Inner>,
-    id: Uuid,
-    control: &Arc<NativeRestoreControl>,
-) -> Result<()> {
-    let expected = control.preview().digest().map_err(source_error)?;
-    let db = inner.db.clone();
-    let owner = Arc::downgrade(control);
-    control
-        .set_attempt_recorder(Arc::new(move |attempt| {
-            let owner = owner.upgrade().ok_or_else(|| {
-                StateError::Conflict("native restore control owner stopped".into())
-            })?;
-            if owner.preview().digest()? != expected || attempt.is_nil() || attempt == id {
-                return Err(StateError::Conflict(
-                    "native restore attempt plan binding changed".into(),
-                ));
-            }
-            let mut operation = db
-                .get_operation(id)?
-                .ok_or_else(|| StateError::NotFound("original native restore operation".into()))?;
-            let mut hints = attempts(&operation).map_err(|_| {
-                StateError::Integrity("native restore attempt history is invalid".into())
-            })?;
-            if !hints.contains(&attempt) {
-                if hints.len() >= MAX_ATTEMPTS {
-                    return Err(StateError::Conflict(
-                        "native restore attempt history is at capacity".into(),
-                    ));
-                }
-                hints.push(attempt);
-            }
-            operation.detail_json["native_restore_attempts"] = json!(hints);
-            operation.updated_at = chrono::Utc::now();
-            db.upsert_operation(&operation)
-        }))
-        .map_err(source_error)?;
-    let db = inner.db.clone();
-    control
-        .set_commit_recorder(Arc::new(move |attempt| {
-            let mut operation = db
-                .get_operation(id)?
-                .ok_or_else(|| StateError::NotFound("original native restore operation".into()))?;
-            if !attempts(&operation)
-                .map_err(|_| {
-                    StateError::Integrity("native restore attempt history is invalid".into())
-                })?
-                .contains(&attempt)
-            {
-                return Err(StateError::Integrity(
-                    "committed native attempt was not recorded".into(),
-                ));
-            }
-            operation.detail_json["native_restore_committed_attempt"] = json!(attempt);
-            operation.updated_at = chrono::Utc::now();
-            db.upsert_operation(&operation)
-        }))
-        .map_err(source_error)
-}
-
-pub(super) fn new_workspace(inner: &Inner, id: Uuid) -> Result<(Uuid, PathBuf)> {
-    let operation = inner
-        .db
-        .get_operation(id)
-        .map_err(source_error)?
-        .context("native restore operation is unavailable")?;
-    ensure!(
-        attempts(&operation)?.len() < MAX_ATTEMPTS,
-        "native restore attempt history is at capacity"
-    );
-    let root = SafeRoot::open(&inner.paths.restore)?;
-    let attempt = Uuid::new_v4();
-    let relative = format!("{id}/{attempt}");
-    root.create_dir(&relative)?;
-    let workspace = inner
-        .paths
-        .restore
-        .join(id.to_string())
-        .join(attempt.to_string());
-    ensure_private_directory(&workspace)?;
-    ensure!(
-        SafeRoot::open(&workspace)?.metadata_entries()?.is_empty(),
-        "new native restore attempt is not empty"
-    );
-    Ok((attempt, workspace))
 }
 
 fn public_recovery(id: Uuid, reports: &[NativeRestoreRecoveryReport]) -> Value {

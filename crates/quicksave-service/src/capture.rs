@@ -16,6 +16,7 @@ pub(super) struct CaptureController {
     app_id: String,
     metadata_identity: String,
     full_scope: Option<Arc<FullScopeOwner>>,
+    original: Option<Arc<quicksave_tracking::NativeFrozenWork>>,
 }
 
 impl CaptureController {
@@ -29,8 +30,9 @@ impl CaptureController {
         let selection = &work["captureSource"]["selectionKind"];
         ensure!(
             !work["sourceIdentity"].is_null()
+                || selection == "full_scope"
                 || (selection == "selected_nodes" && work["automatic"] == false),
-            "Unassigned native backups require an explicit selected-node capture"
+            "Manual backups require approved whole-root authority or an explicit selected-node capture"
         );
         let full_scope = if selection == "full_scope" {
             let evidence = tracking.call("full_scope_evidence", &json!({"workId":work_id}))?;
@@ -45,6 +47,7 @@ impl CaptureController {
         };
         Ok(Self {
             tracking,
+            original: None,
             full_scope,
             work_id,
             app_id,
@@ -56,15 +59,18 @@ impl CaptureController {
             .into(),
         })
     }
+
+    pub fn with_original(mut self, original: Arc<quicksave_tracking::NativeFrozenWork>) -> Self {
+        self.original = Some(original);
+        self
+    }
 }
 
 pub(super) fn source_app_key(work: &Value) -> Result<&str> {
     // Registry product keys can contain backslashes. Use the exact canonical
     // identity when present; only the reserved manual namespace may lack it.
     let instance = dto::text(work, "appId", 512)?;
-    let source = work
-        .get("sourceIdentity")
-        .filter(|value| !value.is_null());
+    let source = work.get("sourceIdentity").filter(|value| !value.is_null());
     let key = quicksave_tracking::capture_storage_key(instance, source)?;
     if source.is_none() {
         let authorization = &work["authorization"];
@@ -141,6 +147,13 @@ impl NativeCaptureController for CaptureController {
             scope.work_id == self.work_id && scope.metadata_identity == self.metadata_identity,
             "The source requested a different frozen tracker scope"
         );
+        if let Some(original) = &self.original {
+            return original
+                .typed_node_page(offset, limit)?
+                .into_iter()
+                .map(|node| typed_capture_node(&self.app_id, node))
+                .collect();
+        }
         let page = self.tracking.call("prepared_node_listing", &json!({
             "workId":self.work_id,
             "cursor":format!("{}:{}:{offset}",self.work_id,self.metadata_identity),"limit":limit,
@@ -185,7 +198,27 @@ impl NativeCaptureController for CaptureController {
     fn accept(&self, receipt: Arc<PreparedCaptureReceipt>) -> Result<()> {
         receipt.revalidate()?;
         self.tracking
-            .accept_capture_receipt(&self.work_id, Arc::new(Receipt(receipt)))?;
+            .accept_capture_receipt(&self.work_id, Arc::new(Receipt(receipt)))
+            .map_err(|error| {
+                if std::env::var_os("QUICKSAVE_DEV_UPLOAD_TIMING").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+                {
+                    // Only fixed categories cross the diagnostics boundary.
+                    // Never print a receipt, source path or arbitrary error text.
+                    let reason = error.chain().find_map(|cause| match cause.to_string().as_str() {
+                        "indexed native metadata changed while the source prepared its initial frozen capture" => Some("live_metadata_changed"),
+                        "source events/uncertainty changed while the engine prepared capture" => Some("observation_epoch_changed"),
+                        "source receipt identity/path/kind/size/stamp differs from frozen native metadata" => Some("selected_node_mismatch"),
+                        "actual prepared source added/omitted selected nodes" => Some("selected_node_count"),
+                        "source capture selection/provider changed" => Some("scope_changed"),
+                        "native capture tracking grant was revoked" => Some("grant_revoked"),
+                        "capture receipt is already frozen for this work" => Some("receipt_already_accepted"),
+                        _ => None,
+                    }).unwrap_or("receipt_validation_failed");
+                    eprintln!("[QuickSave capture receipt] work={} outcome=rejected reason={reason}", self.work_id);
+                }
+                error
+            })?;
         Ok(())
     }
     fn verify_publication(&self) -> Result<()> {
@@ -193,4 +226,36 @@ impl NativeCaptureController for CaptureController {
             .call("verify_capture_receipt", &json!({"workId":self.work_id}))?;
         Ok(())
     }
+}
+
+pub(super) fn typed_capture_node(
+    app: &str,
+    node: quicksave_tracking::NativeMetadataNode<'_>,
+) -> Result<FrozenCaptureNode> {
+    use quicksave_tracking::NativeMetadataNodeKind;
+    Ok(FrozenCaptureNode {
+        id: node.id.into(),
+        root_id: node.root_id.into(),
+        logical_root: quicksave_noland::native_capture_root_token(app, node.root_id)?,
+        path: node.path.into(),
+        kind: match node.kind {
+            NativeMetadataNodeKind::File => "file",
+            NativeMetadataNodeKind::Directory => "directory",
+            NativeMetadataNodeKind::Symlink => "symlink",
+        }
+        .into(),
+        size: node.size,
+        stamp: quicksave_noland::capture_control::CaptureStamp {
+            device: node.stamp.device,
+            file_id: node.stamp.file_id,
+            size: node.stamp.size,
+            modified_seconds: node.stamp.modified_seconds,
+            modified_nanoseconds: node.stamp.modified_nanoseconds,
+            changed_seconds: node.stamp.changed_seconds,
+            changed_nanoseconds: node.stamp.changed_nanoseconds,
+        },
+        link_target_hash: node
+            .link_target_hash
+            .map(|hash| blake3::Hash::from(hash).to_hex().to_string()),
+    })
 }

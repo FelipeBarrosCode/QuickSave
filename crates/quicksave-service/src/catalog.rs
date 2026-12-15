@@ -930,7 +930,7 @@ fn json_size(value: &impl Serialize, max: usize) -> Result<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn revise(document: &mut Value) {
@@ -944,10 +944,14 @@ mod tests {
     }
 
     fn fixture() -> Value {
+        provider_fixture("fixture-provider")
+    }
+
+    pub(crate) fn provider_fixture(provider: &str) -> Value {
         let bundles=(0..3).map(|index| {
             json!({
                 "id":Uuid::from_u128(1+index),"appId":"desktop:original","name":"Original Game",
-                "providerId":"fixture-provider","createdAt":format!("2026-11-17T00:00:0{index}Z"),
+                "providerId":provider,"createdAt":format!("2026-11-17T00:00:0{index}Z"),
                 "commitId":Uuid::from_u128(101+index),
                 "parentBundleId":if index==0 { None } else { Some(Uuid::from_u128(index)) },
                 "sourceInstanceId":Uuid::from_u128(501),"mode":
@@ -962,7 +966,7 @@ mod tests {
             })
         }).collect::<Vec<_>>();
         let mut document = json!({
-            "projectionVersion":1,"providerId":"fixture-provider","schemaVersion":1,
+            "projectionVersion":1,"providerId":provider,"schemaVersion":1,
             "catalogCommitId":Uuid::from_u128(1001),"createdAt":"2026-11-17T00:00:03Z",
             "heads":["desktop:original"],
             "apps":[{

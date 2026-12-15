@@ -61,26 +61,39 @@ pub(super) fn read_json<T: serde::de::DeserializeOwned>(
     master: &MasterKey,
     context: &str,
 ) -> Option<T> {
-    let expected =
-        blake3::Hash::from_hex(std::fs::read_to_string(path.with_extension("mac")).ok()?).ok()?;
-    let mut file = open_regular_nofollow(path).ok()?;
-    let before = file.metadata().ok()?;
+    let expected = std::fs::read_to_string(path.with_extension("mac")).ok()?;
+    let file = open_regular_nofollow(path).ok()?;
+    read_open_json(file, &expected, master, context, u64::MAX)
+}
+
+pub(super) fn read_open_json<T: serde::de::DeserializeOwned>(
+    mut file: std::fs::File,
+    tag: &str,
+    master: &MasterKey,
+    context: &str,
+    limit: u64,
+) -> Option<T> {
+    let expected = blake3::Hash::from_hex(tag).ok()?;
+    let before = SourceMetadata::from_file(&file).ok()?;
     let mut hash = authenticator(master, context);
     let mut buffer = [0u8; 64 * 1024];
+    let mut remaining = limit;
     loop {
         let n = file.read(&mut buffer).ok()?;
         if n == 0 {
             break;
         }
+        remaining = remaining.checked_sub(n as u64)?;
         hash.update(&buffer[..n]);
     }
     if hash.finalize() != expected {
         return None;
     }
     file.seek(SeekFrom::Start(0)).ok()?;
-    let value = serde_json::from_reader(BufReader::new(&mut file)).ok()?;
+    let value =
+        serde_json::from_reader(BufReader::new((&mut file).take(limit.saturating_add(1)))).ok()?;
     // Parse the same descriptor that was authenticated; reject mutation in place.
-    if !noland_snapshot::same_file_identity(&before, &file.metadata().ok()?) {
+    if !noland_snapshot::same_file_identity(&before, &SourceMetadata::from_file(&file).ok()?) {
         return None;
     }
     Some(value)

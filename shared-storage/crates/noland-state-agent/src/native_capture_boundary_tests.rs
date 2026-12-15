@@ -243,7 +243,7 @@ impl Fixture {
         let now = Utc::now();
         agent.db.upsert_operation(&OperationRecord {
             operation_id: op, kind: "backup".into(), app_id: Some(app.clone()), state: "QUEUED".into(), created_at: now, updated_at: now, last_error: None,
-            detail_json: serde_json::json!({"app_id": app, "mode": "custom", "performance_mode": "automatic", "regenerable_caches": "include", "native_selection": selection, "client_operation_id": op}),
+            detail_json: serde_json::json!({"app_id": app, "mode": "custom", "performance_mode": "automatic", "regenerable_caches": "include", "native_selection": selection, "client_operation_id": op, "_historical_test_fixture": true}),
         }).unwrap();
         let owner = Arc::new(Owner {
             op,

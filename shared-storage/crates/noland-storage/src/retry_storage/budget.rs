@@ -266,4 +266,28 @@ impl DiskLease {
         self.released = true;
         Ok(())
     }
+    /// Cancel an unused creation reservation. Native code must prove the exact
+    /// pre-admitted object was never created and its name remains absent.
+    pub fn release_uncreated(&mut self, verify_absent: impl FnOnce() -> Result<()>) -> Result<()> {
+        {
+            let ledger = self.budget.inner.lock().expect("disk ledger");
+            let charge = ledger
+                .objects
+                .get(&self.artifact)
+                .ok_or_else(|| invalid("released disk lease"))?;
+            if self.released || charge.allocated != 0 {
+                return Err(invalid("created object cannot cancel its reservation"));
+            }
+        }
+        verify_absent()?;
+        let mut ledger = self.budget.inner.lock().expect("disk ledger");
+        let charge = ledger
+            .objects
+            .remove(&self.artifact)
+            .expect("live disk lease");
+        ledger.charged -= u128::from(charge.reserved);
+        ledger.retired.insert(self.artifact);
+        self.released = true;
+        Ok(())
+    }
 }

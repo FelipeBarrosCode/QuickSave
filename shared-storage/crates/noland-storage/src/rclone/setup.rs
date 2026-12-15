@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{
     parse_listing, ControlOutput, ListedObject, RcloneFailure, RcloneStorage, RemoteErrorClass,
-    RemoteKey, REPOSITORY_SETUP_FOLDERS,
+    RemoteKey,
 };
 use noland_rclone_adapter::ProviderKind;
 use std::time::Duration;
@@ -19,7 +19,6 @@ pub enum DestinationSetupError {
     Revoked,
     Listing(RemoteErrorClass),
     Unverified,
-    Nonempty,
     RegionRequired,
     ProjectNumberRequired,
     UnsupportedCreation,
@@ -39,7 +38,6 @@ enum Destination<'a> {
 #[derive(Clone, Copy)]
 pub(super) enum RootListing {
     DirectoryNames,
-    RecursiveInventory,
     ConnectionInventory,
 }
 
@@ -87,6 +85,15 @@ impl RcloneStorage {
         {
             return Err(Setup::InvalidScope);
         }
+        if self.verified_drive_root
+            && self.provider_kind == ProviderKind::GoogleDrive
+            && self.root.is_empty()
+        {
+            return Ok(Destination::Folder {
+                path: "",
+                absolute: false,
+            });
+        }
         Destination::parse(self.provider_kind, &self.root)
     }
 
@@ -113,6 +120,18 @@ impl RcloneStorage {
                 self.ensure_setup_folder(path, absolute, authorized).await
             }
             Destination::ObjectStore { base } => {
+                // No Land probes the saved prefix first; restricted credentials
+                // need not list the bucket root when that prefix is accessible.
+                if self.root != base {
+                    match self
+                        .setup_inventory(self.root_remote(), false, authorized)
+                        .await
+                    {
+                        Ok(_) => return Ok(()),
+                        Err(Setup::Listing(RemoteErrorClass::NotFound)) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
                 if self.object_store_present(base, authorized).await? {
                     return Ok(());
                 }
@@ -129,120 +148,28 @@ impl RcloneStorage {
         }
     }
 
-    /// Call only after an empty repository report. A complete recursive inventory
-    /// also excludes foreign objects/root-child conflicts outside the catalog namespaces.
-    pub async fn prepare_verified_empty_destination(
-        &self,
-        authorized: Authority<'_>,
-    ) -> Result<bool> {
-        let destination = self.guarded_destination(authorized)?;
-        self.prepare_empty_destination(destination, authorized)
-            .await
-    }
-
-    async fn prepare_empty_destination(
-        &self,
-        destination: Destination<'_>,
-        authorized: Authority<'_>,
-    ) -> Result<bool> {
-        let is_object_store = matches!(destination, Destination::ObjectStore { .. });
-        let root = self.root_remote();
-        require_authority(authorized)?;
-        let listing = self
-            .list_configured_root(RootListing::RecursiveInventory, Some(self.control_timeout))
-            .await;
-        require_authority(authorized)?;
-        let inventory = match listing.map_err(|err| Setup::Listing(err.class))? {
-            Some(output) => serde_json::from_str(&output).map_err(|_| Setup::Unverified)?,
-            None => Vec::new(),
-        };
-        let mut missing = empty_setup_directories(&inventory, is_object_store)?;
-        if missing.is_empty() {
-            return Ok(false);
-        }
-        for folder in REPOSITORY_SETUP_FOLDERS {
-            if !missing.contains(&folder) {
-                continue;
-            }
-            self.mkdir_setup(self.remote_path(&super::RemoteKey::new(folder)), authorized)
-                .await?;
-            // Stop on a malformed listing, new foreign payload, or an unconfirmed
-            // mkdir; don't authorize further writes on stale emptiness evidence.
-            let inventory = self.setup_inventory(root.clone(), true, authorized).await?;
-            missing = empty_setup_directories(&inventory, false)?;
-            if missing.contains(&folder) {
-                return Err(Setup::Mkdir);
-            }
-        }
-        if !missing.is_empty() {
-            return Err(Setup::Unverified);
-        }
-        Ok(true)
-    }
-
     async fn ensure_setup_folder(
         &self,
         path: &str,
         absolute: bool,
         authorized: Authority<'_>,
     ) -> Result<()> {
-        let mut parent = format!("{}:{}", self.remote, if absolute { "/" } else { "" });
-        let mut components = path.split('/').enumerate().peekable();
-        let mut full_path_missing = false;
-        while let Some((index, name)) = components.next() {
-            let inventory = self.setup_folder_parent(parent.clone(), authorized).await?;
-            let target = format!("{parent}{}{name}", if index == 0 { "" } else { "/" });
-            let leaf = components.peek().is_none();
-            if !exact_folder(&inventory, name)? {
-                self.require_missing_folder(target.clone(), authorized)
-                    .await?;
-                // A hidden or denied ancestor is not enough: require typed absence
-                // of the approved full path before mutating any component of it.
-                if !leaf && !full_path_missing {
-                    self.require_missing_folder(self.root_remote(), authorized)
-                        .await?;
-                    full_path_missing = true;
-                }
-                // Native consent covers these exact ancestor names. Don't ask a
-                // recursive mkdir to infer them: verify each parent before descent.
+        // Native adaptation of No Land's prepare_shared_storage_destination.sh
+        // (cc405b1b8cb5b40e6bc18337f446015ba2d02624): test the full
+        // destination, create it on typed absence, then list it once.
+        let target = format!("{}:{}{path}", self.remote, if absolute { "/" } else { "" });
+        match self
+            .setup_inventory(target.clone(), false, authorized)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(Setup::Listing(RemoteErrorClass::NotFound)) => {
                 self.mkdir_setup(target.clone(), authorized).await?;
-                let refreshed = self.setup_folder_parent(parent, authorized).await?;
-                if !exact_folder(&refreshed, name)? {
-                    return Err(Setup::Mkdir);
-                }
+                self.setup_inventory(target, false, authorized)
+                    .await
+                    .map(|_| ())
             }
-            if leaf {
-                self.setup_inventory(target, false, authorized).await?;
-                return Ok(());
-            }
-            parent = target;
-        }
-        Err(Setup::InvalidScope)
-    }
-
-    async fn setup_folder_parent(
-        &self,
-        path: String,
-        authorized: Authority<'_>,
-    ) -> Result<Vec<ListedObject>> {
-        self.setup_inventory_with_options(
-            path,
-            false,
-            self.provider_kind == ProviderKind::Sftp,
-            authorized,
-        )
-        .await
-    }
-
-    async fn require_missing_folder(
-        &self,
-        target: String,
-        authorized: Authority<'_>,
-    ) -> Result<()> {
-        match self.setup_inventory(target, false, authorized).await {
-            Err(Setup::Listing(RemoteErrorClass::NotFound)) => Ok(()),
-            Ok(_) => Err(Setup::Unverified),
-            Err(err) => Err(err),
+            Err(error) => Err(error),
         }
     }
 
@@ -254,23 +181,7 @@ impl RcloneStorage {
             .await
         {
             Ok(_) => Ok(true),
-            Err(Setup::Listing(RemoteErrorClass::NotFound)) => {
-                if matches!(
-                    self.provider_kind,
-                    ProviderKind::BackblazeB2 | ProviderKind::GenericS3
-                ) {
-                    // B2 can mask a failed ListBuckets. An arbitrary S3 clone can
-                    // map a generic 404 to DirNotFound. Require corroboration from
-                    // an authenticated account list before either may create.
-                    let account = self
-                        .setup_inventory(format!("{}:", self.remote), false, authorized)
-                        .await?;
-                    if exact_folder(&account, base)? {
-                        return Err(Setup::Unverified);
-                    }
-                }
-                Ok(false)
-            }
+            Err(Setup::Listing(RemoteErrorClass::NotFound)) => Ok(false),
             Err(err) => Err(err),
         }
     }
@@ -290,9 +201,7 @@ impl RcloneStorage {
         };
         let args = match listing {
             RootListing::DirectoryNames => vec!["lsd".into(), self.root_remote()],
-            RootListing::RecursiveInventory | RootListing::ConnectionInventory => {
-                inventory_args(self.root_remote(), true, false)
-            }
+            RootListing::ConnectionInventory => inventory_args(self.root_remote(), false, false),
         };
         let output_mode = match listing {
             RootListing::ConnectionInventory => ControlOutput::ExactInventory,
@@ -327,7 +236,8 @@ impl RcloneStorage {
                     .await?;
                 let malformed_base = || RcloneFailure {
                     class: RemoteErrorClass::Permanent,
-                    message: "exact bucket or container inventory is malformed or inconsistent".into(),
+                    message: "exact bucket or container inventory is malformed or inconsistent"
+                        .into(),
                 };
                 if matches!(output_mode, ControlOutput::ExactInventory) {
                     let entries = parse_listing(&RemoteKey::new(""), &output)
@@ -430,45 +340,6 @@ fn require_authority(check: Authority<'_>) -> Result<()> {
     } else {
         Err(Setup::Revoked)
     }
-}
-
-fn exact_folder(inventory: &[ListedObject], name: &str) -> Result<bool> {
-    let folded = name.to_lowercase();
-    let mut present = false;
-    for entry in inventory
-        .iter()
-        .filter(|entry| entry.path.to_lowercase() == folded)
-    {
-        if present || !entry.is_dir || entry.path != name {
-            return Err(Setup::Unverified);
-        }
-        present = true;
-    }
-    Ok(present)
-}
-
-fn empty_setup_directories(
-    inventory: &[ListedObject],
-    object_store: bool,
-) -> Result<Vec<&'static str>> {
-    if object_store {
-        return if inventory.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(Setup::Nonempty)
-        };
-    }
-    let mut missing = REPOSITORY_SETUP_FOLDERS.to_vec();
-    for entry in inventory {
-        let Some(index) = missing
-            .iter()
-            .position(|&dir| entry.is_dir && dir == entry.path)
-        else {
-            return Err(Setup::Nonempty);
-        };
-        missing.remove(index);
-    }
-    Ok(missing)
 }
 
 fn object_creation_overrides(

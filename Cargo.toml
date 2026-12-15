@@ -3,9 +3,6 @@ resolver = "2"
 members = [
   "crates/quicksave-platform",
   "crates/quicksave-volume-flush",
-  "crates/quicksave-content",
-  "crates/quicksave-engine",
-  "crates/quicksave-client",
   "crates/quicksave-control",
   "crates/quicksave-integrations",
   "crates/quicksave-cli",
@@ -35,9 +32,6 @@ rand = "0.8"
 tempfile = "3"
 libc = "0.2"
 quicksave-platform = { path = "crates/quicksave-platform" }
-quicksave-content = { path = "crates/quicksave-content" }
-quicksave-engine = { path = "crates/quicksave-engine" }
-quicksave-client = { path = "crates/quicksave-client" }
 quicksave-control = { path = "crates/quicksave-control" }
 quicksave-integrations = { path = "crates/quicksave-integrations" }
 quicksave-observation = { path = "crates/quicksave-observation" }

@@ -76,7 +76,7 @@ impl Fixture {
                 path: name,
                 kind: "file".into(),
                 size: stamp.size,
-                stamp,
+                stamp: stamp.into(),
                 link_target_hash: None,
             });
         }
@@ -90,7 +90,6 @@ impl Fixture {
                 role: NativeRootRole::Manual,
             },
             handle,
-            scope: ScopeIds::default(),
         })];
         let scope = NativeIndexScope {
             software_id: "synthetic".into(),
@@ -179,7 +178,7 @@ fn sibling_collection_preserves_frozen_order_and_rejects_replacement() -> Result
     )?;
     middle.path = moved.into();
     middle.id = file_id(&root.spec.logical, moved);
-    middle.stamp = root.handle.file_metadata(moved)?;
+    middle.stamp = root.handle.file_metadata(moved)?.into();
     // Native lookup can group the siblings, but the fingerprint must still
     // see the same interleaved, non-lexical frozen order.
     fixture.owner.nodes.swap(0, 2);
@@ -240,7 +239,7 @@ fn typed_observations<'a>(
             path: &node.path,
             kind: NativeMetadataNodeKind::File,
             size: node.size,
-            stamp: &node.stamp,
+            stamp: &native.stamp,
             metadata: NativeNodeMetadata::Windows {
                 identity,
                 kind: NativeMetadataNodeKind::File,
@@ -591,7 +590,7 @@ fn verifies_only_exact_frozen_targets_and_checks_directory_stamps() -> Result<()
         path: "frozen".into(),
         kind: "directory".into(),
         size: 0,
-        stamp: stamp.clone(),
+        stamp: stamp.clone().into(),
         link_target_hash: None,
     };
     root.spec.allowed_files = Some(BTreeSet::from(["save-0.dat".into()]));
@@ -614,7 +613,7 @@ fn verifies_only_exact_frozen_targets_and_checks_directory_stamps() -> Result<()
     fixture.owner.nodes[1].size = 0;
     fixture.owner.nodes[1].stamp.changed_nanoseconds ^= 100;
     assert_reason(fixture.entries().unwrap_err(), "stamp_changed");
-    fixture.owner.nodes[1].stamp = stamp;
+    fixture.owner.nodes[1].stamp = stamp.into();
     fixture.owner.nodes[1].kind = "symlink".into();
     assert_reason(fixture.entries().unwrap_err(), "native_entry_rejected");
     fixture.owner.nodes[1].kind = "directory".into();

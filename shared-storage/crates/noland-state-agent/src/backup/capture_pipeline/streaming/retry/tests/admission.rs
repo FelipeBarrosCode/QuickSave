@@ -117,6 +117,12 @@ fn retry_unix_parent_and_uploaded_cache_fit_precedes_capture_acknowledgement() -
                     receipt,
                 });
                 o.save()?;
+                for (entry_index, entry) in o.checkpoint.uploads[0].pack.entries.iter().enumerate()
+                {
+                    runtime
+                        .uploaded_by_hash
+                        .insert(entry.chunk_hash.clone(), (0, entry_index));
+                }
             }
             let candidate = rs::ChunkReference {
                 file: file_id(operation, 0),
@@ -127,7 +133,8 @@ fn retry_unix_parent_and_uploaded_cache_fit_precedes_capture_acknowledgement() -
                 backing,
             };
             assert_eq!(
-                rs::BackingAuthority::verify(&runtime.authority, &header, &candidate).is_ok(),
+                rs::BackingAuthority::verify(runtime.authority.as_ref(), &header, &candidate)
+                    .is_ok(),
                 fits
             );
             assert_eq!(runtime.capture(0, 0, chunk, payload).is_ok(), fits);
@@ -181,7 +188,9 @@ fn retry_unix_full_working_lane_leaves_two_max_pack_replay_reservations() -> Res
         let o = runtime.owner.lock().unwrap();
         o.checkpoint.inventory[&o.checkpoint.journal].bound
     };
-    assert!(rs::JournalIo::allocation_bound(&runtime.io, old_journal_bound).is_err());
+    assert!(
+        rs::JournalIo::allocation_bound(&*runtime.io.lock().unwrap(), old_journal_bound).is_err()
+    );
     let maximum = files::allocation(constants::PACK_MAX)?;
     let first = runtime
         .budget

@@ -6,6 +6,39 @@ use noland_state_core::StateError;
 #[cfg(any(unix, windows))]
 use noland_storage::{CatalogEvidence, RemoteKey, SharedStorageProvider};
 
+/// Native adaptation of No Land's prepare_shared_storage_destination.sh:
+/// After the caller's destination listing/setup, write/read one unique probe,
+/// then delete that probe. Does not repeat the caller's listing.
+/// Source: cc405b1b8cb5b40e6bc18337f446015ba2d02624. No SSH/shell required.
+#[cfg(any(unix, windows))]
+pub(crate) async fn probe_writable_destination(
+    provider: &dyn SharedStorageProvider,
+    provider_id: &str,
+) -> Result<serde_json::Value, ProviderProbeFailure> {
+    let marker = format!("noland-{}", uuid::Uuid::new_v4());
+    let key = RemoteKey::new(format!(".noland-healthcheck/{marker}.txt"));
+    provider
+        .put_small_versioned(marker.as_bytes().to_vec().into(), &key)
+        .await
+        .map_err(|_| ProviderProbeFailure::ReportedUnverified)?;
+    let read = provider.read_small(&key, marker.len() as u64 + 1).await;
+    let cleanup = provider.delete_object(&key).await;
+    if cleanup.is_err()
+        || !read
+            .as_ref()
+            .is_ok_and(|bytes| bytes.as_slice() == marker.as_bytes())
+    {
+        return Err(ProviderProbeFailure::ReportedUnverified);
+    }
+    Ok(serde_json::json!({
+        "providerId":provider_id, "canList":true, "canRead":true, "canWrite":true,
+        "connectionVerified":true, "repositoryAccessible":true,
+        "repositoryEmpty":null, "keyVerified":false,
+        "evidence":"destination_write_read_delete_probe",
+        "observedAt":chrono::Utc::now().to_rfc3339(), "error":null,
+    }))
+}
+
 /// Fixed, non-secret failure classes. None implies that a repository is empty.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderProbeClass {
@@ -356,6 +389,28 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn destination_probe_uses_source_roundtrip_without_catalog_or_key_claims() {
+            let temp = tempfile::tempdir().unwrap();
+            let storage = LocalStorage::new(temp.path());
+            fs::create_dir(temp.path().join("catalog")).unwrap();
+            let catalog = temp.path().join("catalog/LATEST");
+            fs::write(&catalog, b"not an authenticated catalog").unwrap();
+            let report = probe_writable_destination(&storage, "fixture")
+                .await
+                .unwrap();
+            assert_eq!(report["connectionVerified"], true);
+            assert_eq!(report["keyVerified"], false);
+            assert!(report["repositoryEmpty"].is_null());
+            assert_eq!(fs::read(&catalog).unwrap(), b"not an authenticated catalog");
+            assert_eq!(
+                fs::read_dir(temp.path().join(".noland-healthcheck"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+        }
+
+        #[tokio::test]
         async fn probe_authenticates_committed_history_without_republishing_latest() {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("repository");
@@ -508,7 +563,9 @@ mod tests {
             let before = repository_snapshot(temp.path());
             let master = MasterKey::from_bytes([7; 32]);
 
-            let report = probe_repository(&storage, &master, "fixture").await.unwrap();
+            let report = probe_repository(&storage, &master, "fixture")
+                .await
+                .unwrap();
             assert_eq!(report["repositoryEmpty"], true);
             assert_eq!(report["keyVerified"], false);
             assert_eq!(repository_snapshot(temp.path()), before);
@@ -522,7 +579,9 @@ mod tests {
             let before = repository_snapshot(temp.path());
             let master = MasterKey::from_bytes([7; 32]);
 
-            let report = probe_repository(&storage, &master, "fixture").await.unwrap();
+            let report = probe_repository(&storage, &master, "fixture")
+                .await
+                .unwrap();
             assert_unverified(&report, Failure::CatalogVerification);
             assert_eq!(repository_snapshot(temp.path()), before);
         }

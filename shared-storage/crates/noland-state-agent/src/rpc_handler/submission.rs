@@ -1,7 +1,7 @@
 //! Idempotent submission IDs survive a lost initial SSH response, including an
 //! operation completing before the client reconnects. A replay never queues work.
 use noland_crypto::MasterKey;
-use noland_rclone_adapter::EphemeralRcloneSession;
+use noland_rclone_adapter::{EphemeralRcloneSession, ProviderRootIdentity};
 use noland_state_core::{OperationRecord, Result, StateError};
 use noland_state_db::StateDb;
 use serde_json::{json, Value};
@@ -17,6 +17,25 @@ pub(super) enum Claim {
         operation_id: Uuid,
         binding: Option<String>,
     },
+}
+
+pub fn submission_binding(
+    master: &MasterKey,
+    repository: &ProviderRootIdentity,
+    kind: &str,
+    selection: &Value,
+) -> Result<String> {
+    Ok(blake3::keyed_hash(
+        &master.0,
+        &serde_json::to_vec(&json!({
+            "domain": "noland-operation-submission-v1",
+            "kind": kind,
+            "repository": repository,
+            "selection": selection,
+        }))?,
+    )
+    .to_hex()
+    .to_string())
 }
 
 pub(super) fn resolve(
@@ -53,17 +72,12 @@ pub(super) fn resolve(
     // Stable account/endpoint identities ignore rotating credentials. If the
     // handoff lacks an account ID, require the private exact-config binding
     // rather than allowing a profile label to authorize another account.
-    let binding = blake3::keyed_hash(
-        &master.0,
-        &serde_json::to_vec(&json!({
-            "domain": "noland-operation-submission-v1",
-            "kind": kind,
-            "repository": crate::storage_scope::bound_session_identity(session, master),
-            "selection": selection,
-        }))?,
-    )
-    .to_hex()
-    .to_string();
+    let binding = submission_binding(
+        master,
+        &crate::storage_scope::bound_session_identity(session, master),
+        kind,
+        selection,
+    )?;
     if let Some(existing) = db.get_operation(operation_id)? {
         if retry.is_some() {
             super::retry::validate_retry_selection(&existing, selection)?;
@@ -117,6 +131,19 @@ pub(super) fn bind_details(
     if let Some(binding) = binding {
         detail["submission_binding"] = json!(binding);
         detail["client_operation_id"] = json!(operation_id);
+    }
+    detail
+}
+
+pub fn backup_details(
+    selection: Value,
+    operation_id: Uuid,
+    binding: Option<String>,
+    parent: Option<Uuid>,
+) -> Value {
+    let mut detail = bind_details(selection, operation_id, binding);
+    if let Some(parent) = parent {
+        detail["parent_operation_id"] = json!(parent);
     }
     detail
 }

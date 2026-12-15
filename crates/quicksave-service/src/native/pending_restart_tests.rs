@@ -265,16 +265,16 @@ async fn crash_restart_with_probe(
         CrashBoundary::StreamingComplete | CrashBoundary::StreamingPartial
     ) {
         Fixture::create_with_source(FixtureSource::PendingRestart)?
+    } else if boundary.final_preparation() || boundary == CrashBoundary::StreamingUploaded {
+        // These cases remove every original file and then index newer changes.
+        // Omit the link before initial indexing/watch installation so setup
+        // does not race asynchronous notifications during upload preparation.
+        Fixture::create_with_source(FixtureSource::AppWithoutLink)?
     } else {
         Fixture::create()?
     };
-    if boundary.final_preparation() || boundary == CrashBoundary::StreamingUploaded {
-        // These cases remove every original file and then index newer changes.
-        // Leave no dangling source symlink for that newer scan.
-        fs::remove_file(fixture.source.join("profile/current-save"))?;
-    }
     let reached = Arc::new(AtomicBool::new(false));
-    let mut prepared = if boundary == CrashBoundary::AcceptedReceipt {
+    let prepared = if boundary == CrashBoundary::AcceptedReceipt {
         let reached = reached.clone();
         // Called only after the real receipt and all original publication
         // checks succeed, and before the first COMMITTED marker is written.
@@ -333,6 +333,9 @@ async fn crash_restart_with_probe(
     } else {
         let mut plan =
             crate::native_plans::FrozenNativePlan::from_record(Uuid::new_v4(), provider, &record)?;
+        // This fixture produces the historical retained-work format. Fresh
+        // plans intentionally omit the retired retry-storage policy.
+        plan.retry_storage_policy = Some(quicksave_noland::retry_control::native_retry_policy());
         plan.source_id = operation;
         let capture = crate::native_plans::FrozenCaptureBinding::from_work(&plan, &work)?;
         let signed_binding = json!({"plan":plan,"capture":capture});
@@ -347,6 +350,15 @@ async fn crash_restart_with_probe(
     });
     fixture.agent.native_clear_retry_authority(operation);
     fixture.agent.native_set_retry_authority(crash.clone())?;
+    // These are recovery tests for pre-replacement records, not fresh uploads.
+    // Their producer is compiled only through the dev-dependency feature.
+    let mut historical = fixture
+        .agent
+        .db
+        .get_operation(operation)?
+        .context("historical fixture operation missing")?;
+    historical.detail_json["_historical_test_fixture"] = json!(true);
+    fixture.agent.db.upsert_operation(&historical)?;
     let outcome = run_backup(
         &fixture.agent,
         &fixture.app,
@@ -599,7 +611,9 @@ async fn crash_restart_with_probe(
     )?;
     if ordinary {
         let first_repository = if boundary == CrashBoundary::StreamingUploaded {
-            let checkpoint = durable.as_ref().context("Original streaming checkpoint missing")?;
+            let checkpoint = durable
+                .as_ref()
+                .context("Original streaming checkpoint missing")?;
             assert!(checkpoint["header"]["parent"].is_null());
             assert!(manifest.parent_bundle_id.is_none());
             let mut packs = BTreeMap::new();
@@ -619,9 +633,11 @@ async fn crash_restart_with_probe(
             assert!(!packs.is_empty());
             let latest = RemoteKey::new(noland_state_core::catalog_latest_key());
             assert!(fixture.storage.stat(&latest).await?.is_none());
-            assert!(noland_storage::load_catalog_if_present(&fixture.storage, &fixture.master)
-                .await?
-                .is_none());
+            assert!(
+                noland_storage::load_catalog_if_present(&fixture.storage, &fixture.master)
+                    .await?
+                    .is_none()
+            );
             Some(FirstRepositoryCheckpoint {
                 packs,
                 remote_reserved: checkpoint["remote_reserved"]
@@ -685,6 +701,25 @@ async fn crash_restart_with_probe(
     assert_eq!(
         Some(serde_json::from_slice::<Value>(&owner.load()?.unwrap())?),
         durable
+    );
+    let checkpoint = durable.as_ref().context("historical checkpoint missing")?;
+    let inventory = checkpoint["inventory"]
+        .as_object()
+        .context("historical inventory missing")?;
+    let expected_names = inventory
+        .values()
+        .filter(|artifact| artifact["retired"] != true)
+        .filter_map(|artifact| artifact["name"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let unexpected = owner
+        .directory()?
+        .names()?
+        .into_iter()
+        .filter(|name| name != ".cas.lock" && !expected_names.contains(name.as_str()))
+        .collect::<Vec<_>>();
+    assert!(
+        unexpected.is_empty(),
+        "Interrupted fixture left unregistered artifacts: {unexpected:?}"
     );
     fixture.agent.native_set_retry_authority(owner)?;
     let sink = Arc::new(PendingSink {
@@ -873,6 +908,10 @@ impl LocalOrdinaryEngine {
                 .open(source.join("after-restart.dat"))?;
             file.write_all(b"newer local changes, outside the original capture")?;
             file.sync_all()?;
+            drop(file);
+            // Keep the fixture's create/close batch out of the scan lease.
+            #[cfg(target_os = "macos")]
+            std::thread::sleep(std::time::Duration::from_millis(100));
             tracking.call("scan_metadata", &json!({"softwareId":SOFTWARE}))?;
             store.software_record(SOFTWARE)?["dirtyGeneration"]
                 .as_u64()
@@ -1304,7 +1343,11 @@ impl ServiceEngine for LocalOrdinaryEngine {
                 assert_eq!(io.deletions.len(), 1);
                 let claim = &io.deletions[0];
                 assert!(claim.starts_with("maintenance/activity/") && io.writes.contains(claim));
-                assert!(self.storage.stat(&RemoteKey::new(claim.as_str())).await?.is_none());
+                assert!(self
+                    .storage
+                    .stat(&RemoteKey::new(claim.as_str()))
+                    .await?
+                    .is_none());
                 assert!(first.packs.keys().all(|key| !io.writes.contains(key)));
                 let diagnostics = sink.diagnostics.lock().unwrap();
                 // LocalStorage calls restart before streaming. With all files
@@ -1379,9 +1422,10 @@ impl ServiceEngine for LocalOrdinaryEngine {
     ) -> NativeFuture<'a, Value> {
         Box::pin(async move {
             match method {
-                "health_check" => {
-                    Err(self.probe_failure.context("Unexpected restart probe")?.into())
-                }
+                "health_check" => Err(self
+                    .probe_failure
+                    .context("Unexpected restart probe")?
+                    .into()),
                 "register" => {
                     ensure!(
                         input["id"] == SOFTWARE
@@ -1394,8 +1438,8 @@ impl ServiceEngine for LocalOrdinaryEngine {
                         .native_binding_fingerprint(&self.manifest.app.app_id)?;
                     Ok(json!({}))
                 }
-                "status" | "recent" => {
-                    if method == "status" {
+                "status" | "joined_status" | "recent" => {
+                    if method != "recent" {
                         ensure!(
                             input["operationId"] == self.scope.operation.to_string(),
                             "Status lookup was not by the exact original ID"
@@ -1527,9 +1571,21 @@ async fn ordinary_service_restart(
     let mut changed_key = engine.retry_provider_binding(&original_access)?;
     locator.permit_provider(changed_key)?;
     changed_key.key_binding[0] ^= 1;
-    assert!(
-        locator.permit_provider(changed_key).is_err(),
-        "Repository key substitution must fail closed"
+    assert_eq!(
+        locator
+            .permit_provider(changed_key)
+            .unwrap_err()
+            .downcast_ref::<quicksave_noland::NativeUploadFailure>(),
+        Some(&quicksave_noland::NativeUploadFailure::RetryRepositoryKeyChanged),
+    );
+    let mut changed_session = engine.retry_provider_binding(&original_access)?;
+    changed_session.provider_identity[0] ^= 1;
+    assert_eq!(
+        locator
+            .permit_provider(changed_session)
+            .unwrap_err()
+            .downcast_ref::<quicksave_noland::NativeUploadFailure>(),
+        Some(&quicksave_noland::NativeUploadFailure::RetryProviderSessionChanged),
     );
     let profile = dto::provider_record(&snapshot, &fixture.provider_id)?.clone();
     if probe_failure.is_none() {
@@ -1691,7 +1747,9 @@ async fn ordinary_service_restart(
         if failure != ProviderProbeFailure::MissingCatalogHead {
             assert_eq!(status["state"], "failed");
             assert_eq!(status["error"], failure.message());
-            assert!(service.operations.lock().unwrap()[attempt].native_id.is_none());
+            assert!(service.operations.lock().unwrap()[attempt]
+                .native_id
+                .is_none());
             assert_eq!(engine.calls.load(Ordering::Acquire), 0);
             service.shutdown().await?;
             return Ok(());

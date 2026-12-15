@@ -43,6 +43,7 @@ pub struct RetryDescriptor {
 #[derive(Clone)]
 pub struct OperationManager {
     state: Arc<Mutex<ManagerState>>,
+    idle: Arc<tokio::sync::Notify>,
     control_gate: Arc<tokio::sync::Mutex<()>>,
     transfer_gate: Arc<tokio::sync::Mutex<()>>,
     cancellation_callbacks: Arc<tokio::sync::Semaphore>,
@@ -71,6 +72,7 @@ impl Default for OperationManager {
     fn default() -> Self {
         Self {
             state: Arc::new(Mutex::new(ManagerState::default())),
+            idle: Arc::new(tokio::sync::Notify::new()),
             control_gate: Arc::new(tokio::sync::Mutex::new(())),
             transfer_gate: Arc::new(tokio::sync::Mutex::new(())),
             cancellation_callbacks: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -155,6 +157,7 @@ impl OperationManager {
             operation_id,
             execution_id,
             state: Arc::clone(&state),
+            idle: Arc::clone(&self.idle),
         });
         let supervision =
             execution::Supervision::new(operation_id, execution_id, Arc::clone(&state));
@@ -229,7 +232,25 @@ impl OperationManager {
     }
 
     pub fn is_running(&self, operation_id: Uuid) -> bool {
-        self.state.lock().running.contains_key(&operation_id)
+        self.worker_started(operation_id).is_some()
+    }
+
+    pub(crate) fn worker_started(&self, operation_id: Uuid) -> Option<bool> {
+        self.state
+            .lock()
+            .running
+            .get(&operation_id)
+            .map(|op| op.started_at.is_some())
+    }
+
+    pub(crate) fn worker_timings_ms(&self, id: Uuid) -> Option<(u64, u64)> {
+        let state = self.state.lock();
+        let op = state.running.get(&id)?;
+        let started = op.started_at?;
+        Some((
+            elapsed_ms(op.queued_at, started),
+            elapsed_ms(started, Instant::now()),
+        ))
     }
 
     pub fn cancel_requested(&self, operation_id: Uuid) -> bool {
@@ -251,7 +272,7 @@ impl OperationManager {
         true // Fail closed for a corrupt/cyclic relationship.
     }
 
-    pub(crate) fn child_scope(&self, parent: Uuid, child: Uuid) -> ChildScope {
+    pub fn child_scope(&self, parent: Uuid, child: Uuid) -> ChildScope {
         self.state.lock().parents.insert(child, parent);
         ChildScope {
             state: self.state.clone(),
@@ -259,10 +280,24 @@ impl OperationManager {
         }
     }
 
+    pub fn parent_of(&self, child: Uuid) -> Option<Uuid> {
+        self.state.lock().parents.get(&child).copied()
+    }
+
+    // A native group registers its next approved child between transfers.
+    // Only that child's own control owner may be live during registration.
+    pub(crate) fn registration_busy(&self, child: Option<Uuid>) -> bool {
+        let state = self.state.lock();
+        let parent = child.and_then(|id| state.parents.get(&id));
+        state.running.keys().any(|id| Some(id) != parent)
+    }
+
     /// Once publication is durable, cancellation must not drop claim release.
     /// Child transfers protect their managed parent only through finalization;
     /// a group still observes cancellation before starting its next child.
-    pub(crate) fn finalization_scope(&self, operation_id: Uuid) -> FinalizationScope {
+    /// Native handle adapters also use this while signalling cooperative stop:
+    /// their asynchronous claim/credential cleanup must run even on cancellation.
+    pub fn finalization_scope(&self, operation_id: Uuid) -> FinalizationScope {
         let mut state = self.state.lock();
         let mut id = operation_id;
         let mut root = None;
@@ -296,6 +331,48 @@ impl OperationManager {
                 running_for_ms: operation.started_at.map(|started| elapsed_ms(started, now)),
             })
             .collect()
+    }
+
+    /// Native hosts close admission before waiting for their owned runtime to
+    /// drain. The source running lease is released after terminal callbacks and
+    /// joined blocking work, so no separate host active-worker registry is needed.
+    pub async fn wait_idle(&self) {
+        self.wait_until(|state| state.running.is_empty()).await;
+    }
+
+    /// Wait for one exact source owner without waiting for unrelated operations.
+    pub async fn wait_stopped(&self, operation_id: Uuid) {
+        self.wait_until(|state| !state.running.contains_key(&operation_id))
+            .await;
+    }
+
+    async fn wait_until(&self, stopped: impl Fn(&ManagerState) -> bool) {
+        loop {
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if stopped(&self.state.lock()) {
+                return;
+            }
+            idle.await;
+        }
+    }
+
+    /// Native handle adapters can signal their synchronous readers while a
+    /// finalization scope keeps asynchronous credential/claim cleanup alive.
+    /// This observes the same source cancellation channel as the supervisor.
+    pub fn cancellation_receiver(&self, operation_id: Uuid) -> Option<watch::Receiver<bool>> {
+        self.state
+            .lock()
+            .running
+            .get(&operation_id)
+            .map(|operation| operation.cancel.subscribe())
+    }
+
+    pub async fn cancelled(&self, operation_id: Uuid) {
+        if let Some(mut cancellation) = self.cancellation_receiver(operation_id) {
+            wait_for_cancellation(&mut cancellation).await;
+        }
     }
 
     pub fn remember_retry(&self, operation_id: Uuid, method: &str, params: &Value) {
@@ -338,12 +415,12 @@ impl OperationManager {
     }
 }
 
-pub(crate) struct ChildScope {
+pub struct ChildScope {
     state: Arc<Mutex<ManagerState>>,
     child: Uuid,
 }
 
-pub(crate) struct FinalizationScope {
+pub struct FinalizationScope {
     state: Arc<Mutex<ManagerState>>,
     operation_id: Option<Uuid>,
 }
@@ -390,6 +467,7 @@ struct RunningGuard {
     operation_id: Uuid,
     execution_id: Uuid,
     state: Arc<Mutex<ManagerState>>,
+    idle: Arc<tokio::sync::Notify>,
 }
 
 impl Drop for RunningGuard {
@@ -401,6 +479,7 @@ impl Drop for RunningGuard {
             .is_some_and(|operation| operation.execution_id == self.execution_id)
         {
             state.running.remove(&self.operation_id);
+            self.idle.notify_waiters();
         }
     }
 }
@@ -414,12 +493,134 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn native_exact_drain_does_not_wait_for_unrelated_lane() {
+        let manager = OperationManager::default();
+        let (release, hold) = oneshot::channel();
+        let unrelated = Uuid::new_v4();
+        assert!(manager.spawn(
+            unrelated,
+            async move {
+                hold.await.unwrap();
+            },
+            |_| {}
+        ));
+        let transfer = Uuid::new_v4();
+        let (finish, finishing) = oneshot::channel();
+        assert!(manager.spawn_cancellable_on_lane(
+            transfer,
+            OperationLane::Transfer,
+            async move {
+                finishing.await.unwrap();
+            },
+            || {},
+            |_| {},
+        ));
+        finish.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), manager.wait_stopped(transfer))
+            .await
+            .unwrap();
+        assert!(manager.is_running(unrelated));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), manager.wait_idle())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_cancel_signal_keeps_shutdown_waiting_for_handle_cleanup() {
+        let manager = OperationManager::default();
+        let id = Uuid::new_v4();
+        let native = manager.clone();
+        let (started, ready) = oneshot::channel();
+        let (observed, cancelled) = oneshot::channel();
+        let (release, cleanup) = oneshot::channel();
+        assert!(manager.spawn_cancellable_on_lane(
+            id,
+            OperationLane::Transfer,
+            async move {
+                let _drain = native.finalization_scope(id);
+                started.send(()).unwrap();
+                native.cancelled(id).await;
+                observed.send(()).unwrap();
+                cleanup.await.unwrap();
+            },
+            || panic!("running native handle cleanup must not be dropped"),
+            |_| panic!("native operation unexpectedly terminated"),
+        ));
+        ready.await.unwrap();
+        assert_eq!(manager.cancel(id), CancelOutcome::Requested);
+        cancelled.await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), manager.wait_idle())
+                .await
+                .is_err()
+        );
+        assert!(manager.is_running(id));
+        let first = manager.wait_idle();
+        let second = manager.wait_idle();
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(first, second);
+        })
+        .await
+        .unwrap();
+        assert!(!manager.is_running(id));
+    }
+
+    #[tokio::test]
+    async fn native_shutdown_waits_for_cancelled_queue_terminal_callback() {
+        let manager = OperationManager::default();
+        let (release, hold) = oneshot::channel();
+        let (started, ready) = oneshot::channel();
+        assert!(manager.spawn(
+            Uuid::new_v4(),
+            async move {
+                started.send(()).unwrap();
+                hold.await.unwrap();
+            },
+            |_| {}
+        ));
+        ready.await.unwrap();
+        let queued = Uuid::new_v4();
+        let runtime = tokio::runtime::Handle::current();
+        let (entered, entering) = oneshot::channel();
+        let (finish, finishing) = oneshot::channel();
+        assert!(manager.spawn_cancellable(
+            queued,
+            async {
+                panic!("cancelled queued operation must not execute");
+            },
+            move || {
+                entered.send(()).unwrap();
+                runtime.block_on(finishing).unwrap();
+            },
+            |_| panic!("queued terminal callback unexpectedly terminated"),
+        ));
+        assert_eq!(manager.cancel(queued), CancelOutcome::Requested);
+        entering.await.unwrap();
+        release.send(()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), manager.wait_idle())
+                .await
+                .is_err()
+        );
+        assert!(manager.is_running(queued));
+        finish.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), manager.wait_idle())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn nested_child_work_observes_parent_cancellation_until_joined() {
         let manager = OperationManager::default();
         let parent = Uuid::new_v4();
         let child = Uuid::new_v4();
         assert!(manager.spawn_cancellable(parent, std::future::pending::<()>(), || {}, |_| {}));
         let scope = manager.child_scope(parent, child);
+        assert!(manager.registration_busy(None));
+        assert!(manager.registration_busy(Some(Uuid::new_v4())));
+        assert!(!manager.registration_busy(Some(child)));
         assert!(!manager.cancel_requested(child));
         assert_eq!(manager.cancel(parent), CancelOutcome::Requested);
         assert!(manager.cancel_requested(child));

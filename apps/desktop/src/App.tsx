@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
-  api, chooseFiles, chooseFolder, MAX_APP_SELECTION, normalizeDeletePreview, normalizeRestorePreview, providerSelectable, safeError, terminal,
+  api, chooseFiles, chooseFolder, MAX_APP_SELECTION, normalizeDeletePreview, normalizeRestorePreview, providerSelectable, record, safeError, terminal,
   type Activity, type AppTracking, type Bundle, type CatalogPage, type DeletePreview, type DetectedApp, type Provider, type RestoreMode,
   type RestorePlan, type RestorePreview, type Software,
 } from './api'
@@ -145,10 +145,10 @@ function ActivityRow({ item, model }: { item: Activity; model: QuickSave }) {
         <div className="row-actions">
           {item.canCancel && !terminal(item.state) && <Button variant="secondary" disabled={!canUse(model)}
             onClick={() => { void model.run('cancel', { operationId: item.id }) }}>Cancel operation</Button>}
-          {item.canRetry && terminal(item.state) && <Button variant="secondary" disabled={!canUse(model)}
-            aria-describedby={item.completionOnly ? completionNote : undefined}
+          {item.canRetry && item.completionOnly && terminal(item.state) && <Button variant="secondary" disabled={!canUse(model)}
+            aria-describedby={completionNote}
             onClick={() => { void model.run('retry', { operationId: item.id }) }}>
-            {item.completionOnly ? 'Verify completed backup' : 'Retry original operation'}
+            Verify completed backup
           </Button>}
           {item.kind === 'download' && item.canRecover && (item.state === 'failed' || item.state === 'interrupted')
             && <Button variant="secondary" disabled={!canUse(model)}
@@ -219,7 +219,8 @@ function TrackingPanel({ model }: { model: QuickSave }) {
   const [installationChoice, setInstallationChoice] = useState<boolean | null>(null)
   const tracking = model.tracking
   const installationAvailable = tracking?.platform !== 'windows'
-  const includeInstallation = installationAvailable && (installationChoice ?? (tracking?.platform === 'linux'))
+  const defaultInstallation = tracking?.platform === 'linux' || tracking?.platform === 'macos'
+  const includeInstallation = installationAvailable && (installationChoice ?? defaultInstallation)
   if (tracking?.phase === 'provider_diagnostics_only') return <section className="card tracking-panel" aria-label="App tracking">
     <h2>App tracking</h2>
     <p className="muted">App checks are paused for this provider diagnostics launch. Existing indexes are read-only. You can check provider connections or restore existing backups. Restart normally to verify and upload local apps.</p>
@@ -259,13 +260,13 @@ function TrackingPanel({ model }: { model: QuickSave }) {
     {(tracking?.refreshRecommended === true || (tracking?.enabled && tracking.state === 'ready' && !tracking.scanning
       && model.trackedSoftware.some((app) => app.refreshRecommended === true)))
       && <p className="muted">Using saved app indexes. QuickSave checks the selected app when you back it up. Refresh app tracking to update all approved apps.</p>}
-    {(!tracking?.enabled || emptyScan) && <p className="muted">Verified saves and settings may be unavailable for some apps. Installation-only apps require explicit approval to include installation and runtime files; installation inventory does not include verified saves or mean a complete-app backup.</p>}
+    {(!tracking?.enabled || emptyScan) && <p className="muted">Verified saves and settings may be unavailable for some apps. Installation and runtime files require native approval. For projects stored separately from the app, use Track folder to select their folders explicitly.</p>}
     {!tracking?.enabled && <div>
       <p className="muted">Start with verified app-owned saves and settings. Restricted or unavailable roots remain explicit gaps; this is not complete-application coverage.</p>
       <label className="acknowledgement">
         <input type="checkbox" checked={includeInstallation} disabled={!installationAvailable || !canUse(model)}
           onChange={(event) => setInstallationChoice(event.target.checked)} />
-        <span>Also include installation and runtime files {tracking?.platform === 'linux'
+        <span>Also include installation and runtime files {defaultInstallation
           ? '(selected by default; you can opt out before approval)'
           : '(may require additional access)'}</span>
       </label>
@@ -461,7 +462,20 @@ function SourceRow({ software, model, expanded, onExpand, selected, selectionFul
       Preparing upload… Review the native confirmation when it appears.
     </p>}
     {captureNote && <p id={captureNoteId} className="software-error muted">{captureNote}</p>}
-    {previouslyIndexed && unverified && reconciliationRequired && <p className="software-error error-text">Reconciliation required</p>}
+    {software.verificationPending && <div className="local-inventory">
+      <p className="muted" role="status">{scanning
+        ? 'Reconciliation is running. Backup controls become available after this app is verified.'
+        : 'Reconciliation has not completed for this app. Its saved index alone cannot authorize a new backup.'}</p>
+      {previouslyIndexed && unverified && reconciliationRequired && <p className="error-text">Reconciliation required</p>}
+      {model.tracking?.phase !== 'provider_diagnostics_only' && <Button variant="secondary" icon="refresh"
+        disabled={!canUse(model) || scanning || model.tracking?.enabled !== true}
+        aria-label={`Reconcile apps for ${software.name}`}
+        onClick={() => { void model.run('refresh_app_tracking', {}) }}>
+        {model.busy === 'refresh_app_tracking' ? 'Starting reconciliation…' : scanning ? 'Reconciling apps…' : 'Reconcile apps'}
+      </Button>}
+      {!scanning && model.tracking?.enabled === false
+        && <p className="muted">Enable app tracking above to approve and start reconciliation.</p>}
+    </div>}
     {software.error && <p className="software-error error-text">{software.error}</p>}
     {expanded && canBrowse && <>
       <section className="local-inventory" aria-label={`Local inventory for ${software.name}`}>
@@ -576,7 +590,7 @@ function BackupPage({ model }: { model: QuickSave }) {
 }
 
 function DeleteDialog({ preview, bundle, model, onClose, onDeleted }: {
-  preview: DeletePreview; bundle: Bundle; model: QuickSave; onClose: () => void; onDeleted: () => void
+  preview: DeletePreview; bundle: Bundle; model: QuickSave; onClose: () => void; onDeleted: (id: string) => void
 }) {
   const [acknowledged, setAcknowledged] = useState(false)
   const [consumed, setConsumed] = useState(false)
@@ -586,12 +600,28 @@ function DeleteDialog({ preview, bundle, model, onClose, onDeleted }: {
     const result = await model.run('delete_cloud', {
       providerId: bundle.providerId, previewId: preview.previewId, acknowledgeDependencies: acknowledged,
     })
-    if (result !== undefined) { onClose(); onDeleted() }
+    if (result !== undefined) {
+      const id = record(result)?.operationId
+      if (typeof id !== 'string' || !id || id.length > 4096 || /[\u0000-\u001f\u007f]/.test(id)) {
+        model.reportError('Deletion was submitted without a valid operation ID. Check activity before requesting another deletion.')
+        return
+      }
+      onClose(); onDeleted(id)
+    }
   }
-  return <Dialog title="Delete cloud backup" onClose={onClose} busy={!!model.busy}>
-    <p className="dialog-note">Delete this frozen preview only. Local files are kept.</p>
+  return <Dialog title={preview.entireApplication ? 'Delete application backups' : 'Delete cloud backup'} onClose={onClose} busy={!!model.busy}>
+    <p className="dialog-note">{preview.entireApplication
+      ? 'Permanently delete all cloud backups for this application, including older history. Local files are kept.'
+      : 'Permanently delete this backup from remote cloud storage. Local files are kept.'}</p>
+    <p className="muted">The native plan removes backup metadata and reclaimable payloads. Packs still used by retained backups are preserved.</p>
     <div className="delete-summary"><strong className="truncate" title={bundle.name}>{bundle.name}</strong>
       <span>{number(preview.items)} items · {bytes(preview.bytes)} logical data</span></div>
+    <dl className="backup-identities">
+      <div><dt>Provider</dt><dd>{model.dashboard?.providers.find((item) => item.id === bundle.providerId)?.name ?? bundle.providerId}</dd></div>
+      {preview.entireApplication
+        ? <div><dt>Application ID</dt><dd className="truncate" title={bundle.appId}>{bundle.appId}</dd></div>
+        : <div><dt>Backup ID</dt><dd className="truncate" title={bundle.id}>{bundle.id}</dd></div>}
+    </dl>
     {preview.physicalBytes !== undefined && <p className="preview-metric muted">{bytes(preview.physicalBytes)} physical data
       {preview.packCount !== undefined ? ` · ${number(preview.packCount)} packs` : ''}</p>}
     {preview.dependentBundles.length > 0 && <details className="dependency-list"><summary>Affected dependent backups ({preview.dependentBundleCount})</summary>
@@ -615,11 +645,14 @@ function RestoreDialog({ preview, plan, bundle, model, onClose }: {
 }) {
   const [acknowledged, setAcknowledged] = useState(false)
   const [consumed, setConsumed] = useState(false)
+  const [removeAcknowledged, setRemoveAcknowledged] = useState(false)
+  const removals = preview.removalCount ?? 0
   async function confirmRestore() {
-    if (consumed || (preview.requiresOverwriteAcknowledgement && !acknowledged)) return
+    if (consumed || (preview.requiresOverwriteAcknowledgement && !acknowledged) || (removals && !removeAcknowledged)) return
     setConsumed(true)
     const result = await model.run('download', {
       restorePreviewId: preview.previewId, overwriteAcknowledgement: acknowledged,
+      ...(removals && removeAcknowledged ? { deletionAcknowledgement: true as const } : {}),
     })
     if (result !== undefined) onClose()
   }
@@ -649,10 +682,15 @@ function RestoreDialog({ preview, plan, bundle, model, onClose }: {
         onChange={(event) => setAcknowledged(event.target.checked)} />
       <span>I acknowledge overwriting the existing files covered by this frozen restore preview.</span>
     </label>}
+    {removals > 0 && <label className="acknowledgement">
+      <input type="checkbox" checked={removeAcknowledged} disabled={consumed || !!model.busy}
+        onChange={(event) => setRemoveAcknowledged(event.target.checked)} />
+      <span>Remove {number(removals)} existing local {removals === 1 ? 'entry' : 'entries'} marked as deleted in this backup from the selected destination.</span>
+    </label>}
     {consumed && !model.busy && <p className="error-text">This restore preview has been submitted. Close and request a fresh preview before trying again.</p>}
     <div className="modal-actions">
       <Button variant="secondary" disabled={!!model.busy} onClick={onClose}>Cancel</Button>
-      <Button icon="download" disabled={!canUse(model) || consumed || (preview.blockingConflicts ?? 0) > 0 || (preview.requiresOverwriteAcknowledgement && !acknowledged)}
+      <Button icon="download" disabled={!canUse(model) || consumed || (preview.blockingConflicts ?? 0) > 0 || (preview.requiresOverwriteAcknowledgement && !acknowledged) || (removals > 0 && !removeAcknowledged)}
         onClick={() => { void confirmRestore() }}>Restore with native confirmation</Button>
     </div>
   </Dialog>
@@ -667,12 +705,23 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
   const [error, setError] = useState<string | null>(null)
   const [preview, setPreview] = useState<DeletePreview | null>(null)
   const [restoreMode, setRestoreMode] = useState<RestoreMode>('create_new')
+  const [applyDeletionState, setApplyDeletionState] = useState(false)
   const [restore, setRestore] = useState<{ preview: RestorePreview; plan: RestorePlan; bundle: Bundle } | null>(null)
   const [round, setRound] = useState(0)
   const [historyApp, setHistoryApp] = useState<{ id: string; name: string } | null>(null)
   const [pendingOpen, setPendingOpen] = useState(false)
+  const [deleting, setDeleting] = useState<{ id: string; name: string } | null>(null)
+  const deletion = model.activity.find((item) => item.id === deleting?.id && item.kind === 'delete'
+    && item.providerId === provider.id)
+  const deletionState = deletion?.state
   const cursor = cursors[cursors.length - 1]
   function refresh() { setCursors([undefined]); setRound((value) => value + 1) }
+  useEffect(() => {
+    // Submission isn't completion. Refresh catalog/pending plans only when the
+    // exact native operation reaches a terminal state, including partial failure.
+    if (!deletionState || !terminal(deletionState)) return
+    setCursors([undefined]); setRound((value) => value + 1)
+  }, [deleting?.id, deletionState])
   useEffect(() => {
     let disposed = false
     setLoading(true); setError(null); setResult(null); setSelected(null); setBrowseFiles(false); setPreview(null); setRestore(null)
@@ -694,6 +743,7 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
     if (!destination) return
     const plan: RestorePlan = {
       providerId: provider.id, bundleId: source.id, appId: source.appId, destination, mode,
+      ...(!selectedFileIds && mode === 'replace' && applyDeletionState ? { applyDeletionState: true as const } : {}),
       ...(selectedFileIds ? { fileIds: selectedFileIds } : {}),
     }
     const result = await model.run('preview_restore', plan)
@@ -701,12 +751,15 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
     try { setRestore({ preview: normalizeRestorePreview(result, plan), plan, bundle: source }) }
     catch (reason) { model.reportError(reason) }
   }
-  async function previewDelete() {
+  async function previewDelete(entireApplication = false) {
     if (!selected || provider.readOnly) return
-    const value = await model.run('preview_delete', { providerId: provider.id, bundleId: selected.id, appId: selected.appId })
+    const scope = entireApplication
+      ? { providerId: provider.id, appId: selected.appId, entireApplication: true as const }
+      : { providerId: provider.id, appId: selected.appId, bundleId: selected.id }
+    const value = await model.run('preview_delete', scope)
     if (value === undefined) return
     try {
-      setPreview(normalizeDeletePreview(value, { providerId: provider.id, bundleId: selected.id, appId: selected.appId }))
+      setPreview(normalizeDeletePreview(value, scope))
     } catch (reason) { model.reportError(reason) }
   }
   return <section className="card bundle-browser" aria-label={`Backups on ${provider.name}`}>
@@ -719,7 +772,19 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
       <button type="button" className="text-button" aria-expanded={pendingOpen}
         onClick={() => setPendingOpen(!pendingOpen)}>{pendingOpen ? 'Hide pending deletions' : 'Show pending deletions'}</button>
     </div>
-    {pendingOpen && <PendingDeletions key={provider.id} providerId={provider.id} />}
+    {deleting && <section aria-label="Remote deletion status" aria-live="polite">
+      <h3>Remote deletion: {deleting.name}</h3>
+      <p>{deletionState === 'completed' ? 'Remote backup deletion completed. Local files were kept.'
+        : deletionState && terminal(deletionState)
+          ? 'Remote deletion did not complete. Some remote objects may already be removed. Review activity and pending deletion plans.'
+          : deletion ? operationPhase(deletion) ?? 'Deleting remote backup…'
+            : 'Deletion submitted. Waiting for native status; completion is not yet confirmed.'}</p>
+      {deletion?.error && <p className="error-text">{deletion.error}</p>}
+      <p className="muted">Operation: {deleting.id}</p>
+      {deletion && <OperationDetails item={deletion} />}
+      {model.pollIssue && <p className="error-text">{model.pollIssue}</p>}
+    </section>}
+    {pendingOpen && <PendingDeletions key={`${provider.id}:${round}`} providerId={provider.id} />}
     {loading && <p className="empty-line" role="status">Loading backups…</p>}
     {error && <InlineError message={error} onRetry={refresh} />}
     {result && <CatalogFreshnessNote page={result} />}
@@ -727,7 +792,7 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
       <ul className="bundle-list">{result.items.map((bundle) => <li key={bundle.id}>
         <button type="button" className={`bundle-choice ${selected?.id === bundle.id ? 'selected' : ''}`}
           aria-pressed={selected?.id === bundle.id} onClick={() => {
-            setSelected(bundle); setBrowseFiles(false); setPreview(null); setRestore(null); setRestoreMode('create_new')
+            setSelected(bundle); setBrowseFiles(false); setPreview(null); setRestore(null); setRestoreMode('create_new'); setApplyDeletionState(false)
           }}>
           <Icon name="folder" size={21} />
           <span className="bundle-copy"><strong className="truncate" title={bundle.name}>{bundle.name}</strong>
@@ -754,6 +819,8 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
         <Button icon="download" disabled={!canUse(model)} onClick={() => { void download() }}>Download backup</Button>
         <Button icon="trash" variant="ghost" disabled={!canUse(model) || provider.readOnly}
           onClick={() => { void previewDelete() }}>Delete cloud backup</Button>
+        <Button variant="ghost" disabled={!canUse(model) || provider.readOnly}
+          onClick={() => { void previewDelete(true) }}>Delete all app backups</Button>
       </div></div>
       <BundleCoverageNote bundle={selected} />
       {!historyApp && <button type="button" className="text-button" onClick={() => {
@@ -762,10 +829,15 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
       <details className="dependency-list">
         <summary>Restore options and backup details</summary>
         <label className="field">Restore mode
-          <select value={restoreMode} disabled={!canUse(model)} onChange={(event) => setRestoreMode(event.target.value as RestoreMode)}>
+          <select value={restoreMode} disabled={!canUse(model)} onChange={(event) => { setRestoreMode(event.target.value as RestoreMode); setApplyDeletionState(false) }}>
             {Object.entries(restoreModes).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
           </select>
         </label>
+        {restoreMode === 'replace' && <label className="acknowledgement">
+          <input type="checkbox" checked={applyDeletionState} disabled={!canUse(model)}
+            onChange={(event) => setApplyDeletionState(event.target.checked)} />
+          <span>Include recorded deletions when restoring the whole backup. Review local removals before confirming.</span>
+        </label>}
         <BundleIdentities bundle={selected} />
       </details>
       <button type="button" className="text-button" aria-expanded={browseFiles}
@@ -774,7 +846,9 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
         load={(next) => api.bundleFiles(provider.id, selected.id, selected.appId, next)}
         transferLabel="Download" onTransfer={download} />}
       {preview && <DeleteDialog preview={preview} bundle={selected} model={model}
-        onClose={() => setPreview(null)} onDeleted={refresh} />}
+        onClose={() => setPreview(null)} onDeleted={(id) => {
+          setDeleting({ id, name: selected.name }); setPendingOpen(true)
+        }} />}
       {restore && <RestoreDialog key={restore.preview.previewId} preview={restore.preview} plan={restore.plan} bundle={restore.bundle}
         model={model} onClose={() => setRestore(null)} />}
     </div>}

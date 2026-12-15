@@ -13,6 +13,7 @@ uuid.workspace = true
 chrono.workspace = true
 blake3.workspace = true
 quicksave-platform.workspace = true
+noland-state-core = { path = "../../shared-storage/crates/noland-state-core" }
 notify = "8.2"
 
 [target.'cfg(unix)'.dependencies]

@@ -132,7 +132,8 @@ export type ProviderType = {
   kind: string; name: string; auth: 'oauth' | 'credentials'; credentialType: string; fields: ProviderField[]
 }
 export type DeletePreview = {
-  previewId: string; providerId: string; bundleId: string; appId: string
+  previewId: string; providerId: string; bundleId: string | null; appId: string
+  entireApplication?: boolean
   items: number | null; bytes: number | null; dependentBundleCount: number
   dependentBundles: { id: string; name?: string }[]; physicalBytes?: number; packCount?: number
   requiresDependencyAcknowledgement: boolean
@@ -140,12 +141,13 @@ export type DeletePreview = {
 export type RestoreMode = 'create_new' | 'merge' | 'replace'
 export type RestorePlan = {
   providerId: string; bundleId: string; appId: string; destination: string
-  fileIds?: string[]; mode: RestoreMode
+  fileIds?: string[]; mode: RestoreMode; applyDeletionState?: true
 }
 export type RestorePreview = {
   previewId: string; files: number; bytes: number
   conflicts: { path: string; reason?: string }[]
   requiresOverwriteAcknowledgement: boolean
+  removalCount?: number
   conflictCount?: number; blockingConflicts?: number; replacementCount?: number; metadataChangeCount?: number
   expiresAt?: string; summary?: string
 }
@@ -155,6 +157,7 @@ export type ActionParams = {
   migrate_vault: Record<string, never>
   setup_local_tracking: Record<string, never>
   authorize_tracking_storage: Record<string, never>
+  reconnect_workspace: Record<string, never>
   connect_provider: {
     kind: string; name: string; bucket?: string; prefix?: string; fields?: Inputs
     credentials?: { type: string; value: Inputs }
@@ -178,8 +181,10 @@ export type ActionParams = {
   preview_upload_all: UploadBatchPlan
   upload_all: { planSetId: string }
   preview_restore: RestorePlan
-  download: { restorePreviewId: string; overwriteAcknowledgement: boolean }
-  preview_delete: { providerId: string; bundleId: string; appId: string }
+  download: { restorePreviewId: string; overwriteAcknowledgement: boolean; deletionAcknowledgement?: true }
+  preview_delete: { providerId: string; appId: string } & (
+    { bundleId: string; entireApplication?: false } | { entireApplication: true; bundleId?: never }
+  )
   delete_cloud: { providerId: string; previewId: string; acknowledgeDependencies: boolean }
   cancel: { operationId: string }
   retry: { operationId: string }
@@ -221,16 +226,23 @@ export function normalizeVaultStatus(value: unknown): VaultStatus {
   }
 }
 
-export type VaultReadiness = { ready: boolean; issue?: string }
+export type VaultReadiness = { ready: boolean; issue?: string; differentWorkspace?: boolean }
 export function normalizeVaultReadiness(value: unknown): VaultReadiness {
   const item = record(value)
   if (!item || typeof item.ready !== 'boolean') {
     throw new Error('Local tracking storage readiness could not be verified. Workspace startup remains paused.')
   }
-  // Backend diagnostics are not authority and are never reflected verbatim.
-  return {
-    ready: item.ready,
-    ...(!item.ready ? { issue: 'Local tracking storage is unavailable. Native authorization may be required; damaged storage cannot be reset here.' } : {}),
+  if (item.ready) return { ready: true }
+  // Render only fixed messages for known codes, never backend diagnostic text.
+  switch (item.issueCode) {
+    case 'authorization_required': return { ready: false, issue: 'QuickSave needs Keychain authorization to read the existing encryption key.' }
+    case 'missing_native_item': return { ready: false, issue: 'The QuickSave encryption-key item could not be found. No replacement key was created.' }
+    case 'invalid_native_item': return { ready: false, issue: 'The existing QuickSave encryption-key item has an invalid or unsupported format.' }
+    case 'different_workspace': return { ready: false, differentWorkspace: true, issue: 'The saved key is linked to a different workspace folder. This can happen if the folder was copied or recreated.' }
+    case 'missing_encrypted_state': return { ready: false, issue: 'The encrypted local workspace state is missing.' }
+    case 'state_does_not_match': return { ready: false, issue: 'The local workspace state does not match the saved encryption-key item.' }
+    case 'state_authentication_failed': return { ready: false, issue: 'The encrypted local workspace state failed its integrity check.' }
+    default: return { ready: false, issue: 'Local tracking storage is unavailable. Native authorization may be required; damaged storage cannot be reset here.' }
   }
 }
 
@@ -689,13 +701,16 @@ export function normalizeBatchStatus(value: unknown, operationId: string, planSe
     })) : [],
   }
 }
-export function normalizeDeletePreview(value: unknown, expected?: { providerId: string; bundleId: string; appId: string }): DeletePreview {
+export function normalizeDeletePreview(value: unknown, expected?: ActionParams['preview_delete']): DeletePreview {
   const item = record(value)
   if (!item) throw new Error('The native deletion preview is invalid. Request a new preview.')
   const providerId = requiredText(item.providerId)
-  const bundleId = requiredText(item.bundleId)
+  const entireApplication = item.entireApplication === true
+  const bundleId = entireApplication ? null : requiredText(item.bundleId)
+  if (entireApplication && item.bundleId != null) throw new Error('The deletion preview mixes application and backup scopes.')
   const appId = requiredText(item.appId)
-  if (expected && (expected.providerId !== providerId || expected.bundleId !== bundleId || expected.appId !== appId)) {
+  if (expected && (expected.providerId !== providerId || (expected.bundleId ?? null) !== bundleId
+    || expected.appId !== appId || (expected.entireApplication === true) !== entireApplication)) {
     throw new Error('The deletion preview belongs to a different backup scope.')
   }
   const dependentBundleCount = requiredCount(item.dependentBundleCount)
@@ -704,7 +719,7 @@ export function normalizeDeletePreview(value: unknown, expected?: { providerId: 
   }))
   if (dependentBundles.length > dependentBundleCount) throw new Error('The native deletion dependency counts do not match.')
   return {
-    previewId: requiredText(item.previewId), providerId, bundleId, appId,
+    previewId: requiredText(item.previewId), providerId, bundleId, appId, entireApplication,
     items: count(item.items) ?? count(item.fileCount) ?? null, bytes: count(item.logicalBytes) ?? null,
     dependentBundles, dependentBundleCount,
     physicalBytes: count(item.physicalBytes), packCount: count(item.packCount),
@@ -731,6 +746,11 @@ export function normalizeRestorePreview(value: unknown, expected?: RestorePlan):
   }))
   const conflictCount = item.conflictCount == null ? undefined : requiredCount(item.conflictCount)
   const blockingConflicts = item.blockingConflicts == null ? undefined : requiredCount(item.blockingConflicts)
+  const removalCount = item.removalCount == null ? undefined : requiredCount(item.removalCount)
+  if (removalCount && (!expected?.applyDeletionState || expected.mode !== 'replace' || expected.fileIds
+    || conflictCount === undefined || removalCount > conflictCount)) {
+    throw new Error('The native restore preview includes unexpected local removals.')
+  }
   if (conflictCount !== undefined && (conflicts.length > conflictCount || (blockingConflicts ?? 0) > conflictCount)) {
     throw new Error('The native restore conflict sample does not match its total inventory.')
   }
@@ -738,7 +758,7 @@ export function normalizeRestorePreview(value: unknown, expected?: RestorePlan):
     previewId: requiredText(item.previewId), files: requiredCount(item.files), bytes: requiredCount(item.bytes),
     conflicts,
     requiresOverwriteAcknowledgement: bool(item.requiresOverwriteAcknowledgement),
-    conflictCount, blockingConflicts,
+    conflictCount, blockingConflicts, removalCount,
     replacementCount: item.replacementCount == null ? undefined : requiredCount(item.replacementCount),
     metadataChangeCount: item.metadataChangeCount == null ? undefined : requiredCount(item.metadataChangeCount),
     expiresAt: text(item.expiresAt), summary: text(item.summary),
@@ -766,7 +786,7 @@ async function action<A extends Action>(name: A, params: ActionParams[A], signal
   // Clone the exact plan before awaiting consent. Execute receives only a one-use
   // ticket, never a replacement path, credential, subset, or dependency checkbox.
   const captured = captureParams(params)
-  if (['migrate_vault', 'setup_local_tracking', 'authorize_tracking_storage'].includes(name) && Object.keys(captured).length !== 0) {
+  if (['migrate_vault', 'setup_local_tracking', 'authorize_tracking_storage', 'reconnect_workspace'].includes(name) && Object.keys(captured).length !== 0) {
     throw new Error('Local vault actions accept no caller-supplied parameters.')
   }
   if ('fileIds' in captured && (!Array.isArray(captured.fileIds)
@@ -799,7 +819,10 @@ async function action<A extends Action>(name: A, params: ActionParams[A], signal
   if (name === 'download') {
     requiredText(captured.restorePreviewId)
     bool(captured.overwriteAcknowledgement)
-    if (Object.keys(captured).some((key) => !['restorePreviewId', 'overwriteAcknowledgement'].includes(key))) {
+    if (captured.deletionAcknowledgement !== undefined && captured.deletionAcknowledgement !== true) {
+      throw new Error('Invalid local deletion acknowledgement.')
+    }
+    if (Object.keys(captured).some((key) => !['restorePreviewId', 'overwriteAcknowledgement', 'deletionAcknowledgement'].includes(key))) {
       throw new Error('Download requires a frozen native restore preview, not a replacement restore plan.')
     }
   }
@@ -811,6 +834,7 @@ async function action<A extends Action>(name: A, params: ActionParams[A], signal
     && Object.keys(captured).some((key) => !['providerId', 'destination'].includes(key))) {
     throw new Error('Recovery export accepts only the provider and exact new external destination.')
   }
+  let approved = false
   try {
     if (signal?.aborted) throw new Error('The request was cancelled before native execution.')
     const prepared = record(await command('workspace_prepare', { action: name, params: captured }))
@@ -819,6 +843,7 @@ async function action<A extends Action>(name: A, params: ActionParams[A], signal
       throw new Error('The native confirmation did not return a valid ticket.')
     }
     if (signal?.aborted) throw new Error('The request was cancelled before native execution.')
+    approved = true
     return await command('workspace_execute', { ticketId })
   } catch (error) {
     // A backend error must never reflect transient credentials back into the UI.
@@ -829,7 +854,25 @@ async function action<A extends Action>(name: A, params: ActionParams[A], signal
       if (name === 'connect_oauth' && /native oauth.*not available/i.test(safeError(error))) {
         throw new Error('Native OAuth is not available in this runtime. No account was connected.')
       }
-      throw new Error('Connection was cancelled or could not be completed. Review the provider settings and try again.')
+      const reason = safeError(error)
+      if (reason === 'Native authorization canceled; no new access was granted' || signal?.aborted) {
+        throw new Error('Connection was cancelled.')
+      }
+      if (reason === 'Another native authorization is in progress; finish or cancel it first') {
+        throw new Error('Finish or cancel the other QuickSave approval dialog first.')
+      }
+      if (reason === 'Text contains unsupported display/control characters') {
+        throw new Error('Remove hidden characters or line breaks from the client ID and destination.')
+      }
+      if (reason === 'Provider setup requires the exact requested native destination') {
+        throw new Error('The folder differs from the native destination. Check the folder path and try again.')
+      }
+      if (reason === 'Provider destination approval failed' && captured.kind === 'google_drive') {
+        throw new Error('QuickSave could not approve the Drive folder. Enter a folder path, not a URL, or leave it blank for QuickSave.')
+      }
+      throw new Error(approved
+        ? 'QuickSave could not start the approved connection. Check Activity before retrying.'
+        : 'QuickSave could not prepare the connection approval. Check the provider fields and destination folder.')
     }
     throw error
   } finally {

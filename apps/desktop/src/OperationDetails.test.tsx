@@ -74,6 +74,20 @@ describe('bounded operation diagnostics', () => {
     expect(screen.queryByText('Source bytes read')).toBeNull()
     expect(screen.queryByRole('button')).toBeNull()
   })
+  it('explains fresh-start capture without claiming a resumable durable prefix', () => {
+    const item = normalizeActivity({ ...activity, diagnostics: { retry_storage: {
+      restart_only: true, checkpoint_saves: 44, checkpoint_deferred: 160,
+      captured_prefix_bytes: 1024, durable_prefix_bytes: null, waiting_on: 'checkpoint',
+    } } })
+    render(<OperationDetails item={item} />)
+    fireEvent.click(screen.getByText('Pipeline diagnostics'))
+    expect(screen.getByText('Fresh-start capture storage')).toBeTruthy()
+    expect(screen.getByText(/After failure, start a new Upload from the current selection/)).toBeTruthy()
+    expect(screen.getByText('Durable checkpoint writes')).toBeTruthy()
+    expect(screen.getByText('Checkpoint writes avoided')).toBeTruthy()
+    expect(screen.queryByText('Durable capture prefix bytes')).toBeNull()
+    expect(screen.getByText('Checkpoint work')).toBeTruthy()
+  })
   it.each([
     { format: 'quicksave-unix-capture-v4', policy: 'verified_remote_prefix', fresh_source_bytes: 1024,
       replay_local_bytes: 256, replay_remote_bytes: 0, cache_hits: 1, retained_disk_bytes: 512,
@@ -117,7 +131,9 @@ describe('bounded operation diagnostics', () => {
     const retry_storage = Object.fromEntries(Object.keys(retryStorageCounters).map((key) => [key, 0]))
     const { rerender } = render(<OperationDetails item={normalizeActivity({ ...activity, diagnostics: { retry_storage } })} />)
     for (const [label, unit] of Object.values(retryStorageCounters)) {
-      expect(screen.getByText(label).nextElementSibling?.textContent).toBe(unit === 'bytes' ? '0 B' : unit === 'ms' ? '0 ms' : '0')
+      expect(screen.getByText(label).nextElementSibling?.textContent).toBe(
+        unit === 'bytes' ? '0 B' : unit === 'ms' ? '0 ms' : unit === 'us' ? '0 µs' : '0',
+      )
     }
     expect(screen.queryByText('Reported resource waiting')).toBeNull()
     expect(screen.queryByText('Frozen disk limit (Windows)')).toBeNull()

@@ -15,6 +15,8 @@ mod plan;
 mod provider;
 mod restore;
 mod runtime;
+#[path = "windows/source_capture.rs"]
+mod source_capture;
 #[cfg(test)]
 mod tests;
 
@@ -25,15 +27,16 @@ use noland_rclone_adapter::{
     EphemeralRcloneSession, ProviderKind, TransferTuning, TransferWorkload,
 };
 use noland_restore::NativeRecoveryAuthority;
+use noland_state_agent::operation_manager::{CancelOutcome, OperationLane};
+use noland_state_agent::{AgentConfig, StateAgent};
 use noland_state_core::{
     AgentPaths, AppId, AppIdentity, BundleManifest, OperationProgress, OperationRecord, StateError,
 };
 use noland_state_db::StateDb;
 use noland_storage::{
-    clear_repository_activity, load_catalog, prepare_full_deletion_selected,
-    read_committed_manifest, repository_activities, write_guarded_ephemeral_session,
-    EphemeralSessionGuard, FullDeletionPlan, NativeCredentialSinkRegistration,
-    NativePrivateCredentialSink, RcloneStorage, RepositoryAccess, RepositoryGuard,
+    load_catalog, prepare_full_deletion_selected, read_committed_manifest,
+    write_guarded_ephemeral_session, EphemeralSessionGuard, FullDeletionPlan,
+    NativeCredentialSinkRegistration, NativePrivateCredentialSink, RcloneStorage, RepositoryAccess,
     SharedStorageProvider,
 };
 use plan::*;
@@ -57,7 +60,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, OnceCell, Semaphore};
+use tokio::sync::{mpsc, oneshot, OnceCell, Semaphore};
 use uuid::Uuid;
 
 type PublishGuard = Arc<dyn Fn() -> Result<()> + Send + Sync>;
@@ -70,8 +73,7 @@ pub fn native_capture_root_token(app: &str, root: &str) -> Result<String> {
     validate_id(root)?;
     Ok(logical_token(app, root))
 }
-const MAX_QUEUE: usize = 8;
-const MAX_ACTIVE: usize = 2;
+const MAX_ADMITTED: usize = 10;
 const MAX_SESSION: usize = 2 * 1024 * 1024;
 const MAX_REATTACH: usize = 16;
 
@@ -83,7 +85,6 @@ enum UploadPhase {
     ProviderSetup,
     LocalAdmission,
     VerifyDestination,
-    RecoverRepositoryClaims,
     ReserveRepository,
     LocalStaging,
     InheritedCatalog,
@@ -127,7 +128,10 @@ struct UploadLog(Option<Uuid>);
 
 impl UploadLog {
     fn for_plan(plan: &FrozenPlan) -> Self {
-        Self(matches!(&plan.work, Work::Upload { .. }).then_some(plan.operation))
+        Self(
+            matches!(&plan.work, Work::SourceUpload { .. } | Work::Upload { .. })
+                .then_some(plan.operation),
+        )
     }
 
     fn write(self, mut sink: impl Write, phase: UploadPhase, reason: UploadReason) {
@@ -215,33 +219,8 @@ impl UploadTiming {
 struct BoundRoot {
     spec: RootSpec,
     handle: SafeRoot,
-    scope: ScopeIds,
 }
 type NativeId = (u64, [u64; 2]);
-#[derive(Default)]
-struct ScopeIds {
-    directories: BTreeSet<NativeId>,
-    files: BTreeSet<NativeId>,
-}
-impl ScopeIds {
-    fn from_root(root: &SafeRoot) -> Result<Self> {
-        let mut scope = Self::default();
-        let id = root.identity()?;
-        scope.directories.insert((id.device, id.file_id));
-        for entry in root.metadata_entries()? {
-            let id = (entry.stamp.device, entry.stamp.file_id);
-            if entry.kind == EntryKind::Directory {
-                scope.directories.insert(id);
-            } else if entry.kind == EntryKind::File {
-                scope.files.insert(id);
-            }
-        }
-        Ok(scope)
-    }
-    fn overlaps(&self, other: &Self) -> bool {
-        !self.directories.is_disjoint(&other.directories) || !self.files.is_disjoint(&other.files)
-    }
-}
 struct SoftwareBinding {
     id: String,
     app: AppId,
@@ -250,9 +229,6 @@ struct SoftwareBinding {
     identity: Option<AppIdentity>,
     identity_fingerprint: String,
     roots: Vec<Arc<BoundRoot>>,
-    // Metadata browse projection only. Never execution/root authority.
-    index: Vec<Value>,
-    index_revision: String,
     source_revision: Option<String>,
 }
 struct PrivateAccess {
@@ -276,11 +252,6 @@ struct Preview {
     frozen: crate::catalog_control::FrozenFullDeletionPlan,
     created: Instant,
 }
-struct PublicationProof {
-    guard: PublishGuard,
-    roots: Vec<RootSpec>,
-    capture: Option<Weak<capture::PreparedCaptureReceipt>>,
-}
 struct Job {
     plan: Arc<FrozenPlan>,
     access: Arc<PrivateAccess>,
@@ -291,23 +262,19 @@ struct Job {
 }
 
 struct Inner {
-    db: StateDb,
+    source: StateAgent,
     paths: AgentPaths,
     instance: Uuid,
-    state: Arc<PrivateDirectory>,
     plans: SafeRoot,
     _data: SafeRoot,
     _home: SafeRoot,
     _owner: lock::EngineOwner,
-    repository: tokio::sync::Mutex<()>,
     software: Mutex<BTreeMap<String, Arc<SoftwareBinding>>>,
     metadata_indices: Mutex<metadata_index::IndexState>,
     reattached: Mutex<HashMap<Uuid, Reattachment>>,
     // Only the exact authenticated restart entry point installs these entries.
     original_capture_retries: Mutex<BTreeMap<Uuid, Option<Value>>>,
     previews: Mutex<HashMap<Uuid, Preview>>,
-    active: Mutex<HashMap<Uuid, Arc<AtomicBool>>>,
-    proofs: Mutex<HashMap<Uuid, PublicationProof>>,
     captures: Mutex<BTreeMap<Uuid, (String, Weak<capture::PreparedCaptureReceipt>)>>,
     completion: Mutex<completion::CompletionState>,
     catalog: Mutex<catalog::CatalogState>,
@@ -323,11 +290,23 @@ struct Inner {
     finalization_failed: Arc<AtomicBool>,
 }
 
+// Native Windows handle/provider adapters access the source-owned database.
+// There is no second database connection owner or startup recovery loop.
+impl std::ops::Deref for Inner {
+    type Target = StateAgent;
+
+    fn deref(&self) -> &Self::Target {
+        &self.source
+    }
+}
+
 /// Joined bounded native owner. No Debug/serde exposes keys, source paths,
 /// provider configuration or callable native consent capabilities.
 pub struct NativeEngine {
     inner: Arc<Inner>,
-    sender: mpsc::Sender<Job>,
+    executor: tokio::runtime::Handle,
+    admission: Mutex<()>,
+    shutdown: Mutex<Option<oneshot::Sender<()>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     workspace: Option<WorkspaceStore>,
 }
@@ -372,48 +351,37 @@ impl NativeEngine {
         ] {
             ensure_private_directory(directory)?;
         }
-        let state = Arc::new(PrivateDirectory::open(&paths.state_root)?);
         let state_root = SafeRoot::open(&paths.state_root)?;
         state_root.create_dir("native-plans")?;
         let plans = SafeRoot::open(&paths.state_root.join("native-plans"))?;
-        let db = StateDb::open_native(&paths.db_path).map_err(source_error)?;
-        ensure!(
-            db.integrity_check().map_err(source_error)? == "ok",
-            "native SQLite integrity check failed"
-        );
-        // The held native owner proves old local execution stopped, not that an
-        // unacknowledged remote request settled. Repository claims remain intact.
-        let unfinished = db.unfinished_operations().map_err(source_error)?;
-        ensure!(
-            unfinished.len() <= 1024,
-            "native recovery journal exceeds its bound"
-        );
-        for mut operation in unfinished {
-            if operation.state == "INTERRUPTED" {
-                continue;
-            }
-            operation.state = "INTERRUPTED".into();
-            operation.updated_at = chrono::Utc::now();
-            operation.last_error = Some("Native execution stopped; reattach fresh native access to the original authenticated plan.".into());
-            db.upsert_operation(&operation).map_err(source_error)?;
-        }
+        let source = StateAgent::boot(AgentConfig {
+            instance_id: instance,
+            image_id: "quicksave-native-windows".into(),
+            paths: paths.clone(),
+            home: home.to_path_buf(),
+            user: "native-host".into(),
+            native_host: true,
+            converge_complete_backups: false,
+            capture_exclusions: vec![data_dir.to_path_buf()],
+        })
+        .map_err(source_error)?;
+        // The native owner is already held. The shared native-host recovery
+        // preserves repository claims and restore artifacts; it neither starts
+        // observers/procfs discovery nor replays unsigned filesystem journals.
+        source.recover().map_err(source_error)?;
         let inner = Arc::new(Inner {
-            db,
+            source,
             paths,
             instance,
-            state,
             plans,
             _data: data,
             _home: home_handle,
             _owner: owner,
-            repository: tokio::sync::Mutex::new(()),
             software: Mutex::new(BTreeMap::new()),
             metadata_indices: Mutex::new(metadata_index::IndexState::default()),
             reattached: Mutex::new(HashMap::new()),
             original_capture_retries: Mutex::new(BTreeMap::new()),
             previews: Mutex::new(HashMap::new()),
-            active: Mutex::new(HashMap::new()),
-            proofs: Mutex::new(HashMap::new()),
             captures: Mutex::new(BTreeMap::new()),
             completion: Mutex::new(completion::CompletionState::default()),
             catalog: Mutex::new(catalog::CatalogState::default()),
@@ -428,7 +396,7 @@ impl NativeEngine {
             stopping: AtomicBool::new(false),
             finalization_failed: Arc::new(AtomicBool::new(false)),
         });
-        let (sender, receiver) = mpsc::channel(MAX_QUEUE);
+        let (shutdown, receiver) = oneshot::channel();
         let native = Arc::clone(&inner);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
@@ -441,27 +409,46 @@ impl NativeEngine {
                     .build();
                 let runtime = match runtime {
                     Ok(runtime) => {
-                        let _ = ready_tx.send(true);
+                        let _ = ready_tx.send(Some(runtime.handle().clone()));
                         runtime
                     }
                     Err(_) => {
-                        let _ = ready_tx.send(false);
+                        let _ = ready_tx.send(None);
                         return;
                     }
                 };
-                runtime.block_on(work_loop(native, receiver));
-                // Runtime teardown joins all blocking tasks after work_loop has
-                // joined admitted jobs and every owned capture/packing thread.
+                runtime.block_on(async {
+                    let mut expiry = tokio::time::interval(Duration::from_secs(60));
+                    tokio::pin!(receiver);
+                    loop {
+                        tokio::select! {
+                            _ = &mut receiver => break,
+                            _ = expiry.tick() => {
+                                if let Ok(mut pending) = native.reattached.lock() {
+                                    pending.retain(|_, entry| entry.created.elapsed() < Duration::from_secs(60));
+                                }
+                            }
+                        }
+                    }
+                    for operation in native.operations.running_snapshots() {
+                        native.operations.cancel(operation.operation_id);
+                    }
+                    native.operations.wait_idle().await;
+                });
+                // Source running leases include blocking workers and terminal
+                // callbacks. Runtime teardown joins their supervisors.
             })?;
-        if ready_rx.recv()? != true {
+        let Some(executor) = ready_rx.recv()? else {
             worker
                 .join()
                 .map_err(|_| anyhow::anyhow!("native Windows engine worker panicked"))?;
             bail!("native Windows engine runtime could not initialize");
-        }
+        };
         Ok(Self {
             inner,
-            sender,
+            executor,
+            admission: Mutex::new(()),
+            shutdown: Mutex::new(Some(shutdown)),
             worker: Mutex::new(Some(worker)),
             workspace: None,
         })
@@ -730,95 +717,29 @@ impl NativeEngine {
                         .map(|r| &r.spec)
                         .eq(specs.iter().map(|(s, _)| s))
             }) {
-                // Same native identities/scope: reuse the actual metadata index.
+                // Same native identities and approval: retain the pinned handles.
                 return Ok(());
             }
         }
-        let mut bound = Vec::new();
-        let mut index = Vec::new();
-        let mut index_path_bytes = 0usize;
+        let mut bound = Vec::with_capacity(specs.len());
         let mut ids = BTreeSet::new();
-        // The private tree is ours to inspect. Never walk a manually selected
-        // file's parent or unrelated siblings merely to test overlap.
-        let internal = ScopeIds::from_root(&self.inner._data)?;
+        let private = self
+            .inner
+            .paths
+            .state_root
+            .parent()
+            .and_then(Path::parent)
+            .context("native private root missing")?;
         for (spec, handle) in specs {
             ensure!(ids.insert(spec.id.clone()), "duplicate native root ID");
-            let mut scope = ScopeIds::default();
-            if let Some(leaves) = &spec.allowed_files {
-                // Never enumerate a manual file's parent or unrelated siblings.
-                for leaf in leaves {
-                    index_path_bytes = index_path_bytes
-                        .checked_add(leaf.len())
-                        .filter(|size| *size <= 32 * 1024 * 1024)
-                        .context("native metadata index path memory bound exceeded")?;
-                    let (_, stamp) = handle.read_file(leaf)?;
-                    scope.files.insert((stamp.device, stamp.file_id));
-                    index.push(file_item(&spec.logical, leaf, "file", stamp.size)?);
-                    ensure!(
-                        index.len() <= MAX_FILES,
-                        "native manual file index exceeds its bound"
-                    );
-                }
-            } else {
-                let root_id = handle.identity()?;
-                scope.directories.insert((root_id.device, root_id.file_id));
-                for entry in handle.metadata_entries()? {
-                    index_path_bytes = index_path_bytes
-                        .checked_add(entry.relative_path.len())
-                        .filter(|size| *size <= 32 * 1024 * 1024)
-                        .context("native metadata index path memory bound exceeded")?;
-                    let kind = match entry.kind {
-                        EntryKind::File => "file",
-                        EntryKind::Directory => "directory",
-                        EntryKind::Symlink => "symlink",
-                    };
-                    index.push(file_item(
-                        &spec.logical,
-                        &entry.relative_path,
-                        kind,
-                        entry.stamp.size,
-                    )?);
-                    let id = (entry.stamp.device, entry.stamp.file_id);
-                    if entry.kind == EntryKind::Directory {
-                        scope.directories.insert(id);
-                    } else if entry.kind == EntryKind::File {
-                        scope.files.insert(id);
-                    }
-                    ensure!(
-                        index.len() <= MAX_FILES,
-                        "native metadata index exceeds its bound"
-                    );
-                }
-            }
-            let native_root = (spec.identity.device, spec.identity.file_id);
             ensure!(
-                !internal.directories.contains(&native_root) && !scope.overlaps(&internal),
-                "approved source scope overlaps QuickSave private data or its native file aliases"
+                !metadata_index::scope_overlaps(&spec.path, spec.allowed_files.as_ref(), private)?,
+                "approved source scope overlaps QuickSave private data"
             );
-            for prior in &bound {
-                let prior: &Arc<BoundRoot> = prior;
-                let prior_root = (prior.spec.identity.device, prior.spec.identity.file_id);
-                ensure!(
-                    !scope.overlaps(&prior.scope)
-                        && !(spec.allowed_files.is_some()
-                            && prior.scope.directories.contains(&native_root))
-                        && !(prior.spec.allowed_files.is_some()
-                            && scope.directories.contains(&prior_root)),
-                    "approved native root/file scopes overlap"
-                );
-            }
-            bound.push(Arc::new(BoundRoot {
-                spec,
-                handle,
-                scope,
-            }));
+            metadata_index::check_overlap(&bound, &spec.path, spec.allowed_files.as_ref())?;
+            bound.push(Arc::new(BoundRoot { spec, handle }));
         }
-        index.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-        let index_revision = noland_storage::compact_json_hash(&index).map_err(source_error)?;
         let app = AppId(app);
-        if let Some(identity) = &source_identity {
-            self.inner.db.upsert_app(identity).map_err(source_error)?;
-        }
         self.inner.software.lock().map_err(poison)?.insert(
             id.clone(),
             Arc::new(SoftwareBinding {
@@ -829,19 +750,10 @@ impl NativeEngine {
                 identity: source_identity,
                 identity_fingerprint,
                 roots: bound,
-                index,
-                index_revision,
                 source_revision,
             }),
         );
         Ok(())
-    }
-
-    pub async fn software_files(&self, params: &Value) -> Result<Value> {
-        let binding = self.binding(params)?;
-        let mut value = indexed_page(&binding.index, params, &binding.index_revision)?;
-        value["contentState"] = json!("metadata_index_not_capture_authority");
-        Ok(value)
     }
 
     pub async fn probe(&self, access: &ProviderAccess) -> Result<Value> {
@@ -876,7 +788,8 @@ impl NativeEngine {
         use crate::drive_folder;
         use ProviderProbeFailure as Failure;
 
-        let fields = drive_folder::authorize_scope(self.workspace.as_ref(), access, guard.as_ref())?;
+        let fields =
+            drive_folder::authorize_scope(self.workspace.as_ref(), access, guard.as_ref())?;
         self.preflight().await.map_err(probe_preflight_failure)?;
         let _slot = self
             .inner
@@ -901,17 +814,20 @@ impl NativeEngine {
         let fence = session.provider.check.clone();
         let check = || fence().map_err(anyhow::Error::from);
         let authorized = || check().is_ok();
-        let result = drive_folder::prepare_setup(
-            &check,
-            || {
-                session
-                    .provider
-                    .inner
-                    .ensure_approved_destination(fields.options(), &authorized)
-            },
-            || probe_repository(&session.provider, &private.master, &private.provider),
-            || session.provider.inner.prepare_verified_empty_destination(&authorized),
-        )
+        let result = async {
+            session
+                .provider
+                .inner
+                .ensure_approved_destination(fields.options(), &authorized)
+                .await
+                .map_err(drive_folder::setup_error)?;
+            crate::provider_probe::probe_writable_destination(
+                &session.provider.inner,
+                &private.provider,
+            )
+            .await
+            .map_err(anyhow::Error::from)
+        }
         .await;
         session
             .finalize()
@@ -974,64 +890,11 @@ impl NativeEngine {
 
     pub async fn upload_guarded(
         &self,
-        access: ProviderAccess,
-        selection: Value,
-        guard: PublishGuard,
+        _access: ProviderAccess,
+        _selection: Value,
+        _guard: PublishGuard,
     ) -> Result<Value> {
-        guard()?;
-        self.preflight().await?;
-        ensure!(
-            !access.read_only,
-            "provider is read-only; native write authority is required"
-        );
-        let _submission = self.inner.submission.lock().await;
-        let id = operation_id(&selection)?;
-        let private = self.private_access(&access, Some(id))?;
-        let binding = self.binding(&selection)?;
-        ensure!(
-            binding.identity.is_some(),
-            "manual sources require native selected-node capture and an authenticated receipt"
-        );
-        let files = freeze_files(&binding, &selection)?;
-        let coverage = capture_coverage(&selection)?;
-        ensure!(coverage != NativeCoverage::FullApprovedScope,
-            "full native upload requires the original Rust full-scope authority and actual source-capture receipt");
-        let (metadata, complete_approved_scope) = freeze_metadata(&binding, &files, coverage)?;
-        guard()?;
-        let plan = FrozenPlan {
-            version: 1,
-            api: 22,
-            operation: id,
-            instance: self.inner.instance,
-            provider: private.provider.clone(),
-            storage: private.session.root_cache_key(),
-            created_at: chrono::Utc::now(),
-            work: Work::Upload {
-                software: binding.id.clone(),
-                software_instance_id: binding.instance.clone(),
-                app: binding.app.clone(),
-                name: binding.name.clone(),
-                source_identity: binding.identity.clone(),
-                roots: binding.roots.iter().map(|r| r.spec.clone()).collect(),
-                snapshot: bounded_text(
-                    selection["captureSource"]["snapshotIdentity"]
-                        .as_str()
-                        .context("tracker snapshotIdentity is required")?,
-                    512,
-                )?,
-                files,
-                metadata,
-                complete_approved_scope,
-                coverage,
-                capture_scope: None,
-                capture_origin: None,
-                full_snapshot: None,
-                reuse_epoch: None,
-                bundle: Uuid::new_v4(),
-                commit: Uuid::new_v4(),
-            },
-        };
-        self.submit(plan, private, Some(guard))
+        bail!("fresh uploads require the current native capture controller; prepare and approve a new capture")
     }
 
     pub async fn upload_captured_guarded(
@@ -1062,9 +925,7 @@ impl NativeEngine {
         let coverage = capture_coverage(&selection)?;
         if binding.identity.is_none() {
             ensure!(
-                coverage == NativeCoverage::SelectedNodes
-                    && selection["appId"] == binding.instance
-                    && selection["sourceIdentity"].is_null(),
+                selection["appId"] == binding.instance && selection["sourceIdentity"].is_null(),
                 "manual source capture requires its exact selected-node namespace"
             );
         }
@@ -1095,16 +956,50 @@ impl NativeEngine {
             metadata["workId"] == scope.work_id,
             "native capture work identity changed"
         );
-        let (files, metadata, full_snapshot) =
-            capture::freeze(&binding, &scope, controller.as_ref(), &private.provider)?;
-        ensure!(
-            full_snapshot.is_some() == (coverage == NativeCoverage::FullApprovedScope),
-            "native complete coverage lacks its actual frozen full-scope proof"
-        );
-        let reuse_epoch = controller.reuse_epoch(&scope)?;
-        if let Some(epoch) = &reuse_epoch {
-            bounded_text(epoch, 512)?;
-        }
+        use noland_state_agent::native_host::NativeSelection;
+        let identity = binding
+            .identity
+            .clone()
+            .unwrap_or_else(|| AppIdentity::new(binding.app.clone(), &binding.name));
+        self.inner
+            .native_register_for_child(
+                identity,
+                binding
+                    .roots
+                    .iter()
+                    .map(|root| root.spec.approved_root())
+                    .collect(),
+                Some(id),
+            )
+            .map_err(source_error)?;
+        let install = if selection["_useCurrentDatabaseSelection"] == true {
+            crate::capture_control::install_from_current_index
+        } else {
+            crate::capture_control::install
+        };
+        let keys = install(
+            &self.inner,
+            id,
+            &binding.app,
+            scope.clone(),
+            controller.clone(),
+        )?;
+        let native = NativeSelection {
+            version: 1,
+            file_keys: Some(keys),
+            roots_fingerprint: self
+                .inner
+                .native_binding_fingerprint(&binding.app)
+                .map_err(source_error)?,
+            destination: None,
+            destination_identity: None,
+            snapshot_identity: Some(scope.metadata_identity.clone()),
+            expected_files: None,
+            capture_scope: Some(scope.clone()),
+            coverage,
+            software_instance_id: Some(binding.instance.clone()),
+        };
+        guard()?;
         let plan = FrozenPlan {
             version: 1,
             api: 22,
@@ -1113,35 +1008,27 @@ impl NativeEngine {
             provider: private.provider.clone(),
             storage: private.session.root_cache_key(),
             created_at: chrono::Utc::now(),
-            work: Work::Upload {
+            work: Work::SourceUpload {
                 software: binding.id.clone(),
                 software_instance_id: binding.instance.clone(),
                 app: binding.app.clone(),
                 name: binding.name.clone(),
                 source_identity: binding.identity.clone(),
                 roots: binding.roots.iter().map(|root| root.spec.clone()).collect(),
-                snapshot: scope.metadata_identity.clone(),
-                files,
-                metadata,
-                complete_approved_scope: coverage == NativeCoverage::FullApprovedScope,
-                coverage,
-                capture_scope: Some(scope),
-                capture_origin: Some(CaptureOrigin {
-                    generation: selection["generation"]
-                        .as_u64()
-                        .context("actual native capture generation is missing")?,
-                    automatic: selection["automatic"]
-                        .as_bool()
-                        .context("actual native capture automatic/manual scope is missing")?,
-                    authorization: selection["authorization"].clone(),
-                }),
-                full_snapshot,
-                reuse_epoch,
-                bundle: Uuid::new_v4(),
-                commit: Uuid::new_v4(),
+                scope,
+                origin: CaptureOrigin::from_work(&selection)?,
             },
         };
-        self.submit_with_controller(plan, private, Some(guard), Some(controller))
+        check_access(&plan, &private, self.inner.instance)?;
+        self.enqueue(
+            Arc::new(plan),
+            private,
+            Some(guard),
+            false,
+            Some(controller),
+            None,
+            Some(native),
+        )
     }
 
     pub async fn download(&self, _access: ProviderAccess, _selection: Value) -> Result<Value> {
@@ -1155,42 +1042,56 @@ impl NativeEngine {
             "provider is read-only; deletion requires native write authority"
         );
         let _submission = self.inner.submission.lock().await;
+        let app = AppId(app_identifier(&selection, "appId")?);
+        let bundle = if selection["entireApplication"] == true {
+            ensure!(
+                selection.get("bundleId").is_none(),
+                "Choose an application or an exact backup"
+            );
+            None
+        } else {
+            Some(parse_uuid(&selection, "bundleId")?)
+        };
         let id = Uuid::new_v4();
         let private = self.private_access(access, Some(id))?;
         let session = self.session(&private, None, Arc::new(AtomicBool::new(false)), true)?;
-        let owner = owner(&private.master, self.inner.instance);
-        let result = async {
-            let _repository = self.inner.repository.lock().await;
-            let _local = self.inner.state.lock("repository-admission.lock")?;
-            // Reuses original authenticated lease semantics; no time-based expiry.
-            recover_own_claims(
-                &session.provider,
-                &private.master,
-                self.inner.instance,
-                &owner,
-            )
-            .await?;
-            let lease = RepositoryGuard::acquire_for_instance(
-                &session.provider,
-                &private.master,
-                id,
-                &owner,
-                self.inner.instance,
-                RepositoryAccess::Exclusive,
-            )
-            .await
+        let owner = self
+            .inner
+            .native_repository_owner(&private.master)
             .map_err(source_error)?;
-            let result = prepare_full_deletion_selected(
-                &session.provider,
-                &private.master,
-                &[(
-                    AppId(app_identifier(&selection, "appId")?),
-                    parse_uuid(&selection, "bundleId")?,
-                )],
-                id,
-                &owner,
-            )
-            .await
+        let result = async {
+            let lease = self
+                .inner
+                .native_repository_admission(
+                    &session.provider,
+                    &private.master,
+                    id,
+                    RepositoryAccess::Exclusive,
+                )
+                .await
+                .map_err(source_error)?;
+            let result = match bundle {
+                Some(bundle) => {
+                    prepare_full_deletion_selected(
+                        &session.provider,
+                        &private.master,
+                        &[(app.clone(), bundle)],
+                        id,
+                        &owner,
+                    )
+                    .await
+                }
+                None => {
+                    noland_storage::prepare_application_deletion(
+                        &session.provider,
+                        &private.master,
+                        &std::collections::BTreeSet::from([app.clone()]),
+                        id,
+                        &owner,
+                    )
+                    .await
+                }
+            }
             .map_err(source_error);
             let release = lease.release().await.map_err(source_error);
             let plan = result?;
@@ -1199,10 +1100,21 @@ impl NativeEngine {
         }
         .await;
         let plan = session.finish(result)?;
-        let requested = vec![crate::catalog_control::DeletionSelection {
-            app_id: app_identifier(&selection, "appId")?,
-            bundle_id: parse_uuid(&selection, "bundleId")?.to_string(),
-        }];
+        let requested = match bundle {
+            Some(bundle) => vec![crate::catalog_control::DeletionSelection {
+                app_id: app.to_string(),
+                bundle_id: bundle.to_string(),
+            }],
+            None => plan
+                .targets
+                .iter()
+                .filter(|target| target.deletion.app_id == app)
+                .map(|target| crate::catalog_control::DeletionSelection {
+                    app_id: app.to_string(),
+                    bundle_id: target.deletion.bundle_id.to_string(),
+                })
+                .collect(),
+        };
         let frozen = deletion::projection(&plan, &requested)?;
         let result = deletion::summary(&private.provider, &plan, &frozen)?;
         catalog::remember_requested(&self.inner, &private, &plan, requested)?;
@@ -1338,8 +1250,16 @@ impl NativeEngine {
             .operation_monitoring_snapshot(id)
             .map_err(source_error)?
             .context("native operation not found")?;
-        let operation = &snapshot.operation;
-        let running = self.inner.active.lock().map_err(poison)?.contains_key(&id);
+        self.monitor_activity(&snapshot.operation, snapshot.progress)
+    }
+
+    fn monitor_activity(
+        &self,
+        operation: &OperationRecord,
+        progress: Option<OperationProgress>,
+    ) -> Result<Value> {
+        let id = operation.operation_id;
+        let running = self.inner.operations.is_running(id);
         let terminal = matches!(
             operation.state.as_str(),
             "COMPLETED" | "FAILED" | "CANCELLED" | "INTERRUPTED"
@@ -1363,10 +1283,10 @@ impl NativeEngine {
             _ => bail!("unknown native operation kind"),
         };
         let software = self.inner.software.lock().map_err(poison)?;
-        let record_id = snapshot
-            .progress
+        let record_id = progress
             .as_ref()
-            .and_then(|progress| progress.detail_json["native_software_id"].as_str());
+            .and_then(|progress| progress.detail_json["native_software_id"].as_str())
+            .or_else(|| operation.detail_json["native_software_id"].as_str());
         let binding = record_id.and_then(|id| software.get(id));
         let mut value = json!({
             "id":id,"kind":kind,"state":state,
@@ -1375,19 +1295,25 @@ impl NativeEngine {
             }),
             "softwareId":binding.map(|b| b.id.as_str()),
             "canCancel":running && !terminal,
-            "canRetry":!running && !self.inner.finalization_failed.load(Ordering::Acquire)
+            "canRetry":kind != "upload" && !running && !self.inner.finalization_failed.load(Ordering::Acquire)
                 && matches!(state, "failed"|"cancelled"|"interrupted"),
             "startedAt":operation.created_at,
             "finishedAt":if !running && terminal {Some(operation.updated_at)} else {None},
             "error":if matches!(state, "failed"|"interrupted") {
-                Some("Native storage work stopped. Reattach fresh authorized access to its original frozen plan; retained artifacts are not automatically removed.")
+                Some("Native storage work stopped. Review the current selection before starting new work.")
             } else {None},
         });
-        if let Some(progress) = snapshot.progress {
-            if let Some(diagnostics) = crate::operation_control::operation_diagnostics(&progress.detail_json) {
+        if let Some(progress) = progress {
+            if let Some(diagnostics) =
+                crate::operation_control::operation_diagnostics(&progress.detail_json)
+            {
                 value["diagnostics"] = serde_json::to_value(diagnostics)?;
             }
-            value["providerId"] = progress.detail_json["native_provider_id"].clone();
+            value["providerId"] = progress
+                .detail_json
+                .get("native_provider_id")
+                .unwrap_or(&operation.detail_json["provider_id"])
+                .clone();
             value["phase"] = json!(safe_phase(&progress.phase));
             if progress.unit.as_deref() == Some("files") {
                 value["completedFiles"] = json!(progress.completed_units);
@@ -1411,28 +1337,34 @@ impl NativeEngine {
         Ok(value)
     }
 
+    pub fn group_store(&self) -> crate::NativeGroupStore {
+        crate::NativeGroupStore::new(self.inner.db.clone())
+    }
+
+    pub fn operation_manager(&self) -> crate::OperationManager {
+        self.inner.operations.clone()
+    }
+
+    pub async fn wait_stopped(&self, id: Uuid) {
+        self.inner.operations.wait_stopped(id).await;
+    }
+
     pub async fn recent(&self) -> Result<Vec<Value>> {
-        let records = self
-            .inner
+        self.inner
             .db
-            .recent_matching_operations(None, 50)
-            .map_err(source_error)?;
-        let mut values = Vec::with_capacity(records.len());
-        for record in records {
-            values.push(self.status(&record.operation_id.to_string()).await?);
-        }
-        Ok(values)
+            .recent_operation_progress(50)
+            .map_err(source_error)?
+            .into_iter()
+            .map(|(operation, progress)| self.monitor_activity(&operation, progress))
+            .collect()
     }
 
     pub async fn cancel(&self, id: &str) -> Result<Value> {
         let id = Uuid::parse_str(id).context("invalid operation ID")?;
-        {
-            let active = self.inner.active.lock().map_err(poison)?;
-            active
-                .get(&id)
-                .context("native operation is not running")?
-                .store(true, Ordering::Release);
-        }
+        ensure!(
+            self.inner.operations.cancel(id) != CancelOutcome::NotRunning,
+            "native operation is not running"
+        );
         self.status(&id.to_string()).await
     }
 
@@ -1460,11 +1392,15 @@ impl NativeEngine {
         let id = Uuid::parse_str(id).context("invalid operation ID")?;
         let _submission = self.inner.submission.lock().await;
         ensure!(
-            !self.inner.active.lock().map_err(poison)?.contains_key(&id),
+            !self.inner.operations.is_running(id),
             "native operation is still owned by a worker"
         );
         let private = self.private_access(&access, Some(id))?;
         let plan = self.inner.read_plan(id, &private.master)?;
+        ensure!(
+            !matches!(plan.work, Work::SourceUpload { .. }),
+            "fresh source captures require current approved selections and a new operation ID"
+        );
         check_access(&plan, &private, self.inner.instance)?;
         ensure!(
             matches!(
@@ -1472,7 +1408,7 @@ impl NativeEngine {
                 Work::Upload {
                     capture_scope: Some(_),
                     ..
-                }
+                } | Work::SourceUpload { .. }
             ) == controller.is_some(),
             "metadata-captured retry requires reattaching its original native capture controller"
         );
@@ -1508,12 +1444,7 @@ impl NativeEngine {
     pub fn original_capture_retryable(&self, operation: Uuid) -> Result<bool> {
         Ok(!self.inner.stopping.load(Ordering::Acquire)
             && !self.inner.finalization_failed.load(Ordering::Acquire)
-            && !self
-                .inner
-                .active
-                .lock()
-                .map_err(poison)?
-                .contains_key(&operation)
+            && !self.inner.operations.is_running(operation)
             && self
                 .inner
                 .db
@@ -1521,27 +1452,47 @@ impl NativeEngine {
                 .map_err(source_error)?
                 .is_some_and(|row| {
                     row.kind == "backup"
-                        && matches!(row.state.as_str(), "FAILED" | "CANCELLED" | "INTERRUPTED")
+                        && row.detail_json["native_source_capture_v1"] != true
+                        && noland_state_agent::rpc_handler::is_capture_retry_state(&row.state)
                 }))
     }
 
     /// Credential-free availability hint only. A completed DB row cannot
     /// replace the independently authenticated completion/drain receipts.
     pub fn original_windows_completion_ready(&self, operation: Uuid) -> Result<bool> {
-        Ok(!self.inner.stopping.load(Ordering::Acquire)
-            && !self.inner.finalization_failed.load(Ordering::Acquire)
-            && !self
-                .inner
-                .active
-                .lock()
-                .map_err(poison)?
-                .contains_key(&operation)
-            && self
-                .inner
-                .db
-                .get_operation(operation)
-                .map_err(source_error)?
-                .is_some_and(|row| row.kind == "backup" && row.state == "COMPLETED"))
+        Ok(self.completed_backup(operation)?.is_some())
+    }
+
+    fn completed_backup(&self, operation: Uuid) -> Result<Option<OperationRecord>> {
+        if self.inner.stopping.load(Ordering::Acquire)
+            || self.inner.finalization_failed.load(Ordering::Acquire)
+            || self.inner.operations.is_running(operation)
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .inner
+            .db
+            .projected_operation(operation, true)
+            .map_err(source_error)?
+            .filter(|row| row.kind == "backup" && row.state == "COMPLETED"))
+    }
+
+    pub fn windows_capture_lookup(&self, operation: Uuid) -> Result<Option<Value>> {
+        Ok(self
+            .inner
+            .db
+            .projected_operation(operation, true)
+            .map_err(source_error)?
+            .and_then(|mut row| {
+                row.detail_json.get_mut("source_capture").map(|keys| {
+                    if row.state == "COMPLETED" {
+                        keys.take()
+                    } else {
+                        Value::Null
+                    }
+                })
+            }))
     }
 
     /// Recover an already-published capture, with no worker admission, pack
@@ -1554,18 +1505,20 @@ impl NativeEngine {
         guard: PublishGuard,
     ) -> Result<Arc<dyn quicksave_tracking::NativeCaptureReceipt>> {
         guard()?;
-        self.preflight().await?;
-        ensure!(
-            self.original_windows_completion_ready(operation)?,
-            "Original Windows capture is not stopped and completed"
-        );
+        let row = self
+            .completed_backup(operation)?
+            .context("Original Windows capture is not stopped and completed")?;
         original.revalidate()?;
         let seal = original
             .accepted_receipt()?
             .context("Completed Windows capture has no accepted original Tracker receipt")?;
         let mut private = self.private_access(&access, Some(operation))?;
+        if row.detail_json["source_capture"].is_object() {
+            return self.recover_source_capture(private, row, original, guard, &seal);
+        }
         let plan = Arc::new(self.inner.read_plan(operation, &private.master)?);
         check_access(&plan, &private, self.inner.instance)?;
+        self.preflight().await?;
         verify_original_tracker_plan(&plan, &original.work()?)?;
         let Work::Upload {
             software,
@@ -1580,7 +1533,7 @@ impl NativeEngine {
             unreachable!()
         };
         check_roots(roots)?;
-        let evidence = read_accepted_capture_evidence(&self.inner, &plan, &seal)?;
+        let evidence = read_accepted_capture_evidence(&self.inner, &plan, &seal, None)?;
         let source_auth = &evidence["sourceExpectedManifestAuth"];
         let stop = Arc::new(AtomicBool::new(false));
         let read = self.inner.reads.acquire().await?;
@@ -1707,7 +1660,7 @@ impl NativeEngine {
         guard()?;
         let mut retries = self.inner.original_capture_retries.lock().map_err(poison)?;
         ensure!(
-            retries.len() < MAX_QUEUE + MAX_ACTIVE && !retries.contains_key(&operation),
+            retries.len() < MAX_ADMITTED && !retries.contains_key(&operation),
             "Original Windows retry registration is already owned or at capacity"
         );
         retries.insert(operation, accepted);
@@ -1717,6 +1670,7 @@ impl NativeEngine {
             Some(guard),
             true,
             Some(controller),
+            None,
             None,
         );
         if result.is_err() {
@@ -1765,6 +1719,7 @@ impl NativeEngine {
             true,
             attachment.controller,
             None,
+            None,
         )
     }
 
@@ -1775,9 +1730,12 @@ impl NativeEngine {
     }
 
     fn join(&self) -> Result<()> {
-        self.inner.stopping.store(true, Ordering::Release);
-        for stop in self.inner.active.lock().map_err(poison)?.values() {
-            stop.store(true, Ordering::Release);
+        {
+            let _admission = self.admission.lock().map_err(poison)?;
+            self.inner.stopping.store(true, Ordering::Release);
+            if let Some(shutdown) = self.shutdown.lock().map_err(poison)?.take() {
+                let _ = shutdown.send(());
+            }
         }
         self.inner.reattached.lock().map_err(poison)?.clear();
         if let Some(worker) = self.worker.lock().map_err(poison)?.take() {
@@ -1786,7 +1744,7 @@ impl NativeEngine {
             })?;
         }
         ensure!(
-            self.inner.active.lock().map_err(poison)?.is_empty(),
+            self.inner.operations.running_snapshots().is_empty(),
             "native engine still has unjoined work"
         );
         ensure!(!self.inner.finalization_failed.load(Ordering::Acquire),
@@ -1931,17 +1889,7 @@ impl NativeEngine {
         access: PrivateAccess,
         guard: Option<PublishGuard>,
     ) -> Result<Value> {
-        self.submit_with_controller(plan, access, guard, None)
-    }
-
-    fn submit_with_controller(
-        &self,
-        plan: FrozenPlan,
-        access: PrivateAccess,
-        guard: Option<PublishGuard>,
-        controller: Option<Arc<dyn capture::NativeCaptureController>>,
-    ) -> Result<Value> {
-        self.submit_owned(plan, access, guard, controller, None)
+        self.submit_owned(plan, access, guard, None)
     }
 
     fn submit_owned(
@@ -1949,21 +1897,9 @@ impl NativeEngine {
         plan: FrozenPlan,
         access: PrivateAccess,
         guard: Option<PublishGuard>,
-        controller: Option<Arc<dyn capture::NativeCaptureController>>,
         restore: Option<Arc<noland_restore::NativeRestoreControl>>,
     ) -> Result<Value> {
-        plan.validate()?;
         deletion::check_guard(&plan, guard.as_ref())?;
-        ensure!(
-            matches!(
-                &plan.work,
-                Work::Upload {
-                    capture_scope: Some(_),
-                    ..
-                }
-            ) == controller.is_some(),
-            "frozen native metadata scope lacks its owned Rust capture controller"
-        );
         check_access(&plan, &access, self.inner.instance)?;
         ensure!(
             self.inner
@@ -2002,7 +1938,7 @@ impl NativeEngine {
                 Ok(())
             })
             .inspect_err(upload.on_failure(UploadPhase::PersistPlan))?;
-        self.enqueue(Arc::new(plan), access, guard, false, controller, restore)
+        self.enqueue(Arc::new(plan), access, guard, false, None, restore, None)
             .inspect_err(upload.on_failure(UploadPhase::Enqueue))
     }
 
@@ -2014,7 +1950,9 @@ impl NativeEngine {
         retry: bool,
         controller: Option<Arc<dyn capture::NativeCaptureController>>,
         restore: Option<Arc<noland_restore::NativeRestoreControl>>,
+        selection: Option<noland_state_agent::native_host::NativeSelection>,
     ) -> Result<Value> {
+        let _admission = self.admission.lock().map_err(poison)?;
         deletion::check_guard(&plan, guard.as_ref())?;
         ensure!(
             !self.inner.stopping.load(Ordering::Acquire),
@@ -2026,7 +1964,7 @@ impl NativeEngine {
                 Work::Upload {
                     capture_scope: Some(_),
                     ..
-                }
+                } | Work::SourceUpload { .. }
             ) == controller.is_some(),
             "native metadata capture lost its original Rust receipt controller"
         );
@@ -2038,14 +1976,13 @@ impl NativeEngine {
             restore::check_frozen_control(&plan, control)?;
             control.check_gate().map_err(source_error)?;
         }
-        let permit = self
-            .sender
-            .try_reserve()
-            .context("native engine queue is full or stopped")?;
-        let id = plan.operation;
-        let mut active = self.inner.active.lock().map_err(poison)?;
         ensure!(
-            !active.contains_key(&id),
+            self.inner.operations.running_snapshots().len() < MAX_ADMITTED,
+            "native engine queue is full"
+        );
+        let id = plan.operation;
+        ensure!(
+            !self.inner.operations.is_running(id),
             "original native worker has not joined"
         );
         let stop = Arc::new(AtomicBool::new(false));
@@ -2058,10 +1995,7 @@ impl NativeEngine {
                 .map_err(source_error)?
                 .context("native retry operation disappeared")?;
             ensure!(
-                matches!(
-                    operation.state.as_str(),
-                    "FAILED" | "CANCELLED" | "INTERRUPTED"
-                ),
+                noland_state_agent::rpc_handler::is_capture_retry_state(&operation.state),
                 "native operation is not retryable"
             );
             operation
@@ -2076,20 +2010,150 @@ impl NativeEngine {
                 last_error: None,
                 detail_json: json!({
                     "version":1,"provider_id":plan.provider,"storage":plan.storage,
-                    "plan_hash":noland_storage::compact_json_hash(&*plan).map_err(source_error)?,
                 }),
             }
         };
         operation.state = "QUEUED".into();
         operation.updated_at = now;
         operation.last_error = None;
+        if let Work::SourceUpload {
+            software,
+            software_instance_id,
+            ..
+        } = &plan.work
+        {
+            ensure!(
+                !retry,
+                "start a fresh capture with current approval and a new operation ID"
+            );
+            ensure!(
+                self.inner
+                    .db
+                    .get_operation(id)
+                    .map_err(source_error)?
+                    .is_none(),
+                "operation ID already exists"
+            );
+            let selection = selection.context("source capture selection missing")?;
+            operation.detail_json["native_source_capture_v1"] = json!(true);
+            operation.detail_json["native_software_id"] = json!(software);
+            operation.detail_json["native_software_instance_id"] = json!(software_instance_id);
+            let mode = if selection.coverage == NativeCoverage::FullApprovedScope {
+                "complete_application"
+            } else {
+                "custom"
+            };
+            if let Some(parent) = self.inner.operations.parent_of(id) {
+                let repository =
+                    noland_state_agent::bound_session_identity(&access.session, &access.master);
+                let mut detail = json!({
+                    "app_id":operation.app_id, "mode":mode,
+                    "performance_mode":"automatic", "regenerable_caches":"include",
+                    "native_selection":selection,
+                });
+                let binding = noland_state_agent::rpc_handler::submission_binding(
+                    &access.master,
+                    &repository,
+                    "backup",
+                    &detail,
+                )
+                .map_err(source_error)?;
+                detail
+                    .as_object_mut()
+                    .unwrap()
+                    .append(operation.detail_json.as_object_mut().unwrap());
+                operation.detail_json = noland_state_agent::rpc_handler::backup_details(
+                    detail,
+                    id,
+                    Some(binding),
+                    Some(parent),
+                );
+            } else {
+                operation.detail_json["client_operation_id"] = json!(id);
+                operation.detail_json["mode"] = json!(mode);
+                operation.detail_json["native_selection"] = serde_json::to_value(selection)?;
+            }
+            let controller = controller
+                .clone()
+                .context("source capture controller missing")?;
+            let guard = self
+                .inner
+                .bound_upload_guard(&plan, guard.clone().context("source upload guard missing")?)?;
+            self.inner
+                .native_set_publication_guard(
+                    id,
+                    Arc::new(move || {
+                        controller
+                            .verify_publication()
+                            .and_then(|()| guard())
+                            .map_err(|_| {
+                                StateError::Conflict(
+                                    "native capture publication authority changed".into(),
+                                )
+                            })
+                    }),
+                )
+                .map_err(source_error)?;
+        }
+        if let Work::Download {
+            bundle,
+            commit,
+            manifest_hash,
+            files,
+            destination,
+            identity,
+            ..
+        } = &plan.work
+        {
+            use noland_state_agent::native_host::{NativeCoverage, NativeFileKey, NativeSelection};
+            let control = restore.as_ref().context("native restore control missing")?;
+            let selection = NativeSelection {
+                version: 1,
+                file_keys: files.as_ref().map(|keys| {
+                    keys.iter()
+                        .map(|(root, path)| NativeFileKey {
+                            logical_root: root.clone(),
+                            relative_path: path.clone(),
+                        })
+                        .collect()
+                }),
+                roots_fingerprint: control
+                    .preview()
+                    .root_mapping_digest()
+                    .map_err(source_error)?,
+                destination: Some(destination.clone()),
+                destination_identity: Some(noland_restore::NativeObjectId {
+                    device: identity.device,
+                    file_id: identity.file_id,
+                }),
+                snapshot_identity: None,
+                expected_files: None,
+                capture_scope: None,
+                coverage: NativeCoverage::SelectedNodes,
+                software_instance_id: None,
+            };
+            operation.detail_json["bundle_id"] = json!(bundle);
+            operation.detail_json["native_selection"] = serde_json::to_value(selection)?;
+            operation.detail_json["native_manifest_revision"] =
+                json!({"commit_id":commit,"manifest_hash":manifest_hash});
+        }
         self.inner
             .db
             .upsert_operation(&operation)
             .map_err(source_error)?;
+        if let Some(control) = &restore {
+            self.inner
+                .native_install_restore_control(id, Arc::clone(control))
+                .map_err(source_error)?;
+        }
         let mut progress = OperationProgress::new("queued", 0);
         progress.detail_json = json!({"native_provider_id":plan.provider});
         if let Work::Upload {
+            software,
+            software_instance_id,
+            ..
+        }
+        | Work::SourceUpload {
             software,
             software_instance_id,
             ..
@@ -2102,9 +2166,7 @@ impl NativeEngine {
             .db
             .set_operation_progress(id, Some(&progress))
             .map_err(source_error)?;
-        active.insert(id, Arc::clone(&stop));
-        drop(active);
-        permit.send(Job {
+        let job = Arc::new(Job {
             plan,
             access: Arc::new(access),
             guard,
@@ -2112,7 +2174,49 @@ impl NativeEngine {
             controller,
             restore,
         });
-        // After the durable row + infallible reserved send, ALWAYS return its ID.
+        let _runtime = self.executor.enter();
+        let inner = Arc::clone(&self.inner);
+        let queued_inner = Arc::clone(&self.inner);
+        let failed_inner = Arc::clone(&self.inner);
+        let queued_job = Arc::clone(&job);
+        let runtime = self.executor.clone();
+        let accepted = self.inner.operations.spawn_cancellable_on_lane(
+            id,
+            OperationLane::Transfer,
+            async move {
+                // Windows restore/transport handles require joined async cleanup.
+                // Keep the source lease while signalling their synchronous stop
+                // token; queued cancellation never opens a transport.
+                let _drain = inner.operations.finalization_scope(id);
+                let work = run_owned(Arc::clone(&inner), Arc::clone(&job));
+                tokio::pin!(work);
+                tokio::select! {
+                    biased;
+                    _ = inner.operations.cancelled(id) => {
+                        job.stop.store(true, Ordering::Release);
+                        work.await;
+                    }
+                    _ = &mut work => {}
+                }
+            },
+            move || {
+                queued_job.stop.store(true, Ordering::Release);
+                runtime.block_on(run_owned(queued_inner, queued_job));
+            },
+            move |_| {
+                failed_inner
+                    .finalization_failed
+                    .store(true, Ordering::Release);
+                failed_inner.stopping.store(true, Ordering::Release);
+                let _ = failed_inner.state(
+                    id,
+                    "FAILED",
+                    Some("Native worker terminated; private recovery artifacts are retained."),
+                );
+            },
+        );
+        ensure!(accepted, "original native worker has not joined");
+        // After durable admission, ALWAYS return its ID.
         // Later errors belong to the monitored owned operation, not admission.
         Ok(json!({"operationId":id}))
     }
@@ -2130,7 +2234,7 @@ impl Inner {
         plan: &FrozenPlan,
         guard: PublishGuard,
     ) -> Result<PublishGuard> {
-        let Work::Upload {
+        let (Work::Upload {
             software,
             software_instance_id,
             app,
@@ -2138,7 +2242,16 @@ impl Inner {
             source_identity,
             roots,
             ..
-        } = &plan.work
+        }
+        | Work::SourceUpload {
+            software,
+            software_instance_id,
+            app,
+            name,
+            source_identity,
+            roots,
+            ..
+        }) = &plan.work
         else {
             return Ok(guard);
         };
@@ -2432,45 +2545,6 @@ fn probe_preflight_failure(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
-async fn work_loop(inner: Arc<Inner>, mut receiver: mpsc::Receiver<Job>) {
-    let mut jobs = tokio::task::JoinSet::new();
-    loop {
-        if inner.stopping.load(Ordering::Acquire) {
-            receiver.close();
-        }
-        // A reattachment is single-use and short-lived, never a permanent
-        // credential cache after work/restart/revocation.
-        if let Ok(mut pending) = inner.reattached.lock() {
-            pending.retain(|_, entry| entry.created.elapsed() < Duration::from_secs(60));
-        }
-        tokio::select! {
-            joined = jobs.join_next(), if !jobs.is_empty() => {
-                if joined.is_some_and(|result| result.is_err()) {
-                    // The durable nonterminal row remains interrupted, never a
-                    // fabricated terminal success if an owner panics.
-                    inner.stopping.store(true, Ordering::Release);
-                }
-            }
-            job = receiver.recv(), if jobs.len() < MAX_ACTIVE => {
-                match job {
-                    Some(job) => {
-                        let inner = Arc::clone(&inner);
-                        jobs.spawn(async move { run_owned(inner, job).await; });
-                    }
-                    None if jobs.is_empty() => break,
-                    None => {
-                        while jobs.join_next().await.is_some() {}
-                        break;
-                    }
-                }
-            }
-            // Bounded wake for synchronous Drop/shutdown without detached wake
-            // tasks or depending on another caller to send into a full queue.
-            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-        }
-    }
-}
-
 struct WorkspaceRecovery(WorkspaceStore);
 impl NativeRecoveryAuthority for WorkspaceRecovery {
     fn mac(&self, bytes: &[u8]) -> noland_state_core::Result<[u8; 32]> {
@@ -2480,10 +2554,16 @@ impl NativeRecoveryAuthority for WorkspaceRecovery {
     }
 }
 
-async fn run_owned(inner: Arc<Inner>, job: Job) {
+async fn run_owned(inner: Arc<Inner>, job: Arc<Job>) {
     let id = job.plan.operation;
     let upload = UploadLog::for_plan(&job.plan);
-    let result = execute(&inner, &job, upload).await;
+    let result = if job.stop.load(Ordering::Acquire) || inner.stopping.load(Ordering::Acquire) {
+        Err(anyhow::anyhow!(
+            "native operation cancelled before execution"
+        ))
+    } else {
+        execute(&inner, &job, upload).await
+    };
     // execute has drained native workers and finalized the real session, on
     // success AND failure. Only now may registrations be invalidated; doing so
     // while a child can still rotate its token would prevent its checked handoff.
@@ -2518,14 +2598,30 @@ async fn run_owned(inner: Arc<Inner>, job: Job) {
     } else {
         "FAILED"
     };
-    let recorded = inner.state(id, terminal, result.as_ref().err().map(|_| {
-        "Native storage operation stopped; private provider details withheld. Resume only the original frozen plan with fresh native access."
-    }));
+    let recorded = if result.is_ok() && matches!(&job.plan.work, Work::SourceUpload { .. }) {
+        inner
+            .native_complete_backup_after_session(id)
+            .map_err(source_error)
+    } else if result.is_ok() && matches!(&job.plan.work, Work::Download { .. }) {
+        inner
+            .native_complete_restore_after_session(id)
+            .map_err(source_error)
+    } else {
+        inner.state(id, terminal, result.as_ref().err().map(|_| {
+            "Native storage operation stopped; private provider details withheld. Resume only the original frozen plan with fresh native access."
+        }))
+    };
     let recorded = recorded.inspect_err(upload.on_failure(UploadPhase::TerminalJournal));
-    // Only joined success retains bounded, original completion-only access.
-    // It cannot create a transport/retry and is never serialized to native state.
+    // The group must authenticate the actual submission after join even when
+    // it failed or was cancelled. Only success retains a completion plan.
     let cached = if recorded.is_ok() && result.is_ok() {
         completion::retain(&inner, &job)
+    } else if recorded.is_ok()
+        && !inner.finalization_failed.load(Ordering::Acquire)
+        && matches!(job.plan.work, Work::SourceUpload { .. })
+        && inner.operations.parent_of(id).is_some()
+    {
+        completion::retain_access(&inner, id, Arc::clone(&job.access), None)
     } else {
         completion::discard_pending(&inner, id)
     };
@@ -2539,12 +2635,9 @@ async fn run_owned(inner: Arc<Inner>, job: Job) {
     if let Ok(mut retries) = inner.original_capture_retries.lock() {
         retries.remove(&id);
     }
-    if recorded.is_ok() {
-        if let Ok(mut active) = inner.active.lock() {
-            active.remove(&id);
-        }
-    } else {
+    if recorded.is_err() {
         // Failed durable terminalization intentionally keeps shutdown blocked.
+        inner.finalization_failed.store(true, Ordering::Release);
         inner.stopping.store(true, Ordering::Release);
     }
 }
@@ -2664,16 +2757,32 @@ fn verify_original_tracker_plan(plan: &FrozenPlan, work: &Value) -> Result<()> {
 }
 
 /// Keep the original randomized source envelope from the signed Tracker sidecar.
-fn read_accepted_capture_evidence(inner: &Inner, plan: &FrozenPlan, seal: &Value) -> Result<Value> {
-    let Work::Upload {
-        software,
-        capture_scope: Some(scope),
-        capture_origin: Some(origin),
-        bundle,
-        ..
-    } = &plan.work
-    else {
-        bail!("Original accepted Windows capture scope is missing");
+fn read_accepted_capture_evidence(
+    inner: &Inner,
+    plan: &FrozenPlan,
+    seal: &Value,
+    committed: Option<Uuid>,
+) -> Result<Value> {
+    let (software, scope, origin, bundle) = match &plan.work {
+        Work::Upload {
+            software,
+            capture_scope: Some(scope),
+            capture_origin: Some(origin),
+            bundle,
+            ..
+        } => (software, scope, origin, *bundle),
+        Work::SourceUpload {
+            software,
+            scope,
+            origin,
+            ..
+        } => (
+            software,
+            scope,
+            origin,
+            committed.context("source manifest missing")?,
+        ),
+        _ => bail!("Original accepted Windows capture scope is missing"),
     };
     let reference = &seal["reference"];
     let name = reference["name"]
@@ -2736,7 +2845,7 @@ fn recover_accepted_capture(
     job: &Job,
     seal: &Value,
 ) -> Result<Arc<capture::PreparedCaptureReceipt>> {
-    let evidence = read_accepted_capture_evidence(inner, &job.plan, seal)?;
+    let evidence = read_accepted_capture_evidence(inner, &job.plan, seal, None)?;
     let source_auth = &evidence["sourceExpectedManifestAuth"];
     let Work::Upload { roots, .. } = &job.plan.work else {
         unreachable!()
@@ -2776,7 +2885,7 @@ fn recover_accepted_capture(
     let stop = job.stop.clone();
     let roots = roots.clone();
     let original_plan = job.plan.clone();
-    let receipt = Arc::new(capture::PreparedCaptureReceipt::new(
+    let receipt = Arc::new(capture::PreparedCaptureReceipt::from_windows_receipt(
         evidence,
         Arc::new(move || {
             let inner = weak
@@ -2860,7 +2969,11 @@ async fn execute(inner: &Arc<Inner>, job: &Job, upload: UploadLog) -> Result<()>
         write,
         upload,
     )?;
-    if let Some(controller) = &job.controller {
+    if let Some(controller) = job
+        .controller
+        .as_ref()
+        .filter(|_| !matches!(&job.plan.work, Work::SourceUpload { .. }))
+    {
         let controller = Arc::clone(controller);
         session.provider.publication = Some(Arc::new(move || {
             controller.verify_publication().map_err(|_| {
@@ -2872,11 +2985,6 @@ async fn execute(inner: &Arc<Inner>, job: &Job, upload: UploadLog) -> Result<()>
     }
     let result = async {
         upload.event(UploadPhase::LocalAdmission, UploadReason::Started);
-        let _repository = inner.repository.lock().await;
-        let _local = inner
-            .state
-            .lock("repository-admission.lock")
-            .inspect_err(upload.on_failure(UploadPhase::LocalAdmission))?;
         if matches!(&job.plan.work, Work::Upload { .. }) {
             upload.event(UploadPhase::VerifyDestination, UploadReason::Started);
             session
@@ -2886,73 +2994,72 @@ async fn execute(inner: &Arc<Inner>, job: &Job, upload: UploadLog) -> Result<()>
                 .inspect_err(upload.on_failure(UploadPhase::VerifyDestination))
                 .map_err(source_error)?;
         }
-        let owner = owner(&job.access.master, inner.instance);
-        upload.event(UploadPhase::RecoverRepositoryClaims, UploadReason::Started);
-        recover_own_claims(
-            &session.provider,
-            &job.access.master,
-            inner.instance,
-            &owner,
-        )
-        .await
-        .inspect_err(upload.on_failure(UploadPhase::RecoverRepositoryClaims))?;
         inner
             .state(job.plan.operation, "RUNNING", None)
             .inspect_err(upload.on_failure(UploadPhase::LocalAdmission))?;
-        let scope = if write {
-            RepositoryAccess::Exclusive
-        } else {
-            RepositoryAccess::RestoreRead
-        };
-        upload.event(UploadPhase::ReserveRepository, UploadReason::Started);
-        let lease = RepositoryGuard::acquire_for_instance(
-            &session.provider,
-            &job.access.master,
-            job.plan.operation,
-            &owner,
-            inner.instance,
-            scope,
-        )
-        .await
-        .map_err(source_error)
-        .inspect_err(upload.on_failure(UploadPhase::ReserveRepository))?;
-        let result = match &job.plan.work {
-            Work::Upload { .. } => pipeline::upload(inner, job, &session.provider, upload).await,
-            Work::Download { .. } => pipeline::download(inner, job, &session.provider).await,
-            Work::Delete { plan, .. } => {
-                let observer = pipeline::DeletionProgressSink { inner, job };
-                noland_storage::execute_full_deletion_observed(
+        if let Work::SourceUpload { app, scope, .. } = &job.plan.work {
+            let mode = if scope.full_scope.is_some() {
+                noland_state_core::BackupMode::CompleteApplication
+            } else {
+                noland_state_core::BackupMode::Custom
+            };
+            return noland_state_agent::backup::run_native_backup_with_provider(
+                inner,
+                app,
+                mode,
+                noland_state_core::BackupPerformanceMode::Balanced,
+                &job.access.session,
+                &job.access.master,
+                job.plan.operation,
+                &session.provider,
+            )
+            .await
+            .map(|_| ())
+            .map_err(source_error);
+        }
+        if let Work::Delete { plan, .. } = &job.plan.work {
+            return inner
+                .native_execute_deletion(
                     &session.provider,
                     &job.access.master,
                     plan,
-                    Some(&observer),
+                    job.plan.operation,
+                    &json!({"native_provider_id":job.plan.provider}),
                 )
                 .await
-                .map_err(source_error)
-            }
+                .map_err(source_error);
+        }
+        if matches!(&job.plan.work, Work::Download { .. }) {
+            return pipeline::download(inner, job, &session.provider).await;
+        }
+        upload.event(UploadPhase::ReserveRepository, UploadReason::Started);
+        let lease = inner
+            .native_repository_admission(
+                &session.provider,
+                &job.access.master,
+                job.plan.operation,
+                RepositoryAccess::Exclusive,
+            )
+            .await
+            .map_err(source_error)
+            .inspect_err(upload.on_failure(UploadPhase::ReserveRepository))?;
+        let result = match &job.plan.work {
+            Work::SourceUpload { .. } => unreachable!("backup uses source execution above"),
+            Work::Upload { .. } => pipeline::upload(inner, job, &session.provider, upload).await,
+            Work::Download { .. } => unreachable!("restore uses source execution above"),
+            Work::Delete { .. } => unreachable!("deletion uses source execution above"),
         };
         // Borrowed portable transfer windows and native workers have all drained
         // before releasing this execution's unique repository claim.
         upload.event(UploadPhase::ReleaseRepository, UploadReason::Started);
-        let released = lease
-            .release()
-            .await
-            .map_err(source_error)
-            .inspect_err(upload.on_failure(UploadPhase::ReleaseRepository));
-        if released.is_err() {
-            inner
-                .db
-                .journal_put(
-                    &job.plan.operation.to_string(),
-                    "repository-admission",
-                    "control",
-                    "CLEANUP_REQUIRED",
-                    Some("exact execution claim cleanup unconfirmed"),
+        lease
+            .finish(result.map_err(|_| {
+                StateError::Storage(
+                    "native storage execution failed; private provider details withheld".into(),
                 )
-                .map_err(source_error)?;
-        }
-        result?;
-        released?;
+            }))
+            .await
+            .map_err(source_error)?;
         let proof_failed = || upload.on_failure(UploadPhase::PublicationProof);
         (session.provider.check)()
             .map_err(source_error)
@@ -2960,197 +3067,15 @@ async fn execute(inner: &Arc<Inner>, job: &Job, upload: UploadLog) -> Result<()>
         if let Work::Upload { roots, .. } = &job.plan.work {
             check_roots(roots).inspect_err(proof_failed())?;
             let guard = publication_guard
-                .clone()
+                .as_ref()
                 .context("native publication guard missing")
                 .inspect_err(proof_failed())?;
             guard().inspect_err(proof_failed())?;
-            let mut proofs = inner
-                .proofs
-                .lock()
-                .map_err(poison)
-                .inspect_err(proof_failed())?;
-            if proofs.len() >= 128 {
-                proofs.clear();
-            }
-            proofs.insert(
-                job.plan.operation,
-                PublicationProof {
-                    guard,
-                    roots: roots.clone(),
-                    capture: inner
-                        .captures
-                        .lock()
-                        .map_err(poison)
-                        .inspect_err(proof_failed())?
-                        .get(&job.plan.operation)
-                        .map(|(_, receipt)| Weak::clone(receipt)),
-                },
-            );
         }
         Ok(())
     }
     .await;
     session.finish_observed(result, upload)
-}
-
-fn freeze_files(binding: &SoftwareBinding, selection: &Value) -> Result<Vec<ExpectedFile>> {
-    let ids = selection["fileIds"]
-        .as_array()
-        .context("native upload requires frozen explicit fileIds")?;
-    let evidence = selection["captureSource"]["expectedFiles"]
-        .as_array()
-        .context("native upload requires canonical tracker expectedFiles")?;
-    ensure!(
-        !ids.is_empty() && ids.len() <= MAX_FILES && evidence.len() == ids.len(),
-        "capture selection/evidence bound or count mismatch"
-    );
-    let selected = ids
-        .iter()
-        .map(|id| id.as_str().context("file ID must be text"))
-        .collect::<Result<BTreeSet<_>>>()?;
-    ensure!(selected.len() == ids.len(), "duplicate selected file");
-    let lookup = binding
-        .index
-        .iter()
-        .filter_map(|item| item["id"].as_str().map(|id| (id, item)))
-        .collect::<BTreeMap<_, _>>();
-    let mut files = BTreeMap::new();
-    for expected in evidence {
-        let id = expected["id"]
-            .as_str()
-            .context("expected file ID missing")?;
-        ensure!(
-            selected.contains(id),
-            "expected file is outside the exact selected set"
-        );
-        let item = lookup
-            .get(id)
-            .context("selected file is outside the native metadata index")?;
-        ensure!(item["fileType"].as_str() == Some("file"),
-            "canonical tracker expectedFiles authorizes regular files only; link/directory work requires its native metadata receipt");
-        let root = binding
-            .roots
-            .iter()
-            .find(|r| Some(r.spec.logical.as_str()) == item["rootId"].as_str())
-            .context("selected logical root is no longer bound")?;
-        ensure!(
-            root.handle.identity()? == root.spec.identity,
-            "approved native root changed"
-        );
-        let relative = item["path"].as_str().context("selected path missing")?;
-        validate_relative(relative)?;
-        let (_, stamp) = root.handle.read_file(relative)?;
-        let size = expected["size"]
-            .as_u64()
-            .context("expected file size missing")?;
-        ensure!(
-            stamp.size == size,
-            "source size differs from frozen tracker evidence"
-        );
-        let hash = canonical_hash(
-            expected["fileHash"]
-                .as_str()
-                .context("expected file hash missing")?,
-        )?;
-        ensure!(
-            files
-                .insert(
-                    id.to_owned(),
-                    ExpectedFile {
-                        id: id.into(),
-                        root: root.spec.logical.clone(),
-                        relative: relative.into(),
-                        stamp,
-                        size,
-                        hash,
-                    }
-                )
-                .is_none(),
-            "duplicate expected capture evidence"
-        );
-    }
-    ensure!(
-        files.len() == selected.len(),
-        "expected evidence omits selected files"
-    );
-    Ok(files.into_values().collect())
-}
-
-fn freeze_metadata(
-    binding: &SoftwareBinding,
-    files: &[ExpectedFile],
-    coverage: NativeCoverage,
-) -> Result<(Vec<FrozenMetadata>, bool)> {
-    if coverage != NativeCoverage::FullApprovedScope {
-        return Ok((Vec::new(), false));
-    }
-    let selected = files
-        .iter()
-        .map(|file| file.id.as_str())
-        .collect::<BTreeSet<_>>();
-    let indexed_regular = binding
-        .index
-        .iter()
-        .filter(|entry| entry["fileType"] == "file")
-        .filter_map(|entry| entry["id"].as_str())
-        .collect::<BTreeSet<_>>();
-    ensure!(
-        selected == indexed_regular,
-        "full approved-scope capture differs from its exact native file index"
-    );
-    let expected = files
-        .iter()
-        .map(|file| (file.id.as_str(), file))
-        .collect::<BTreeMap<_, _>>();
-    let mut observed_regular = BTreeSet::new();
-    let mut metadata = Vec::new();
-    for root in &binding.roots {
-        ensure!(
-            root.handle.identity()? == root.spec.identity,
-            "native root changed before metadata capture"
-        );
-        if let Some(leaves) = &root.spec.allowed_files {
-            for leaf in leaves {
-                observed_regular.insert(file_id(&root.spec.logical, leaf));
-            }
-            continue;
-        }
-        // One metadata walk belongs to explicit capture, never UI polling.
-        // A stale real index cannot masquerade as a complete application graph.
-        for entry in root.handle.metadata_entries()? {
-            let id = file_id(&root.spec.logical, &entry.relative_path);
-            if entry.kind == EntryKind::File {
-                let frozen = expected.get(id.as_str()).context(
-                    "source metadata index changed; refresh its native index before capture",
-                )?;
-                ensure!(
-                    frozen.stamp == entry.stamp,
-                    "source changed while freezing native metadata"
-                );
-                observed_regular.insert(id);
-            } else {
-                metadata.push(FrozenMetadata {
-                    root: root.spec.logical.clone(),
-                    relative: entry.relative_path,
-                    directory: entry.kind == EntryKind::Directory,
-                    stamp: entry.stamp,
-                    link: entry.link,
-                });
-            }
-            ensure!(
-                metadata.len().saturating_add(files.len()) <= MAX_FILES,
-                "native complete capture metadata bound exceeded"
-            );
-        }
-    }
-    ensure!(
-        observed_regular
-            .iter()
-            .map(String::as_str)
-            .eq(selected.iter().copied()),
-        "source file set changed; refresh its native index before capture"
-    );
-    Ok((metadata, true))
 }
 
 pub(super) fn check_roots(roots: &[RootSpec]) -> Result<()> {
@@ -3197,33 +3122,6 @@ async fn manifest(
         "authenticated manifest entry bound exceeded"
     );
     Ok(manifest)
-}
-
-async fn recover_own_claims(
-    provider: &dyn SharedStorageProvider,
-    master: &MasterKey,
-    instance: Uuid,
-    owner: &str,
-) -> Result<()> {
-    for activity in repository_activities(provider, master)
-        .await
-        .map_err(source_error)?
-    {
-        if activity.owner == owner && activity.instance_id == Some(instance) {
-            // Caller holds the same durable agent's native process/OS admission
-            // locks; no timestamp is used to infer another execution's death.
-            clear_repository_activity(provider, master, &activity)
-                .await
-                .map_err(source_error)?;
-        }
-    }
-    Ok(())
-}
-
-fn owner(master: &MasterKey, instance: Uuid) -> String {
-    blake3::keyed_hash(&master.0, instance.to_string().as_bytes())
-        .to_hex()
-        .to_string()
 }
 
 fn approved_destination(selection: &Value, path: &Path, pinned: &RootIdentity) -> Result<()> {

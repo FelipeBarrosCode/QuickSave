@@ -21,32 +21,12 @@ const MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
 const DISK_LIMIT: u64 = 4 * 1024 * 1024 * 1024;
 
 fn digest<T: Serialize>(value: &T) -> Result<rs::Digest> {
-    struct DigestWriter {
-        hash: blake3::Hasher,
-        bytes: usize,
-    }
-    impl Write for DigestWriter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(bytes.len())
-                .filter(|bytes| *bytes <= 32 * 1024 * 1024)
-                .ok_or_else(|| {
-                    std::io::Error::other("retry canonical document exceeds memory admission")
-                })?;
-            self.hash.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = DigestWriter {
-        hash: blake3::Hasher::new(),
-        bytes: 0,
-    };
-    serde_json::to_writer(&mut writer, value)?;
-    Ok(*writer.hash.finalize().as_bytes())
+    let (hash, _) = noland_state_core::compact_json::hash(
+        value,
+        32 * 1024 * 1024,
+        "retry canonical document exceeds memory admission",
+    )?;
+    Ok(*hash.as_bytes())
 }
 fn stable_id(operation: Uuid, domain: &[u8]) -> Uuid {
     let mut hash = blake3::Hasher::new();

@@ -24,6 +24,47 @@ pub(super) struct Sealed {
     pub plan: SealPlan,
     pub pack: BuiltPack,
     pub artifact: files::Artifact,
+    pub unpublished: UnacceptedPack,
+}
+
+/// A joined codec owns its output until the operation starts the durable
+/// handoff. Cancellation or a dropped completion must release only that exact
+/// pinned output, never sweep the retry directory or guess at unknown files.
+pub(super) struct UnacceptedPack(Option<Held>);
+
+impl UnacceptedPack {
+    fn new(plan: &SealPlan, pack: &BuiltPack) -> Result<Self> {
+        let name = format!("{}.pack", pack.pack_id);
+        if pack.path != plan.root.path().join(&name)
+            || !Uuid::parse_str(&pack.pack_id)
+                .is_ok_and(|id| !id.is_nil() && id.to_string() == pack.pack_id)
+        {
+            return Err(bad("codec output is outside its owned root"));
+        }
+        let artifact = files::Artifact {
+            identity: Some(plan.root.source(&name)?.native_identity()?.into()),
+            name,
+            sealed_proof: None,
+            kind: 2,
+            bound: plan.allocation,
+            retired: false,
+        };
+        Ok(Self(Some(Held::open(plan.root.clone(), &artifact)?)))
+    }
+
+    pub fn handoff(&mut self) {
+        // A failed CAS response can still mean the checkpoint was persisted.
+        // Once handoff starts, recovery alone owns the artifact.
+        self.0.take();
+    }
+}
+
+impl Drop for UnacceptedPack {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.as_mut() {
+            let _ = held.release();
+        }
+    }
 }
 
 fn verify_source(
@@ -73,6 +114,10 @@ fn seal(plan: SealPlan, master: &MasterKey, stop: &AtomicBool) -> Result<Sealed>
         plan.bytes,
         plan.bytes,
     )?;
+    let mut unpublished = packs
+        .iter()
+        .map(|pack| UnacceptedPack::new(&plan, pack))
+        .collect::<Result<Vec<_>>>()?;
     check_stop(stop)?;
     if packs.len() != 1 {
         return Err(bad("frozen pack produced unexpected object count"));
@@ -128,6 +173,7 @@ fn seal(plan: SealPlan, master: &MasterKey, stop: &AtomicBool) -> Result<Sealed>
         plan,
         pack,
         artifact,
+        unpublished: unpublished.pop().unwrap(),
     })
 }
 

@@ -1,24 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Bounded native work. No GUI-visible lock is held across filesystem IO.
 
-use std::{
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
-    time::Instant,
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex,
 };
 
-use quicksave_client::OperationManager;
-use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use uuid::Uuid;
-
-use crate::{
-    approval::{Approval, ApprovalStore, PathProofs, Scope},
-    message,
-};
 
 pub enum Lane {
     Read,
@@ -27,11 +15,6 @@ pub enum Lane {
 }
 
 pub struct AppState {
-    // This mutex protects only an Arc publication/clone, never loading or IO.
-    manager: Mutex<Option<Arc<OperationManager>>>,
-    // Background-only coalescing gate. The GUI never waits on this lock.
-    manager_load: Mutex<()>,
-    approvals: Mutex<ApprovalStore<PathProofs>>,
     reads: Arc<Semaphore>,
     mutations: Arc<Semaphore>,
     dialogs: Arc<Semaphore>,
@@ -51,9 +34,6 @@ impl Default for AppState {
 impl AppState {
     pub fn new() -> Self {
         Self {
-            manager: Mutex::new(None),
-            manager_load: Mutex::new(()),
-            approvals: Mutex::new(ApprovalStore::default()),
             reads: Arc::new(Semaphore::new(2)),
             mutations: Arc::new(Semaphore::new(1)),
             dialogs: Arc::new(Semaphore::new(1)),
@@ -63,90 +43,13 @@ impl AppState {
         }
     }
 
-    fn cached_manager(&self) -> Result<Option<Arc<OperationManager>>, String> {
-        self.manager
-            .lock()
-            .map(|manager| manager.clone())
-            .map_err(|_| "Operation manager is unavailable".into())
-    }
-
-    /// Background-only. Concurrent callers share one initialization. A history
-    /// read with no existing history does not create any application state.
-    pub fn load_manager(&self, create: bool) -> Result<Option<Arc<OperationManager>>, String> {
-        if let Some(manager) = self.cached_manager()? {
-            return Ok(Some(manager));
-        }
-        let _loading = self
-            .manager_load
-            .lock()
-            .map_err(|_| "Operation history initialization is unavailable".to_owned())?;
-        if let Some(manager) = self.cached_manager()? {
-            return Ok(Some(manager));
-        }
-        let directory = manager_path()?;
-        if !create {
-            match std::fs::symlink_metadata(&directory) {
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => {
-                    return Err(format!(
-                        "Cannot inspect QuickSave operation history: {error}"
-                    ))
-                }
-            }
-        }
-        let manager = Arc::new(OperationManager::open(&directory).map_err(message)?);
-        *self
-            .manager
-            .lock()
-            .map_err(|_| "Operation manager is unavailable".to_owned())? =
-            Some(Arc::clone(&manager));
-        Ok(Some(manager))
-    }
-
-    pub fn check_approval_capacity(&self) -> Result<(), String> {
-        self.approvals
-            .lock()
-            .map_err(|_| "Native approval storage is unavailable".to_owned())?
-            .check_capacity(Instant::now())
-    }
-
-    pub fn record_approval(
-        &self,
-        scope: Scope,
-        proofs: PathProofs,
-        issued_at: Instant,
-    ) -> Result<String, String> {
-        self.approvals
-            .lock()
-            .map_err(|_| "Native approval storage is unavailable".to_owned())?
-            .insert(scope, proofs, issued_at)
-    }
-
-    pub fn consume_approval(
-        &self,
-        id: Uuid,
-        scope: &Scope,
-    ) -> Result<Approval<PathProofs>, String> {
-        self.approvals
-            .lock()
-            .map_err(|_| "Native approval storage is unavailable".to_owned())?
-            .consume(id, scope, Instant::now())
-    }
-
     /// Called by GUI lifecycle callbacks. Never waits for a mutex or performs
-    /// filesystem IO. OperationManager::active is the client's atomic flag.
+    /// filesystem IO. WorkspaceHost owns the actual storage operation lifecycle.
     pub fn prevent_shutdown(&self) -> bool {
         let Ok(_lifecycle) = self.lifecycle.try_lock() else {
             return true;
         };
         if self.active_workers.load(Ordering::Acquire) != 0 {
-            return true;
-        }
-        let Ok(manager) = self.manager.try_lock() else {
-            return true;
-        };
-        if manager.as_ref().is_some_and(|manager| manager.active()) {
             return true;
         }
         self.stopping.store(true, Ordering::Release);
@@ -159,15 +62,6 @@ impl AppState {
     pub fn resume_after_failed_shutdown(&self) {
         self.stopping.store(false, Ordering::Release);
     }
-}
-
-fn manager_path() -> Result<PathBuf, String> {
-    let directories = quicksave_platform::app_directories().map_err(message)?;
-    let data = directories
-        .get("data")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "Platform did not provide a private QuickSave data directory".to_owned())?;
-    Ok(Path::new(data).join("operations"))
 }
 
 struct WorkTicket {
@@ -283,10 +177,6 @@ mod tests {
     #[test]
     fn shutdown_never_waits_on_contended_gui_visible_locks() {
         let state = AppState::new();
-        {
-            let _held = state.manager.lock().unwrap();
-            assert!(state.prevent_shutdown());
-        }
         {
             let _held = state.lifecycle.lock().unwrap();
             assert!(state.prevent_shutdown());

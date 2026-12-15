@@ -18,7 +18,7 @@ use crate::StateAgent;
 mod tests;
 
 pub(crate) struct SessionStorage<'a, P> {
-    inner: P,
+    inner: ProviderLease<'a, P>,
     agent: &'a StateAgent,
     master: &'a MasterKey,
     identity: ProviderRootIdentity,
@@ -29,6 +29,23 @@ pub(crate) struct SessionStorage<'a, P> {
     cache_us: AtomicU64,
     native_operation: Option<Uuid>,
     upload_diagnostics: Option<UploadDiagnostics>,
+}
+
+// Native hosts retain the credential/session owner until repository release.
+// Borrow its provider so the source pipeline uses that same transport.
+enum ProviderLease<'a, P> {
+    Owned(P),
+    Borrowed(&'a P),
+}
+
+impl<P> std::ops::Deref for ProviderLease<'_, P> {
+    type Target = P;
+    fn deref(&self) -> &P {
+        match self {
+            Self::Owned(provider) => provider,
+            Self::Borrowed(provider) => provider,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,6 +148,24 @@ fn storage_failure_kind(message: &str) -> &'static str {
 impl<'a, P> SessionStorage<'a, P> {
     pub(crate) fn new(
         inner: P,
+        agent: &'a StateAgent,
+        session: &EphemeralRcloneSession,
+        master: &'a MasterKey,
+    ) -> Self {
+        Self::with_provider(ProviderLease::Owned(inner), agent, session, master)
+    }
+
+    pub(crate) fn borrowed(
+        inner: &'a P,
+        agent: &'a StateAgent,
+        session: &EphemeralRcloneSession,
+        master: &'a MasterKey,
+    ) -> Self {
+        Self::with_provider(ProviderLease::Borrowed(inner), agent, session, master)
+    }
+
+    fn with_provider(
+        inner: ProviderLease<'a, P>,
         agent: &'a StateAgent,
         session: &EphemeralRcloneSession,
         master: &'a MasterKey,
@@ -246,6 +281,10 @@ fn catalog_commit_id(key: &RemoteKey) -> Option<Uuid> {
 
 #[async_trait]
 impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
+    fn finish_upload_inventory(&self) {
+        self.inner.finish_upload_inventory();
+    }
+
     async fn health_check(&self) -> Result<Health> {
         self.inner.health_check().await
     }
@@ -468,6 +507,9 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
     }
     fn storage_identity(&self) -> Option<ProviderRootIdentity> {
         Some(self.identity.clone())
+    }
+    fn deletion_command_metrics(&self) -> noland_storage::DeletionCommandMetrics {
+        self.inner.deletion_command_metrics()
     }
     fn operation_metrics(&self) -> StorageOperationMetrics {
         self.inner.operation_metrics()

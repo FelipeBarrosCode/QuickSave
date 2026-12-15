@@ -231,7 +231,14 @@ impl Fixture {
         })?;
         let provider = LocalStorage::new(self.cloud.clone());
         let master = MasterKey::from_bytes([0x71; 32]);
-        retry_control::install_local_fixture(&self.engine, id, &app, &selected, &provider, &master)?;
+        retry_control::install_local_fixture(
+            &self.engine,
+            id,
+            &app,
+            &selected,
+            &provider,
+            &master,
+        )?;
         Ok(noland_state_agent::backup::run_backup(
             &self.engine.agent,
             &app,
@@ -549,7 +556,8 @@ async fn native_failed_upload_classifies_only_exact_journal_errors() -> Result<(
     use NativeUploadFailure as Failure;
 
     let fixture = Fixture::new().await?;
-    let access_rejected = "storage: rclone failed (Authentication); private provider output withheld";
+    let access_rejected =
+        "storage: rclone failed (Authentication); private provider output withheld";
     let private_text = "SYNTHETIC-TOKEN https://private.invalid/signed /private/fixture/save.dat";
     let lookalike = format!("{access_rejected}\n{private_text}");
     for (state, last_error, expected) in [
@@ -959,6 +967,40 @@ async fn mismatched_tracker_hash_stops_actual_source_before_manifest_or_catalog_
 }
 
 #[tokio::test]
+async fn publication_failure_keeps_only_the_rejected_stage() -> Result<()> {
+    use NativeUploadFailure as Failure;
+    let fixture = Fixture::new().await?;
+    let agent = &fixture.engine.agent;
+    for (message, expected) in [
+        (
+            "Native credential refresh could not be durably finalized",
+            Failure::CredentialHandoffFailed,
+        ),
+        (
+            "Native tracking authority refused the actual source capture receipt",
+            Failure::CaptureReceiptRejected,
+        ),
+        (
+            "Native credential refresh could not be durably finalized: private-detail",
+            Failure::PublicationAuthorityUnverified,
+        ),
+    ] {
+        let id = Uuid::new_v4();
+        agent.native_set_publication_guard(
+            id,
+            Arc::new(move || Err(StateError::Conflict(message.into()))),
+        )?;
+        let error = agent
+            .native_check_publication_guard(id)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("private-detail"));
+        assert_eq!(Failure::from_journal_error(Some(&error)), expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn post_capture_publication_guard_blocks_revoked_authority_and_rechecks_catalog() -> Result<()>
 {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1141,8 +1183,14 @@ async fn installed_rclone_first_upload_requires_an_existing_destination() -> Res
     })
     .await??;
     assert_eq!(failed["state"], "failed", "{failed}");
-    assert_eq!(failed["error"], NativeUploadFailure::ProviderDestinationMissing.message());
-    assert!(!missing.exists(), "an upload must not create a missing destination");
+    assert_eq!(
+        failed["error"],
+        NativeUploadFailure::ProviderDestinationMissing.message()
+    );
+    assert!(
+        !missing.exists(),
+        "an upload must not create a missing destination"
+    );
 
     let submitted = fixture
         .engine
@@ -1157,8 +1205,47 @@ async fn installed_rclone_first_upload_requires_an_existing_destination() -> Res
         .context("missing operation ID")?;
     wait(&fixture.engine, id).await?;
     let catalog = fixture.engine.catalog(&fixture.access(false)).await?;
-    assert_eq!(catalog["bundles"].as_array().map(Vec::len), Some(1), "{catalog}");
+    assert_eq!(
+        catalog["bundles"].as_array().map(Vec::len),
+        Some(1),
+        "{catalog}"
+    );
     assert!(!missing.exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires rclone >=1.76; isolated synthetic local provider only"]
+async fn rclone_browses_committed_backup_and_executes_exact_removal() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let manifest = fixture.source_backup(None).await?;
+    let catalog = fixture.engine.catalog(&fixture.access(false)).await?;
+    let backup = &catalog["bundles"][0];
+    assert_eq!(backup["id"], manifest.bundle_id.to_string());
+    let scope = json!({"appId":backup["appId"], "bundleId":backup["id"]});
+    let listing = fixture.engine.files(&fixture.access(false), &scope).await?;
+    assert_eq!(
+        listing["files"].as_array().unwrap().len(),
+        manifest.files.len()
+    );
+    let preview = fixture
+        .engine
+        .preview_delete(&fixture.access(false), scope)
+        .await?;
+    assert_eq!(preview["affectedBundles"][0]["bundleId"], backup["id"]);
+    let submitted = fixture
+        .engine
+        .delete_guarded(
+            fixture.access(false),
+            json!({"previewId":preview["previewId"],"acknowledgeDependencies":false}),
+            Arc::new(|| Ok(())),
+        )
+        .await?;
+    assert_eq!(submitted["operationId"], preview["previewId"]);
+    wait(&fixture.engine, submitted["operationId"].as_str().unwrap()).await?;
+    let after = fixture.engine.catalog(&fixture.access(false)).await?;
+    assert_eq!(after["bundles"], json!([]));
+    assert!(fixture.source.join("first.sav").is_file());
     Ok(())
 }
 

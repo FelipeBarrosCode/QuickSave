@@ -243,6 +243,99 @@ impl EphemeralRcloneSession {
     pub fn root_cache_key(&self) -> String {
         self.storage_identity().cache_key()
     }
+
+    /// Native vault metadata. The account goes in a comment so rclone only
+    /// sees its supported routing option. Neither field comes from UI input.
+    pub fn pin_drive_destination(&mut self, destination: &VerifiedDriveDestination) -> Result<()> {
+        if self.provider != "google_drive"
+            || self.backend_type != "drive"
+            || self.root.is_empty()
+            || !destination.valid()
+        {
+            return Err(AdapterError::Invalid(
+                "invalid verified Drive destination".into(),
+            ));
+        }
+        let config_len = self.config_ini.len();
+        self.config_ini.push_str(&format!(
+            "\nroot_folder_id = {}\n# quicksave_drive_account = {}\n",
+            destination.folder_id, destination.account_id,
+        ));
+        let approved_path = std::mem::take(&mut self.root);
+        if self.verified_drive_destination().is_none() {
+            self.root = approved_path;
+            self.config_ini.truncate(config_len);
+            return Err(AdapterError::Invalid(
+                "unsupported Drive routing options".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn verified_drive_destination(&self) -> Option<VerifiedDriveDestination> {
+        if self.provider != "google_drive" || self.backend_type != "drive" || !self.root.is_empty()
+        {
+            return None;
+        }
+        let mut accounts = self
+            .config_ini
+            .lines()
+            .filter_map(|line| line.strip_prefix("# quicksave_drive_account = "));
+        let account_id = accounts.next()?;
+        if accounts.next().is_some() {
+            return None;
+        }
+        let mut fields = BTreeMap::new();
+        let mut lines = self
+            .config_ini
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with(['#', ';']));
+        if lines.next()?.strip_prefix('[')?.strip_suffix(']')? != self.remote_name {
+            return None;
+        }
+        for line in lines {
+            let (key, value) = line.split_once('=')?;
+            let key = key.trim();
+            if !matches!(
+                key,
+                "type" | "token" | "root_folder_id" | "client_id" | "client_secret"
+            ) || fields.insert(key, value.trim()).is_some()
+            {
+                return None;
+            }
+        }
+        if fields.get("type").copied() != Some("drive")
+            || fields.get("token").copied().is_none_or(str::is_empty)
+        {
+            return None;
+        }
+        let destination = VerifiedDriveDestination {
+            folder_id: fields.get("root_folder_id")?.to_string(),
+            account_id: account_id.to_owned(),
+        };
+        destination.valid().then_some(destination)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedDriveDestination {
+    pub account_id: String,
+    pub folder_id: String,
+}
+
+impl VerifiedDriveDestination {
+    fn valid(&self) -> bool {
+        self.folder_id != "root"
+            && [&self.account_id, &self.folder_id].into_iter().all(|id| {
+                !id.is_empty()
+                    && id.len() <= 256
+                    && id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            })
+    }
 }
 
 impl Drop for EphemeralRcloneSession {

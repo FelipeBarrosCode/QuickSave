@@ -4,6 +4,18 @@
 use super::upload::Uploads;
 use super::*;
 
+fn partial_flush_due(
+    capture_closed: bool,
+    first_pack: bool,
+    capture_queued: bool,
+    age: Option<Duration>,
+) -> bool {
+    // No Land 143c3a4: drain queued capture before the age-based flush.
+    // Preserve QuickSave's fast first pack and immediate EOF flush.
+    (capture_closed || first_pack || !capture_queued)
+        && scheduler::partial_builder_due(true, capture_closed, age)
+}
+
 pub(super) async fn consume(
     runtime: &mut Runtime,
     mut receiver: tokio::sync::mpsc::Receiver<Message>,
@@ -35,6 +47,9 @@ pub(super) async fn consume(
     // Declared after uploads: signal and join codecs before the consumer drops
     // its remaining resources (including the runtime's native operation lock).
     let mut codecs = codec::Codecs::new(codec_limit.min(limits.capacity));
+    // Drops/joins before codecs and uploads, retaining native ownership through
+    // the last durable transaction even when the whole consumer is cancelled.
+    let capture_worker = capture_work::Worker::new()?;
     let mut blocked: Option<Message> = None;
     let mut closed = false;
     let mut workers_remaining = runtime
@@ -47,6 +62,11 @@ pub(super) async fn consume(
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        // A continuously ready capture channel can otherwise keep this future
+        // in one poll across many synchronous durable transactions. Yield at
+        // transaction boundaries so the outer progress/replay/cancel drivers
+        // get polled even while the producer queue stays full.
+        tokio::task::yield_now().await;
         if agent.operations.cancel_requested(operation) {
             return Err(cancellation_error());
         }
@@ -59,6 +79,7 @@ pub(super) async fn consume(
         )?;
         let upload_waiting = inventory.waiting;
         let first_pack = inventory.no_uploads && inventory.count == 0 && codecs.len() == 0;
+        let capture_queued = blocked.is_some() || !receiver.is_empty();
         let targets = [
             if first_pack {
                 FIRST_PACK_BYTES.min(limits.target)
@@ -116,9 +137,10 @@ pub(super) async fn consume(
                 || !(disk_waiting
                     || (blocked_needs_seal && incoming.is_some_and(|(_, lane)| lane == small))
                     || bound >= targets[kind]
-                    || scheduler::partial_builder_due(
-                        true,
+                    || partial_flush_due(
                         closed,
+                        first_pack,
+                        capture_queued,
                         builder_started[kind].map(|t| t.elapsed()),
                     ))
             {
@@ -194,8 +216,34 @@ pub(super) async fn consume(
                         return Err(bad("chunk exceeds current pack/transfer admission"));
                     }
                     let before = runtime.builder_bytes(small_save);
-                    let result =
-                        runtime.capture_in_lane(index, ordinal, chunk, &payload, small_save);
+                    let result = async {
+                        let hash = chunk.hash.clone();
+                        if let Some(work) =
+                            runtime.prepare_capture(index, ordinal, chunk, payload, small_save)?
+                        {
+                            let mut pending = capture_worker.submit(work)?;
+                            let mut finished = Vec::new();
+                            let captured = loop {
+                                tokio::select! {
+                                    result = pending.finish() => break result?,
+                                    result = uploads.pump(), if !uploads.is_empty() => {
+                                        finished.push(result?);
+                                    },
+                                    _ = tick.tick() => {
+                                        if agent.operations.cancel_requested(operation) {
+                                            return Err(cancellation_error());
+                                        }
+                                    },
+                                }
+                            };
+                            runtime.accept_capture(hash, small_save, captured);
+                            for completion in finished {
+                                uploads.settle(runtime, completion)?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    .await;
                     if let Err(error) = result {
                         let _ = reply.send(Err(bad("capture journal rejected")));
                         return Err(error);
@@ -229,14 +277,14 @@ pub(super) async fn consume(
                     )?;
                     {
                         let mut o = runtime.owner.lock().map_err(|_| bad("owner lock"))?;
-                        if o.checkpoint
-                            .completed
-                            .insert(index, serde_json::to_vec(&result)?)
-                            .is_some()
-                        {
+                        let receipt = serde_json::to_vec(&result)?;
+                        // A JSON string needs at most six bytes per input byte;
+                        // map punctuation and the ordinal fit within 64 bytes.
+                        let growth = (receipt.len() as u64).saturating_mul(6).saturating_add(64);
+                        if o.checkpoint.completed.insert(index, receipt).is_some() {
                             return Err(bad("duplicate file completion"));
                         }
-                        o.save()?;
+                        o.save_progress(growth)?;
                     }
                     apply_result(prepared, result);
                     let _ = reply.send(Ok(()));
@@ -273,6 +321,17 @@ pub(super) async fn consume(
             _ = tick.tick() => {},
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn timed_partial_flush_drains_capture_except_for_first_pack_and_eof() {
+    let aged = Some(Duration::from_secs(1));
+    assert!(!partial_flush_due(false, false, true, aged));
+    assert!(partial_flush_due(false, false, false, aged));
+    assert!(partial_flush_due(false, true, true, aged));
+    assert!(!partial_flush_due(false, true, true, Some(Duration::ZERO)));
+    assert!(partial_flush_due(true, false, true, None));
 }
 
 /// Drain old local prefixes before exposing them to replay readers. Frozen

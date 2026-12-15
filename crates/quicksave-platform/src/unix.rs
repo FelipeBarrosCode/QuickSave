@@ -309,6 +309,14 @@ impl Root {
         Ok(directory)
     }
 
+    pub(crate) fn direct_names(&self) -> Result<Vec<String>> {
+        self.check()?;
+        directory_names(self.file(), "", &mut DiscoveryBudget::default())?
+            .into_iter()
+            .map(|name| Ok(name.into_string()?))
+            .collect()
+    }
+
     pub(crate) fn entries(&self) -> Result<Vec<Entry>> {
         self.check()?;
         let mut output = Vec::new();
@@ -374,10 +382,11 @@ impl Root {
         if up == 0 && suffix.is_empty() {
             return Ok(link.target.as_slice() == b".");
         }
-        Ok(link.target.split(|&byte| byte == b'/').eq(
-            std::iter::repeat_n(b"..".as_slice(), up)
-                .chain(suffix.iter().map(|part| part.as_bytes())),
-        ))
+        Ok(link
+            .target
+            .split(|&byte| byte == b'/')
+            .eq(std::iter::repeat_n(b"..".as_slice(), up)
+                .chain(suffix.iter().map(|part| part.as_bytes()))))
     }
 
     pub(crate) fn metadata_entries(&self) -> Result<Vec<MetadataEntry>> {
@@ -392,7 +401,15 @@ impl Root {
         let mut output = Vec::new();
         let mut discovered = DiscoveryBudget::default();
         let mut bytes = 0;
-        self.walk_metadata(self.file(), "", 0, &mut output, &mut discovered, &mut bytes, before_enumeration)?;
+        self.walk_metadata(
+            self.file(),
+            "",
+            0,
+            &mut output,
+            &mut discovered,
+            &mut bytes,
+            before_enumeration,
+        )?;
         self.check()?;
         output.sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
         Ok(output)
@@ -449,7 +466,15 @@ impl Root {
                     let identity = Identity::of(&observed);
                     ensure_edge(directory, &name, identity)?;
                     output.push(entry);
-                    self.walk_metadata(&child, &relative, depth + 1, output, discovered, bytes, before_enumeration)?;
+                    self.walk_metadata(
+                        &child,
+                        &relative,
+                        depth + 1,
+                        output,
+                        discovered,
+                        bytes,
+                        before_enumeration,
+                    )?;
                     ensure_edge(directory, &name, identity)?;
                 }
                 libc::S_IFREG => {
@@ -1131,6 +1156,11 @@ struct LinkObservation {
 impl LinkObservation {
     fn into_confined(self, relative: &str) -> Result<NativeLinkStamp> {
         let target = String::from_utf8(self.target).context("symlink target is not UTF-8")?;
+        // Absolute links and excess parent components both leave the logical
+        // root. Report the same typed failure without resolving the target.
+        if target.starts_with('/') {
+            return Err(crate::LinkOutsideLogicalRoot.into());
+        }
         validate_link_target(relative, &target)?;
         Ok(NativeLinkStamp {
             stamp: self.stamp,
@@ -1197,6 +1227,10 @@ fn modified_time(stat: &libc::stat) -> (i64, i64) {
 
 // Normalize target-specific libc stat integer aliases into the wire stamp.
 #[allow(clippy::unnecessary_cast)]
+pub(crate) fn directory_stamp(file: &File) -> Result<FileStamp> {
+    stamp(&fstat(file)?)
+}
+
 fn stamp(stat: &libc::stat) -> Result<FileStamp> {
     let (modified_seconds, modified_nanoseconds) = modified_time(stat);
     let changed_seconds = stat.st_ctime as i64;

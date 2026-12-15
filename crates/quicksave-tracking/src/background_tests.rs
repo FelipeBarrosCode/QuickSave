@@ -143,7 +143,10 @@ fn retained_scan_session_replaces_duplicate_notify_registration() {
         panic!("healthy session reused")
     })
     .unwrap();
+    let session = shared.io.sessions.acquire(&roots[0]).unwrap();
+    let revision = session.test_revision().unwrap();
     std::fs::write(roots[0].path.join("data"), b"changed!").unwrap();
+    session.wait_for_test_revision(revision).unwrap();
     let _deferred = shared.background.defer(&shared.wake).unwrap();
     let apps = shared.apps().unwrap();
     let before = apps["fixture-app"].event_epoch.load(Ordering::Acquire);
@@ -166,17 +169,24 @@ fn retained_events_before_reconciliation_are_not_replayed_after_capture_freeze()
     {
         let mut apps = shared.apps().unwrap();
         shared
-            .reconcile_mode(apps.get_mut("fixture-app").unwrap(), true, false)
+            .reconcile(
+                apps.get_mut("fixture-app").unwrap(),
+                scan::CaptureMode::tracking(false),
+            )
             .unwrap();
     }
     rebuild_with(&shared, &mut registrations, &mut |_, _| Ok(())).unwrap();
-    let path = shared.apps().unwrap()["fixture-app"].record.roots[0]
-        .path
-        .join("data");
+    let root = shared.apps().unwrap()["fixture-app"].record.roots[0].clone();
+    let path = root.path.join("data");
+    let session = shared.io.sessions.acquire(&root).unwrap();
+    let revision = session.test_revision().unwrap();
     std::fs::write(&path, b"new bytes").unwrap();
+    session.wait_for_test_revision(revision).unwrap();
     let mut apps = shared.apps().unwrap();
     let app = apps.get_mut("fixture-app").unwrap();
-    shared.reconcile_mode(app, true, false).unwrap();
+    shared
+        .reconcile(app, scan::CaptureMode::tracking(false))
+        .unwrap();
     let frozen = app.observation_event_epoch;
     assert!(frozen > 0);
     poll_sessions(&shared, &mut PendingTick::default());
@@ -185,7 +195,9 @@ fn retained_events_before_reconciliation_are_not_replayed_after_capture_freeze()
         frozen,
         "the worker must not redeliver a pre-scan revision after freezing capture"
     );
+    let revision = session.test_revision().unwrap();
     std::fs::write(&path, b"later bytes").unwrap();
+    session.wait_for_test_revision(revision).unwrap();
     poll_sessions(&shared, &mut PendingTick::default());
     assert!(
         app.event_epoch.load(Ordering::Acquire) > frozen,
@@ -473,7 +485,7 @@ fn batch_defers_ticks_without_apps_lock_and_preserves_events_until_resume() {
     assert!(pending.overflowed);
     assert_eq!(pending.hints.len(), 1);
     clock.0.store(10_000, Ordering::Release);
-    // Deterministic failure after both real namespace walks, before persistence.
+    // Deterministic failure after the single native inventory, before persistence.
     // No elevated Windows volume flush is needed or bypassed by this fixture.
     let root = shared.apps().unwrap()["fixture-app"].record.roots[0]
         .path
@@ -481,11 +493,11 @@ fn batch_defers_ticks_without_apps_lock_and_preserves_events_until_resume() {
     shared
         .policy
         .faults
-        .deny(&root, "verify_required_metadata", Some("data"), 5);
+        .deny(&root, "read_required_metadata", Some("data"), 5);
     assert!(tick_pending(&shared, &mut pending).1); // consume hint, start quiet period
     clock.0.store(11_500, Ordering::Release);
     assert!(tick_pending(&shared, &mut pending).1);
-    assert_eq!(shared.io.value()["fsWalks"], 2);
+    assert_eq!(shared.io.value()["fsWalks"], 1);
     assert!(store.verifications.load(Ordering::Relaxed) > before);
     let apps = shared.apps().unwrap();
     let app = &apps["fixture-app"];
@@ -499,7 +511,7 @@ fn batch_defers_ticks_without_apps_lock_and_preserves_events_until_resume() {
     }
     assert_eq!(
         shared.io.value()["fsWalks"],
-        2,
+        1,
         "retry backoff must survive epoch mismatch"
     );
 }
@@ -632,7 +644,7 @@ fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources(
     let mut pending = PendingTick::default();
     clock.0.store(10_000, Ordering::Release);
     assert!(tick_pending(&shared, &mut pending).1);
-    assert_eq!(shared.io.value()["fsWalks"], 4);
+    assert_eq!(shared.io.value()["fsWalks"], 2);
     assert!(shared
         .apps()
         .unwrap()
@@ -643,7 +655,7 @@ fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources(
         clock.0.store(elapsed, Ordering::Release);
         assert!(tick_pending(&shared, &mut pending).1);
     }
-    assert_eq!(shared.io.value()["fsWalks"], 4);
+    assert_eq!(shared.io.value()["fsWalks"], 2);
     assert_eq!(
         store.verifications.load(Ordering::Relaxed),
         idle_verifications
@@ -653,7 +665,7 @@ fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources(
     assert!(tick_pending(&shared, &mut pending).1);
     assert_eq!(
         shared.io.value()["fsWalks"],
-        4,
+        2,
         "unknown gap must not start a scan"
     );
     assert!(shared
@@ -680,7 +692,7 @@ fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources(
     assert!(tick_pending(&shared, &mut pending).1);
     assert_eq!(
         shared.io.value()["fsWalks"],
-        6,
+        3,
         "reconcile only the app with a routed event"
     );
     assert!(
@@ -699,7 +711,7 @@ fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources(
             .scheduler
             .needs_reconcile
     );
-    assert_eq!(shared.io.value()["fsWalks"], 8);
+    assert_eq!(shared.io.value()["fsWalks"], 4);
 }
 
 #[test]
@@ -757,7 +769,7 @@ fn same_volume_preparation_and_cached_reads_continue_behind_an_independent_block
         assert!(tick.join().unwrap().1);
         assert!(signals.contains(&Ok("first blocked")) && signals.contains(&Ok("second prepared")));
         assert_eq!(
-            counted, 2,
+            counted, 1,
             "B completed a real native capture while A was blocked"
         );
         assert_eq!(
@@ -771,7 +783,7 @@ fn same_volume_preparation_and_cached_reads_continue_behind_an_independent_block
         );
         assert!(ordered_while_blocked.is_empty());
     });
-    assert_eq!(shared.io.value()["fsWalks"], 6);
+    assert_eq!(shared.io.value()["fsWalks"], 3);
     assert_eq!(
         *merge_order.lock().unwrap(),
         ["fixture-app", "second-app", "third-app"]
@@ -959,7 +971,7 @@ fn seed_existing_index(shared: &Shared, store: &Store, clock: &Clock) {
     app.record.bundle_index_source = Some(
         serde_json::from_value(json!({
             "version": 1, "revisionId": "fixture-revision", "indexedAt": "fixture",
-            "snapshotIdentity": index.analysis.identity, "contentState": "metadata_indexed",
+            "snapshotIdentity": index.snapshot.identity().unwrap(), "contentState": "metadata_indexed",
             "trackingScopeHash": bundle::digest(&app.record.tracking_scope()).unwrap(),
             "fileCount": 1, "logicalBytes": 8, "directoryCount": 0, "symlinkCount": 0,
             "roots": [], "coverage": "partial",
@@ -968,14 +980,7 @@ fn seed_existing_index(shared: &Shared, store: &Store, clock: &Clock) {
         }))
         .unwrap(),
     );
-    app.current = Some(index.snapshot.clone());
-    app.index_identity = Some(index.index_identity);
-    shared
-        .index_entries
-        .store(index.snapshot.nodes.len(), Ordering::Release);
-    shared
-        .index_path_bytes
-        .store(index.analysis.summary.path_bytes, Ordering::Release);
+    shared.replace_current(app, index.snapshot).unwrap();
     store.records.lock().unwrap().insert(
         app.record.id.clone(),
         serde_json::to_value(&app.record).unwrap(),
@@ -1120,16 +1125,20 @@ fn upload_reconcile_reuses_the_measured_index_identity() {
     let (_temporary, shared, _store, _clock, _receiver) = fixture();
     let mut apps = shared.apps().unwrap();
     let app = apps.get_mut("fixture-app").unwrap();
-    shared.reconcile_mode(app, false, false).unwrap();
+    shared
+        .reconcile(app, scan::CaptureMode::tracking(false))
+        .unwrap();
     let original = app.index_identity.clone();
     model::SNAPSHOT_IDENTITY_PASSES.set(0);
     bundle::INDEX_EMISSION_CALLS.set(0);
-    shared.reconcile_mode(app, false, false).unwrap();
+    shared
+        .reconcile(app, scan::CaptureMode::tracking(false))
+        .unwrap();
     assert_eq!(app.index_identity, original);
     assert_eq!(
         model::SNAPSHOT_IDENTITY_PASSES.get(),
-        2,
-        "only the scan bound and the signed index reuse check need a pass"
+        0,
+        "an unchanged inventory reuses the signed index without reserializing it"
     );
     assert_eq!(bundle::INDEX_EMISSION_CALLS.get(), 0);
 }
@@ -1149,7 +1158,7 @@ fn upload_scope_cannot_label_an_older_snapshot_with_a_new_event_epoch() {
         crate::increment_epoch(&events).unwrap();
     }));
     let error = shared
-        .prepare_upload_mode(app, "synthetic-provider", None, false, true)
+        .prepare_upload_mode(app, "synthetic-provider", None, false, true, None)
         .unwrap_err();
     assert!(matches!(
         error.downcast_ref::<UploadPreparationFailure>(),

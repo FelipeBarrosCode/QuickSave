@@ -18,8 +18,8 @@ pub use contention::DbContentionSnapshot;
 use contention::DbLockTimings;
 
 use crate::schema::{
-    MIGRATION_V1, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5, MIGRATION_V6,
-    MIGRATION_V7, MIGRATION_V8, MIGRATION_V9, MIGRATION_V10,
+    MIGRATION_V1, MIGRATION_V10, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, MIGRATION_V5,
+    MIGRATION_V6, MIGRATION_V7, MIGRATION_V8, MIGRATION_V9,
 };
 use crate::SCHEMA_VERSION;
 
@@ -1257,13 +1257,22 @@ impl StateDb {
     }
 
     pub fn upsert_operation(&self, op: &OperationRecord) -> Result<()> {
+        self.store_operation(op, false)
+    }
+
+    /// Initial fixed selections must never overwrite an existing operation.
+    pub fn insert_operation(&self, op: &OperationRecord) -> Result<()> {
+        self.store_operation(op, true)
+    }
+
+    fn store_operation(&self, op: &OperationRecord, create_only: bool) -> Result<()> {
         // Serialize outside the connection lock; large terminal results never
         // need to be parsed or copied by progress/reattachment readers.
         let detail = op.detail_json.to_string();
         let projection = crate::projections::matching_details(&op.detail_json).to_string();
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(db_err)?;
-        tx
+        let changed = tx
             .execute(
                 r#"INSERT INTO operations (
                     operation_id, kind, app_id, state, created_at, updated_at, last_error, detail_json
@@ -1273,6 +1282,7 @@ impl StateDb {
                     updated_at=excluded.updated_at,
                     last_error=excluded.last_error,
                     detail_json=excluded.detail_json
+                    WHERE NOT ?9 AND operations.kind != 'native_backup_selection'
                 "#,
                 params![
                     op.operation_id.to_string(),
@@ -1283,9 +1293,13 @@ impl StateDb {
                     op.updated_at.timestamp(),
                     op.last_error,
                     detail,
+                    create_only,
                 ],
             )
             .map_err(db_err)?;
+        if changed == 0 {
+            return Err(StateError::Conflict("operation ID already exists".into()));
+        }
         tx.execute(
             "INSERT INTO operation_projections(operation_id, detail_json) VALUES (?1,?2)
              ON CONFLICT(operation_id) DO UPDATE SET detail_json=excluded.detail_json
@@ -1294,6 +1308,27 @@ impl StateDb {
         )
         .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
+        Ok(())
+    }
+
+    /// Only the cancellation state is mutable. Never rewrite the approved
+    /// membership, projection or child rows when stopping a native group.
+    pub fn set_group_cancelled(&self, id: Uuid, cancelled: bool) -> Result<()> {
+        let state = if cancelled { "CANCELLED" } else { "FROZEN" };
+        let changed = self
+            .lock()?
+            .execute(
+                "UPDATE operations SET state=?2, updated_at=unixepoch()
+             WHERE operation_id=?1 AND kind='native_backup_selection'
+               AND state IN ('FROZEN','CANCELLED')",
+                params![id.to_string(), state],
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Err(StateError::Conflict(
+                "missing native backup selection".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1324,7 +1359,7 @@ impl StateDb {
     fn query_unfinished_count(conn: &Connection) -> Result<usize> {
         let count: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM operations WHERE state NOT IN (
+                "SELECT COUNT(*) FROM operations WHERE kind != 'native_backup_selection' AND state NOT IN (
             'COMPLETED','FAILED','CANCELLED','SEALED','ROLLED_BACK','INTERRUPTED')",
                 [],
                 |row| row.get(0),
@@ -1338,7 +1373,7 @@ impl StateDb {
         let mut stmt = conn
             .prepare(
                 r#"SELECT operation_id, kind, app_id, state, created_at, updated_at, last_error, detail_json
-                   FROM operations WHERE state NOT IN (
+                   FROM operations WHERE kind != 'native_backup_selection' AND state NOT IN (
                      'COMPLETED','FAILED','CANCELLED','SEALED','ROLLED_BACK'
                    )"#,
             )

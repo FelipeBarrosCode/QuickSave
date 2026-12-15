@@ -11,7 +11,11 @@ use noland_state_core::{
     EbpfFilesystemFact, EbpfProcessFact, FsEventKind, ObservationSource, ProcessEventKind,
 };
 
-#[cfg(all(target_os = "linux", not(feature = "native-host")))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-bpf",
+    not(feature = "native-host")
+))]
 use crate::abi::parse_record;
 use crate::abi::{RawEvent, RawEventKind, FLAG_PARENT_AND_NAME, FLAG_SAMPLED};
 use crate::{CgroupResolver, ObserverHub};
@@ -283,7 +287,11 @@ fn program_feature(section: &str) -> Option<BpfFeature> {
     }
 }
 
-#[cfg(all(target_os = "linux", not(feature = "native-host")))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "linux-bpf",
+    not(feature = "native-host")
+))]
 mod platform {
     use super::*;
     use std::fs;
@@ -1105,7 +1113,11 @@ mod platform {
     }
 }
 
-#[cfg(any(not(target_os = "linux"), feature = "native-host"))]
+#[cfg(any(
+    not(target_os = "linux"),
+    not(feature = "linux-bpf"),
+    feature = "native-host"
+))]
 mod platform {
     use super::*;
 

@@ -24,7 +24,9 @@ const MAX_CHECKPOINT: u64 = 16 << 20;
 const MAX_HEADER: u64 = 16 << 10;
 const OVERHEAD: u64 = 64 << 10;
 const ENVELOPE_OVERHEAD: u64 = 44;
-type Signer = Arc<dyn Fn(&[u8]) -> Result<[u8; 32]> + Send + Sync>;
+#[path = "retry_checkpoint.rs"]
+mod checkpoint_encoding;
+type Signer = Arc<dyn Fn([&[u8]; 4]) -> Result<[[u8; 32]; 4]> + Send + Sync>;
 
 /// Passed only over the trusted Rust boundary, never accepted from IPC as consent.
 /// The approving owner must authenticate the original selection/root/provider
@@ -58,6 +60,9 @@ pub trait NativeRetryApproval: Send + Sync + 'static {
 /// Retain native grants/epochs, not an incoming JSON revision. Revalidation is a
 /// hot-path check: no vault/config reads, source scans, or retry-owner reentry.
 pub trait NativeRetryLease: Send + Sync + 'static {
+    fn restart_only(&self) -> bool {
+        false
+    }
     fn revision(&self) -> u64;
     /// Exact original signed policy, not today's source default. Kept outside
     /// RetryScope serialization to preserve already-issued authority key bindings.
@@ -212,10 +217,7 @@ impl NativeEngine {
             .context("Original retry operation missing")?;
         ensure!(
             record.kind == "backup"
-                && matches!(
-                    record.state.as_str(),
-                    "FAILED" | "CANCELLED" | "INTERRUPTED"
-                ),
+                && noland_state_agent::rpc_handler::is_capture_retry_state(&record.state),
             "Original capture is not retryable"
         );
         let native = NativeSelection::parse(&record.detail_json["native_selection"])
@@ -253,7 +255,7 @@ impl NativeEngine {
                 // reattach, is the only basis for using the original pages anew.
                 if reconcile_missing_catalog {
                     let repository =
-                        batch_control::bound_session_identity(&private.session, &private.master)?;
+                        noland_state_agent::bound_session_identity(&private.session, &private.master);
                     resume::reattach_first_repository_retry(
                         &self.agent,
                         operation,
@@ -264,7 +266,7 @@ impl NativeEngine {
                             controller: controller.clone(),
                         }),
                     )
-                    .map_err(super::public_source_error)?;
+                    .map_err(|_| crate::NativeUploadFailure::RetryCatalogReconciliationUnavailable)?;
                 } else if resume::pending_capture_never_prepared(&self.agent, operation, &native)? {
                     crate::capture_control::install_pending_never_prepared(
                         &self.agent,
@@ -277,7 +279,7 @@ impl NativeEngine {
                     resume::arm_never_prepared_retry(&self.agent, operation, &native)?;
                 } else {
                     let repository =
-                        batch_control::bound_session_identity(&private.session, &private.master)?;
+                        noland_state_agent::bound_session_identity(&private.session, &private.master);
                     resume::reattach_pending_prepared_capture(
                         &self.agent,
                         operation,
@@ -301,7 +303,9 @@ impl NativeEngine {
                     operation,
                     Arc::new(move || {
                         if let Some(lifecycle) = &lifecycle {
-                            lifecycle.checkpoint().map_err(source_error)?;
+                            lifecycle.checkpoint().map_err(|_| StateError::Conflict(
+                                "Native credential refresh could not be durably finalized".into(),
+                            ))?;
                         }
                         // A partial retry needs no invented accepted receipt. The original
                         // controller checks the real receipt at publication, as on first run.
@@ -309,7 +313,9 @@ impl NativeEngine {
                             .upgrade()
                             .context("Original retry capture owner ended")
                             .and_then(|owner| owner.verify_publication())
-                            .map_err(source_error)?;
+                            .map_err(|_| StateError::Conflict(
+                                "Native tracking authority refused the actual source capture receipt".into(),
+                            ))?;
                         guard().map_err(source_error)
                     }),
                 )
@@ -401,7 +407,9 @@ impl NativeEngine {
             "Retry device signer already installed"
         );
         // Lazy existing-only access: construction does not acquire/create keys.
-        state.signer = Some(Arc::new(move |bytes| store.operation_mac_existing(bytes)));
+        state.signer = Some(Arc::new(move |messages| {
+            store.retry_owner_macs_existing(messages)
+        }));
         Ok(())
     }
 
@@ -452,11 +460,10 @@ impl NativeEngine {
             !private.read_only,
             "Retry storage requires original provider write authority"
         );
-        let identity = batch_control::bound_session_identity(&private.session, &private.master)?;
+        let identity =
+            noland_state_agent::bound_session_identity(&private.session, &private.master);
         let identity_bytes = serde_json::to_vec(&identity)?;
-        let mut repository = blake3::Hasher::new_keyed(&private.master.0);
-        repository.update(b"noland-repository-cache-v2\0");
-        repository.update(&identity_bytes);
+        let repository = noland_state_agent::repository_cache_digest(&identity, &private.master)?;
         batch_control::hash_serialized(native, 64 << 20)?;
         let (signer, approval) = {
             let state = self
@@ -472,7 +479,7 @@ impl NativeEngine {
             app: app.as_str().into(),
             provider: private.provider_id.clone(),
             native_selection: serde_json::to_value(native)?,
-            repository: hash(repository.finalize().to_hex().as_bytes()),
+            repository: hash(repository.as_bytes()),
             provider_identity: hash(&identity_bytes),
             key_binding: rs::replay_key_binding(&private.master),
             replay_policy: rs::ReplayPolicy::VerifiedRemotePrefix,
@@ -480,7 +487,6 @@ impl NativeEngine {
         };
         let scope_digest = batch_control::hash_serialized(&scope, 64 << 20)?;
         let lease = approval.approve(&scope)?;
-        lease.revalidate()?;
         let binding = hash(&serde_json::to_vec(&(scope_digest, lease.revision()))?);
         let mut state = self
             .retry_storage
@@ -648,13 +654,11 @@ pub fn retry_provider_binding(
     batch_control::hash_serialized(&access.session, super::MAX_SESSION)?;
     let session = serde_json::from_value(access.session.clone())?;
     let master = MasterKey::from_bytes(access.repository_key);
-    let identity = batch_control::bound_session_identity(&session, &master)?;
+    let identity = noland_state_agent::bound_session_identity(&session, &master);
     let bytes = serde_json::to_vec(&identity)?;
-    let mut repository = blake3::Hasher::new_keyed(&master.0);
-    repository.update(b"noland-repository-cache-v2\0");
-    repository.update(&bytes);
+    let repository = noland_state_agent::repository_cache_digest(&identity, &master)?;
     Ok(RetryProviderBinding {
-        repository: hash(repository.finalize().to_hex().as_bytes()),
+        repository: hash(repository.as_bytes()),
         provider_identity: hash(&bytes),
         key_binding: rs::replay_key_binding(&master),
     })
@@ -681,7 +685,7 @@ pub fn open_device_retry_authority(
         root,
         scope,
         binding,
-        Arc::new(move |bytes| store.operation_mac_existing(bytes)),
+        Arc::new(move |messages| store.retry_owner_macs_existing(messages)),
         lease,
         fresh,
     )?))
@@ -761,11 +765,17 @@ impl Held {
         Ok(held)
     }
     fn create(root: &PrivateRoot, name: &str, bytes: &[u8]) -> Result<Self> {
+        let held = Self::create_staged(root, name, bytes)?;
+        root.flush()?;
+        Ok(held)
+    }
+    /// File contents are durable; the caller must publish the directory entry.
+    /// Used for anchor.next, whose name is replaced before the commit flush.
+    fn create_staged(root: &PrivateRoot, name: &str, bytes: &[u8]) -> Result<Self> {
         let mut file = root.create_file(name)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         let mut held = Self::from_file(root, name, file)?;
-        root.flush()?;
         held.verify_bytes(bytes)?;
         Ok(held)
     }
@@ -884,6 +894,7 @@ impl From<&RetryScope> for HeaderScope {
     }
 }
 struct DeviceRetryAuthority {
+    restart_marker: Option<Held>,
     scope: HeaderScope,
     binding: rs::Digest,
     revision: u64,
@@ -932,15 +943,23 @@ impl DeviceRetryAuthority {
             identity_tuple(&receipts),
             (lock.0.id.volume, lock.0.id.file_id),
         ))?;
-        let derive = |domain: &str| -> Result<MasterKey> {
-            Ok(MasterKey::from_bytes(signer(&serde_json::to_vec(&(
-                domain, &aad,
-            ))?)?))
-        };
-        let journal_secret = derive("QuickSave/native-retry-journal-key/v1")?;
-        let checkpoint_secret = derive("QuickSave/native-retry-checkpoint-key/v1")?;
-        let anchor_secret = derive("QuickSave/native-retry-anchor-key/v1")?;
-        let prepared_boundary_secret = derive("QuickSave/native-retry-prepared-boundary-key/v1")?;
+        let encode = |domain: &str| -> Result<Vec<u8>> { Ok(serde_json::to_vec(&(domain, &aad))?) };
+        let messages = [
+            encode("QuickSave/native-retry-journal-key/v1")?,
+            encode("QuickSave/native-retry-checkpoint-key/v1")?,
+            encode("QuickSave/native-retry-anchor-key/v1")?,
+            encode("QuickSave/native-retry-prepared-boundary-key/v1")?,
+        ];
+        let [journal_secret, checkpoint_secret, anchor_secret, prepared_boundary_secret] =
+            signer(messages.each_ref().map(Vec::as_slice))?.map(MasterKey::from_bytes);
+        if !existed && lease.restart_only() {
+            let marker = noland_crypto::wrap_envelope(
+                &anchor_secret.0,
+                &binding,
+                b"QuickSave/fresh-start-capture/v1",
+            )?;
+            Held::create(&receipts, "restart-only", &marker)?;
+        }
         if !existed {
             let bytes = seal_anchor(&anchor_secret, &binding, 0, None)?;
             Held::create(&receipts, "anchor", &bytes)?;
@@ -949,6 +968,17 @@ impl DeviceRetryAuthority {
             parent.flush()?;
         }
         let mut anchor = Held::open(&receipts, "anchor")?;
+        let restart_marker = if exists(&receipts, "restart-only")? {
+            let mut marker = Held::open(&receipts, "restart-only")?;
+            ensure!(
+                noland_crypto::unwrap_envelope(&anchor_secret.0, &binding, &marker.read(256)?)?
+                    == b"QuickSave/fresh-start-capture/v1",
+                "Fresh-start capture policy authentication failed"
+            );
+            Some(marker)
+        } else {
+            None
+        };
         let (generation, digest) = open_anchor(&anchor_secret, &binding, &anchor.read(128)?)?;
         let mut header_file = if exists(&receipts, "header")? {
             Some(Held::open(&receipts, "header")?)
@@ -980,6 +1010,7 @@ impl DeviceRetryAuthority {
             "Original frozen pack policy changed"
         );
         let owner = Self {
+            restart_marker,
             revision: lease.revision(),
             capture_policy,
             scope: (&scope).into(),
@@ -1065,6 +1096,10 @@ impl DeviceRetryAuthority {
             "Unknown retry owner artifact"
         );
         let mut expected = vec!["anchor".to_string()];
+        if let Some(marker) = &self.restart_marker {
+            marker.check()?;
+            expected.push("restart-only".into());
+        }
         if state.header.is_some() {
             expected.push("header".into());
         }
@@ -1128,6 +1163,7 @@ impl DeviceRetryAuthority {
         let aad = serde_json::to_vec(&(self.binding, state.generation))?;
         let bytes = file.read(MAX_CHECKPOINT + ENVELOPE_OVERHEAD)?;
         let plain = noland_crypto::unwrap_envelope_owned(&self.checkpoint_secret.0, &aad, bytes)?;
+        let plain = checkpoint_encoding::decode(plain)?;
         ensure!(
             plain.len() as u64 <= MAX_CHECKPOINT && Some(hash(&plain)) == state.digest,
             "Retry checkpoint differs from independent current anchor"
@@ -1191,6 +1227,7 @@ impl DeviceRetryAuthority {
         Ok(())
     }
     fn store_inner(&self, previous: Option<rs::Digest>, bytes: &[u8]) -> Result<()> {
+        let started = std::time::Instant::now();
         ensure!(
             !self.revoked.load(std::sync::atomic::Ordering::Acquire),
             "Retry operation was cancelled"
@@ -1215,7 +1252,8 @@ impl DeviceRetryAuthority {
             .context("Retry generation exhausted")?;
         let digest = hash(bytes);
         let aad = serde_json::to_vec(&(self.binding, generation))?;
-        let sealed = noland_crypto::wrap_envelope(&self.checkpoint_secret.0, &aad, bytes)?;
+        let encoded = checkpoint_encoding::encode(bytes)?;
+        let sealed = noland_crypto::wrap_envelope(&self.checkpoint_secret.0, &aad, &encoded)?;
         let anchor_bytes =
             seal_anchor(&self.anchor_secret, &self.binding, generation, Some(digest))?;
         state.poisoned = true;
@@ -1227,7 +1265,7 @@ impl DeviceRetryAuthority {
                 .load(std::sync::atomic::Ordering::Acquire),
             "Injected checkpoint barrier failure"
         );
-        let mut next = Held::create(&self.receipts, "anchor.next", &anchor_bytes)?;
+        let mut next = Held::create_staged(&self.receipts, "anchor.next", &anchor_bytes)?;
         // Atomic replacement relative to the already held, no-follow directory.
         // Writers are excluded by the operation lock; both names/identities are
         // checked before and after. A failed barrier poisons rather than rebases.
@@ -1282,6 +1320,15 @@ impl DeviceRetryAuthority {
         if let Err(error) = self.check(&state) {
             state.poisoned = true;
             return Err(error);
+        }
+        if (generation == 1 || generation % 128 == 0)
+            && std::env::var_os("QUICKSAVE_DEV_UPLOAD_TIMING").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+        {
+            eprintln!(
+                "[QuickSave checkpoint] operation={} generation={generation} plain_bytes={} sealed_bytes={} elapsed_ms={}",
+                self.scope.operation, bytes.len(), sealed.len(), started.elapsed().as_millis()
+            );
         }
         Ok(())
     }
@@ -1409,6 +1456,9 @@ fn open_anchor(
     Ok((generation, (plain[8] == 1).then_some(digest)))
 }
 impl NativeRetryAuthority for DeviceRetryAuthority {
+    fn restart_only(&self) -> bool {
+        self.restart_marker.is_some()
+    }
     fn operation(&self) -> Uuid {
         self.scope.operation
     }
@@ -1429,6 +1479,24 @@ impl NativeRetryAuthority for DeviceRetryAuthority {
     }
     fn authorize(&self, header: &rs::Header) -> noland_state_core::Result<()> {
         self.authorize_inner(header).map_err(source_error)
+    }
+    fn authorize_progress(&self, header: &rs::Header) -> noland_state_core::Result<()> {
+        if self.restart_marker.is_none() {
+            return self.authorize(header);
+        }
+        (|| -> Result<()> {
+            self.revalidate_lease()?;
+            let state = self.state()?;
+            ensure!(
+                !state.poisoned && state.header.as_ref() == Some(header),
+                "Fresh-start progress lost its admitted owner or frozen scope"
+            );
+            // No persisted document is being accepted here. The caller checks
+            // the held data root and each touched object. Full receipt-directory
+            // inventory/anchor checks remain at every durable boundary.
+            Ok(())
+        })()
+        .map_err(source_error)
     }
     fn load(&self) -> noland_state_core::Result<Option<Vec<u8>>> {
         (|| -> Result<_> {
@@ -1524,7 +1592,9 @@ mod never_prepared_tests {
                 &self.parent,
                 self.scope.clone(),
                 [4; 32],
-                Arc::new(|message| Ok(*blake3::keyed_hash(&[5; 32], message).as_bytes())),
+                Arc::new(|messages| {
+                    Ok(messages.map(|message| *blake3::keyed_hash(&[5; 32], message).as_bytes()))
+                }),
                 Arc::new(Lease),
                 fresh,
             )

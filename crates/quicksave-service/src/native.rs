@@ -79,6 +79,15 @@ pub(super) async fn open_with_vault(
         }
         discovery.protect_paths(&preview_protected);
     }
+    if quicksave_state::fresh_mac_workspace() {
+        let directories = quicksave_platform::app_directories()?;
+        let previous = directories["data"]
+            .as_str()
+            .context("The standard QuickSave data directory is unavailable")?;
+        let previous = std::path::PathBuf::from(previous);
+        discovery.protect_paths(std::slice::from_ref(&previous));
+        preview_protected.push(previous);
+    }
     let discovery = Arc::new(discovery);
     let import_dirs = isolated.then(|| quicksave_state::KnownDataDirs {
         bases: vec![home_application_data(home)],
@@ -159,6 +168,8 @@ pub(super) async fn open_with_vault(
         (resume_saved_indices, resume_tracking)
     };
     let engine = Arc::new(engine);
+    #[cfg(unix)]
+    let provider_diagnostics_only = false;
     #[cfg(windows)]
     let provider_diagnostics_only = !isolated
         && cfg!(debug_assertions)
@@ -223,15 +234,20 @@ pub(super) async fn open_with_vault(
         queue,
     )?;
     #[cfg(any(unix, windows))]
-    service.ordinary_retry.set(retry).ok().context("Ordinary capture locator already installed")?;
+    service
+        .ordinary_retry
+        .set(retry)
+        .ok()
+        .context("Ordinary capture locator already installed")?;
     #[cfg(not(any(unix, windows)))]
     let _ = retry;
     if preview {
         // Host inspection starts only after the native tracking approval.
         return Ok(service);
     }
-    #[cfg(unix)]
-    if !isolated {
+    #[cfg(any(unix, windows))]
+    if !isolated && !provider_diagnostics_only {
+        let group_store = engine.group_store();
         let adapters = Arc::new(crate::batch_adapter::NativeBatchAdapters::new(
             store.clone(),
             engine,
@@ -242,6 +258,7 @@ pub(super) async fn open_with_vault(
             &service,
             &data_dir.join("native-batches"),
             signer,
+            group_store,
             adapters.clone(),
             adapters,
         );
@@ -295,7 +312,10 @@ impl WorkspaceService {
         let startup = resume_indices
             .then(|| tracking.saved_index_startup.reserve())
             .transpose()?;
-        *self.app_tracking.lock().map_err(|_| anyhow!("Native tracking status lock failed"))? = json!({
+        *self
+            .app_tracking
+            .lock()
+            .map_err(|_| anyhow!("Native tracking status lock failed"))? = json!({
             "enabled":false,"state":"scanning","scanning":true,"canRefresh":false,
             "phase":if resume_indices { "verifying_saved_indices" } else { "authorizing_policy" },
             "completedApplications":0,"indexedApplications":0,"totalApplications":0,"diagnostics":[],
@@ -347,8 +367,8 @@ impl WorkspaceService {
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result)
             } else {
-                // An approved policy with no records is not an instruction to
-                // discover anything. Let the user choose Refresh to index apps.
+                // With no saved rows, proceed directly to the startup
+                // reconciliation under the already approved discovery policy.
                 Ok(())
             };
             if let Ok(mut status) = service.app_tracking.lock() {
@@ -356,6 +376,18 @@ impl WorkspaceService {
                     bump_software_revision(&mut status);
                 }
                 finish_saved_index_check(&mut status, result, resume_policy, enabled);
+            }
+            if enabled {
+                // Once per native workspace open, not on dashboard polling.
+                // Reuse the existing signed policy (replace_policy=false):
+                // no scope expansion, upload, or new autosave approval.
+                // Hydration and its reservation have drained before this task
+                // starts discovery/reconciliation of the approved app roots.
+                if let Err(error) = service.start_app_tracking(json!({}), false, false) {
+                    if let Ok(mut status) = service.app_tracking.lock() {
+                        finish_saved_index_check(&mut status, Err(error), true, true);
+                    }
+                }
             }
         }))
     }
@@ -534,6 +566,7 @@ impl TrackingStore for StoreAdapter {
     ) -> Result<bool> {
         self.0
             .commit_tracking_reconcile(expected, is_current, build)
+            .map_err(tracking_grant_error)
     }
 
     fn load_records(&self) -> Result<Vec<Value>> {
@@ -553,17 +586,19 @@ impl TrackingStore for StoreAdapter {
         if record["authorizationPending"] == true {
             return self.0.pause_tracking_authorization(record);
         }
+        self.save_work_record(record).map(drop)
+    }
+    fn save_work_record(&self, record: &Value) -> Result<Value> {
         // Tracker writes a complete native record. State's public patch API
         // preserves omitted fields, so retirement must explicitly clear this
         // opaque pointer rather than resurrect the previous pending frame.
         if record.get("pendingWork").is_none() {
             let mut complete = record.clone();
             complete["pendingWork"] = Value::Null;
-            self.0.update_software(&complete)?;
+            self.0.update_software(&complete)
         } else {
-            self.0.update_software(record)?;
+            self.0.update_software(record)
         }
-        Ok(())
     }
     #[cfg(windows)]
     fn issue_new_tracking_bundle_grants(
@@ -579,7 +614,7 @@ impl TrackingStore for StoreAdapter {
                 bundle_index_source: issued.bundle_index_source,
             }))
     }
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn commit_metadata_reenrollment(
         &self,
         expected: &Value,
@@ -715,7 +750,13 @@ fn finish_saved_index_check(
     status["scanning"] = json!(false);
     status["canRefresh"] = json!(enabled);
     status["refreshRecommended"] = json!(enabled && error.is_none());
-    status["state"] = json!(if error.is_some() { "error" } else if enabled { "ready" } else { "disabled" });
+    status["state"] = json!(if error.is_some() {
+        "error"
+    } else if enabled {
+        "ready"
+    } else {
+        "disabled"
+    });
     status["phase"] = if error.is_some() || unverified {
         json!("reconciliation_required")
     } else if total > 0 {
@@ -1268,16 +1309,11 @@ impl TrackingAdapter {
         software: &str,
         get_tracker: impl FnOnce() -> Result<Arc<Tracker>>,
     ) -> Result<(Value, Arc<Tracker>)> {
-        let record = self.store.software_record(software)?;
-        ensure!(
-            record["authorizationPending"] != true,
-            "Persisted manual tracking authority is paused pending explicit verification"
-        );
-        ensure!(
-            self.store.verify_tracking_grant(software)?,
-            "Persisted manual tracking authority is invalid or revoked"
-        );
-        let record = self.store.software_record(software)?;
+        let record = serde_json::to_value(
+            self.store
+                .verified_tracking_record(software)?
+                .context("Persisted manual tracking authority is invalid or revoked")?,
+        )?;
         let tracker = get_tracker()?;
         let authority = tracker.root_authority(software)?;
         ensure!(
@@ -1315,23 +1351,8 @@ impl TrackingAdapter {
             "The original native autosave authority was replaced"
         );
         ensure!(
-            self.store.verify_grant(
-                "tracking",
-                &authorization["trackingScope"],
-                &authorization["trackingGrant"]
-            )?,
-            "Autosave tracking authority was revoked"
-        );
-        ensure!(
-            self.store.verify_autosave_grant(software, provider)?,
-            "Persistent autosave authority was revoked or changed"
-        );
-        ensure!(
-            self.store.verify_grant(
-                "autosave",
-                &authorization["autosaveScope"],
-                &authorization["autosaveGrant"]
-            )?,
+            self.store
+                .verify_frozen_autosave_grant(software, provider, authorization)?,
             "Autosave work no longer matches the native grant"
         );
         Ok(())
@@ -1574,7 +1595,9 @@ impl TrackingAdapter {
                 let tracker = match self.tracker.try_lock() {
                     Ok(slot) => slot.clone(),
                     Err(std::sync::TryLockError::WouldBlock) => None,
-                    Err(std::sync::TryLockError::Poisoned(_)) => bail!("Native tracker ownership lock failed"),
+                    Err(std::sync::TryLockError::Poisoned(_)) => {
+                        bail!("Native tracker ownership lock failed")
+                    }
                 };
                 if let Some(tracker) = tracker {
                     // Tracker validates each signed scope before returning an indexed DTO.
@@ -1582,10 +1605,16 @@ impl TrackingAdapter {
                 }
                 // Show only a pending label, never persisted roots or saved
                 // state as live authority while this owner is initializing.
-                Ok(json!(self.store.document()?.software.iter()
+                Ok(json!(self
+                    .store
+                    .document()?
+                    .software
+                    .iter()
                     .filter(|record| record.tracking_grant.is_some() && !record.roots.is_empty())
-                    .map(|record| json!({"id":record.id,"name":record.name,"status":"checking",
-                        "verificationPending":true,"tracked":false,"autosave":false,"dirty":false}))
+                    .map(
+                        |record| json!({"id":record.id,"name":record.name,"status":"checking",
+                        "verificationPending":true,"tracked":false,"autosave":false,"dirty":false})
+                    )
                     .collect::<Vec<_>>()))
             }
             "approve_software" => self.tracker()?.approve_software(input),
@@ -1667,9 +1696,12 @@ impl TrackingAdapter {
             }
             "begin_upload" | "prepare_upload_scope" => {
                 let software = dto::id(input, "softwareId")?;
-                self.verified(software).map_err(|error| {
-                    error.context(quicksave_tracking::UploadPreparationFailure::TrackingApproval)
-                })?;
+                let (record, tracker) = self
+                    .verify_with_tracker(software, || self.tracker())
+                    .map_err(|error| {
+                        error
+                            .context(quicksave_tracking::UploadPreparationFailure::TrackingApproval)
+                    })?;
                 let ids = input
                     .get("fileIds")
                     .filter(|value| !value.is_null())
@@ -1692,15 +1724,37 @@ impl TrackingAdapter {
                             .collect::<Result<Vec<_>>>()
                     })
                     .transpose()?;
-                let tracker = self.tracker()?;
+                let provider = dto::id(input, "providerId")?;
                 if method == "prepare_upload_scope" {
-                    tracker.prepare_upload_scope(
+                    // Use the verified destination record already in this worker.
+                    // Only StateAgent can release a failed, unpublished capture.
+                    let mut replace = None;
+                    #[cfg(any(unix, windows))]
+                    if input["_freshUpload"] == true {
+                        if let (Some(engine), Some(reference)) = (
+                            self.engine.as_ref(),
+                            crate::ordinary_retry::pending_reference(&record, provider),
+                        ) {
+                            let work = dto::id(&reference["scope"], "workId")?;
+                            let app = quicksave_tracking::capture_storage_key(
+                                dto::text(&record, "appId", 512)?,
+                                record.get("sourceIdentity"),
+                            )?;
+                            if engine
+                                .failed_capture_can_be_replaced(app, uuid::Uuid::parse_str(work)?)?
+                            {
+                                replace = Some(work);
+                            }
+                        }
+                    }
+                    tracker.prepare_upload_scope_replacing_failed(
                         software,
-                        dto::id(input, "providerId")?,
+                        provider,
                         ids.as_deref(),
+                        replace,
                     )
                 } else {
-                    tracker.begin_upload(software, dto::id(input, "providerId")?, ids.as_deref())
+                    tracker.begin_upload(software, provider, ids.as_deref())
                 }
             }
             "prepared_node_listing" => self.tracker()?.prepared_node_listing(
@@ -1746,10 +1800,22 @@ impl TrackingAdapter {
     }
 }
 impl ServiceTracking for TrackingAdapter {
-    fn disconnect_provider(&self, provider: &str, commit: Box<dyn FnOnce() -> Result<Value> + '_>) -> Result<Value> {
+    #[cfg(unix)]
+    fn release_failed_upload(&self, work: &str, generation: u64) -> Result<()> {
+        self.tracker()?.release_failed_upload(work, generation)
+    }
+
+    fn disconnect_provider(
+        &self,
+        provider: &str,
+        commit: Box<dyn FnOnce() -> Result<Value> + '_>,
+    ) -> Result<Value> {
         // Hold ownership while choosing the path, so first-time Tracker
         // startup cannot load pre-disconnect records concurrently.
-        let tracker = self.tracker.lock().map_err(|_| anyhow!("Native tracker ownership lock failed"))?;
+        let tracker = self
+            .tracker
+            .lock()
+            .map_err(|_| anyhow!("Native tracker ownership lock failed"))?;
         if let Some(tracker_ref) = tracker.clone() {
             drop(tracker);
             tracker_ref.disconnect_provider(provider, commit)
@@ -1801,7 +1867,10 @@ impl ServiceTracking for TrackingAdapter {
         // No directory walk, transfer or source DB registration in review.
         // The fully hydrated native owner must already have a verified index.
         let (_, tracker) = self.verify_with_tracker(software, || {
-            self.tracker.try_lock().ok().and_then(|slot| slot.clone())
+            self.tracker
+                .try_lock()
+                .ok()
+                .and_then(|slot| slot.clone())
                 .context("The approved file index is not ready for backup review")
         })?;
         tracker.bundle_record(software)?;
@@ -1868,17 +1937,27 @@ impl ServiceTracking for TrackingAdapter {
     }
 
     #[cfg(windows)]
-    fn check_manual_upload_revision(&self, software: &str, provider: &str, expected: &str) -> Result<()> {
+    fn check_manual_upload_revision(
+        &self,
+        software: &str,
+        provider: &str,
+        expected: &str,
+    ) -> Result<()> {
         // After a receipt is accepted, Tracker can advance the browse index.
         // Recheck the original indexed admission and current grant, not that
         // mutable browse revision. The capture guard verifies the work separately.
-        let ack = self.saved_index_startup.source_ack(software)?
+        let ack = self
+            .saved_index_startup
+            .source_ack(software)?
             .context("The original native source acknowledgement is unavailable")?;
         let current = self.store.software_record(software)?;
         let grant_digest = dto::fingerprint(&current["trackingGrant"])?;
-        ensure!(ack.tracking_grant_digest == grant_digest && current["appId"] == ack.scope.instance_id
-            && manual_upload_fingerprint(&ack.scope, provider, &grant_digest)? == expected,
-            "The original indexed upload authority changed");
+        ensure!(
+            ack.tracking_grant_digest == grant_digest
+                && current["appId"] == ack.scope.instance_id
+                && manual_upload_fingerprint(&ack.scope, provider, &grant_digest)? == expected,
+            "The original indexed upload authority changed"
+        );
         Ok(())
     }
 
@@ -1958,13 +2037,21 @@ pub(super) fn bound_manual_upload_revision(
 ) -> Result<crate::interfaces::ManualUploadRevision> {
     let scope = crate::observation::source_index_scope(record)?;
     Ok(crate::interfaces::ManualUploadRevision {
-        fingerprint: manual_upload_fingerprint(&scope, provider, &dto::fingerprint(&record["trackingGrant"])?)?,
+        fingerprint: manual_upload_fingerprint(
+            &scope,
+            provider,
+            &dto::fingerprint(&record["trackingGrant"])?,
+        )?,
         snapshot_identity: scope.snapshot_identity,
     })
 }
 
 #[cfg(any(unix, windows))]
-fn manual_upload_fingerprint(scope: &impl serde::Serialize, provider: &str, grant_digest: &str) -> Result<String> {
+fn manual_upload_fingerprint(
+    scope: &impl serde::Serialize,
+    provider: &str,
+    grant_digest: &str,
+) -> Result<String> {
     dto::fingerprint(&json!({"scope":scope, "providerId":provider, "trackingGrant":grant_digest}))
 }
 
@@ -2010,14 +2097,32 @@ pub(super) fn authority_roots(record: &Value) -> Result<Value> {
 struct EngineAdapter(Arc<NativeEngine>);
 impl ServiceEngine for EngineAdapter {
     #[cfg(unix)]
-    fn retry_storage_supported(&self) -> bool { true }
+    fn register_group_child(
+        &self,
+        child: uuid::Uuid,
+        registration: Value,
+    ) -> NativeFuture<'_, Value> {
+        Box::pin(async move {
+            self.0
+                .register_for_child(&registration, Some(child))
+                .await?;
+            Ok(json!({}))
+        })
+    }
+    #[cfg(unix)]
+    fn retry_storage_supported(&self) -> bool {
+        true
+    }
     #[cfg(unix)]
     fn retry_roots_fingerprint(&self, app: &str) -> Result<String> {
         self.0.retry_roots_fingerprint(app)
     }
     #[cfg(unix)]
-    fn bind_retry_operation(&self, operation: uuid::Uuid,
-        approval: Arc<dyn quicksave_noland::retry_control::NativeRetryApproval>) -> Result<()> {
+    fn bind_retry_operation(
+        &self,
+        operation: uuid::Uuid,
+        approval: Arc<dyn quicksave_noland::retry_control::NativeRetryApproval>,
+    ) -> Result<()> {
         self.0.set_retry_operation_authority(operation, approval)
     }
     #[cfg(unix)]
@@ -2042,8 +2147,17 @@ impl ServiceEngine for EngineAdapter {
         guard: PublishGuard,
     ) -> NativeFuture<'_, ()> {
         Box::pin(crate::batch_adapter::recover_completed_ordinary(
-            self.0.clone(), access, binding, original, tracking, guard,
+            self.0.clone(),
+            access,
+            binding,
+            original,
+            tracking,
+            guard,
         ))
+    }
+    #[cfg(windows)]
+    fn windows_capture_lookup(&self, operation: uuid::Uuid) -> Result<Option<Value>> {
+        self.0.windows_capture_lookup(operation)
     }
     #[cfg(windows)]
     fn original_windows_completion_ready(&self, operation: uuid::Uuid) -> NativeFuture<'_, bool> {
@@ -2058,7 +2172,9 @@ impl ServiceEngine for EngineAdapter {
         guard: PublishGuard,
     ) -> NativeFuture<'_, Arc<dyn quicksave_tracking::NativeCaptureReceipt>> {
         Box::pin(async move {
-            self.0.recover_completed_capture_guarded(access, operation, original, guard).await
+            self.0
+                .recover_completed_capture_guarded(access, operation, original, guard)
+                .await
         })
     }
     #[cfg(windows)]
@@ -2071,7 +2187,9 @@ impl ServiceEngine for EngineAdapter {
         controller: Arc<dyn quicksave_noland::capture_control::NativeCaptureController>,
     ) -> NativeFuture<'_, Value> {
         Box::pin(async move {
-            self.0.retry_original_capture_guarded(access, operation, original, guard, controller).await
+            self.0
+                .retry_original_capture_guarded(access, operation, original, guard, controller)
+                .await
         })
     }
     #[cfg(unix)]
@@ -2085,12 +2203,23 @@ impl ServiceEngine for EngineAdapter {
         reconcile_missing_catalog: bool,
     ) -> NativeFuture<'_, Value> {
         Box::pin(async move {
-            let work = original.work()?;
-            let frozen = original.header()?["frameReference"].clone();
-            let receipt_seal = original.accepted_receipt()?;
-            let controller = Arc::new(crate::batch_adapter::OriginalRecoveryController::new(
-                tracking, self.0.clone(), Arc::new(binding.clone()), original, &work, receipt_seal.clone(),
-            )?);
+            use quicksave_noland::NativeUploadFailure as Failure;
+            let capture_error =
+                |error: anyhow::Error| Failure::RetryCaptureUnverified.at_admission(&error);
+            let work = original.work().map_err(capture_error)?;
+            let frozen = original.header().map_err(capture_error)?["frameReference"].clone();
+            let receipt_seal = original.accepted_receipt().map_err(capture_error)?;
+            let controller = Arc::new(
+                crate::batch_adapter::OriginalRecoveryController::new(
+                    tracking,
+                    self.0.clone(),
+                    Arc::new(binding.clone()),
+                    original,
+                    &work,
+                    receipt_seal.clone(),
+                )
+                .map_err(capture_error)?,
+            );
             self.0.retry_recovered_ordinary_capture(
                 access,
                 json!({"binding":binding,"work":work,"frozenWork":frozen,"captureReceipt":receipt_seal}),
@@ -2307,6 +2436,13 @@ impl ServiceEngine for EngineAdapter {
                     bail!("Native cloud deletion needs exact frozen provider/publication authority")
                 }
                 "status" => self.0.status(dto::id(&input, "operationId")?).await,
+                "joined_status" => {
+                    let id = dto::id(&input, "operationId")?;
+                    self.0
+                        .wait_stopped(dto::canonical_operation_uuid(id)?)
+                        .await;
+                    self.0.status(id).await
+                }
                 "recent" => Ok(json!(self.0.recent().await?)),
                 "cancel" => self.0.cancel(dto::id(&input, "operationId")?).await,
                 "retry" => self.0.retry(dto::id(&input, "operationId")?).await,
@@ -2336,39 +2472,6 @@ mod windows_source_index_tests;
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-
-    struct AuditedStore(StoreAdapter, std::sync::mpsc::SyncSender<()>);
-    impl TrackingStore for AuditedStore {
-        fn load_records(&self) -> Result<Vec<Value>> {
-            self.0.load_records()
-        }
-        fn save_record(&self, record: &Value) -> Result<()> {
-            TrackingStore::save_record(&self.0, record)?;
-            if std::thread::current().name() == Some("quicksave-tracking")
-                && record["status"] == "needs_backup"
-                && record["dirty"] == true
-                && record["bundleIndexSource"]["contentState"] == "metadata_indexed"
-            {
-                let _ = self.1.try_send(());
-            }
-            Ok(())
-        }
-        fn issue_grant(&self, kind: &str, scope: &Value) -> Result<Value> {
-            TrackingStore::issue_grant(&self.0, kind, scope)
-        }
-        fn verify_grant(&self, kind: &str, scope: &Value, grant: &Value) -> Result<bool> {
-            TrackingStore::verify_grant(&self.0, kind, scope, grant)
-        }
-        fn revoke_grant(&self, kind: &str, scope: &Value) -> Result<()> {
-            TrackingStore::revoke_grant(&self.0, kind, scope)
-        }
-        fn provider_writable(&self, id: &str) -> Result<bool> {
-            TrackingStore::provider_writable(&self.0, id)
-        }
-        fn provider_known(&self, id: &str) -> Result<bool> {
-            TrackingStore::provider_known(&self.0, id)
-        }
-    }
 
     #[tokio::test]
     async fn producer_platform_wire_value_enforces_data_only_container_policy() {
@@ -2731,13 +2834,23 @@ mod tests {
         let manifest = steamapps.join("appmanifest_480.acf");
         let save = steam.join("userdata/100/480/remote");
         let launchers = home.join(".local/share/applications");
-        for path in [&install, &save, &launchers, &steam.join("ubuntu12_32"), &steam.join("deb-installer")] {
+        for path in [
+            &install,
+            &save,
+            &launchers,
+            &steam.join("ubuntu12_32"),
+            &steam.join("deb-installer"),
+        ] {
             std::fs::create_dir_all(path)?;
         }
         std::fs::write(install.join("game.exe"), b"synthetic game")?;
         std::fs::write(save.join("slot.sav"), b"synthetic slot")?;
-        std::fs::write(steam.join("userdata/100/private-fixture"), b"not a game root")?;
-        std::fs::write(&manifest,
+        std::fs::write(
+            steam.join("userdata/100/private-fixture"),
+            b"not a game root",
+        )?;
+        std::fs::write(
+            &manifest,
             r#""AppState" { "appid" "480" "name" "Fixture Game" "installdir" "Fixture Game" "InstalledDepots" { "481" { "manifest" "451261312" } } }"#,
         )?;
         let client = steam.join("ubuntu12_32/steam");
@@ -2752,46 +2865,87 @@ mod tests {
         let tool = steamapps.join("common/Proton - Experimental");
         std::fs::create_dir(&tool)?;
         std::fs::write(tool.join("proton"), b"not part of the game")?;
-        std::fs::write(steamapps.join("appmanifest_1493710.acf"),
+        std::fs::write(
+            steamapps.join("appmanifest_1493710.acf"),
             r#""AppState" { "appid" "1493710" "name" "Proton Experimental" "installdir" "Proton - Experimental" }"#,
         )?;
         let discovery = NativeDiscovery::new(&home, &data, true)?;
         let paths = [&launchers, &steam];
-        let proofs = paths.iter().map(|path| Ok(json!({
-            "path":path,"kind":"directory","identity":SafeRoot::open(path)?.identity()?,
-        }))).collect::<Result<Vec<_>>>()?;
-        let scan = |bases: &[Value]| discovery.software_bundles_approved(&json!({
-            "baseDirectories":bases,"excludedPaths":[],
-        }));
+        let proofs = paths
+            .iter()
+            .map(|path| {
+                Ok(json!({
+                    "path":path,"kind":"directory","identity":SafeRoot::open(path)?.identity()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let scan = |bases: &[Value]| {
+            discovery.software_bundles_approved(&json!({
+                "baseDirectories":bases,"excludedPaths":[],
+            }))
+        };
         let report = scan(&proofs)?;
         let plans = report["bundlePlans"].as_array().unwrap();
         assert_eq!(plans.len(), 2, "{report}");
-        let game = plans.iter().find(|plan| plan["sourceIdentity"]["steam_app_id"] == 480).unwrap();
+        let game = plans
+            .iter()
+            .find(|plan| plan["sourceIdentity"]["steam_app_id"] == 480)
+            .unwrap();
         for path in [&install, &manifest] {
-            assert!(game["sourceRoots"].as_array().unwrap().iter().any(|root| root["path"] == json!(path)));
+            assert!(game["sourceRoots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|root| root["path"] == json!(path)));
         }
-        assert_eq!(plans[0]["sourceIdentity"]["canonical_executable"], json!(client));
-        assert!(scan(&proofs[..1])?["bundlePlans"].as_array().unwrap().is_empty(), "No Steam base grant");
+        assert_eq!(
+            plans[0]["sourceIdentity"]["canonical_executable"],
+            json!(client)
+        );
+        assert!(
+            scan(&proofs[..1])?["bundlePlans"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "No Steam base grant"
+        );
 
-        let store = WorkspaceStore::open_with_vault(&data, Arc::new(quicksave_state::MemoryVault::default()))?;
+        let store = WorkspaceStore::open_with_vault(
+            &data,
+            Arc::new(quicksave_state::MemoryVault::default()),
+        )?;
         let tracker = Tracker::open(
             Arc::new(StoreAdapter(store.clone(), None)),
             Arc::new(|_| bail!("no autosave in this fixture")),
             TrackingPolicy::new(&data),
         )?;
-        let result = crate::enrollment::materialize(&store, &tracker, &json!({
-            "report":report,"replacePolicy":true,"_approvedPaths":proofs,
-            "nativeScope":{"baseDirectories":paths,"excludedPaths":[data]},
-        }))?;
+        let result = crate::enrollment::materialize(
+            &store,
+            &tracker,
+            &json!({
+                "report":report,"replacePolicy":true,"_approvedPaths":proofs,
+                "nativeScope":{"baseDirectories":paths,"excludedPaths":[data]},
+            }),
+        )?;
         let bundles = result["bundles"].as_array().unwrap();
         assert_eq!(bundles.len(), 2, "{result}");
-        let game_bundle = bundles.iter().find(|bundle| bundle["name"] == "Fixture Game").unwrap();
+        let game_bundle = bundles
+            .iter()
+            .find(|bundle| bundle["name"] == "Fixture Game")
+            .unwrap();
         let game_id = dto::id(game_bundle, "id")?;
         let record = store.software_record(game_id)?;
         assert!(store.verify_tracking_grant(game_id)?);
-        assert_eq!(record["fileCount"], 3, "only game, one manifest and one app-owned save");
-        assert!(record["roots"].as_array().unwrap().iter().any(|root|
-            root["path"] == json!(steamapps) && root["allowedFiles"] == json!(["appmanifest_480.acf"])));
+        assert_eq!(
+            record["fileCount"], 3,
+            "only game, one manifest and one app-owned save"
+        );
+        assert!(record["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|root| root["path"] == json!(steamapps)
+                && root["allowedFiles"] == json!(["appmanifest_480.acf"])));
         tracker.shutdown()?;
 
         // A different symlink must not inherit the Steam launcher exception.
@@ -2817,18 +2971,30 @@ mod tests {
         let game = flatpak.join("steamapps/common/Fixture Game");
         std::fs::create_dir_all(&game)?;
         std::fs::write(game.join("game"), b"synthetic game")?;
-        std::fs::write(flatpak.join("steamapps/appmanifest_480.acf"),
+        std::fs::write(
+            flatpak.join("steamapps/appmanifest_480.acf"),
             r#""AppState" { "appid" "480" "name" "Fixture Game" "installdir" "Fixture Game" }"#,
         )?;
         let discovery = NativeDiscovery::new(&home, &base.join("workspace"), true)?;
-        assert!(discovery.tracking_scope()?["baseDirectories"].as_array().unwrap().contains(&json!(flatpak)));
-        let scan = |path: &Path| discovery.software_bundles_approved(&json!({
+        assert!(discovery.tracking_scope()?["baseDirectories"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(flatpak)));
+        let scan = |path: &Path| {
+            discovery.software_bundles_approved(&json!({
             "baseDirectories":[{"path":path,"kind":"directory","identity":SafeRoot::open(path)?.identity()?}],
             "excludedPaths":[],
-        }));
-        assert!(scan(&sandbox)?["bundlePlans"].as_array().unwrap().is_empty());
+        }))
+        };
+        assert!(scan(&sandbox)?["bundlePlans"]
+            .as_array()
+            .unwrap()
+            .is_empty());
         let report = scan(&flatpak)?;
-        assert_eq!(report["bundlePlans"][0]["sourceIdentity"]["steam_app_id"], 480);
+        assert_eq!(
+            report["bundlePlans"][0]["sourceIdentity"]["steam_app_id"],
+            480
+        );
         Ok(())
     }
 
@@ -2853,12 +3019,14 @@ mod tests {
             Arc::new(quicksave_state::MemoryVault::default()),
         )
         .unwrap();
-        let (audit, audited) = std::sync::mpsc::sync_channel(1);
         let policy = TrackingPolicy::new(&data);
-        let tracker = Tracker::open(
-            Arc::new(AuditedStore(StoreAdapter(store.clone(), None), audit)),
+        // Measure polling independently of asynchronous watcher reconciliation.
+        let (tracker, _startup_admission) = Tracker::open_suspended_with_verification_progress(
+            Arc::new(StoreAdapter(store.clone(), None)),
             Arc::new(|_| bail!("synthetic autosave is not enabled")),
             policy,
+            &|_, _| {},
+            &mut |_, _, _| {},
         )
         .unwrap();
         let app_identity = quicksave_platform::SafeRoot::open(&app)
@@ -2896,11 +3064,8 @@ mod tests {
         assert_eq!(record["logicalBytes"], 29);
         assert!(record["bundleIndexSource"].is_object());
         assert_ne!(record["status"], "saved");
-        // The real mandatory initial audit is not UI polling. Wait for its
-        // durable native metadata result before measuring cached requests.
-        audited
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("the real initial metadata audit must finish within the fixture bound");
+        // Materialization already committed the metadata inventory. No second
+        // filesystem pass or duplicate record write is needed before browsing.
         let before = tracker.performance_counters();
         for _ in 0..20 {
             tracker.software().unwrap();
@@ -3059,7 +3224,10 @@ mod tests {
             }),
         };
         let software = adapter.call("software", &json!({})).unwrap();
-        assert!(software.as_array().unwrap().is_empty(), "Unsigned edited rows are not approved file sources");
+        assert!(
+            software.as_array().unwrap().is_empty(),
+            "Unsigned edited rows are not approved file sources"
+        );
         assert!(adapter.tracker.lock().unwrap().is_none());
         assert!(vault.access_log().unwrap()["reads"]
             .as_array()

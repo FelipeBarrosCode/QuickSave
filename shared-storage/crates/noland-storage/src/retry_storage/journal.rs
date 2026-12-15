@@ -37,6 +37,21 @@ pub struct JournalTip {
 /// file sync, parent-directory durability, and a separately authenticated native
 /// tip receipt. Failure is ambiguous: this journal becomes unusable until reopened.
 pub trait JournalIo {
+    /// Explicit non-resumable execution. Tokens remain process-local until
+    /// publication; the native owner must reject reopening this capture.
+    fn process_local(&self) -> bool {
+        false
+    }
+    /// Separate from the durable API: append/validate a buffered frame and
+    /// advance only the live owner's tip. No durability is promised here.
+    fn append_process_local(
+        &mut self,
+        _offset: u64,
+        _frame: &[u8],
+        _tip: JournalTip,
+    ) -> Result<()> {
+        Err(invalid("process-local journal writes are unsupported"))
+    }
     /// Include concurrent staging, native tip receipt and directory/block costs.
     fn allocation_bound(&self, logical_bytes: u64) -> Result<u64>;
     /// Verify the held object's identity and exact expected length before append,
@@ -47,8 +62,9 @@ pub trait JournalIo {
     fn allocated_bytes(&self) -> Result<u64>;
 }
 
-/// Mandatory admission check BEFORE a reference becomes durable. For local
-/// slices verify the operation-owned object seal + native identity and sync;
+/// Mandatory admission check BEFORE a reference is accepted. For local
+/// slices verify the operation-owned object seal + native identity, and sync
+/// when the native owner permits resumable execution (not process-local mode);
 /// for parents compare the FULL entry against the authenticated frozen index;
 /// for uploads verify the durable immutable receipt, pack plan and ciphertext
 /// identity. A queued upload/stat/listing is not a receipt.
@@ -367,6 +383,20 @@ impl Journal {
         }
         self.charge.resize(bound)?;
         self.poisoned = true;
+        if io.process_local() {
+            let tip = JournalTip {
+                generation,
+                frame_digest: digest(&frame),
+            };
+            let write = io.append_process_local(self.bytes, &frame, tip);
+            let accounting = self.charge.reconcile(io.allocated_bytes()?);
+            write?;
+            accounting?;
+            self.tip = tip;
+            self.bytes = bytes;
+            self.poisoned = false;
+            return Ok(());
+        }
         let write = io.append_and_sync(self.bytes, &frame);
         // Account partial writes even when sync/write fails.
         let accounting = self.charge.reconcile(io.allocated_bytes()?);

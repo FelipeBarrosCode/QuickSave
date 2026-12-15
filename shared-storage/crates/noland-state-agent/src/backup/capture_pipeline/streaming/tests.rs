@@ -7,9 +7,9 @@ use noland_storage::{
 };
 use std::io::Write;
 
-mod small_files;
 #[cfg(unix)]
 mod native_parity;
+mod small_files;
 
 #[derive(Debug)]
 enum Event {
@@ -333,6 +333,21 @@ fn resume(
     )
     .unwrap()
     .unwrap()
+}
+
+#[test]
+fn live_pack_verification_cannot_be_restored_from_checkpoint_json() {
+    let (root, agent, master, _, mut prepared, provider) = fixture(1, 64);
+    prepared
+        .live_verified_packs
+        .insert(Uuid::new_v4().to_string());
+    let mut json = serde_json::to_value(&prepared).unwrap();
+    assert!(json.get("live_verified_packs").is_none());
+    json["live_verified_packs"] = serde_json::json!(["forged-persisted-availability"]);
+    let reopened: PreparedBackup = serde_json::from_value(json).unwrap();
+    assert!(reopened.live_verified_packs.is_empty());
+    drop((reopened, prepared, provider, master, agent));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn incompressible_fixture(

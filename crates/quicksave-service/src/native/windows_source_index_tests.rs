@@ -272,7 +272,8 @@ fn windows_isolated_saved_index_startup_verifies_without_importing() -> Result<(
 
 #[test]
 #[ignore = "requires Windows volume-flush privilege for synthetic durable workspace and source DB"]
-fn windows_fresh_index_can_review_before_its_own_db_ack_and_then_use_indexed_capture() -> Result<()> {
+fn windows_fresh_index_can_review_before_its_own_db_ack_and_then_use_indexed_capture() -> Result<()>
+{
     saved_index_startup(true, true, true, false, false)
 }
 
@@ -1259,7 +1260,7 @@ fn saved_index_startup(
             assert!(row.get("roots").is_none() && row.get("fileCount").is_none());
         }
         assert_eq!(dashboard["summary"]["needsBackup"], 0);
-        let joined = service.start_app_tracking(json!({}), false)?;
+        let joined = service.start_app_tracking(json!({}), false, true)?;
         assert_eq!(joined["appTracking"]["phase"], "verifying_saved_indices");
         drop(blocked);
         if exercise_partial_progress {

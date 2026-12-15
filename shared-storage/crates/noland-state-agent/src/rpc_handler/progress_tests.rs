@@ -34,6 +34,44 @@ async fn status(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn backup_leaves_queue_when_worker_starts_before_first_progress_write() {
+    let (root, agent, mut operation) = fixture();
+    let id = Uuid::new_v4();
+    operation.operation_id = id;
+    operation.kind = "backup".into();
+    operation.state = "QUEUED".into();
+    agent.db.upsert_operation(&operation).unwrap();
+    set_operation_phase(&agent, id, "queued", "Operation queued").unwrap();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, hold) = tokio::sync::oneshot::channel();
+    assert!(agent.operations.spawn(
+        id,
+        async move {
+            started.send(()).unwrap();
+            hold.await.unwrap();
+        },
+        |_| {}
+    ));
+    ready.await.unwrap();
+    let active = status(
+        &agent,
+        "GetOperationStatus",
+        json!({
+            "operation_id": id, "projection": "progress"
+        }),
+    )
+    .await;
+    assert_eq!(active["progress"]["phase"], "preparing");
+    assert_eq!(
+        agent.db.get_operation_progress(id).unwrap().unwrap().phase,
+        "queued"
+    );
+    release.send(()).unwrap();
+    agent.operations.wait_idle().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn progress_projection_preserves_cancellation_and_all_terminal_states() {
     let (root, agent, mut operation) = fixture();
     let id = operation.operation_id;

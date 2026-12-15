@@ -514,11 +514,10 @@ impl NativeEngine {
             .runtime
             .get_or_try_init(SourceRuntime::discover)
             .await?;
-        // API 22 admission/receipt/deletion semantics are required. This is an
-        // in-process call, never a server/socket or remote process.
-        let health = self.rpc("GetHealth", json!({})).await?;
+        // This agent is linked in-process. Its protocol version is immutable;
+        // checking it must not queue a database/observer health read per upload.
         ensure!(
-            health["agent_api_version"].as_u64() == Some(22),
+            noland_state_agent::rpc_handler::AGENT_API_VERSION == 22,
             "shared-storage library API 22 is required"
         );
         let mut report = runtime.sanitized();
@@ -533,18 +532,9 @@ impl NativeEngine {
     /// Closing never cancels or retires work implicitly. Service admission has
     /// stopped already; wait only for final owner release after a terminal row.
     pub async fn shutdown(&self) -> Result<()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let owners = self.agent.operations.running_snapshots();
-            if owners.is_empty() {
-                break;
-            }
-            ensure!(
-                tokio::time::Instant::now() < deadline,
-                "Native storage workers have not drained; keep QuickSave open"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(5), self.agent.operations.wait_idle())
+            .await
+            .context("Native storage workers have not drained; keep QuickSave open")?;
         let retry_operations = self.retry_storage_operations()?;
         for operation in retry_operations {
             self.clear_native_retry(operation)?;
@@ -564,8 +554,20 @@ impl NativeEngine {
     }
 
     pub async fn register(&self, software: &Value) -> Result<()> {
+        self.register_for_child(software, None).await
+    }
+
+    pub fn group_store(&self) -> crate::NativeGroupStore {
+        crate::NativeGroupStore::new(self.agent.db.clone())
+    }
+
+    pub fn operation_manager(&self) -> crate::OperationManager {
+        self.agent.operations.clone()
+    }
+
+    pub async fn register_for_child(&self, software: &Value, child: Option<Uuid>) -> Result<()> {
         let _guard = self.submission.lock().await;
-        self.register_approved_record(software)
+        self.register_approved_record(software, child)
     }
 
     /// Native-only explicit index materialization. This is not an IPC entry
@@ -575,10 +577,10 @@ impl NativeEngine {
             .submission
             .try_lock()
             .context("native application registration is busy")?;
-        self.register_approved_record(software)
+        self.register_approved_record(software, None)
     }
 
-    fn register_approved_record(&self, software: &Value) -> Result<()> {
+    fn register_approved_record(&self, software: &Value, child: Option<Uuid>) -> Result<()> {
         let id = identifier(software, "id")?;
         let instance = software
             .get("appId")
@@ -722,7 +724,7 @@ impl NativeEngine {
         }
         identity.display_name = name.clone();
         self.agent
-            .native_register(identity, approved)
+            .native_register_for_child(identity, approved, child)
             .map_err(public_source_error)?;
         let mut registered = self
             .software
@@ -792,7 +794,8 @@ impl NativeEngine {
         use crate::{drive_folder, ProviderRootCreationFailure as Creation};
         use ProviderProbeFailure as Failure;
 
-        let fields = drive_folder::authorize_scope(self.workspace.as_ref(), access, guard.as_ref())?;
+        let fields =
+            drive_folder::authorize_scope(self.workspace.as_ref(), access, guard.as_ref())?;
         ensure!(
             serde_json::to_vec(&access.session)
                 .map_err(|_| Creation::InvalidScope)?
@@ -816,6 +819,7 @@ impl NativeEngine {
             &self.agent.config.paths.run_root,
         )
         .map_err(|_| Failure::TransportSetup)?;
+        let authorized = || guard().is_ok();
         let lifecycle = Arc::new(context.lifecycle);
         let private = PrivateAccess::with_lifecycle(&context.access, Some(lifecycle.clone()))
             .map_err(|_| Failure::TransportSetup)?;
@@ -824,13 +828,18 @@ impl NativeEngine {
                 .map_err(|_| Failure::TransportSetup)?;
         let result = match RcloneStorage::try_from_session(&private.session, &config) {
             Ok(provider) => {
-                let authorized = || guard().is_ok();
-                drive_folder::prepare_setup(
-                    guard.as_ref(),
-                    || provider.ensure_approved_destination(fields.options(), &authorized),
-                    || probe_repository(&provider, &private.master, &private.provider_id),
-                    || provider.prepare_verified_empty_destination(&authorized),
-                )
+                async {
+                    provider
+                        .ensure_approved_destination(fields.options(), &authorized)
+                        .await
+                        .map_err(drive_folder::setup_error)?;
+                    crate::provider_probe::probe_writable_destination(
+                        &provider,
+                        &private.provider_id,
+                    )
+                    .await
+                    .map_err(anyhow::Error::from)
+                }
                 .await
             }
             Err(_) => Err(Failure::TransportSetup.into()),
@@ -1011,7 +1020,19 @@ impl NativeEngine {
         guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
         controller: Arc<dyn crate::capture_control::NativeCaptureController>,
     ) -> Result<Value> {
+        let id = operation_id(&selection)?;
+        let mut previous = Instant::now();
+        let mut timing = |stage: &'static str| {
+            let now = Instant::now();
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "[QuickSave backup admission] operation={id} stage={stage} elapsed_ms={}",
+                now.duration_since(previous).as_millis()
+            );
+            previous = now;
+        };
         self.preflight().await?;
+        timing("preflight");
         ensure!(
             !access.read_only,
             "provider is read-only; native write consent is required"
@@ -1021,7 +1042,7 @@ impl NativeEngine {
             "Actual native capture provider differs from the frozen selection"
         );
         let _submission = self.submission.lock().await;
-        let id = operation_id(&selection)?;
+        timing("submission_lock");
         let private = Arc::new(self.private_access(&access, Some(id))?);
         let app = self.software_app(&selection)?;
         let metadata = &selection["captureSource"]["metadataSelection"];
@@ -1048,6 +1069,7 @@ impl NativeEngine {
                 &authority.evidence()?,
             )?);
         }
+        timing("capture_scope");
         ensure!(
             selection["captureSource"]["selectionKind"] != "full_scope"
                 || scope.full_scope.is_some(),
@@ -1057,13 +1079,16 @@ impl NativeEngine {
             metadata["workId"] == scope.work_id,
             "Native source capture work binding changed"
         );
-        let keys = crate::capture_control::install(
-            &self.agent,
-            id,
-            &app,
-            scope.clone(),
-            controller.clone(),
-        )?;
+        let install = if selection["_useCurrentDatabaseSelection"] == true {
+            crate::capture_control::install_from_current_index
+        } else {
+            crate::capture_control::install
+        };
+        let keys =
+            install(&self.agent, id, &app, scope.clone(), controller.clone()).map_err(|error| {
+                NativeUploadFailure::CaptureSelectionUnverified.at_admission(&error)
+            })?;
+        timing("install_capture");
         let (coverage, mode) = native_capture_mode(&selection)?;
         let native = NativeSelection {
             version: 1,
@@ -1081,9 +1106,7 @@ impl NativeEngine {
             software_instance_id: Some(self.software_instance(&selection)?),
         };
         guard()?;
-        self.install_native_retry(id, &app, &native, &private, true)
-            .map_err(|error| crate::NativeUploadFailure::RetryStorageUnavailable.at_admission(&error))?;
-        self.remember_retry_capture(id, &native, &controller)?;
+        timing("publication_guard");
         let lifecycle = private.lifecycle.clone();
         self.agent
             .native_set_publication_guard(
@@ -1111,9 +1134,11 @@ impl NativeEngine {
             )
             .map_err(public_source_error)?;
         self.reserve_private(id, private.clone())?;
+        timing("reserve_credentials");
         let result = self.rpc_private("StartBackup", &private, json!({
             "app_id":app.as_str(),"client_operation_id":id,"native_selection":native,"mode":mode,
         })).await;
+        timing("start_backup_rpc");
         submission_result(result, id)
     }
 
@@ -1192,14 +1217,26 @@ impl NativeEngine {
         );
         let _guard = self.submission.lock().await;
         let app = identifier(&selection, "appId")?;
-        let bundle = parse_uuid(&selection, "bundleId")?;
+        let bundle = if selection["entireApplication"] == true {
+            ensure!(
+                selection.get("bundleId").is_none(),
+                "Choose an application or an exact backup"
+            );
+            None
+        } else {
+            Some(parse_uuid(&selection, "bundleId")?)
+        };
+        let selected_path = match bundle {
+            Some(bundle) => format!("/catalog/{app}/{bundle}"),
+            None => format!("/catalog/{app}"),
+        };
         let private = self.private_access(access, None)?;
         let preview = self
             .rpc_private(
                 "PrepareDeletion",
                 &private,
                 json!({
-                    "target":"cloud","selected_paths":[format!("/catalog/{app}/{bundle}")],
+                    "target":"cloud","selected_paths":[selected_path],
                 }),
             )
             .await?;
@@ -1210,14 +1247,22 @@ impl NativeEngine {
         let frozen = self
             .agent
             .native_with_deletion_plan(id, |plan| {
-                crate::catalog_control::deletion_projection(
-                    plan,
-                    Some(&[crate::catalog_control::DeletionSelection {
+                let requested = match bundle {
+                    Some(bundle) => vec![crate::catalog_control::DeletionSelection {
                         app_id: app.clone(),
                         bundle_id: bundle.to_string(),
-                    }]),
-                )
-                .map_err(|_| {
+                    }],
+                    None => plan
+                        .targets
+                        .iter()
+                        .filter(|target| target.deletion.app_id.as_str() == app)
+                        .map(|target| crate::catalog_control::DeletionSelection {
+                            app_id: app.clone(),
+                            bundle_id: target.deletion.bundle_id.to_string(),
+                        })
+                        .collect(),
+                };
+                crate::catalog_control::deletion_projection(plan, Some(&requested)).map_err(|_| {
                     StateError::Integrity("native deletion dependency projection is invalid".into())
                 })
             })
@@ -1255,7 +1300,7 @@ impl NativeEngine {
             "planDigest":frozen.digest,
             "items":preview["items"].as_u64(),"logicalBytes":preview["bytes"].as_u64(),
             "physicalBytes":preview["physicalBytes"].as_u64(),"packCount":preview["packCount"].as_u64(),
-            "fullDeletion":true,"expiresInSeconds":600,
+            "fullDeletion":true,"expiresInSeconds":600,"retainsSharedPacks":preview["retainsSharedPacks"],
             "names":preview["names"].as_array().into_iter().flatten().filter_map(Value::as_str)
                 .take(1000).map(|s| bounded_text(s,256)).collect::<Result<Vec<_>>>()?}),
         )
@@ -1356,7 +1401,27 @@ impl NativeEngine {
                 json!({"operation_id":id,"projection":"progress"}),
             )
             .await?;
-        let mut activity = self.activity(&raw)?;
+        let mut activity = self.monitor_activity(id, &raw)?;
+        if activity["state"] == "failed"
+            && raw["last_error"] == "conflict: another PC has active or interrupted Shared Storage work; finish or resolve it before continuing"
+        {
+            // No Land d333875. The local lock cannot establish liveness on
+            // another PC. Never turn local idleness into remote deletion consent.
+            let idle = self.agent.operations.running_snapshots().is_empty()
+                && self.rpc("GetRepositoryAdmissionStatus", json!({})).await
+                    .is_ok_and(|value| value["unlocked"] == true);
+            let failure = if idle {
+                NativeUploadFailure::RepositoryOtherOwner
+            } else {
+                NativeUploadFailure::RepositoryBusy
+            };
+            activity["error"] = json!(failure.message());
+        }
+        Ok(activity)
+    }
+
+    fn monitor_activity(&self, id: Uuid, raw: &Value) -> Result<Value> {
+        let mut activity = self.activity(raw)?;
         if matches!(
             activity["state"].as_str(),
             Some("completed" | "failed" | "cancelled" | "interrupted")
@@ -1371,7 +1436,10 @@ impl NativeEngine {
         if activity["kind"] == "download" {
             activity["canRecover"] = json!(self.restore_recovery_available(id).unwrap_or(false));
         }
-        if matches!(activity["state"].as_str(), Some("completed" | "failed" | "cancelled" | "interrupted")) {
+        if matches!(
+            activity["state"].as_str(),
+            Some("completed" | "failed" | "cancelled" | "interrupted")
+        ) {
             // A historical status poll must not detach the exact original
             // coordinator while restart is staging it before RetryOperation.
             if let Ok(_submission) = self.submission.try_lock() {
@@ -1384,24 +1452,19 @@ impl NativeEngine {
     }
 
     pub async fn recent(&self) -> Result<Vec<Value>> {
-        // A matching list does not serialize private operation details/results.
-        let raw = self
-            .rpc(
-                "ListRecentOperations",
-                json!({"limit":50,"projection":"matching"}),
-            )
-            .await?;
-        let operations = raw["operations"]
-            .as_array()
-            .context("source operation listing malformed")?;
-        let mut out = Vec::with_capacity(operations.len());
-        for operation in operations {
-            let id = operation["operation_id"]
-                .as_str()
-                .context("source operation ID missing")?;
-            out.push(self.status(id).await?);
-        }
-        Ok(out)
+        self.agent
+            .db
+            .recent_operation_progress(50)
+            .map_err(public_source_error)?
+            .into_iter()
+            .map(|(operation, progress)| {
+                let id = operation.operation_id;
+                let mut raw = serde_json::to_value(operation)?;
+                raw["progress"] = serde_json::to_value(progress)?;
+                raw["running"] = json!(self.agent.operations.is_running(id));
+                self.monitor_activity(id, &raw)
+            })
+            .collect()
     }
 
     pub async fn cancel(&self, id: &str) -> Result<Value> {
@@ -1473,8 +1536,15 @@ impl NativeEngine {
             .get_operation(operation)
             .map_err(public_source_error)?
             .context("Native retry operation is missing")?;
-        if record.detail_json.pointer("/native_selection/capture_scope").is_some_and(|scope| !scope.is_null()) {
-            if let Some(result) = self.retry_retained_capture_guarded(operation, guard.clone(), false).await? {
+        if record
+            .detail_json
+            .pointer("/native_selection/capture_scope")
+            .is_some_and(|scope| !scope.is_null())
+        {
+            if let Some(result) = self
+                .retry_retained_capture_guarded(operation, guard.clone(), false)
+                .await?
+            {
                 return Ok(result);
             }
             return self.retry_original_capture_guarded(id, guard).await;
@@ -1492,7 +1562,10 @@ impl NativeEngine {
                 .map_err(public_source_error)?;
             self.install_native_retry(
                 operation,
-                record.app_id.as_ref().context("Original retry application missing")?,
+                record
+                    .app_id
+                    .as_ref()
+                    .context("Original retry application missing")?,
                 &native,
                 &private,
                 false,
@@ -1573,7 +1646,11 @@ impl NativeEngine {
         ensure!(
             matches!(
                 method,
-                "GetHealth" | "GetOperationStatus" | "ListRecentOperations" | "CancelOperation"
+                "GetHealth"
+                    | "GetRepositoryAdmissionStatus"
+                    | "GetOperationStatus"
+                    | "ListRecentOperations"
+                    | "CancelOperation"
             ),
             "native query is not public"
         );
@@ -1777,6 +1854,13 @@ impl NativeEngine {
             .context("source operation state missing")?;
         let running = raw["running"].as_bool().unwrap_or(false);
         let state = match source_state {
+            "QUEUED"
+                if running
+                    && raw["kind"] == "backup"
+                    && raw["progress"]["phase"] == "preparing" =>
+            {
+                "running"
+            }
             "QUEUED" | "REQUESTED" => "queued",
             "COMPLETED" | "SEALED" => "completed",
             "FAILED" | "ROLLED_BACK" => "failed",
@@ -1881,7 +1965,7 @@ fn verify_application_executable_metadata(executable: &Path) -> Result<()> {
     Ok(())
 }
 
-fn public_source_error(error: StateError) -> anyhow::Error {
+pub(crate) fn public_source_error(error: StateError) -> anyhow::Error {
     // Do not stringify a source Storage/Message error: it may contain raw
     // provider stderr, private configuration or a signed URL.
     let message = match error {
@@ -1898,7 +1982,10 @@ fn public_source_error(error: StateError) -> anyhow::Error {
         StateError::NotFound(_) => "shared-storage item or operation was not found",
         StateError::Database(_) => "native shared-storage database failed",
         StateError::Io(ref io)
-            if matches!(io.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) =>
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+            ) =>
         {
             return crate::NativeUploadFailure::LocalStorageFull.into();
         }

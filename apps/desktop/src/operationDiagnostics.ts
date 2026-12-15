@@ -18,6 +18,17 @@ export const captureCounters = {
   reserved_bytes: ['Reserved pipeline bytes', 'bytes'],
   reserved_byte_limit: ['Pipeline byte reservation limit', 'bytes'],
 } as const
+export const deletionCounters = {
+  validated_packs: ['Validated packs', 'count'],
+  completed_objects: ['Processed objects', 'count'],
+  total_objects: ['Planned objects', 'count'],
+  verified_objects: ['Objects verified absent', 'count'],
+  completed_packs: ['Processed packs', 'count'],
+  total_packs: ['Planned packs', 'count'],
+  verified_absent_bytes: ['Bytes verified absent', 'bytes'],
+  total_bytes: ['Planned bytes', 'bytes'],
+  elapsed_ms: ['Elapsed deletion time', 'ms'],
+} as const
 export const restoreCounters = {
   effective_parallel_packs: ['Admitted parallel packs', 'count'],
   verification_pool_workers: ['Verification pool workers', 'count'],
@@ -80,6 +91,13 @@ export const retryStorageCounters = {
   source_total_bytes: ['Frozen capture source bytes', 'bytes'],
   completed_files: ['Capture files completed', 'count'],
   durable_prefix_bytes: ['Durable capture prefix bytes', 'bytes'],
+  captured_prefix_bytes: ['Captured prefix bytes', 'bytes'],
+  checkpoint_saves: ['Durable checkpoint writes', 'count'],
+  checkpoint_deferred: ['Checkpoint writes avoided', 'count'],
+  checkpoint_size_walks: ['Full checkpoint encodings and size checks', 'count'],
+  checkpoint_serialized_bytes: ['Checkpoint bytes serialized for storage', 'bytes'],
+  checkpoint_serialize_us: ['Checkpoint encoding and size-validation time', 'us'],
+  checkpoint_store_us: ['Checkpoint storage time', 'us'],
   download_bytes: ['Observed download stream bytes this execution', 'bytes'],
   download_reservations: ['Download reservations this execution', 'count'],
   active_downloads: ['Active replay downloads', 'count'],
@@ -115,6 +133,7 @@ export const retryWaitingStages = {
   pack_capacity: 'Sealed-pack capacity',
   retry_recovery: 'Retry recovery',
   capture: 'Capture',
+  checkpoint: 'Checkpoint work',
   remote_replay: 'Remote replay',
   compression: 'Compression',
   provider_completion: 'Provider completion',
@@ -130,9 +149,12 @@ type RetryStorageDiagnostics = Partial<Record<keyof typeof retryStorageCounters,
   resource_waiting?: boolean
   capture_complete?: boolean
   checkpoint_healthy?: boolean
+  restart_only?: boolean
   waiting_on?: keyof typeof retryWaitingStages
 }
 export type OperationDiagnostics = {
+  readiness?: 'files_only' | 'reconstruction_unverified'
+  deletion?: Partial<Record<keyof typeof deletionCounters, number>>
   capture?: Partial<Record<keyof typeof captureCounters, number>>
   restore?: Partial<Record<keyof typeof restoreCounters, number>>
   retry_storage?: RetryStorageDiagnostics
@@ -158,7 +180,7 @@ function retryStorage(value: unknown): RetryStorageDiagnostics | undefined {
   }
   const limits = counters(source.limits, retryStorageLimitCounters)
   if (limits) result.limits = limits
-  for (const key of ['resource_waiting', 'capture_complete', 'checkpoint_healthy'] as const) {
+  for (const key of ['resource_waiting', 'capture_complete', 'checkpoint_healthy', 'restart_only'] as const) {
     if (typeof source[key] === 'boolean') result[key] = source[key]
   }
   for (const stage of Object.keys(retryWaitingStages) as (keyof typeof retryWaitingStages)[]) {
@@ -172,7 +194,12 @@ export function normalizeOperationDiagnostics(value: unknown): OperationDiagnost
   const capture = counters(source.capture, captureCounters)
   const restore = counters(source.restore, restoreCounters)
   const retry_storage = retryStorage(source.retry_storage)
-  return capture || restore || retry_storage ? {
+  const deletion = counters(source.deletion, deletionCounters)
+  const readiness = source.readiness === 'files_only' || source.readiness === 'reconstruction_unverified'
+    ? source.readiness : undefined
+  return capture || restore || retry_storage || deletion || readiness ? {
+    ...(readiness && { readiness }),
+    ...(deletion && { deletion }),
     ...(capture && { capture }), ...(restore && { restore }), ...(retry_storage && { retry_storage }),
   } : undefined
 }

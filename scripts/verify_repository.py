@@ -54,6 +54,9 @@ FORK_CRATES = frozenset(
 )
 FORK_RECORDS = {"SOURCE.json", "FORK-CHANGES.sha256.json"}
 WINDOWS_REVERSE_EDGES = {
+    "shared-storage/crates/noland-state-agent/Cargo.toml": (
+        "quicksave-platform", "../../../crates/quicksave-platform",
+    ),
     "shared-storage/crates/noland-state-db/Cargo.toml": (
         "quicksave-platform", "../../../crates/quicksave-platform",
     ),

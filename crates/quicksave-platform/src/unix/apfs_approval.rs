@@ -144,7 +144,7 @@ impl Root {
                 }
                 portal_parents.push((held, physical));
             }
-            // Only local built-in filesystem roots admitted by supported().
+            // Only bounded public mount roots admitted by supported().
             // Reopen NOFOLLOW to prove the mount table names the actual vnode,
             // rather than a textual alias to a private mount elsewhere.
             let portal = Root::open_metadata(path)?;
@@ -343,6 +343,11 @@ fn admitted_mount_boundary(m: &Mount) -> bool {
                     .get(.."/System/Volumes/Data/".len())
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/System/Volumes/Data/"));
             let local_volume = Path::new(text).parent() == Some(Path::new("/Volumes"));
+            // Read-only HFS installer images mount here on macOS. They cannot
+            // present the boot APFS Data volume under a second spelling.
+            if local_volume && m.kind == b"hfs" {
+                return m.flags & (LOCAL | READONLY | UNION) == (LOCAL | READONLY);
+            }
             // Modern macOS also mounts the immutable PKI trust-store asset on
             // the sealed System namespace. Admit only its exact structural
             // shape and read-only local APFS metadata. As with other portals,
@@ -444,6 +449,29 @@ mod tests {
         };
         let entries = vec![data.mount.clone(), system.mount.clone()];
         (data, system, entries)
+    }
+
+    #[test]
+    fn read_only_hfs_installers_are_only_admitted_at_public_volume_roots() {
+        let (data, system, mut entries) = fixture_volumes();
+        let installer = Mount {
+            path: b"/Volumes/Steam".to_vec(),
+            kind: b"hfs".to_vec(),
+            fsid: [3, 0],
+            flags: LOCAL | READONLY,
+        };
+        entries.push(installer.clone());
+        assert!(supported(&data, &system, &entries));
+        for flags in [READONLY, LOCAL, LOCAL | READONLY | UNION] {
+            assert!(!admitted_mount_boundary(&Mount {
+                flags,
+                ..installer.clone()
+            }));
+        }
+        assert!(!admitted_mount_boundary(&Mount {
+            path: b"/System/Volumes/Data/Users/hidden".to_vec(),
+            ..installer
+        }));
     }
 
     #[test]

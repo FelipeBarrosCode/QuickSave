@@ -2,13 +2,19 @@ use super::*;
 use crate::{RollingUploadWindow, StorageOperationMetrics};
 use std::{future::Future, time::Instant};
 
-/// Unforgeable outside this crate: the frozen plan and repository-wide preflight
-/// must be validated before the optimized provider path can remove an exact key.
+/// Unforgeable outside this crate: either a preflighted deletion plan or the
+/// exact activity claim authenticated by the repository guard.
 pub struct PrevalidatedDeletion {
     key: RemoteKey,
 }
 
 impl PrevalidatedDeletion {
+    pub(crate) fn activity(claim: Uuid) -> Self {
+        Self {
+            key: crate::maintenance::key(claim),
+        }
+    }
+
     pub fn key(&self) -> &RemoteKey {
         &self.key
     }
@@ -24,6 +30,8 @@ pub struct DeletionProgress {
     pub validated_packs: u64,
     pub completed_objects: u64,
     pub total_objects: u64,
+    #[serde(default)]
+    pub verified_objects: u64,
     pub completed_packs: u64,
     pub total_packs: u64,
     pub verified_absent_bytes: u64,
@@ -32,6 +40,38 @@ pub struct DeletionProgress {
     pub elapsed_ms: u64,
     pub concurrency: usize,
     pub storage_metrics: StorageOperationMetrics,
+    #[serde(default)]
+    pub phases: Vec<DeletionPhaseMetrics>,
+}
+
+// No Land d333875, noland-storage/src/reclamation/execution.rs
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+pub struct DeletionCommandMetrics {
+    pub attempts: u64,
+    pub command_ms: u64,
+    pub retry_wait_ms: u64,
+    pub retries: u64,
+    pub deletes: u64,
+}
+
+impl DeletionCommandMetrics {
+    fn since(self, baseline: Self) -> Self {
+        Self {
+            attempts: self.attempts.saturating_sub(baseline.attempts),
+            command_ms: self.command_ms.saturating_sub(baseline.command_ms),
+            retry_wait_ms: self.retry_wait_ms.saturating_sub(baseline.retry_wait_ms),
+            retries: self.retries.saturating_sub(baseline.retries),
+            deletes: self.deletes.saturating_sub(baseline.deletes),
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct DeletionPhaseMetrics {
+    pub phase: String,
+    pub elapsed_ms: u64,
+    pub storage: StorageOperationMetrics,
+    pub commands: DeletionCommandMetrics,
 }
 
 pub trait DeletionObserver: Send + Sync {
@@ -44,6 +84,9 @@ struct Reporter<'a> {
     provider: &'a dyn SharedStorageProvider,
     baseline: StorageOperationMetrics,
     started: Instant,
+    phase_started: Instant,
+    phase_storage: StorageOperationMetrics,
+    phase_commands: DeletionCommandMetrics,
 }
 
 impl Reporter<'_> {
@@ -53,15 +96,31 @@ impl Reporter<'_> {
         }
         self.progress.elapsed_ms =
             self.started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        self.progress.storage_metrics = self
-            .provider
-            .operation_metrics()
-            .saturating_sub(self.baseline);
+        let storage = self.provider.operation_metrics();
+        self.progress.storage_metrics = storage.saturating_sub(self.baseline);
+        if let Some(phase) = self.progress.phases.last_mut() {
+            phase.elapsed_ms = self.phase_started.elapsed().as_millis() as u64;
+            phase.storage = storage.saturating_sub(self.phase_storage);
+            phase.commands = self
+                .provider
+                .deletion_command_metrics()
+                .since(self.phase_commands);
+        }
         self.observer
             .map_or(Ok(()), |observer| observer.progress(&self.progress))
     }
     fn phase(&mut self, phase: &str) -> Result<()> {
+        if !self.progress.phases.is_empty() {
+            self.emit(false)?;
+        }
+        self.phase_started = Instant::now();
+        self.phase_storage = self.provider.operation_metrics();
+        self.phase_commands = self.provider.deletion_command_metrics();
         self.progress.phase = phase.into();
+        self.progress.phases.push(DeletionPhaseMetrics {
+            phase: phase.into(),
+            ..Default::default()
+        });
         self.emit(false)
     }
 }
@@ -154,10 +213,11 @@ pub async fn execute_full_deletion_observed(
     let concurrency = provider.deletion_concurrency().clamp(1, 4);
     let mut reporter = Reporter {
         progress: DeletionProgress {
-            phase: "validating".into(),
+            phase: "inventory".into(),
             validated_packs: 0,
             completed_objects: 0,
             total_objects: (plan.metadata.len() + plan.packs.len()) as u64,
+            verified_objects: 0,
             completed_packs: 0,
             total_packs: plan.packs.len() as u64,
             verified_absent_bytes: 0,
@@ -166,13 +226,17 @@ pub async fn execute_full_deletion_observed(
             elapsed_ms: 0,
             concurrency,
             storage_metrics: StorageOperationMetrics::default(),
+            phases: Vec::new(),
         },
         observer,
         provider,
         baseline: provider.operation_metrics(),
         started: Instant::now(),
+        phase_started: Instant::now(),
+        phase_storage: StorageOperationMetrics::default(),
+        phase_commands: DeletionCommandMetrics::default(),
     };
-    reporter.emit(false)?;
+    reporter.phase("inventory")?;
     let activities = crate::repository_activities(provider, master).await?;
     if activities.len() != 1
         || activities[0].access != crate::RepositoryAccess::Exclusive
@@ -215,11 +279,22 @@ pub async fn execute_full_deletion_observed(
             ));
         }
     }
-    let preflight = plan
+    // Source: No Land cc405b1b8cb5b40e6bc18337f446015ba2d02624,
+    // reclamation/execution.rs. Reuse fresh listing evidence for Drive.
+    reporter.phase("validating")?;
+    let mut preflight = plan
         .packs
         .iter()
         .map(|(id, size)| (RemoteKey::new(pack_key(id)), *size))
         .collect::<Vec<_>>();
+    // Use a fresh listing only as evidence of presence and size. Missing
+    // entries still need exact checks, including when resuming a deletion.
+    if !preflight.is_empty() && provider.provider_kind() == Some(crate::ProviderKind::GoogleDrive) {
+        let listing = crate::list_remote_known(provider, &RemoteKey::new("packs")).await?;
+        preflight.retain(|(key, size)| listing.size(key) != Some(*size));
+        reporter.progress.validated_packs = (plan.packs.len() - preflight.len()) as u64;
+        reporter.emit(true)?;
+    }
     bounded(
         preflight,
         concurrency,
@@ -280,6 +355,7 @@ pub async fn execute_full_deletion_observed(
             &pending_key(plan.plan_id),
         )
         .await?;
+    reporter.phase("publishing_deletions")?;
     let mut retired_ids = retired_pack_ids(provider, master).await?;
     retired_ids.extend(plan.packs.keys().cloned());
     if retired_ids.len() > LIMIT_PACKS {
@@ -361,7 +437,10 @@ pub async fn execute_full_deletion_observed(
         verification,
         concurrency,
         |key| async move { absent(provider, &RemoteKey::new(key)).await },
-        |()| reporter.emit(true),
+        |()| {
+            reporter.progress.verified_objects += 1;
+            reporter.emit(true)
+        },
     )
     .await?;
     reporter.phase("finalizing")?;
@@ -389,7 +468,8 @@ pub async fn execute_full_deletion_observed(
         ));
     }
     provider.delete_object(&pending_key(plan.plan_id)).await?;
-    reporter.emit(true)
+    reporter.emit(true)?;
+    reporter.phase("releasing_repository")
 }
 
 #[cfg(test)]

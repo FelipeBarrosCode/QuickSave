@@ -16,6 +16,8 @@ mod native_runtime;
 mod native_transfer_policy;
 #[cfg(windows)]
 mod native_windows;
+#[cfg(windows)]
+pub use native_windows::replace_private_file as replace_native_private_file;
 mod rclone;
 mod reclamation;
 pub mod repository_recovery;
@@ -33,15 +35,15 @@ pub use commit::{
     commit_bundle_with_pack_index_for_operation, commit_checkpoint, commit_seal, load_catalog,
     load_catalog_if_present, load_catalog_with_evidence, read_committed_manifest,
     read_committed_manifest_exact, read_pack_index, read_pack_index_for_operation,
-    update_catalog_with_bundle, upload_packs_for_operation, CatalogEvidence, CatalogStore,
-    PackUploadSession,
+    update_catalog_with_bundle, update_catalog_with_first_bundle, upload_packs_for_operation,
+    CatalogEvidence, CatalogStore, PackUploadSession, UploadCatalog,
 };
 pub use deletion::{bundle_is_deleted, delete_bundle, BundleDeletion};
 pub use fetch::{MetadataReadMetrics, MAX_SMALL_READ_BYTES};
 pub use local::LocalStorage;
 pub use maintenance::{
     clear_repository_activity, repository_activities, RepositoryAccess, RepositoryActivity,
-    RepositoryGuard,
+    RepositoryCandidate, RepositoryGuard,
 };
 pub use metadata::{
     compact_json_hash, open_metadata, open_metadata_with_limit, seal_metadata, seal_metadata_json,
@@ -70,14 +72,15 @@ pub use rclone::finish_retained_credential_session;
 pub use rclone::upload::UploadTransferDiagnostics;
 pub use rclone::{
     retained_credential_sessions, shred_all_ephemeral_sessions, shred_ephemeral_session,
-    write_ephemeral_session, write_guarded_ephemeral_session, EphemeralSessionGuard,
-    DestinationSetupError, DestinationSetupOptions, RcloneCommandBuilder, RcloneStorage,
-    RetainedCredentialSession,
+    write_ephemeral_session, write_guarded_ephemeral_session, DestinationSetupError,
+    DestinationSetupOptions, EphemeralSessionGuard, RcloneCommandBuilder, RcloneStorage,
+    RetainedCredentialSession, REPOSITORY_SETUP_FOLDERS,
 };
 pub use reclamation::{
     converge_application, execute_full_deletion, execute_full_deletion_observed,
-    load_full_deletion, pending_deletions, prepare_full_deletion, prepare_full_deletion_selected,
-    retired_pack_ids, DeletionObserver, DeletionProgress, FullDeletionPlan, PrevalidatedDeletion,
+    load_full_deletion, pending_deletions, prepare_application_deletion, prepare_full_deletion,
+    prepare_full_deletion_selected, retired_pack_ids, DeletionCommandMetrics, DeletionObserver,
+    DeletionPhaseMetrics, DeletionProgress, FullDeletionPlan, PrevalidatedDeletion,
 };
 pub use rolling::{RollingUploadWindow, UploadReservation};
 pub use stream::StreamTransferDiagnostics;
@@ -240,6 +243,10 @@ pub trait DownloadStreamConsumer: Send + Sync {
 
 #[async_trait]
 pub trait SharedStorageProvider: Send + Sync {
+    /// Release upload read workers before the native publication guard requires
+    /// exclusive access to the credential session.
+    fn finish_upload_inventory(&self) {}
+
     async fn health_check(&self) -> Result<Health>;
     async fn ensure_root(&self) -> Result<()>;
     async fn stat(&self, key: &RemoteKey) -> Result<Option<RemoteMeta>>;
@@ -320,8 +327,8 @@ pub trait SharedStorageProvider: Send + Sync {
             "provider does not support explicit deletion".into(),
         ))
     }
-    /// Only the full-deletion executor can construct this capability, after its
-    /// preflight barrier. It must still verify absence before counting completion.
+    /// The deletion executor and repository guard prevalidate the exact key.
+    /// Each must still verify absence before counting completion.
     async fn delete_prevalidated(&self, object: &PrevalidatedDeletion) -> Result<()> {
         self.delete_object(object.key()).await
     }
@@ -451,6 +458,10 @@ pub trait SharedStorageProvider: Send + Sync {
 
     fn storage_identity(&self) -> Option<ProviderRootIdentity> {
         None
+    }
+
+    fn deletion_command_metrics(&self) -> DeletionCommandMetrics {
+        DeletionCommandMetrics::default()
     }
 
     fn operation_metrics(&self) -> StorageOperationMetrics {

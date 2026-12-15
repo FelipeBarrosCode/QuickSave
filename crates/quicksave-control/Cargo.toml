@@ -10,7 +10,6 @@ anyhow.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 tokio = { version = "1", features = ["rt", "sync", "time"] }
-quicksave-client.workspace = true
 quicksave-platform.workspace = true
 zeroize = "1.8"
 

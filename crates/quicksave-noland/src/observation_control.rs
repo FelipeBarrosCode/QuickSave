@@ -19,7 +19,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Write,
     path::{Component, Path, PathBuf},
     sync::Arc,
 };
@@ -34,7 +33,7 @@ const MAX_REGISTERED_ROOTS: usize = 4096;
 const MAX_REGISTRATION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EVENT: usize = 16 * 1024 * 1024;
-const PAGE: usize = 256;
+const PAGE: usize = 512;
 
 /// Redacted native import phase. Backend bodies/paths remain private causes.
 #[derive(Debug)]
@@ -475,6 +474,7 @@ impl NativeEngine {
                 &first.stamp,
                 now,
                 details,
+                None,
             )?);
             states.push(make_state(
                 &approved,
@@ -616,14 +616,27 @@ impl NativeEngine {
                 finished: false,
             },
         );
+        // Reserve the index under the lock, then let status readers observe
+        // bounded progress while native checks and DB work run.
+        drop(state);
         let mut seen = BTreeSet::new();
+        // No Land's reconciliation loads associations once, not once per node.
+        let existing = self
+            .agent
+            .db
+            .associations_for_app(&approved.app)
+            .map_err(public_source_error)?
+            .into_iter()
+            .map(|(path, association)| (path.canonical_path, association))
+            .collect::<BTreeMap<_, _>>();
         let mut path_bytes = 0usize;
         let now = Utc::now();
         let mut offset = 0usize;
         while offset < scope.node_count {
-            *stage = "source_import_revalidate_owner";
-            owner.verify_current(&scope)?;
-            approved.check_native(self)?;
+            // Pages come from this call's retained immutable owner. Rows remain
+            // dirty/VERIFY_REQUIRED and the reservation stays unfinished until
+            // final authority verification. Rebuilding policy, grants and native
+            // registration on every page does not confer additional trust.
             *stage = "source_import_read_frozen_page";
             let nodes = owner.node_page(&scope, offset, PAGE)?;
             ensure!(
@@ -683,15 +696,13 @@ impl NativeEngine {
                     &stamp,
                     now,
                     vec![],
+                    Some(&existing),
                 )?);
                 *stage = "source_import_project_file_state";
                 states.push(make_state(
                     &approved, root, &node.path, &node.kind, node.size, &stamp, now,
                 )?);
             }
-            *stage = "source_import_verify_before_write";
-            owner.verify_current(&scope)?;
-            ApprovedRecord::verify(self, &record, &owner.root_authority(&scope)?)?;
             *stage = "source_import_write_paths";
             self.agent
                 .db
@@ -702,10 +713,26 @@ impl NativeEngine {
                 .db
                 .reconcile_file_states(&states, false)
                 .map_err(public_source_error)?;
-            *stage = "source_import_verify_written_paths";
-            verify_written(self, &approved.app, &entries)?;
+            // Match No Land's reconcile.rs: transactional 512-row path/state
+            // writes, without a second per-path lookup/association read-back.
             offset += nodes.len();
-            state.indices.get_mut(&scope.software_id).unwrap().imported = offset;
+            let mut state = self
+                .observation
+                .lock()
+                .map_err(|_| anyhow!("native source index state is poisoned"))?;
+            let index = state
+                .indices
+                .get_mut(&scope.software_id)
+                .context("native source index reservation disappeared")?;
+            ensure!(
+                index.scope == scope
+                    && index
+                        .owner
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &owner)),
+                "native source index reservation changed"
+            );
+            index.imported = offset;
         }
         *stage = "source_import_verify_terminal_page";
         ensure!(
@@ -716,11 +743,25 @@ impl NativeEngine {
         owner.verify_current(&scope)?;
         approved.check_native(self)?;
         ApprovedRecord::verify(self, &record, &owner.root_authority(&scope)?)?;
-        self.agent
-            .db
-            .mark_dirty(&approved.app, None, true)
-            .map_err(public_source_error)?;
-        state.indices.get_mut(&scope.software_id).unwrap().finished = true;
+        // The app was already marked dirty before the first batch. Importing
+        // unverified metadata does not require writing that same state again.
+        let mut state = self
+            .observation
+            .lock()
+            .map_err(|_| anyhow!("native source index state is poisoned"))?;
+        let index = state
+            .indices
+            .get_mut(&scope.software_id)
+            .context("native source index reservation disappeared")?;
+        ensure!(
+            index.scope == scope
+                && index
+                    .owner
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &owner)),
+            "native source index reservation changed"
+        );
+        index.finished = true;
         Ok(
             json!({"softwareId":scope.software_id,"sourceAppId":scope.app_id,
             "softwareInstanceId":scope.instance_id,"revisionId":scope.revision_id,
@@ -841,6 +882,41 @@ impl ApprovedRecord {
         }
         let scope = &authority["scope"];
         *stage = "source_import_verify_tracking_mac";
+        // All five exact MAC/nonce checks share one fresh state/vault read.
+        // Results live only for this verification call, never across pages.
+        let enrollment = &record["autoEnrollment"];
+        let index = &record["bundleIndexSource"];
+        let mut sidecars = Vec::with_capacity(2);
+        for kind in ["index", "manifest"] {
+            let part = &index[kind];
+            let name = text(&part["name"])?;
+            ensure!(
+                !name.contains(['/', '\\']),
+                "unsafe native index sidecar reference"
+            );
+            sidecars.push(json!({"version":1,"tracking":scope,"revisionId":index["revisionId"],
+                "snapshotIdentity":index["snapshotIdentity"],"kind":kind,"name":name,"hash":part["hash"]}));
+        }
+        let grants = store.verify_grant_batch(&[
+            ("tracking", scope, &authority["grant"]),
+            (
+                "app_tracking_policy",
+                &enrollment["policyScope"],
+                &enrollment["policyGrant"],
+            ),
+            (
+                "bundle_discovery",
+                &enrollment["discoveryScope"],
+                &enrollment["discoveryGrant"],
+            ),
+            ("bundle_index", &sidecars[0], &index["index"]["grant"]),
+            ("bundle_manifest", &sidecars[1], &index["manifest"]["grant"]),
+        ])?;
+        ensure!(
+            grants.len() == 5,
+            "incomplete source grant verification batch"
+        );
+        *stage = "source_import_verify_tracking_mac";
         ensure!(
             scope["version"] == 1
                 && scope["softwareId"] == software
@@ -850,7 +926,7 @@ impl ApprovedRecord {
                 && authority["appId"] == instance
                 && authority["sourceIdentity"] == source_identity
                 && record["trackingGrant"] == authority["grant"]
-                && store.verify_grant("tracking", scope, &authority["grant"])?,
+                && grants[0],
             "source graph tracking MAC or identity is invalid"
         );
         let enrollment = &record["autoEnrollment"];
@@ -864,12 +940,8 @@ impl ApprovedRecord {
             current["policyScope"] == *policy
                 && current["policyGrant"] == *policy_grant
                 && policy["enabled"] == true
-                && store.verify_grant("app_tracking_policy", policy, policy_grant)?
-                && store.verify_grant(
-                    "bundle_discovery",
-                    &enrollment["discoveryScope"],
-                    &enrollment["discoveryGrant"]
-                )?
+                && grants[1]
+                && grants[2]
                 && enrollment["discoveryScope"]["policyHash"] == digest(policy)?
                 && scope["autoEnrollment"]["policyHash"] == digest(policy)?
                 && scope["autoEnrollment"]["discoveryHash"]
@@ -883,22 +955,14 @@ impl ApprovedRecord {
             index["version"] == 1 && index["trackingScopeHash"] == scope_hash,
             "source graph requires a real authenticated materialized index"
         );
-        for kind in ["index", "manifest"] {
+        for (position, kind) in ["index", "manifest"].into_iter().enumerate() {
             *stage = if kind == "index" {
                 "source_import_verify_index_sidecar_mac"
             } else {
                 "source_import_verify_manifest_sidecar_mac"
             };
-            let part = &index[kind];
-            let name = text(&part["name"])?;
             ensure!(
-                !name.contains(['/', '\\']),
-                "unsafe native index sidecar reference"
-            );
-            let signed = json!({"version":1,"tracking":scope,"revisionId":index["revisionId"],
-                "snapshotIdentity":index["snapshotIdentity"],"kind":kind,"name":name,"hash":part["hash"]});
-            ensure!(
-                store.verify_grant(&format!("bundle_{kind}"), &signed, &part["grant"])?,
+                grants[3 + position],
                 "source graph materialized sidecar MAC is invalid or revoked"
             );
         }
@@ -1470,6 +1534,7 @@ fn make_entry(
     stamp: &FileStamp,
     now: DateTime<Utc>,
     usage: Vec<(Uuid, Value)>,
+    existing: Option<&BTreeMap<String, PathAssociation>>,
 ) -> Result<(PathRecord, PathAssociation, Option<PathAssociation>)> {
     approved.permit(root, path)?;
     check_stamp(stamp)?;
@@ -1487,23 +1552,30 @@ fn make_entry(
         .to_str()
         .context("native index path must be UTF-8")?
         .to_owned();
-    let previous_path = engine
-        .agent
-        .db
-        .get_path_by_canonical(&canonical)
-        .map_err(public_source_error)?;
-    let path_id = previous_path.as_ref().map_or(0, |record| record.path_id);
-    let previous = if path_id == 0 {
-        None
+    let previous = if let Some(existing) = existing {
+        existing.get(&canonical).cloned()
     } else {
-        engine
+        let previous_path = engine
             .agent
             .db
-            .associations_for_path(path_id)
-            .map_err(public_source_error)?
-            .into_iter()
-            .find(|association| association.app_id == approved.app)
+            .get_path_by_canonical(&canonical)
+            .map_err(public_source_error)?;
+        let path_id = previous_path.as_ref().map_or(0, |record| record.path_id);
+        if path_id == 0 {
+            None
+        } else {
+            engine
+                .agent
+                .db
+                .associations_for_path(path_id)
+                .map_err(public_source_error)?
+                .into_iter()
+                .find(|association| association.app_id == approved.app)
+        }
     };
+    let path_id = previous
+        .as_ref()
+        .map_or(0, |association| association.path_id);
     // Reuse the source native role classifier; do not duplicate Linux pathname
     // heuristics or infer ownership from a display name or an observed open.
     let (class, role) = root.role.classification();
@@ -1863,21 +1935,13 @@ fn bounded(value: &Value, limit: usize) -> Result<()> {
     Ok(())
 }
 
-struct HashWriter(blake3::Hasher);
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 fn digest(value: &Value) -> Result<String> {
     bounded(value, MAX_EVENT)?;
-    let mut writer = HashWriter(blake3::Hasher::new());
-    serde_json::to_writer(&mut writer, value)?;
-    Ok(writer.0.finalize().to_hex().to_string())
+    Ok(noland_state_core::compact_json::hex(
+        value,
+        u64::MAX,
+        "JSON size overflow",
+    )?)
 }
 
 #[cfg(test)]
@@ -1919,6 +1983,7 @@ mod tests {
         scope: NativeIndexScope,
         authority: Value,
         nodes: Vec<crate::capture_control::FrozenCaptureNode>,
+        on_page: Option<Box<dyn Fn() + Send + Sync>>,
     }
     impl NativeIndexOwner for Owner {
         fn root_authority(&self, scope: &NativeIndexScope) -> Result<Value> {
@@ -1939,6 +2004,9 @@ mod tests {
             limit: usize,
         ) -> Result<Vec<crate::capture_control::FrozenCaptureNode>> {
             self.verify_current(scope)?;
+            if let Some(check) = &self.on_page {
+                check();
+            }
             ensure!(
                 limit > 0 && limit <= PAGE && offset <= self.nodes.len(),
                 "bad injected index page"
@@ -2015,7 +2083,11 @@ mod tests {
                 fs::create_dir(&dependency_base).unwrap();
                 let target = dependency_base.join("images_fixture.zip");
                 fs::write(&target, b"synthetic theme").unwrap();
-                fs::write(dependency_base.join("unrelated.zip"), b"must not be indexed").unwrap();
+                fs::write(
+                    dependency_base.join("unrelated.zip"),
+                    b"must not be indexed",
+                )
+                .unwrap();
                 let pin = SafeRoot::open(&dependency_base).unwrap();
                 let stamp = pin.file_metadata("images_fixture.zip").unwrap();
                 policy["baseDirectories"].as_array_mut().unwrap().push(json!({
@@ -2104,6 +2176,7 @@ mod tests {
                 scope,
                 authority: self.authority.clone(),
                 nodes,
+                on_page: None,
             }
         }
         fn event(&self, observer: Uuid, epoch: u64, start: [u64; 2], token: &str) -> Value {
@@ -2147,7 +2220,11 @@ mod tests {
         let protected = json!("/synthetic/home/.local/share/com.noland.connect");
         assert!(absolute(&protected).is_err());
         assert!(absolute_path_syntax(&protected).is_ok());
-        for malformed in [json!("relative"), json!("/synthetic/../protected"), json!(null)] {
+        for malformed in [
+            json!("relative"),
+            json!("/synthetic/../protected"),
+            json!(null),
+        ] {
             assert!(absolute_path_syntax(&malformed).is_err());
         }
     }
@@ -2206,6 +2283,62 @@ mod tests {
             .unwrap();
         assert_eq!(result["sourceIndexedNodes"], 3);
         assert_eq!(result["complete"], false);
+    }
+
+    #[tokio::test]
+    async fn revocation_during_import_never_finishes_or_trusts_partial_rows() {
+        let fixture = Arc::new(Fixture::new().await);
+        let mut owner = fixture.owner();
+        let reader = Arc::downgrade(&fixture);
+        let revoked = std::sync::atomic::AtomicBool::new(false);
+        owner.on_page = Some(Box::new(move || {
+            if !revoked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let fixture = reader.upgrade().unwrap();
+                fixture
+                    .store
+                    .revoke_grant("tracking", &fixture.authority["scope"])
+                    .unwrap();
+            }
+        }));
+        assert!(fixture
+            .engine
+            .native_materialize_index(fixture.record.clone(), Arc::new(owner))
+            .is_err());
+        let status = fixture
+            .engine
+            .native_observation_status(fixture.record["id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(status["sourceIndexMaterialized"], false);
+        assert!(fixture
+            .engine
+            .agent
+            .db
+            .list_file_states(&AppId("steam:480".into()), None)
+            .unwrap()
+            .iter()
+            .all(|row| row.trust == FileStateTrust::VerifyRequired && row.content_hash.is_none()));
+    }
+
+    #[tokio::test]
+    async fn source_import_status_remains_available_during_page_reads() {
+        let fixture = Arc::new(Fixture::new().await);
+        let mut owner = fixture.owner();
+        let software = fixture.record["id"].as_str().unwrap().to_owned();
+        let reader = Arc::downgrade(&fixture);
+        owner.on_page = Some(Box::new(move || {
+            let status = reader
+                .upgrade()
+                .unwrap()
+                .engine
+                .native_observation_status(&software)
+                .unwrap();
+            assert_eq!(status["sourceIndexMaterialized"], false);
+            assert_eq!(status["rootsOnly"], false);
+        }));
+        fixture
+            .engine
+            .native_materialize_index(fixture.record.clone(), Arc::new(owner))
+            .unwrap();
     }
 
     #[tokio::test]
@@ -2426,7 +2559,9 @@ mod tests {
                 }),
             )
             .unwrap();
-        let id = output["bundles"][0]["id"].as_str().unwrap();
+        let id = output["bundles"][0]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("second installation materialization failed: {output}"));
         let record = fixture.tracker.bundle_record(id).unwrap();
         fixture.engine.register_materialized(&record).unwrap();
         let root = record["roots"][0]["id"].as_str().unwrap();
@@ -2455,6 +2590,7 @@ mod tests {
             scope: index_scope(&record).unwrap(),
             authority: fixture.tracker.root_authority(id).unwrap(),
             nodes,
+            on_page: None,
         };
         fixture
             .engine

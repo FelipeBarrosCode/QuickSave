@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 import { useEffect, useRef, useState, type ReactNode } from 'react'
-import { api, nativeRuntime, safeError, type VaultStatus, type VaultReadiness } from './api'
+import { api, nativeRuntime, normalizeVaultReadiness, safeError, type VaultStatus, type VaultReadiness } from './api'
 import { Button, InlineError } from './ui'
 
 /** No workspace hooks mount behind this gate until the user explicitly proceeds.
@@ -45,7 +45,7 @@ export function VaultStartupGate({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  async function setup(action: 'migrate_vault' | 'setup_local_tracking' | 'authorize_tracking_storage') {
+  async function setup(action: 'migrate_vault' | 'setup_local_tracking' | 'authorize_tracking_storage' | 'reconnect_workspace') {
     if (pending.current) return
     pending.current = true
     const abort = new AbortController()
@@ -68,7 +68,14 @@ export function VaultStartupGate({ children }: { children: ReactNode }) {
       // Setup does not enable tracking: that remains a separate native opt-in.
       setReady(true)
     } catch (reason) {
-      if (mounted.current) setError(`Local storage setup was not confirmed complete. ${safeError(reason)} No automatic retry or workspace startup was started. Old credential values are retained; no old item is deleted.`)
+      if (!mounted.current) return
+      if (action === 'authorize_tracking_storage' && safeError(reason) === 'different_workspace') {
+        setReadiness(normalizeVaultReadiness({ ready: false, issueCode: 'different_workspace' }))
+      } else if (action === 'reconnect_workspace') {
+        setError(`QuickSave could not confirm the connection. ${safeError(reason)} If the saved revision does not match, restore the latest original state.json for this key.`)
+      } else {
+        setError(`Local storage setup was not confirmed complete. ${safeError(reason)} No automatic retry or workspace startup was started. Old credential values are retained; no old item is deleted.`)
+      }
     } finally {
       pending.current = false
       if (mounted.current) setBusy(false)
@@ -104,8 +111,14 @@ export function VaultStartupGate({ children }: { children: ReactNode }) {
             <Button variant="secondary" disabled={busy || status.legacyInventorySupported === false} onClick={() => void setup('migrate_vault')}>Import remaining credentials</Button>
           </> : <>
             <p>{readiness?.issue ?? 'Local tracking storage readiness has not been verified.'}</p>
-            <p>Authorize only the existing QuickSave native encryption item. Background access may require Always Allow. This does not import cloud credentials or reset keys.</p>
-            <Button disabled={busy} onClick={() => void setup('authorize_tracking_storage')}>Authorize local tracking storage</Button>
+            {!readiness?.differentWorkspace && <>
+              <p>Authorize only the existing QuickSave native encryption item. Background access may require Always Allow. This does not import cloud credentials or reset keys.</p>
+              <Button disabled={busy} onClick={() => void setup('authorize_tracking_storage')}>Authorize local tracking storage</Button>
+            </>}
+            {readiness?.differentWorkspace && <>
+              <p>Close other QuickSave windows first. QuickSave can reconnect this folder only if the existing key unlocks the latest saved revision. Other copies will no longer open.</p>
+              <Button disabled={busy} onClick={() => void setup('reconnect_workspace')}>Reconnect this workspace</Button>
+            </>}
           </>}
         </>}
         {!status && <Button disabled={busy} onClick={() => void check()}>Retry local format check</Button>}

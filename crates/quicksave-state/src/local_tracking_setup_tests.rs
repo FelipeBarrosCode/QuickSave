@@ -57,6 +57,62 @@ fn setup(store: &WorkspaceStore) -> Value {
 }
 
 #[test]
+fn reconnect_only_the_latest_encrypted_copy_and_keep_its_grants() {
+    let (temp, vault, original) = fixture();
+    setup(&original);
+    let scope = json!({"softwareId":"fixture","roots":[]});
+    let source = temp.path().join("workspace/state.json");
+    let stale = std::fs::read(&source).unwrap();
+    let signature = original.issue_grant("tracking", &scope).unwrap();
+    let current = std::fs::read(&source).unwrap();
+    let destination = temp.path().join("recreated");
+    let moved = WorkspaceStore::open_with_vault(&destination, vault.clone()).unwrap();
+    let target = destination.join("state.json");
+    let reconnect = || {
+        let ticket = moved.encrypted_vault_migration_scope().unwrap();
+        moved.reconnect_workspace_scoped(
+            ticket["generation"].as_u64().unwrap(),
+            ticket["workspaceIdentity"].as_str().unwrap(),
+        )
+    };
+    let writes = vault.backing.access_log().unwrap()["writes"].clone();
+    std::fs::write(&target, &stale).unwrap();
+    assert!(reconnect().is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), stale);
+    std::fs::write(&target, &current).unwrap();
+    assert_eq!(
+        moved.encrypted_storage_readiness().unwrap()["issueCode"],
+        "different_workspace"
+    );
+    let ticket = moved.encrypted_vault_migration_scope().unwrap();
+    let generation = ticket["generation"].as_u64().unwrap();
+    let identity = ticket["workspaceIdentity"].as_str().unwrap();
+    assert!(moved
+        .reconnect_workspace_scoped(generation + 1, identity)
+        .is_err());
+    assert!(moved
+        .authorize_tracking_storage_scoped(generation, identity)
+        .is_err());
+    assert_eq!(vault.backing.access_log().unwrap()["writes"], writes);
+    reconnect().unwrap();
+    assert_eq!(moved.encrypted_storage_readiness().unwrap()["ready"], true);
+    assert!(moved.verify_grant("tracking", &scope, &signature).unwrap());
+    assert_eq!(
+        original.encrypted_storage_readiness().unwrap()["issueCode"],
+        "different_workspace"
+    );
+    assert!(original
+        .reconnect_workspace_scoped(
+            generation,
+            original.encrypted_vault_migration_scope().unwrap()["workspaceIdentity"]
+                .as_str()
+                .unwrap(),
+        )
+        .is_err());
+    assert_eq!(vault.cloud_reads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn local_tracking_never_reads_cloud_values_and_full_import_preserves_new_permissions() {
     let (temp, vault, store) = fixture();
     vault
@@ -168,12 +224,16 @@ fn denied_signer_or_changed_scope_never_resets_old_keys() {
         )
         .unwrap();
     let scope = store.encrypted_vault_migration_scope().unwrap();
-    assert!(store
+    let failure = store
         .setup_local_tracking_scoped(
             scope["generation"].as_u64().unwrap(),
-            scope["workspaceIdentity"].as_str().unwrap()
+            scope["workspaceIdentity"].as_str().unwrap(),
         )
-        .is_err());
+        .unwrap_err();
+    let diagnostic = crate::migration_error_message(&failure);
+    assert!(diagnostic.contains("reading the existing local tracking key"));
+    assert!(diagnostic.contains("existing local tracking key is invalid"));
+    assert!(!diagnostic.contains("invalid-synthetic-key"));
     assert_eq!(vault.backing.access_log().unwrap()["writes"], json!([]));
     assert!(store.document().unwrap().encrypted_secrets.is_none());
     store
@@ -189,6 +249,32 @@ fn denied_signer_or_changed_scope_never_resets_old_keys() {
         )
         .is_err());
     assert_eq!(vault.backing.access_log().unwrap()["writes"], json!([]));
+}
+
+#[test]
+fn existing_anchor_without_encrypted_state_requires_recovery() {
+    let (_temp, vault, store) = fixture();
+    vault
+        .backing
+        .seed(
+            QUICKSAVE_VAULT_SERVICE,
+            ENCRYPTED_VAULT_ACCOUNT,
+            "synthetic-anchor",
+        )
+        .unwrap();
+    let scope = store.encrypted_vault_migration_scope().unwrap();
+    let failure = store
+        .setup_local_tracking_scoped(
+            scope["generation"].as_u64().unwrap(),
+            scope["workspaceIdentity"].as_str().unwrap(),
+        )
+        .unwrap_err();
+    let diagnostic = crate::migration_error_message(&failure);
+    assert!(diagnostic.contains("checking the native encryption-key item"));
+    assert!(diagnostic.contains("Explicit recovery is required"));
+    assert!(!diagnostic.contains("synthetic-anchor"));
+    assert_eq!(vault.backing.access_log().unwrap()["writes"], json!([]));
+    assert!(store.document().unwrap().encrypted_secrets.is_none());
 }
 
 #[test]

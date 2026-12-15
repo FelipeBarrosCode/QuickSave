@@ -104,7 +104,7 @@ impl ImmutableUploadObserver for Observer {
     }
 }
 
-struct Finished {
+pub(super) struct Finished {
     copies: Vec<Uuid>,
     result: Result<()>,
 }
@@ -155,6 +155,26 @@ pub(super) struct Inventory {
     pub no_uploads: bool,
 }
 impl<'a> Uploads<'a> {
+    /// Drive provider I/O without mutating journal state while a durable capture
+    /// transaction is in flight. Settle these completions only after it joins.
+    pub async fn pump(&mut self) -> Result<Finished> {
+        self.window
+            .next()
+            .await
+            .ok_or_else(|| bad("upload window stopped"))?
+    }
+
+    pub fn settle(&mut self, runtime: &mut Runtime, finished: Finished) -> Result<()> {
+        while let Ok(notice) = self.receive.try_recv() {
+            self.accept(runtime, notice)?;
+        }
+        let Finished { copies, result } = finished;
+        result?;
+        for id in copies {
+            runtime.release_transfer(id)?;
+        }
+        Ok(())
+    }
     pub fn new(
         runtime: &Runtime,
         provider: &'a dyn SharedStorageProvider,
@@ -311,6 +331,13 @@ impl<'a> Uploads<'a> {
                 });
             }
             let send = self.send.clone();
+            // Record exact owned ciphertext and transfer objects before any
+            // provider side effect, including in restart-only capture mode.
+            runtime
+                .owner
+                .lock()
+                .map_err(|_| bad("owner lock"))?
+                .persist()?;
             let provider = self.provider;
             let root_ready = self.root_ready.clone();
             self.window.push_tracked(count, bytes, move |credit| {
@@ -355,15 +382,10 @@ impl<'a> Uploads<'a> {
                 if cancelled() { return Err(cancellation_error()); }
                 // Finish can be ready in the same poll that queued a callback.
                 // Persist each confirmed member even if another member failed.
-                while let Ok(notice) = self.receive.try_recv() {
-                    self.accept(runtime, notice)?;
-                }
-                let Finished { copies, result } = finished.ok_or_else(|| bad("upload window stopped"))??;
                 // Only retire copies when the borrowed provider future (and any
                 // held backend staging links) has exited. On errors retain them
                 // for exact native cleanup on the next retry.
-                result?;
-                for id in copies { runtime.release_transfer(id)?; }
+                self.settle(runtime, finished.ok_or_else(|| bad("upload window stopped"))??)?;
             }
         }
         Ok(())
@@ -399,16 +421,26 @@ impl Runtime {
         let mut charge = self
             .budget
             .reserve(id, rs::DiskKind::SealedPack, allocation)?;
-        let mut held = files::create_owned(&self.owner, id, files::TRANSFER_COPY, allocation)?;
-        let copied = std::io::copy(&mut Read::by_ref(&mut source).take(pack.bytes), &mut held);
+        let (mut held, cloned) = files::create_transfer(&self.owner, id, allocation, &source)?;
+        let copied = if cloned {
+            Ok(held.len()?)
+        } else {
+            std::io::copy(&mut Read::by_ref(&mut source).take(pack.bytes), &mut held)
+        };
         let allocated = held.allocated()?;
         charge.reconcile(allocated)?;
-        if copied? != pack.bytes
-            || allocated > files::allocation(pack.bytes)?
-            || source.len()? != pack.bytes
-            || held.hash()? != checksum(&pack.checksum)?
-        {
-            return Err(bad("upload snapshot differs from sealed ciphertext"));
+        if copied? != pack.bytes || source.len()? != pack.bytes {
+            return Err(bad("upload snapshot length differs from sealed ciphertext"));
+        }
+        if allocated > files::transfer_copy_allocation(pack.bytes)? {
+            return Err(bad(
+                "upload snapshot exceeded its filesystem allocation reservation",
+            ));
+        }
+        if held.hash()? != checksum(&pack.checksum)? {
+            return Err(bad(
+                "upload snapshot checksum differs from sealed ciphertext",
+            ));
         }
         source.verify()?;
         held.sync()?;
@@ -417,7 +449,7 @@ impl Runtime {
             let artifact = o.checkpoint.inventory.get_mut(&id).unwrap();
             artifact.sealed_proof = Some(checksum(&pack.checksum)?);
             let name = artifact.name.clone();
-            o.save()?;
+            o.save_progress(256)?;
             o.root.path().join(name)
         };
         self.leases.insert(id, charge);

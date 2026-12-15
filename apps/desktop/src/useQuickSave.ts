@@ -134,7 +134,11 @@ export function useQuickSave() {
     setTracking(next)
     setTrackingError(null)
     if (!next.scanning) {
-      if (newScan || previous?.scanning || (!previous && next.softwareRevision !== undefined)) void refresh('fresh')
+      const inventoryChanged = next.softwareRevision !== undefined
+        && next.softwareRevision !== previous?.softwareRevision
+      const readinessChanged = next.manualUploadRevision !== undefined
+        && next.manualUploadRevision !== previous?.manualUploadRevision
+      if (newScan || previous?.scanning || inventoryChanged || readinessChanged) void refresh('fresh')
       return
     }
     const scanStarted = newScan || previous?.scanning === false

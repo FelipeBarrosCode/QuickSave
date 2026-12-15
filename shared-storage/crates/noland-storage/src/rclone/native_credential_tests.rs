@@ -194,6 +194,29 @@ async fn nested_reads_and_retry_materialize_latest_committed_token_without_vault
 }
 
 #[tokio::test]
+async fn upload_pool_releases_oauth_before_manifest_checkpoint() {
+    let fixture = Fixture::new();
+    let (registration, calls) = fixture.register(false);
+    let (config, guard) = write_guarded_ephemeral_session(&fixture.root, &fixture.session).unwrap();
+    let storage = RcloneStorage::try_from_session(&fixture.session, &config).unwrap();
+    let lease = storage.begin_native_attempt().await.unwrap();
+    let reader =
+        pack_reader::PackReader::running_with_attempt(fixture.root.join("inventory.sock"), lease);
+    *storage.upload_reader.lock().unwrap() = Some(Arc::new(reader));
+    fixture.rotate(&config, "INVENTORY");
+    assert!(registration.checkpoint().is_err());
+    storage.finish_upload_inventory();
+    registration.checkpoint().unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let publication = storage.begin_native_attempt_mode(true).await.unwrap();
+    assert!(!fs::read_to_string(&config)
+        .unwrap()
+        .contains("refresh_token"));
+    RcloneStorage::finish_native_attempt(publication).unwrap();
+    guard.finish().unwrap();
+}
+
+#[tokio::test]
 async fn visibility_marker_uses_already_committed_access_only_and_restores_same_config() {
     let fixture = Fixture::new();
     let (_registration, calls) = fixture.register(false);

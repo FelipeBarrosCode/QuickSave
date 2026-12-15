@@ -3,7 +3,7 @@
 
 use crate::{
     bundle,
-    model::{self, ApprovedRoot, Snapshot, SnapshotAnalysis, TrackedSoftware},
+    model::{self, ApprovedRoot, Snapshot, SnapshotSummary, TrackedSoftware},
     scan, sync_record, sync_record_fields, Runtime, Shared,
 };
 use anyhow::{anyhow, Context, Result};
@@ -376,23 +376,22 @@ fn poll_sessions(shared: &Shared, pending: &mut PendingTick) {
         shared.uncertain(true);
     }
     let routes = match shared.routes.read() {
-        Ok(routes) => routes.clone(),
+        Ok(routes) => routes,
         Err(_) => {
             shared.uncertain(true);
             return;
         }
     };
-    let roots = routes
-        .iter()
-        .map(|route| route.root.clone())
-        .collect::<Vec<_>>();
     let uncertainty = shared.uncertainty_epoch.load(Ordering::Acquire);
-    let (changed, lost) = shared.io.sessions.poll(&roots);
+    let (changed, lost) = shared
+        .io
+        .sessions
+        .poll(routes.iter().map(|route| &route.root));
     if lost {
         shared.uncertain(true);
     }
     let mut seen = BTreeSet::new();
-    for route in &routes {
+    for route in routes.iter() {
         if changed.contains(&route.root)
             && seen.insert(&route.software_id)
             && route.note_change(shared, uncertainty)
@@ -849,36 +848,46 @@ impl ReconcileInput {
         let snapshot = shared.capture_reconcile(
             &self.record,
             self.current.as_deref(),
-            self.watch_ok
-                && self.fence.watch_confirmed()
-                && !self.force_hash
-                && self.fence.uncertainty == self.observations.1
-                && self.fence.event == self.observations.0,
             scan::CaptureMode::Metadata(scan::MetadataCensus::Tracking),
         )?;
-        let analysis = snapshot.analyze(&self.record.roots)?;
-        let changed = self.current.as_deref() != Some(&snapshot);
-        let dirty = self
-            .record
+        PreparedIndex::new(
+            snapshot,
+            &self.record,
+            self.current.as_ref(),
+            self.baseline.as_ref(),
+            self.index_identity.as_deref(),
+        )
+    }
+}
+
+impl PreparedIndex {
+    pub(super) fn new(
+        (snapshot, summary): (Snapshot, SnapshotSummary),
+        record: &TrackedSoftware,
+        current: Option<&Arc<Snapshot>>,
+        baseline: Option<&Arc<Snapshot>>,
+        index_identity: Option<&str>,
+    ) -> Result<Self> {
+        let changed = current.map(Arc::as_ref) != Some(&snapshot);
+        let dirty = record
             .auto_enrollment
             .as_ref()
             .is_some_and(bundle::AutoEnrollment::has_failed_roots)
-            || !self.record.baseline_full_scope
-            || !analysis.summary.content_verified
-            || self.baseline.as_deref() != Some(&snapshot);
+            || !record.baseline_full_scope
+            || !summary.content_verified
+            || match (current, baseline) {
+                (Some(current), Some(base)) if Arc::ptr_eq(current, base) => changed,
+                (_, base) => base.map(Arc::as_ref) != Some(&snapshot),
+            };
         // The current, already authenticated snapshot is byte-for-byte equal.
         // Also bind reuse to the scope and receipt as write_index does.
-        let reuse_source = if let Some(source) = self
-            .record
-            .bundle_index_source
-            .as_ref()
-            .filter(|_| !changed)
+        let reuse_source = if let Some(source) =
+            record.bundle_index_source.as_ref().filter(|_| !changed)
         {
-            source.snapshot_identity == analysis.identity
-                && source.tracking_scope_hash == bundle::digest(&self.record.tracking_scope())?
+            index_identity == Some(crate::index_cursor(record, &source.snapshot_identity).as_str())
+                && source.tracking_scope_hash == bundle::digest(&record.tracking_scope())?
                 && source.capture_receipt_hash
-                    == self
-                        .record
+                    == record
                         .capture_receipt
                         .as_ref()
                         .map(bundle::digest)
@@ -887,25 +896,34 @@ impl ReconcileInput {
             false
         };
 
-        let previous_paths = self
-            .current
-            .as_deref()
-            .map(Snapshot::path_bytes)
-            .transpose()?
-            .unwrap_or(0);
+        let previous_paths = if changed {
+            current.map(|s| s.path_bytes()).transpose()?.unwrap_or(0)
+        } else {
+            summary.path_bytes
+        };
         Ok(PreparedIndex {
-            snapshot: Arc::new(snapshot),
-            index_identity: blake3::hash(
-                format!("{}:{}", self.record.id, analysis.identity).as_bytes(),
-            )
-            .to_hex()
-            .to_string(),
-            analysis,
+            snapshot: if changed {
+                Arc::new(snapshot)
+            } else {
+                current.unwrap().clone()
+            },
+            summary,
             previous_paths,
             changed,
             dirty,
             reuse_source,
         })
+    }
+
+    pub(super) fn stage(
+        &self,
+        record: &TrackedSoftware,
+        policy: &crate::TrackingPolicy,
+    ) -> Result<Option<bundle::StagedBundleIndex<'_>>> {
+        if self.reuse_source {
+            return Ok(None);
+        }
+        bundle::stage_new_index(&self.snapshot, self.summary.clone(), record, policy).map(Some)
     }
 }
 
@@ -915,13 +933,12 @@ struct PreparedReconcile {
     capture: Option<Result<PreparedIndex>>,
 }
 
-struct PreparedIndex {
-    snapshot: Arc<Snapshot>,
-    index_identity: String,
-    analysis: SnapshotAnalysis,
-    previous_paths: usize,
-    changed: bool,
-    dirty: bool,
+pub(super) struct PreparedIndex {
+    pub(super) snapshot: Arc<Snapshot>,
+    pub(super) summary: SnapshotSummary,
+    pub(super) previous_paths: usize,
+    pub(super) changed: bool,
+    pub(super) dirty: bool,
     reuse_source: bool,
 }
 
@@ -1022,26 +1039,12 @@ fn finalize_reconcile(
         }
         return Ok(false);
     }
-    let entries = shared
-        .index_entries
-        .load(Ordering::Acquire)
-        .checked_sub(app.current.as_ref().map_or(0, |s| s.nodes.len()))
-        .and_then(|n| n.checked_add(prepared.snapshot.nodes.len()));
-    let paths = shared
-        .index_path_bytes
-        .load(Ordering::Acquire)
-        .checked_sub(prepared.previous_paths)
-        .and_then(|n| n.checked_add(prepared.analysis.summary.path_bytes));
-    let (Some(entries), Some(paths)) = (
-        entries.filter(|n| *n <= model::MAX_FILES),
-        paths.filter(|n| *n <= model::MAX_PATH_BYTES),
-    ) else {
-        background_failure(
-            shared,
-            app,
-            &anyhow!("workspace file index exceeds the bounded limit"),
-        );
-        return Ok(false);
+    let totals = match shared.reconcile_totals(app, prepared) {
+        Ok(totals) => totals,
+        Err(error) => {
+            background_failure(shared, app, &error);
+            return Ok(false);
+        }
     };
     if !is_current() {
         return Ok(false);
@@ -1052,21 +1055,12 @@ fn finalize_reconcile(
     // Stage only immutable, unsigned index bytes before workspace admission.
     // The manifest embeds the index signature and is written under admission.
     let publish = (|| {
-        let mut staged = if prepared.reuse_source {
-            None
-        } else {
-            Some(bundle::stage_index_analyzed(
-                &prepared.snapshot,
-                &prepared.analysis,
-                &record,
-                &shared.policy,
-            )?)
-        };
+        let mut staged = prepared.stage(&record, &shared.policy)?;
         if !is_current() {
             return Ok(false);
         }
-        record.file_count = Some(prepared.analysis.summary.file_count);
-        record.logical_bytes = Some(prepared.analysis.summary.logical_bytes);
+        record.file_count = Some(prepared.summary.file_count);
+        record.logical_bytes = Some(prepared.summary.logical_bytes);
         record.error = record
             .auto_enrollment
             .as_ref()
@@ -1110,12 +1104,16 @@ fn finalize_reconcile(
     // A notification after durable admission belongs to the next observation.
     // Never compensate with an old full-record write: it could undo a newer
     // workspace revocation. Install only the actual accepted revision.
-    if prepared.changed || app.current.is_none() {
-        shared.index_entries.store(entries, Ordering::Release);
-        shared.index_path_bytes.store(paths, Ordering::Release);
-        app.current = Some(prepared.snapshot.clone());
-    }
-    app.index_identity = Some(prepared.index_identity.clone());
+    shared.install_current(
+        app,
+        prepared.snapshot.clone(),
+        &record
+            .bundle_index_source
+            .as_ref()
+            .unwrap()
+            .snapshot_identity,
+        totals,
+    );
     app.record = record;
     app.scheduler = scheduler;
     app.policy_pending = false;
@@ -1135,11 +1133,11 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
     if !background_available(shared) {
         return (requests, false);
     }
-    let ids: Vec<_> = match shared.apps() {
-        Ok(apps) => apps.keys().cloned().collect(),
+    let mut apps = match shared.apps() {
+        Ok(apps) => apps,
         Err(_) => return (requests, false),
     };
-    pending.hints.retain(|id| ids.binary_search(id).is_ok());
+    pending.hints.retain(|id| apps.contains_key(id));
     if std::mem::take(&mut pending.overflowed) {
         shared.uncertain(false);
     }
@@ -1148,21 +1146,12 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
     // First account for all hints, including overflow. Interruption after this
     // pass cannot drop work: the scheduler flags are sticky and epochs are never
     // consumed by a failed or skipped capture.
-    for id in ids {
+    for (id, app) in apps.iter_mut() {
         if !background_available(shared) {
             return (requests, false);
         }
-        let Ok(mut apps) = shared.apps() else {
-            return (requests, false);
-        };
-        if !background_available(shared) {
-            return (requests, false);
-        }
-        let Some(app) = apps.get_mut(&id) else {
-            continue;
-        };
         if app.authorization_paused || app.record.authorization_pending || app.scheduler.paused {
-            pending.hints.remove(&id);
+            pending.hints.remove(id);
             continue;
         }
         let fence = ReconcileFence::read(shared, &app.event_epoch);
@@ -1173,17 +1162,20 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
         }
         app.force_hash |= uncertainty;
         let now = shared.now();
-        if pending.hints.remove(&id) && (!shared.policy.defer_idle_rescans || source_event) {
+        if pending.hints.remove(id) && (!shared.policy.defer_idle_rescans || source_event) {
             if app.scheduler.hint(now).is_err() {
                 app.scheduler.revoke();
             } else if shared.policy.defer_idle_rescans
                 && app.record.autosave
                 && app.routed_events.matches(fence)
             {
-                app.scheduler.note_autosave_event(fence.event, fence.uncertainty);
+                app.scheduler
+                    .note_autosave_event(fence.event, fence.uncertainty);
             }
         }
-        if shared.defers_idle_rescans(app) && !app.has_autosave_event(fence.event, fence.uncertainty) {
+        if shared.defers_idle_rescans(app)
+            && !app.has_autosave_event(fence.event, fence.uncertainty)
+        {
             continue;
         }
         // A watcher gap invalidates every old observation but identifies no
@@ -1192,14 +1184,15 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
             continue;
         }
         if app.scheduler.can_reconcile(now) {
-            reconcile.push((id, fence));
+            reconcile.push((id.clone(), fence));
         } else if app
             .scheduler
             .ready(now, app.record.autosave && app.watch_ok)
         {
-            upload.insert(id);
+            upload.insert(id.clone());
         }
     }
+    drop(apps);
     // Stable ID order governs quota and durable writes, not thread completion
     // order. Only two immutable inputs/results can be live at once globally.
     for wave in reconcile.chunks(RECONCILE_WORKERS) {
@@ -1256,7 +1249,9 @@ fn tick_pending(shared: &Shared, pending: &mut PendingTick) -> (Vec<serde_json::
 fn admit_upload(shared: &Shared, app: &mut Runtime) -> Option<serde_json::Value> {
     let fence = ReconcileFence::read(shared, &app.event_epoch);
     if (shared.policy.defer_idle_rescans && !app.has_autosave_event(fence.event, fence.uncertainty))
-        || !app.scheduler.ready(shared.now(), app.record.autosave && app.watch_ok)
+        || !app
+            .scheduler
+            .ready(shared.now(), app.record.autosave && app.watch_ok)
         || !fence.watch_confirmed()
         || shared.validate_tracking(app).is_err()
     {
@@ -1277,7 +1272,7 @@ fn admit_upload(shared: &Shared, app: &mut Runtime) -> Option<serde_json::Value>
     {
         return None;
     }
-    match shared.prepare_upload_mode(app, &provider, None, true, true) {
+    match shared.prepare_upload_mode(app, &provider, None, true, true, None) {
         Ok(request) => Some(request),
         Err(error) => {
             app.scheduler.failed(shared.now());
@@ -1324,6 +1319,11 @@ pub(crate) fn install_test_routes(shared: &Shared) {
     let apps = shared.apps().unwrap();
     *shared.routes.write().unwrap() = apps
         .values()
-        .flat_map(|app| app.record.roots.iter().map(|root| WatchRoute::new(app, root)))
+        .flat_map(|app| {
+            app.record
+                .roots
+                .iter()
+                .map(|root| WatchRoute::new(app, root))
+        })
         .collect();
 }

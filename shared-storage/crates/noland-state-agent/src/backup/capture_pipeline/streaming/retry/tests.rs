@@ -11,16 +11,18 @@ mod overlap;
 /// Synthetic device authority, with its freshness anchor held independently of
 /// journal bytes. Immutable authenticated generations exercise actual Unix file
 /// and directory barriers, not an in-memory JournalIo success stub.
-struct TestAuthority {
+pub(super) struct TestAuthority {
     operation: Uuid,
     data: PrivateRoot,
     receipts: PrivateRoot,
     header: Mutex<Option<rs::Header>>,
     anchor: Mutex<Option<(u64, rs::Digest)>>,
     fail: AtomicBool,
+    store_delay_ms: AtomicU64,
+    restart_only: AtomicBool,
 }
 impl TestAuthority {
-    fn new(path: &Path, operation: Uuid) -> Arc<Self> {
+    pub(super) fn new(path: &Path, operation: Uuid) -> Arc<Self> {
         Arc::new(Self {
             operation,
             data: PrivateRoot::create(&path.join("data")).unwrap(),
@@ -28,10 +30,15 @@ impl TestAuthority {
             header: Mutex::new(None),
             anchor: Mutex::new(None),
             fail: AtomicBool::new(false),
+            store_delay_ms: AtomicU64::new(0),
+            restart_only: AtomicBool::new(false),
         })
     }
 }
 impl NativeRetryAuthority for TestAuthority {
+    fn restart_only(&self) -> bool {
+        self.restart_only.load(Ordering::Acquire)
+    }
     fn operation(&self) -> Uuid {
         self.operation
     }
@@ -83,6 +90,10 @@ impl NativeRetryAuthority for TestAuthority {
         Ok(Some(plain))
     }
     fn store(&self, previous: Option<rs::Digest>, bytes: &[u8]) -> Result<()> {
+        let delay = self.store_delay_ms.load(Ordering::Relaxed);
+        if delay != 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
         if self.fail.load(Ordering::Acquire) {
             return Err(bad("injected native receipt barrier failure"));
         }
@@ -280,7 +291,7 @@ async fn retry_unix_authenticated_parent_retains_zero_plaintext_and_rejects_wron
         pack.entry.nonce[0] ^= 1;
     }
     assert!(rs::BackingAuthority::verify(
-        &runtime.authority,
+        runtime.authority.as_ref(),
         runtime.journal.lock().unwrap().header(),
         &forged
     )
@@ -406,7 +417,7 @@ async fn retry_unix_real_capture_dispatch_completed_receipts_do_not_reopen_sourc
         retry,
         Instant::now(),
         0,
-        true,
+        Preparation::Resumed,
         BackupPerformanceMode::Automatic,
         None,
     )
@@ -472,12 +483,12 @@ fn retry_unix_failed_append_intent_checkpoint_does_not_write_journal_bytes() {
     let bytes = b"retain original";
     runtime.capture(0, 0, chunk(bytes), bytes).unwrap();
     let before = authority.load().unwrap().unwrap();
-    let journal_len = runtime.io.held.len().unwrap();
+    let journal_len = runtime.io.lock().unwrap().held.len().unwrap();
     authority.fail.store(true, Ordering::Release);
     // A repeated local object needs no new payload CAS. The next failing
     // store is the intent, so append must not touch the journal.
     assert!(runtime.capture(0, 1, chunk(bytes), bytes).is_err());
-    assert_eq!(runtime.io.held.len().unwrap(), journal_len);
+    assert_eq!(runtime.io.lock().unwrap().held.len().unwrap(), journal_len);
     assert!(runtime.journal.lock().unwrap().is_poisoned());
     assert_eq!(authority.load().unwrap().unwrap(), before);
     assert!(runtime.budget.usage().charged > 0);
@@ -624,7 +635,8 @@ fn retry_unix_aggregate_disk_admission_rejects_payload_before_creation() {
     let authority = TestAuthority::new(&root.join("native"), operation);
     let mut header = header(operation, &master, &provider);
     // Includes the protected 1 MiB cache lane as well as native metadata.
-    header.limits.disk_bytes = 82 << 20;
+    header.limits.disk_bytes =
+        (82 << 20) + files::journal_allocation(0).unwrap() - files::allocation(0).unwrap();
     header.limits.cache_bytes = 1 << 20;
     let mut runtime = Runtime::open(authority.clone(), header, BTreeMap::new()).unwrap();
     let before = authority.data.names().unwrap();

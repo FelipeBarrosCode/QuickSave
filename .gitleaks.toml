@@ -4,8 +4,11 @@ title = "QuickSave source and upstream-reference secret scan"
 useDefault = true
 
 [[allowlists]]
-description = "Public 64-hex SHA-256 integrity digests in the independently verified upstream file manifest"
+description = "Public SHA-256 integrity digests in the upstream and active-fork provenance ledgers"
 condition = "AND"
-paths = ['''^upstream/FILES\.sha256\.json$''']
+paths = [
+  '''^upstream/FILES\.sha256\.json$''',
+  '''^shared-storage/FORK-CHANGES\.sha256\.json$''',
+]
 regexTarget = "secret"
 regexes = ['''^[a-f0-9]{64}$''']

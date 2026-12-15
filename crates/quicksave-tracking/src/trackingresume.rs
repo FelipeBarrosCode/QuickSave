@@ -7,7 +7,7 @@ use crate::{
     model::{self, Snapshot, TrackedSoftware, MAX_BASELINE_BYTES, MAX_FILES, MAX_PAGE},
     receipt::{self, NativeCaptureReceipt},
     scan,
-    scheduler::Flight,
+    scheduler::{Flight, Scheduler},
     Pending, Runtime, Shared, Tracker, TrackingStore,
 };
 use anyhow::{ensure, Context, Result};
@@ -34,13 +34,13 @@ impl FrameQuota {
         format!("{software}\0{}", provider.unwrap_or_default())
     }
 
-    fn check(&self, software: &str, bytes: u64) -> Result<()> {
+    fn remaining(&self, software: &str) -> Result<u64> {
         let count = self.active.len() + usize::from(!self.active.contains_key(software));
         let total = self
             .active
             .iter()
             .filter(|(id, _)| id.as_str() != software)
-            .try_fold(bytes, |sum, (_, bytes)| {
+            .try_fold(0u64, |sum, (_, bytes)| {
                 sum.checked_add(*bytes)
                     .context("native frame byte count overflow")
             })?;
@@ -48,12 +48,25 @@ impl FrameQuota {
             count <= MAX_FRAMES && total <= MAX_BASELINE_BYTES,
             "active native frozen work exceeds 64 frames / 128 MiB; resolve original work first"
         );
+        Ok(MAX_BASELINE_BYTES - total)
+    }
+
+    fn check(&self, software: &str, bytes: u64) -> Result<()> {
+        ensure!(
+            bytes <= self.remaining(software)?,
+            "native frozen work exceeds 128 MiB"
+        );
         Ok(())
     }
     pub(crate) fn install(&mut self, software: &str, reference: &Value) -> Result<()> {
         let bytes = reference["bytes"]
             .as_u64()
-            .context("native frame byte size is missing")?;
+            .context("native frame byte size is missing")?
+            .checked_add(reference["scope"]["originalBytes"].as_u64().unwrap_or(0))
+            .and_then(|total| {
+                total.checked_add(reference["scope"]["metadataBytes"].as_u64().unwrap_or(0))
+            })
+            .context("native frame byte count overflow")?;
         let destination =
             Self::destination_key(software, reference["scope"]["providerId"].as_str());
         self.check(&destination, bytes)?;
@@ -64,12 +77,6 @@ impl FrameQuota {
 
 mod snapshot_arc {
     use super::*;
-    pub fn serialize<S: serde::Serializer>(
-        value: &Arc<Snapshot>,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        value.as_ref().serialize(serializer)
-    }
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Arc<Snapshot>, D::Error> {
@@ -85,8 +92,16 @@ pub(crate) struct FrozenFrame {
     instance_nonce: String,
     request: Value,
     record: TrackedSoftware,
-    #[serde(with = "snapshot_arc")]
+    // V1 embedded the full snapshot. V2 authenticates the immutable bundle
+    // index through the frozen record and carries only its quota charge.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "snapshot_arc::deserialize"
+    )]
     metadata: Arc<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata_bytes: Option<u64>,
     event_epoch: u64,
     uncertainty_epoch: u64,
     unknown_generation: u64,
@@ -143,10 +158,16 @@ fn canonical_optional_object(value: &Option<Value>) -> Result<Value> {
     Ok(json!(value))
 }
 
-fn frame_scope(frame: &FrozenFrame, name: &str, hash: &str, bytes: u64) -> Result<Value> {
+fn frame_scope(
+    frame: &FrozenFrame,
+    name: &str,
+    hash: &str,
+    bytes: u64,
+    compact: bool,
+) -> Result<Value> {
     let original_reference = canonical_optional_object(&frame.original_reference)?;
     let accepted_receipt = canonical_optional_object(&frame.accepted_receipt)?;
-    Ok(json!({
+    let mut scope = json!({
         "version":1, "softwareId":frame.record.id, "workId":frame.request["workId"],
         "generation":frame.request["generation"], "originToken":frame.origin_token,
         "appId":frame.record.app_id, "providerId":frame.record.provider_id,
@@ -165,7 +186,14 @@ fn frame_scope(frame: &FrozenFrame, name: &str, hash: &str, bytes: u64) -> Resul
         "captureReceiptHash":bundle::digest(&accepted_receipt)?,
         "frameHash":hash, "name":name, "bytes":bytes,
         "stage":if frame.accepted_receipt.is_some() {"source_receipt_accepted"} else {"metadata_frozen"},
-    }))
+    });
+    if compact {
+        scope["originalBytes"] = original_reference["bytes"].clone();
+    }
+    if let Some(bytes) = frame.metadata_bytes {
+        scope["metadataBytes"] = json!(bytes);
+    }
+    Ok(scope)
 }
 
 pub(crate) fn verify_reference(store: &dyn TrackingStore, reference: &Value) -> Result<()> {
@@ -230,26 +258,100 @@ fn read_private(shared: &Shared, reference: &Value, max: u64) -> Result<Vec<u8>>
 }
 
 fn write_frame(shared: &Shared, frame: &FrozenFrame) -> Result<Value> {
-    let bytes = model::serialized_size(frame, MAX_BASELINE_BYTES)?;
-    shared
+    let available = shared
         .frozen_frames
         .lock()
         .map_err(|_| anyhow::anyhow!("native frame quota poisoned"))?
-        .check(
-            &FrameQuota::destination_key(&frame.record.id, frame.record.provider_id.as_deref()),
-            bytes,
-        )?;
+        .remaining(&FrameQuota::destination_key(
+            &frame.record.id,
+            frame.record.provider_id.as_deref(),
+        ))?;
     let safe = SafeRoot::open(&shared.policy.bundle_dir())?;
     let name = format!("work-{}.json", uuid::Uuid::new_v4());
-    let hash = bundle::write_local_json_bounded(&safe, &name, frame, MAX_BASELINE_BYTES)?;
-    let scope = frame_scope(frame, &name, &hash, bytes)?;
+    let limit = "native frozen work exceeds 128 MiB";
+    let available = available
+        .checked_sub(frame.metadata_bytes.unwrap_or(0))
+        .context(limit)?;
+    // Both stages share the same original immutable inventory.
+    let emitted = if let Some(original) = &frame.original_reference {
+        let remaining = available
+            .checked_sub(original["bytes"].as_u64().context(limit)?)
+            .context(limit)?;
+        let acceptance = json!({
+            "originalReference": original,
+            "acceptedReceipt": frame.accepted_receipt,
+            "sourceExpectedManifestAuth": frame.source_expected_manifest_auth,
+        });
+        crate::sidecar::write_json_measured(&safe, &name, &acceptance, remaining, limit)?
+    } else {
+        crate::sidecar::write_json_measured(&safe, &name, frame, available, limit)?
+    };
+    let (bytes, hash) = (emitted.bytes, emitted.hash);
+    let scope = frame_scope(
+        frame,
+        &name,
+        &hash,
+        bytes,
+        frame.original_reference.is_some(),
+    )?;
     let grant = shared.store.issue_grant(FRAME_KIND, &scope)?;
     let reference =
         json!({"version":1,"name":name,"hash":hash,"bytes":bytes,"scope":scope,"grant":grant});
     verify_reference(shared.store.as_ref(), &reference)?;
-    // Actual durable private-file readback, not a prediction of what was written.
-    read_private(shared, &reference, MAX_BASELINE_BYTES)?;
     Ok(reference)
+}
+
+fn read_initial(shared: &Shared, bytes: &[u8]) -> Result<FrozenFrame> {
+    let mut frame: FrozenFrame = serde_json::from_slice(bytes)?;
+    if frame.version == 2 {
+        let source = frame
+            .record
+            .bundle_index_source
+            .as_ref()
+            .context("original native work index is missing")?;
+        let index = &source.index;
+        ensure!(
+            index.name.starts_with("index-")
+                && !index.name.contains(['/', '\\'])
+                && index.hash == frame.request["captureSource"]["snapshotIdentity"],
+            "original work index differs from the frozen selection"
+        );
+        let root = SafeRoot::open(&shared.policy.bundle_dir())?;
+        let bytes = bundle::read_sidecar_bytes(&root, index)?;
+        ensure!(
+            frame.metadata_bytes == Some(bytes.len() as u64),
+            "original work index length changed"
+        );
+        frame.metadata = Arc::new(serde_json::from_slice(&bytes)?);
+    }
+    Ok(frame)
+}
+
+fn read_frame(shared: &Shared, reference: &Value) -> Result<FrozenFrame> {
+    let bytes = read_private(shared, reference, MAX_BASELINE_BYTES)?;
+    let Some(original_bytes) = reference["scope"]["originalBytes"].as_u64() else {
+        return read_initial(shared, &bytes);
+    };
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Acceptance {
+        original_reference: Value,
+        accepted_receipt: Value,
+        source_expected_manifest_auth: Value,
+    }
+    let accepted: Acceptance = serde_json::from_slice(&bytes)?;
+    let original = accepted.original_reference;
+    // Its nonce may have rotated. The accepted MAC covers the original
+    // reference through the hash of the entire acceptance document.
+    ensure!(
+        original["bytes"] == original_bytes && original["scope"]["stage"] == "metadata_frozen",
+        "invalid original metadata frame reference"
+    );
+    let mut frame = read_initial(shared, &read_private(shared, &original, original_bytes)?)?;
+    frame.original_reference = Some(original);
+    frame.accepted_receipt = Some(accepted.accepted_receipt);
+    frame.source_expected_manifest_auth = Some(accepted.source_expected_manifest_auth);
+    Ok(frame)
 }
 
 pub(crate) fn readback_reference(
@@ -259,6 +361,15 @@ pub(crate) fn readback_reference(
     let actual = store
         .read_record(&record.id)?
         .context("native work record readback is missing")?;
+    verify_committed_record(record, actual)
+}
+
+pub(crate) fn save_work_record(store: &dyn TrackingStore, record: &TrackedSoftware) -> Result<()> {
+    let actual = store.save_work_record(&serde_json::to_value(record)?)?;
+    verify_committed_record(record, actual)
+}
+
+fn verify_committed_record(record: &TrackedSoftware, actual: Value) -> Result<()> {
     model::bounded_json(&actual, 3 * 1024 * 1024)?;
     let actual: TrackedSoftware = serde_json::from_value(actual)?;
     actual.validate()?;
@@ -306,16 +417,25 @@ pub(crate) fn persist_initial(shared: &Shared, app: &mut Runtime, request: &Valu
     // grant. Later reindexing may legitimately rotate these index nonces; the
     // original frame must not depend on their continued validity.
     source.verify_reference_grants(&app.record.tracking_scope(), shared.store.as_ref())?;
+    let metadata_bytes = match source.snapshot_bytes {
+        Some(bytes) => bytes,
+        None => {
+            SafeRoot::open(&shared.policy.bundle_dir())?
+                .file_metadata(&source.index.name)?
+                .size
+        }
+    };
     let mut record = app.record.for_destination(pending.provider());
     record.pending_work = None;
     let mut destination = record.clone();
     let frame = Arc::new(FrozenFrame {
-        version: 1,
+        version: 2,
         origin_token: uuid::Uuid::new_v4().to_string(),
         instance_nonce: shared.instance_nonce.clone(),
         request: request.clone(),
         record,
         metadata: pending.captured.clone(),
+        metadata_bytes: Some(metadata_bytes),
         event_epoch: pending.event_epoch,
         uncertainty_epoch: pending.uncertainty_epoch,
         unknown_generation: pending.unknown_generation,
@@ -431,7 +551,7 @@ fn verify_authority(shared: &Shared, app: &Runtime, frame: &FrozenFrame) -> Resu
 
 fn validate_frame(shared: &Shared, frame: &FrozenFrame) -> Result<()> {
     ensure!(
-        frame.version == 1
+        matches!(frame.version, 1 | 2)
             && frame.record.pending_work.is_none()
             && frame.record.backup_destinations.is_empty(),
         "invalid recursive native work frame"
@@ -447,7 +567,12 @@ fn validate_frame(shared: &Shared, frame: &FrozenFrame) -> Result<()> {
     // authenticated by tracking_frozen_work, NOT by a still-current index nonce.
     // A newer real scan must not force re-signing/replacing the original work.
     let source = frame.record.bundle_index_source.as_ref().unwrap();
-    let metadata_identity = frame.metadata.identity()?;
+    // V2's exact serialized bytes were hashed by read_sidecar_bytes.
+    let metadata_identity = if frame.version == 2 {
+        source.index.hash.clone()
+    } else {
+        frame.metadata.identity()?
+    };
     ensure!(
         source.version == 1
             && source.tracking_scope_hash == bundle::digest(&frame.record.tracking_scope())?
@@ -559,14 +684,66 @@ fn validate_frame(shared: &Shared, frame: &FrozenFrame) -> Result<()> {
 }
 
 impl NativeFrozenWork {
+    /// Bounded borrowed metadata from the already authenticated frozen frame.
+    pub fn typed_node_page(
+        &self,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<crate::metadata_index::NativeMetadataNode<'_>>> {
+        ensure!(
+            limit > 0 && limit <= MAX_PAGE,
+            "original node page limit must be 1..=500"
+        );
+        let ids = self.frame.request["fileIds"]
+            .as_array()
+            .context("original selection missing")?;
+        ensure!(offset <= ids.len(), "original node page exceeds selection");
+        let end = offset.saturating_add(limit).min(ids.len());
+        ids[offset..end]
+            .iter()
+            .map(|id| {
+                let id = id.as_str().context("original node ID missing")?;
+                let node = self
+                    .frame
+                    .metadata
+                    .nodes
+                    .get(id)
+                    .context("original frozen node disappeared")?;
+                crate::metadata_index::typed_metadata_node(id, node)
+            })
+            .collect()
+    }
+    /// Borrow the authenticated selection's keys without projecting full nodes
+    /// through JSON. The frame owns the strings for the duration of the visit.
+    pub fn visit_selected_paths(
+        &self,
+        mut visit: impl FnMut(&str, &str) -> Result<()>,
+    ) -> Result<()> {
+        for id in self.frame.request["fileIds"]
+            .as_array()
+            .context("original selection missing")?
+        {
+            let node = self
+                .frame
+                .metadata
+                .nodes
+                .get(id.as_str().context("original node ID missing")?)
+                .context("original frozen node disappeared")?;
+            visit(&node.root_id, &node.path)?;
+        }
+        Ok(())
+    }
     /// Exact original private materialized record, including original policy
     /// bindings. Source registration only; never an IPC/UI DTO.
     pub fn record(&self) -> Result<Value> {
         Ok(serde_json::to_value(&self.frame.record)?)
     }
     /// Native-only exact queued request; no renderer may receive this authority.
+    pub fn request(&self) -> &Value {
+        &self.frame.request
+    }
     pub fn work(&self) -> Result<Value> {
-        Ok(self.frame.request.clone())
+        Ok(self.request().clone())
     }
     /// Locator/authentication for the prior ACTUAL source receipt. This alone
     /// cannot instantiate a receipt or prove a COMMITTED source operation.
@@ -642,7 +819,7 @@ impl NativeFrozenWork {
             "rootMetadata":self.frame.metadata.root_metadata,"rootStamps":self.frame.metadata.root_stamps,
             "deletedFileIds":self.frame.request["deletedFileIds"],"deletedNodes":deleted,
             "baseline":{"kind":if self.baseline.is_none() {"none"} else if record.baseline_full_scope {"full"} else {"partial"},
-                "snapshotIdentity":self.baseline.as_ref().map(|baseline|baseline.identity()).transpose()?,
+                "snapshotIdentity":record.baseline.as_ref().map(|reference|&reference.hash),
                 "reference":record.baseline,"scope":record.baseline.as_ref().map(|reference|record.baseline_scope(&reference.name,&reference.hash))},
             "autoEnrollment":record.auto_enrollment.as_ref().map(|enrollment|json!({
                 "policyScope":enrollment.policy_scope,"policyGrant":enrollment.policy_grant,
@@ -717,22 +894,22 @@ impl Tracker {
         {
             frame.clone()
         } else {
-            Arc::new(serde_json::from_slice::<FrozenFrame>(&read_private(
-                &self.shared,
-                &reference,
-                MAX_BASELINE_BYTES,
-            )?)?)
+            let frame = Arc::new(read_frame(&self.shared, &reference)?);
+            ensure!(
+                frame_scope(
+                    &frame,
+                    reference["name"].as_str().unwrap(),
+                    reference["hash"].as_str().unwrap(),
+                    reference["bytes"].as_u64().unwrap(),
+                    reference["scope"].get("originalBytes").is_some(),
+                )? == reference["scope"],
+                "original frame signature binding changed"
+            );
+            validate_frame(&self.shared, &frame)?;
+            frame
         };
-        ensure!(
-            frame_scope(
-                &frame,
-                reference["name"].as_str().unwrap(),
-                reference["hash"].as_str().unwrap(),
-                reference["bytes"].as_u64().unwrap()
-            )? == reference["scope"],
-            "original frame signature binding changed"
-        );
-        validate_frame(&self.shared, &frame)?;
+        // In-process frames come from persist_initial/receipt acceptance.
+        // Decode and validate the serialized inventory only on actual restart.
         verify_authority(&self.shared, app, &frame)?;
         let same_original_baseline = app
             .record
@@ -809,7 +986,7 @@ impl Tracker {
             .provider_id
             .as_deref()
             .context("original provider is missing")?;
-        let captured = capture_from_original(frame, &evidence)?;
+        let captured = Arc::new(capture_from_original(frame, &evidence)?);
         let mut apps = self.shared.apps()?;
         let app = apps
             .get_mut(&frame.record.id)
@@ -876,12 +1053,12 @@ impl Tracker {
                 .as_ref()
                 .map(|reference| (&reference.name, &reference.hash));
         if !same_original_baseline {
-            let expected = historical_snapshot(
+            let expected = confirmed_snapshot(
                 frame.request["captureSource"]["selectionKind"] == "full_scope",
                 original.baseline.as_deref(),
                 &captured,
                 &selected,
-            )?;
+            );
             let baseline = if app.record.provider_id.as_deref() == Some(provider) {
                 app.baseline.clone()
             } else {
@@ -897,7 +1074,7 @@ impl Tracker {
                 .baseline
                 .as_ref()
                 .context("current historical baseline reference is missing")?;
-            ensure!(baseline.identity()? == expected.identity()?
+            ensure!(baseline == expected
                 && destination.capture_receipt.as_ref() == Some(&sealed)
                 && self.shared.store.verify_grant("tracking_baseline",
                     &destination.baseline_scope(&reference.name,&reference.hash),&reference.grant)?,
@@ -943,11 +1120,7 @@ impl Tracker {
         record.dirty = true;
         record.status = "uploading".into();
         record.error = None;
-        // Readback MUST precede installing a runnable recovered Pending.
-        self.shared
-            .store
-            .save_record(&serde_json::to_value(&record)?)?;
-        readback_reference(self.shared.store.as_ref(), &record)?;
+        save_work_record(self.shared.store.as_ref(), &record)?;
         let pins = frame
             .record
             .roots
@@ -971,7 +1144,7 @@ impl Tracker {
         app.pending = Some(Pending {
             work_id: work_id.clone(),
             generation,
-            captured: Arc::new(captured),
+            captured,
             selected,
             full_scope: frame.request["captureSource"]["selectionKind"] == "full_scope",
             event_epoch: frame.event_epoch,
@@ -1161,65 +1334,61 @@ fn authenticate_receipt(
     Ok(())
 }
 
-fn historical_snapshot(
+pub(crate) fn confirmed_snapshot(
     full_scope: bool,
     original: Option<&Snapshot>,
-    captured: &Snapshot,
+    captured: &Arc<Snapshot>,
     selected: &BTreeSet<String>,
-) -> Result<Snapshot> {
-    let mut baseline = if full_scope {
-        captured.clone()
-    } else {
-        original.cloned().unwrap_or_default()
-    };
+) -> Arc<Snapshot> {
+    if full_scope {
+        return Arc::clone(captured);
+    }
+    let mut baseline = original.cloned().unwrap_or_default();
     baseline.content_captured = true;
-    if !full_scope {
-        for id in selected {
-            if let Some(node) = captured.nodes.get(id) {
-                ensure!(
-                    baseline.nodes.contains_key(id) || baseline.nodes.len() < MAX_FILES,
-                    "historical partial baseline exceeds native node bounds"
-                );
-                baseline.nodes.insert(id.clone(), node.clone());
-            } else {
-                baseline.nodes.remove(id);
-            }
+    for id in selected {
+        if let Some(node) = captured.nodes.get(id) {
+            baseline.nodes.insert(id.clone(), node.clone());
+        } else {
+            baseline.nodes.remove(id);
         }
     }
-    baseline.identity()?; // Persisted metadata ceiling before any state mutation.
-    Ok(baseline)
+    Arc::new(baseline)
 }
 
 /// Retire authority, never files/history. Revoke both lineage references after
 /// the record no longer points at them, so completed work is not replayable.
-pub(crate) fn retire_reference(shared: &Shared, app: &mut Runtime) -> Result<()> {
+pub(crate) fn commit_completion(
+    shared: &Shared,
+    app: &mut Runtime,
+    mut record: TrackedSoftware,
+    scheduler: Scheduler,
+) -> Result<()> {
     let pending = app
         .pending
         .as_ref()
         .context("native work is missing during retirement")?;
     let provider = pending.provider().to_owned();
     let work_id = pending.work_id.clone();
-    let mut destination = app.record.for_destination(&provider);
-    let Some(reference) = destination.pending_work.take() else {
+    let mut destination = record.for_destination(&provider);
+    let reference = destination.pending_work.take();
+    if reference.is_some() {
+        // Compare the old authority before publishing the new baseline.
+        readback_reference(shared.store.as_ref(), &app.record)?;
+        record.update_destination(&destination)?;
+    }
+    let original = pending
+        .original_frame
+        .as_ref()
+        .and_then(|frame| frame.original_reference.clone());
+    // Publish baseline, frame retirement and generation together. A crash
+    // cannot leave an acknowledged generation pointing at replayable work.
+    crate::sync_record_fields(&mut record, &scheduler, app.authorization_paused, false);
+    shared.save_runtime_record(app, Some(&record), reference.is_some())?;
+    app.record = record;
+    app.scheduler = scheduler;
+    let Some(reference) = reference else {
         return Ok(());
     };
-    // Do not retire a cached preparation if persistence actually advanced to a
-    // different accepted frame (or another authority) during a failed handoff.
-    readback_reference(shared.store.as_ref(), &app.record)?;
-    let original = app
-        .pending
-        .as_ref()
-        .and_then(|pending| pending.original_frame.as_ref())
-        .and_then(|frame| frame.original_reference.clone());
-    let previous = app.record.clone();
-    app.record.update_destination(&destination)?;
-    if let Err(error) = shared
-        .persist(app)
-        .and_then(|()| readback_reference(shared.store.as_ref(), &app.record))
-    {
-        app.record = previous;
-        return Err(error).context("retire exact native frame reference durably");
-    }
     shared.store.revoke_grant(FRAME_KIND, &reference["scope"])?;
     if let Some(original) = original {
         shared.store.revoke_grant(FRAME_KIND, &original["scope"])?;
@@ -1282,12 +1451,12 @@ pub(crate) fn complete_recovered(
         .unwrap()
         .verify_committed()
         .context("recovered completion requires actual source COMMITTED cryptographic receipt")?;
-    let baseline = historical_snapshot(
+    let baseline = confirmed_snapshot(
         pending.full_scope,
         pending.frozen_baseline.as_deref(),
         &pending.captured,
         &pending.selected,
-    )?;
+    );
     let (total, paths) = shared.backup_baseline_totals(app, &baseline, default)?;
     ensure!(
         total <= MAX_FILES && paths <= model::MAX_PATH_BYTES,
@@ -1304,21 +1473,18 @@ pub(crate) fn complete_recovered(
     // Historical confirmation only: do not replace today's index or counters.
     let mut record = app.record.clone();
     record.update_destination(&destination)?;
-    shared.store.save_record(&serde_json::to_value(&record)?)?;
-    app.record = record;
+    let mut scheduler = app.scheduler.clone();
+    scheduler.complete_destination(work_id, generation, true, false, shared.now(), default)?;
+    scheduler.require_reconcile();
+    scheduler.content_dirty = true;
+    commit_completion(shared, app, record, scheduler)?;
     if default {
-        app.baseline = Some(Arc::new(baseline));
+        app.baseline = Some(baseline);
         shared.baseline_entries.store(total, Ordering::Release);
         shared.baseline_path_bytes.store(paths, Ordering::Release);
     }
-    app.scheduler
-        .complete_destination(work_id, generation, true, false, shared.now(), default)?;
-    app.scheduler.require_reconcile();
-    app.scheduler.content_dirty = true;
     app.force_hash = true;
-    retire_reference(shared, app)?; // Pending retained until both original grants retire.
     app.pending = None;
-    shared.persist(app)?;
     shared.wake();
     Ok(
         json!({"workId":work_id,"generation":generation,"sourceConfirmed":true,

@@ -228,12 +228,16 @@ fn reviewed_linux_link_refuses_linked_parents_and_replaced_roots() -> Result<()>
     symlink("../../target", install.join("real/link"))?;
     let root = SafeRoot::open(&install)?;
     assert!(root.matches_reviewed_linux_link("real/link", &expected)?);
-    assert!(root.matches_reviewed_linux_link("alias/link", &expected).is_err());
+    assert!(root
+        .matches_reviewed_linux_link("alias/link", &expected)
+        .is_err());
 
     fs::rename(&install, temp.path().join("old"))?;
     fs::create_dir_all(install.join("real"))?;
     symlink("../../target", install.join("real/link"))?;
-    assert!(root.matches_reviewed_linux_link("real/link", &expected).is_err());
+    assert!(root
+        .matches_reviewed_linux_link("real/link", &expected)
+        .is_err());
     Ok(())
 }
 

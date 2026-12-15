@@ -157,6 +157,7 @@ impl WorkspaceStore {
             );
             crate::zeroize_json(&mut secret.credentials);
             secret.credentials = credentials.clone();
+            secret.verified_drive = None;
             secret.credential_generation = secret
                 .credential_generation
                 .checked_add(1)

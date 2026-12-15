@@ -41,7 +41,8 @@ const LIBREOFFICE_THEME_FILES: &str = "/usr/share/libreoffice/share/config";
 const LIBREOFFICE_SYSTEM_CONFIG: &str = "/etc/libreoffice";
 
 /// These are install-only consent anchors, not grants to scan their trees.
-pub const LINUX_REVIEWED_LINK_BASES: &[&str] = &[LIBREOFFICE_THEME_FILES, LIBREOFFICE_SYSTEM_CONFIG];
+pub const LINUX_REVIEWED_LINK_BASES: &[&str] =
+    &[LIBREOFFICE_THEME_FILES, LIBREOFFICE_SYSTEM_CONFIG];
 const TEXT_EDITOR_RESOURCES: &str = "/usr/share/gnome-text-editor";
 const SHOTWELL_HELPERS: &str = "/usr/libexec/shotwell";
 const RHYTHMBOX_RESOURCES: &str = "/usr/share/rhythmbox";
@@ -60,7 +61,10 @@ pub const LINUX_STEAM_SYSTEM_BASE: &str = "/usr/share/steam";
 
 fn debian_steam_launcher(scope: &BundleInventoryScope) -> Option<PathBuf> {
     let base = scope.home.as_ref()?.join(DEBIAN_STEAM_ROOT);
-    scope.steam_roots.contains(&base).then(|| base.join(DEBIAN_STEAM_DESKTOP))
+    scope
+        .steam_roots
+        .contains(&base)
+        .then(|| base.join(DEBIAN_STEAM_DESKTOP))
 }
 
 pub const LINUX_SNAP_DESKTOP_DIRECTORY: &str = "/var/lib/snapd/desktop/applications";

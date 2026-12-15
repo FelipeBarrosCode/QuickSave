@@ -31,6 +31,14 @@ async fn retry_unix_periodic_diagnostics_preserve_limits_reservations_and_privac
         s.waiting_on = Some("capture");
     })?;
     let reporter = super::super::diagnostics::Reporter::new(&runtime, &state)?;
+    reporter.snapshot()?;
+    {
+        let _writing = runtime.owner.lock().unwrap();
+        let busy = reporter.snapshot()?;
+        assert_eq!(busy["checkpoint_busy"], true);
+        assert_eq!(busy["metadata_snapshot_stale"], true);
+        assert_eq!(busy["waiting_on"], "checkpoint");
+    }
     reporter
         .during(&agent, operation, async {
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -50,6 +58,10 @@ async fn retry_unix_periodic_diagnostics_preserve_limits_reservations_and_privac
             assert_eq!(detail["cache_pack_limit"], header.limits.cache_packs);
             assert_eq!(detail["remote_limit_bytes"], header.limits.remote_bytes);
             assert_eq!(detail["remote_reserved"], 12345);
+            assert!(detail["checkpoint_saves"].as_u64().unwrap() >= 4);
+            assert!(detail["checkpoint_serialized_bytes"].as_u64().unwrap() > 0);
+            assert!(detail["checkpoint_store_us"].is_u64());
+            assert!(detail["checkpoint_serialize_us"].is_u64());
             assert!(detail["reserved_unwritten_bytes"].as_u64().unwrap() > 0);
             assert_eq!(
                 detail["retained_disk_bytes"].as_u64().unwrap(),
@@ -82,6 +94,55 @@ async fn retry_unix_periodic_diagnostics_preserve_limits_reservations_and_privac
     drop(runtime);
     drop(authority);
     drop(agent);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_unix_capture_commit_yields_and_joins_before_releasing_owner() -> Result<()> {
+    let root = std::env::temp_dir()
+        .canonicalize()?
+        .join(format!("quicksave-capture-work-{}", Uuid::new_v4()));
+    let operation = Uuid::new_v4();
+    let master = MasterKey::from_bytes([9; 32]);
+    let provider = LocalStorage::new(root.join("remote"));
+    let authority = TestAuthority::new(&root.join("native"), operation);
+    let frozen = header(operation, &master, &provider);
+    let mut runtime = Runtime::open(authority.clone(), frozen.clone(), BTreeMap::new())?;
+    authority.store_delay_ms.store(30, Ordering::Relaxed);
+    let payload = b"synthetic capture transaction".to_vec();
+    let hash = chunk(&payload).hash;
+    let work = runtime
+        .prepare_capture(0, 0, chunk(&payload), payload, false)?
+        .unwrap();
+    let worker = super::super::capture_work::Worker::new()?;
+    let mut pending = worker.submit(work)?;
+    let mut ticks = 0;
+    let captured = loop {
+        tokio::select! {
+            result = pending.finish() => break result?,
+            _ = tokio::time::sleep(Duration::from_millis(10)) => ticks += 1,
+        }
+    };
+    assert!(ticks > 0, "durable capture must not block the async driver");
+    runtime.accept_capture(hash, false, captured);
+    drop(pending);
+
+    let next = b"joined even when the capture future is cancelled".to_vec();
+    let pending = worker.submit(
+        runtime
+            .prepare_capture(0, 1, chunk(&next), next, false)?
+            .unwrap(),
+    )?;
+    // No await: dropping the operation's worker still joins the transaction.
+    drop(pending);
+    drop(worker);
+    assert_eq!(runtime.owner.lock().unwrap().checkpoint.tails[&0].0, 2);
+    drop(runtime);
+    authority.store_delay_ms.store(0, Ordering::Relaxed);
+    let reopened = Runtime::open(authority, frozen, BTreeMap::new())?;
+    assert_eq!(reopened.owner.lock().unwrap().checkpoint.tails[&0].0, 2);
+    drop(reopened);
     std::fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -239,7 +300,8 @@ fn retry_unix_reader_admission_shrinks_without_rewriting_frozen_policy() {
         + 4 * files::CHECKPOINT_MAX
         + bridge::MEMORY_BYTES
         + (2 << 20)
-        + policy.limits.max_references * 512
+        + super::super::capture_work::STACK_BYTES as u64
+        + policy.limits.max_references * 640
         + jobs as u64 * 256
         + 2 * (preparation::MEMORY_PER_WORKER + constants::FASTCDC_MAX + (2 << 20));
     let budget = preparation::Budget {

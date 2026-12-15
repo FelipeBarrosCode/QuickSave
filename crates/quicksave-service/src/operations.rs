@@ -3,13 +3,13 @@
 //!
 //! # Parent integration API
 //!
-//! - `OperationBindings::open(private_directory, Arc<dyn StoreSigner>)` opens
+//! - `OperationBindings::open(private_directory, signer, source)` opens
 //!   pinned, private storage; signer callbacks must use native authenticated
 //!   authority (the parent can adapt `WorkspaceStore::grant_seal/grant_verify`).
-//! - `OperationBindings::freeze(FrozenPlanSet)` atomically publishes signed
-//!   fixed IDs in chunks of at most 128 children, up to 4096 selected apps.
+//! - `OperationBindings::freeze(FrozenPlanSet)` persists source membership in
+//!   StateDb and publishes a device-signed binding to its fixed job pages.
 //! - `OperationCoordinator::new(Arc<OperationBindings>, Arc<dyn
-//!   NativeOperationBackend>)`, then `drive`, `cancel`, `retry`, `status`.
+//!   NativeOperationBackend>)`, then `run`, `cancel`, `status`.
 //! - `NativeOperationBackend` MUST supply fresh publication guards, exact source
 //!   status/reattachment/admission/retry/cancel-and-drain callbacks. No callback
 //!   defaults to success. Credentials and large native selections never enter
@@ -20,14 +20,14 @@
 //! or automatic retirement is performed here. Source optimizations inside each
 //! real child (parallel/adaptive packs and publication) are left intact.
 //!
-//! Storage is an authenticated immutable journal, not an unsigned JSON retry
-//! database. `SafeRoot::write_new` stages, fsyncs, publishes without replacement
-//! and fsyncs the parent. All chunks precede the final binding's atomic publish.
-//! Partial uncommitted directories are never admitted. Controls are hash-chained
-//! and create-new; ambiguous source retry admission is NOT automatically repeated.
+//! StateDb stores backup_children_v1 before the device-signed binding is
+//! published. `SafeRoot::write_new` stages, fsyncs, publishes without replacement
+//! and fsyncs the parent. Historical bindings reference signed job files.
+//! Partial uncommitted directories are never admitted. Cancellation transitions
+//! are durable. Retry authority belongs only to the explicitly approved run.
 //! Limits: 128 children/job, 32 jobs/plan, 4096 apps, 64 explicit controls/plan,
 //! 2 MiB/chunk, 128 KiB/header, 4 KiB/signature, 64 stored plans, no file lists.
-//! At most 8192 retry admissions per plan; limits fail closed, never retire work.
+//! Historical retry admissions remain readable for the original activity history.
 //! A full store fails explicitly; no history or cloud generation is retired.
 //!
 //! Parent hooks: freeze real native selections before approval; include native
@@ -35,7 +35,7 @@
 //! handles durably. Reacquire provider secrets natively in submit/reattach/retry.
 //! `finalize_completed` must verify the real source commit/restore receipt and
 //! durably finalize the exact tracker generation, idempotently. On restart call
-//! `drive` for retained IDs; never rescan today's software into an old plan.
+//! `start` for retained IDs; never rescan today's software into an old plan.
 //! A completed source ID is only finalized, never resubmitted/retried.
 //! Custom/subset captures finalize only their selected nodes/epochs, never an
 //! app-wide "saved" baseline. The native receipt/coverage determines that scope.
@@ -72,6 +72,9 @@ const MAX_SIGNATURE_BYTES: usize = 4096;
 const JOURNAL_DOMAIN: &str = "quicksave-private-operation-bindings-v1";
 
 pub type OperationFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+/// Admission occurs under the coordinator lock. The source parent polls the
+/// transfer after releasing that lock so cancellation can reach the worker.
+pub type ChildDispatch = (Uuid, Pin<Box<dyn Future<Output = ()> + Send>>);
 pub type PublicationGuard = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
 /// Mandatory native MAC callbacks. Verification must authenticate the payload,
@@ -114,9 +117,11 @@ pub struct FrozenRootBinding {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FrozenChildPlan {
     /// Exactly the actual source client_operation_id, never a UI child ID.
+    #[serde(alias = "operation_id")]
     pub source_id: Uuid,
     pub native_plan_id: Uuid,
     pub native_plan_digest: String,
+    #[serde(alias = "app_id")]
     pub app_id: String,
     pub software_id: Option<String>,
     pub source_revision: String,
@@ -133,9 +138,9 @@ pub struct FrozenJobPlan {
     pub children: Vec<FrozenChildPlan>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrozenPlanSet {
+    pub(crate) source_cancelled: Option<bool>,
     pub operation_id: Uuid,
     pub kind: OperationKind,
     pub intent: SelectionIntent,
@@ -143,7 +148,7 @@ pub struct FrozenPlanSet {
     pub provider_scope: String,
     pub authority_revision: String,
     pub created_at: String,
-    pub jobs: Vec<FrozenJobPlan>,
+    pub jobs: Arc<[FrozenJobPlan]>,
 }
 
 impl FrozenPlanSet {
@@ -163,7 +168,16 @@ impl FrozenPlanSet {
             !children.is_empty() && children.len() <= MAX_APPS_PER_PLAN,
             "Select 1–4096 exact native children"
         );
+        let mut jobs = Vec::with_capacity(children.len().div_ceil(MAX_CHILDREN_PER_JOB));
+        let mut children = children.into_iter();
+        while children.len() != 0 {
+            jobs.push(FrozenJobPlan {
+                job_id: Uuid::new_v4(),
+                children: children.by_ref().take(MAX_CHILDREN_PER_JOB).collect(),
+            });
+        }
         let plan = Self {
+            source_cancelled: Some(false),
             operation_id,
             kind,
             intent,
@@ -171,13 +185,7 @@ impl FrozenPlanSet {
             provider_scope,
             authority_revision,
             created_at: chrono::Utc::now().to_rfc3339(),
-            jobs: children
-                .chunks(MAX_CHILDREN_PER_JOB)
-                .map(|children| FrozenJobPlan {
-                    job_id: Uuid::new_v4(),
-                    children: children.to_vec(),
-                })
-                .collect(),
+            jobs: jobs.into(),
         };
         plan.validate()?;
         Ok(plan)
@@ -192,6 +200,14 @@ impl FrozenPlanSet {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
+        for job in self.jobs.iter() {
+            bounded_json(job, MAX_CHUNK_BYTES / 2)?;
+        }
+        Ok(())
+    }
+
+    fn validate_fields(&self) -> Result<()> {
         text(&self.provider_id, 128)?;
         ensure!(
             !self.provider_id.contains(['/', '\\']),
@@ -213,11 +229,10 @@ impl FrozenPlanSet {
             "Cloud deletion requires an explicit separately approved plan"
         );
         let mut jobs = BTreeSet::new();
-        let mut source_ids = BTreeSet::from([self.operation_id]);
+        let mut selection = quicksave_noland::SavedGroupSelection::new(Some(self.operation_id));
         let mut native_plans = BTreeSet::new();
-        let mut apps = BTreeSet::new();
         let mut app_root_scopes = BTreeSet::new();
-        for job in &self.jobs {
+        for job in self.jobs.iter() {
             ensure!(
                 job.job_id != self.operation_id
                     && jobs.insert(job.job_id)
@@ -229,27 +244,31 @@ impl FrozenPlanSet {
                 text(&child.app_id, 512)?;
                 ensure!(
                     !matches!(child.app_id.as_str(), "." | ".." | "*" | "_all")
-                        && !child.app_id.contains(['/', '\\', '*', '?', '[', ']']),
+                        && (!child.app_id.contains(['/', '\\', '*', '?', '[', ']'])
+                            || crate::boundary::registry_product(&child.app_id).is_some()),
                     "Frozen application ID is not an exact safe source identity"
                 );
                 if let Some(id) = &child.software_id {
                     text(id, 128)?;
                 }
+                let instance = if self.kind == OperationKind::Upload {
+                    (
+                        child.software_id.is_some(),
+                        child.software_id.as_deref().unwrap_or(&child.app_id),
+                        None,
+                    )
+                } else {
+                    (false, child.app_id.as_str(), Some(child.source_id))
+                };
+                selection.insert(child.source_id, instance)?;
                 ensure!(
-                    source_ids.insert(child.source_id) && native_plans.insert(child.native_plan_id),
-                    "Frozen source/native plan ID occurs more than once"
+                    native_plans.insert(child.native_plan_id),
+                    "Duplicate frozen native plan ID"
                 );
                 ensure!(
                     self.kind != OperationKind::Upload
-                        || apps.insert(match child.software_id.as_deref() {
-                            Some(instance) => (true, instance),
-                            None => (false, child.app_id.as_str()),
-                        }) && app_root_scopes.insert((&child.app_id, &child.roots_fingerprint)),
+                        || app_root_scopes.insert((&child.app_id, &child.roots_fingerprint)),
                     "A software instance/root scope must have exactly one frozen upload child"
-                );
-                ensure!(
-                    !jobs.contains(&child.source_id),
-                    "Source child cannot alias a grouping job ID"
                 );
                 text(&child.source_revision, 512)?;
                 digest(&child.native_plan_digest)?;
@@ -284,14 +303,9 @@ impl FrozenPlanSet {
             }
         }
         ensure!(
-            jobs.is_disjoint(&source_ids),
+            jobs.is_disjoint(selection.operation_ids()),
             "Source child IDs cannot alias grouping IDs"
         );
-        // Every field is typed and small; never persist captured file lists,
-        // session JSON, a repository key or arbitrary retry parameters.
-        for job in &self.jobs {
-            bounded_json(job, MAX_CHUNK_BYTES / 2)?;
-        }
         Ok(())
     }
 }
@@ -315,6 +329,8 @@ struct PlanHeader {
     authority_revision: String,
     created_at: String,
     jobs: Vec<JobReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_selection: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -326,18 +342,18 @@ struct SignedRecord {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum DesiredState {
+pub(crate) enum DesiredState {
     Run,
     Cancel,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct ControlRecord {
-    sequence: usize,
-    previous_digest: String,
-    desired: DesiredState,
-    retry_source_ids: Vec<Uuid>,
+pub(crate) struct ControlRecord {
+    pub sequence: usize,
+    pub previous_digest: String,
+    pub desired: DesiredState,
+    pub retry_source_ids: Vec<Uuid>,
 }
 
 #[derive(Clone, Debug)]
@@ -359,15 +375,18 @@ impl Default for Control {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// Read-only compatibility for the old second completion journal.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CompletionReceipt {
+pub(crate) struct CompletionReceipt {
     pub source_id: Uuid,
     pub native_plan_digest: String,
     pub receipt_digest: String,
 }
 
 pub struct OperationBindings {
+    source: quicksave_noland::NativeGroupStore,
+    history: Option<Arc<crate::native_plans::FrozenNativePlanStore>>,
     path: PathBuf,
     root: SafeRoot,
     signer: Arc<dyn StoreSigner>,
@@ -385,7 +404,11 @@ pub struct OperationBindings {
 impl OperationBindings {
     /// This is QuickSave's own dedicated directory, not a No Land state path.
     /// Native private ACL checks never repair existing paths/permissions.
-    pub fn open(path: &Path, signer: Arc<dyn StoreSigner>) -> Result<Self> {
+    pub fn open(
+        path: &Path,
+        signer: Arc<dyn StoreSigner>,
+        source: quicksave_noland::NativeGroupStore,
+    ) -> Result<Self> {
         ensure!(
             path.is_absolute(),
             "Operation binding directory must be absolute"
@@ -412,6 +435,8 @@ impl OperationBindings {
         #[cfg(not(any(unix, windows)))]
         bail!("Private atomic operation-binding storage is unsupported on this platform");
         Ok(Self {
+            source,
+            history: None,
             path: path.to_path_buf(),
             root,
             signer,
@@ -425,8 +450,16 @@ impl OperationBindings {
         })
     }
 
+    pub(super) fn with_history(
+        mut self,
+        plans: Arc<crate::native_plans::FrozenNativePlanStore>,
+    ) -> Self {
+        self.history = Some(plans);
+        self
+    }
+
     pub fn freeze(&self, plan: FrozenPlanSet) -> Result<Uuid> {
-        plan.validate()?;
+        plan.validate_fields()?;
         let _gate = self
             .gate
             .lock()
@@ -445,22 +478,33 @@ impl OperationBindings {
             Err(error) => return Err(error),
         }
         let mut references = Vec::with_capacity(plan.jobs.len());
-        for job in &plan.jobs {
+        for job in plan.jobs.iter() {
             let bytes = bounded_json(job, MAX_CHUNK_BYTES / 2)?;
             references.push(JobReference {
                 job_id: job.job_id,
                 digest: blake3::hash(&bytes).to_hex().to_string(),
                 children: job.children.len(),
             });
-            self.write_signed(
-                &root,
-                &format!("job-{}.json", job.job_id),
-                plan.operation_id,
-                "job",
-                job,
-                MAX_CHUNK_BYTES,
-            )?;
         }
+        // No Land's saved child keys plus the installation-specific approval.
+        // The signed job digest keeps its original desktop wire format.
+        let children = plan
+            .children()
+            .map(|child| {
+                let mut value = serde_json::to_value(child)?;
+                let fields = value
+                    .as_object_mut()
+                    .context("Missing native child fields")?;
+                for (from, to) in [("sourceId", "operation_id"), ("appId", "app_id")] {
+                    let key = fields
+                        .remove(from)
+                        .context("Missing source child identity")?;
+                    fields.insert(to.into(), key);
+                }
+                Ok(value)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.source.freeze(plan.operation_id, children)?;
         let header = PlanHeader {
             operation_id: plan.operation_id,
             kind: plan.kind,
@@ -470,9 +514,9 @@ impl OperationBindings {
             authority_revision: plan.authority_revision,
             created_at: plan.created_at,
             jobs: references,
+            source_selection: Some(2),
         };
-        // The only admission commit point. A chunk without this signed final
-        // manifest is an incomplete plan and can never start source work.
+        // The selection alone cannot authorize a transfer.
         self.write_signed(
             &root,
             "binding.json",
@@ -485,14 +529,14 @@ impl OperationBindings {
     }
 
     pub fn load(&self, id: Uuid) -> Result<FrozenPlanSet> {
+        self.load_with_origin(id).map(|(plan, _)| plan)
+    }
+
+    pub(crate) fn load_with_origin(&self, id: Uuid) -> Result<(FrozenPlanSet, bool)> {
         let _gate = self
             .gate
             .lock()
             .map_err(|_| anyhow::anyhow!("Binding lock failed"))?;
-        self.load_locked(id)
-    }
-
-    fn load_locked(&self, id: Uuid) -> Result<FrozenPlanSet> {
         self.require_durable()?;
         let root = self.operation_root(id)?;
         let header: PlanHeader = self
@@ -504,6 +548,17 @@ impl OperationBindings {
                 && header.jobs.len() <= MAX_JOBS_PER_PLAN,
             "Durable operation header has an invalid identity or job bound"
         );
+        let (mut saved, source_cancelled) = match header.source_selection {
+            Some(version @ (1 | 2)) => {
+                let (children, cancelled) = self.source.children::<FrozenChildPlan>(id)?;
+                (
+                    Some(children.into_iter()),
+                    (version == 2).then_some(cancelled),
+                )
+            }
+            None => (None, None), // Historical signed pages only.
+            Some(_) => bail!("Unsupported native source selection"),
+        };
         let mut jobs = Vec::with_capacity(header.jobs.len());
         for reference in &header.jobs {
             ensure!(
@@ -511,15 +566,21 @@ impl OperationBindings {
                 "Durable job child count is invalid"
             );
             digest(&reference.digest)?;
-            let job: FrozenJobPlan = self
-                .read_signed(
+            let job: FrozenJobPlan = if let Some(children) = &mut saved {
+                FrozenJobPlan {
+                    job_id: reference.job_id,
+                    children: children.by_ref().take(reference.children).collect(),
+                }
+            } else {
+                self.read_signed(
                     &root,
                     &format!("job-{}.json", reference.job_id),
                     id,
                     "job",
                     MAX_CHUNK_BYTES,
                 )?
-                .context("Durable frozen job is missing")?;
+                .context("Durable frozen job is missing")?
+            };
             ensure!(
                 job.job_id == reference.job_id
                     && job.children.len() == reference.children
@@ -531,7 +592,12 @@ impl OperationBindings {
             );
             jobs.push(job);
         }
+        ensure!(
+            saved.as_ref().is_none_or(|children| children.len() == 0),
+            "Unexpected child outside the signed selection"
+        );
         let plan = FrozenPlanSet {
+            source_cancelled,
             operation_id: id,
             kind: header.kind,
             intent: header.intent,
@@ -539,10 +605,10 @@ impl OperationBindings {
             provider_scope: header.provider_scope,
             authority_revision: header.authority_revision,
             created_at: header.created_at,
-            jobs,
+            jobs: jobs.into(),
         };
-        plan.validate()?;
-        Ok(plan)
+        plan.validate_fields()?;
+        Ok((plan, saved.is_some()))
     }
 
     /// Native-only fixed plan chunks; never return root proofs to JS as authority.
@@ -564,14 +630,8 @@ impl OperationBindings {
 
     fn list_ids_locked(&self) -> Result<Vec<Uuid>> {
         let mut ids = BTreeSet::new();
-        // SafeRoot's walk itself has hard entry/path/depth bounds. This runs on
-        // recovery/history listing, never on every publication/status callback.
-        for entry in self.root.entries()? {
-            if entry.is_directory && !entry.relative_path.contains('/') {
-                let raw = entry
-                    .relative_path
-                    .strip_prefix("operation-")
-                    .context("Unknown entry in the private operation binding store")?;
+        for name in self.root.direct_names()? {
+            if let Some(raw) = name.strip_prefix("operation-") {
                 let id = Uuid::parse_str(raw).context("Invalid private operation directory ID")?;
                 ensure!(
                     id.to_string() == raw,
@@ -673,7 +733,7 @@ impl OperationBindings {
         result
     }
 
-    fn read_signed<T: DeserializeOwned>(
+    pub(crate) fn read_signed<T: DeserializeOwned>(
         &self,
         root: &SafeRoot,
         filename: &str,
@@ -726,29 +786,18 @@ impl OperationBindings {
     fn control_locked(&self, id: Uuid) -> Result<Control> {
         let root = self.operation_root(id)?;
         let mut result = Control::default();
-        for sequence in 1..=MAX_CONTROL_RECORDS + 1 {
-            let filename = format!("control-{sequence:04}.json");
-            let Some(record): Option<ControlRecord> =
-                self.read_signed(&root, &filename, id, "control", MAX_SMALL_BYTES)?
-            else {
-                // Missing a middle record must not make a later cancellation
-                // disappear or reactivate earlier retry authority.
-                for later in sequence + 1..=MAX_CONTROL_RECORDS + 1 {
-                    let later_name = format!("control-{later:04}.json");
-                    ensure!(
-                        self.read_signed::<ControlRecord>(
-                            &root,
-                            &later_name,
-                            id,
-                            "control",
-                            MAX_SMALL_BYTES,
-                        )?
-                        .is_none(),
-                        "Private operation control chain has a missing signed predecessor"
-                    );
-                }
-                return Ok(result);
-            };
+        let mut controls = root.direct_names()?;
+        controls.retain(|name| name.starts_with("control-") && name.ends_with(".json"));
+        controls.sort_unstable();
+        for filename in controls {
+            let sequence = result.sequence + 1;
+            ensure!(
+                filename == format!("control-{sequence:04}.json"),
+                "Private operation control chain has a missing signed predecessor"
+            );
+            let record: ControlRecord = self
+                .read_signed(&root, &filename, id, "control", MAX_SMALL_BYTES)?
+                .context("Private operation control disappeared")?;
             ensure!(
                 sequence <= MAX_CONTROL_RECORDS
                     && record.sequence == sequence
@@ -773,27 +822,73 @@ impl OperationBindings {
                     .to_hex()
                     .to_string(),
                 desired: record.desired,
-                retry_source_ids,
+                // Historical approval is not authority for this execution.
+                retry_source_ids: BTreeSet::new(),
             };
         }
-        bail!("Private operation control chain exceeds its bound")
+        Ok(result)
     }
 
-    fn record_control(&self, id: Uuid, desired: DesiredState, retry: Vec<Uuid>) -> Result<()> {
+    fn record_control(
+        &self,
+        plan: &FrozenPlanSet,
+        desired: DesiredState,
+        retry: Vec<Uuid>,
+        operations: Option<&quicksave_noland::OperationManager>,
+    ) -> Result<Control> {
+        if let Some(previous) = plan.source_cancelled {
+            let transition = || -> Result<Control> {
+                let cancelled = desired == DesiredState::Cancel
+                    || operations
+                        .is_some_and(|manager| manager.cancel_requested(plan.operation_id));
+                // A stop can race a resume after its plan was loaded. Persist
+                // the stop even if that snapshot still showed cancelled.
+                if cancelled || previous {
+                    self.source.set_cancelled(plan.operation_id, cancelled)?;
+                }
+                Ok(Control {
+                    desired: if cancelled {
+                        DesiredState::Cancel
+                    } else {
+                        DesiredState::Run
+                    },
+                    retry_source_ids: retry.into_iter().collect(),
+                    ..Control::default()
+                })
+            };
+            return match &self.history {
+                Some(history) => history.with_group_transition(plan.operation_id, || {
+                    let control = transition()?;
+                    Ok((control.desired == DesiredState::Cancel, control))
+                }),
+                None => transition(),
+            };
+        }
         let _gate = self
             .gate
             .lock()
             .map_err(|_| anyhow::anyhow!("Binding lock failed"))?;
-        let plan = self.load_locked(id)?;
-        let known = plan
-            .children()
-            .map(|child| child.source_id)
-            .collect::<BTreeSet<_>>();
-        ensure!(
-            retry.len() <= MAX_APPS_PER_PLAN && retry.iter().all(|id| known.contains(id)),
-            "A retry cannot add children to the approved frozen plan"
-        );
+        let id = plan.operation_id;
+        // Retry IDs come directly from the signed plan's children. Serialize
+        // intent with cancellation so late reattachment cannot undo a stop.
+        let cancelled = operations.is_some_and(|manager| manager.cancel_requested(id));
+        let desired = if cancelled {
+            DesiredState::Cancel
+        } else {
+            desired
+        };
         let previous = self.control_locked(id)?;
+        let retry_source_ids = if desired == DesiredState::Run {
+            retry.into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
+        if previous.desired == desired {
+            return Ok(Control {
+                retry_source_ids,
+                ..previous
+            });
+        }
         ensure!(
             previous.sequence < MAX_CONTROL_RECORDS,
             "The explicit retry/cancellation journal is full; no source work was started"
@@ -802,7 +897,7 @@ impl OperationBindings {
             sequence: previous.sequence + 1,
             previous_digest: previous.digest,
             desired,
-            retry_source_ids: retry,
+            retry_source_ids: Vec::new(),
         };
         let root = self.operation_root(id)?;
         self.write_signed(
@@ -812,145 +907,31 @@ impl OperationBindings {
             "control",
             &record,
             MAX_SMALL_BYTES,
-        )
-    }
-
-    pub fn ensure_not_cancelled(&self, id: Uuid) -> Result<()> {
-        let _gate = self
-            .gate
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Binding lock failed"))?;
-        ensure!(
-            self.control_locked(id)?.desired == DesiredState::Run,
-            "The durable native parent was cancelled"
-        );
-        Ok(())
-    }
-
-    /// Persist cancellation before waiting for a scheduling tick that may be
-    /// preparing metadata. Native publication guards see this intent immediately;
-    /// callers must still cancel/drain the real source IDs with the coordinator.
-    pub fn request_cancellation(&self, id: Uuid) -> Result<()> {
-        if self.control(id)?.desired != DesiredState::Cancel {
-            self.record_control(id, DesiredState::Cancel, Vec::new())?;
-        }
-        Ok(())
-    }
-
-    fn control(&self, id: Uuid) -> Result<Control> {
-        let _gate = self
-            .gate
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Binding lock failed"))?;
-        self.control_locked(id)
-    }
-
-    fn retry_spent(&self, parent: Uuid, sequence: usize, child: Uuid, spend: bool) -> Result<bool> {
-        let _gate = self
-            .gate
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Binding lock failed"))?;
-        let root = self.operation_root(parent)?;
-        let filename = format!("retry-{sequence:04}-{child}.json");
-        let expected = json!({"sequence":sequence,"sourceId":child});
-        if let Some(record) =
-            self.read_signed::<Value>(&root, &filename, parent, "retry_admission", MAX_SMALL_BYTES)?
-        {
-            ensure!(
-                record == expected,
-                "Signed retry admission has a different child identity"
-            );
-            return Ok(true);
-        }
-        if spend {
-            let admissions = root
-                .entries()?
-                .iter()
-                .filter(|entry| !entry.is_directory && entry.relative_path.starts_with("retry-"))
-                .count();
-            ensure!(
-                admissions < MAX_RETRY_ADMISSIONS,
-                "Durable native retry admission history is full; no source attempt was started"
-            );
-            self.write_signed(
-                &root,
-                &filename,
-                parent,
-                "retry_admission",
-                &expected,
-                MAX_SMALL_BYTES,
-            )?;
-        }
-        Ok(false)
-    }
-
-    fn completion(
-        &self,
-        parent: Uuid,
-        child: &FrozenChildPlan,
-    ) -> Result<Option<CompletionReceipt>> {
-        let _gate = self
-            .gate
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Binding lock failed"))?;
-        let root = self.operation_root(parent)?;
-        let receipt: Option<CompletionReceipt> = self.read_signed(
-            &root,
-            &format!("completed-{}.json", child.source_id),
-            parent,
-            "completion",
-            MAX_SMALL_BYTES,
         )?;
-        if let Some(receipt) = &receipt {
-            ensure!(
-                receipt.source_id == child.source_id
-                    && receipt.native_plan_digest == child.native_plan_digest,
-                "Durable completion belongs to another frozen child"
-            );
-            digest(&receipt.receipt_digest)?;
-        }
-        Ok(receipt)
+        Ok(Control {
+            sequence: record.sequence,
+            desired,
+            retry_source_ids,
+            ..Control::default()
+        })
     }
 
-    fn record_completion(
-        &self,
-        parent: Uuid,
-        child: &FrozenChildPlan,
-        receipt: CompletionReceipt,
-    ) -> Result<()> {
-        ensure!(
-            receipt.source_id == child.source_id
-                && receipt.native_plan_digest == child.native_plan_digest,
-            "Native completion receipt differs from the approved frozen child"
-        );
-        digest(&receipt.receipt_digest)?;
+    fn control(&self, plan: &FrozenPlanSet) -> Result<Control> {
+        if let Some(cancelled) = plan.source_cancelled {
+            return Ok(Control {
+                desired: if cancelled {
+                    DesiredState::Cancel
+                } else {
+                    DesiredState::Run
+                },
+                ..Control::default()
+            });
+        }
         let _gate = self
             .gate
             .lock()
             .map_err(|_| anyhow::anyhow!("Binding lock failed"))?;
-        let root = self.operation_root(parent)?;
-        let filename = format!("completed-{}.json", child.source_id);
-        if let Some(existing) = self.read_signed::<CompletionReceipt>(
-            &root,
-            &filename,
-            parent,
-            "completion",
-            MAX_SMALL_BYTES,
-        )? {
-            ensure!(
-                existing == receipt,
-                "Concurrent native completion receipts differ"
-            );
-            return Ok(());
-        }
-        self.write_signed(
-            &root,
-            &filename,
-            parent,
-            "completion",
-            &receipt,
-            MAX_SMALL_BYTES,
-        )
+        self.control_locked(plan.operation_id)
     }
 }
 
@@ -990,6 +971,10 @@ pub struct NativeProgress {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NativeChildStatus {
+    /// Set only by the host after matching the original Tracker acknowledgement
+    /// to the joined source commit. Never supplied by a status DTO.
+    #[serde(skip)]
+    pub(crate) finalized: bool,
     pub source_id: Uuid,
     pub state: ChildState,
     /// Source terminal DB writes precede joined worker teardown.
@@ -1033,9 +1018,7 @@ impl NativeObservation {
 /// `source_id`, authenticated NativeSelection/FullDeletionPlan and this fresh
 /// operation-bound publication guard. Returning another source ID is an error.
 ///
-/// `reattach` MUST NOT queue work. Source StartBackup replay validates its real
-/// repository/key/selection HMAC and returns the original record without spawn.
-/// `retry` may retry only that same source child. `submit` must be idempotent by
+/// `retry` reattaches only the original authenticated work. `submit` must be idempotent by
 /// that ID even if an admission response is lost. Ambiguous acceptance is read
 /// back by `observe`; never allocate a replacement ID.
 pub trait NativeOperationBackend: Send + Sync + 'static {
@@ -1048,25 +1031,20 @@ pub trait NativeOperationBackend: Send + Sync + 'static {
         &'a self,
         parent: &'a FrozenPlanSet,
         children: &'a [FrozenChildPlan],
+        starting: bool,
     ) -> OperationFuture<'a, Vec<NativeObservation>>;
-    fn reattach<'a>(
-        &'a self,
-        parent: &'a FrozenPlanSet,
-        child: &'a FrozenChildPlan,
-        guard: PublicationGuard,
-    ) -> OperationFuture<'a, ()>;
     fn submit<'a>(
         &'a self,
         parent: &'a FrozenPlanSet,
         child: &'a FrozenChildPlan,
         guard: PublicationGuard,
-    ) -> OperationFuture<'a, Uuid>;
+    ) -> OperationFuture<'a, ChildDispatch>;
     fn retry<'a>(
         &'a self,
         parent: &'a FrozenPlanSet,
         child: &'a FrozenChildPlan,
         guard: PublicationGuard,
-    ) -> OperationFuture<'a, Uuid>;
+    ) -> OperationFuture<'a, ChildDispatch>;
     /// Must drain the actual source worker/finalizers, including on cancellation
     /// during commit. Unknown/unreachable is not cancelled or terminal.
     /// Use retained authenticated exact-ID cancellation authority, NOT a fresh
@@ -1080,7 +1058,7 @@ pub trait NativeOperationBackend: Send + Sync + 'static {
         &'a self,
         parent: &'a FrozenPlanSet,
         child: &'a FrozenChildPlan,
-    ) -> OperationFuture<'a, CompletionReceipt>;
+    ) -> OperationFuture<'a, ()>;
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1150,144 +1128,207 @@ impl OperationCoordinator {
     /// starts at most ONE actual child per call and leaves all intra-child
     /// packing/hash/network concurrency to the source. Call again after native
     /// progress/state changes; no full content scans or new plans are made here.
+    #[cfg(test)]
     pub async fn drive(&self, id: Uuid) -> Result<OperationSummary> {
-        let _serial = self.serial.lock().await;
-        self.drive_locked(id).await
+        self.run(&self.bindings.load(id)?, false, None, |_, _| async {
+            Ok(())
+        })
+        .await
     }
 
-    async fn drive_locked(&self, id: Uuid) -> Result<OperationSummary> {
-        let plan = self.bindings.load(id)?;
-        let control = self.bindings.control(id)?;
+    pub(crate) async fn run<F: Future<Output = Result<()>>>(
+        &self,
+        plan: &FrozenPlanSet,
+        retry: bool,
+        operations: Option<&quicksave_noland::OperationManager>,
+        publish: impl Fn(&OperationSummary, Option<Uuid>) -> F,
+    ) -> Result<OperationSummary> {
+        let serial = self.serial.lock().await;
+        let retry_evidence = if retry {
+            Some(self.observe_all(plan, true).await?)
+        } else {
+            None
+        };
+        let control = if let Some(existing) = &retry_evidence {
+            self.authorize_retry(plan, existing, operations)?
+        } else {
+            self.bindings.control(plan)?
+        };
         if control.desired == DesiredState::Cancel {
-            self.drain(&plan).await?;
+            return self.finish_cancel(plan, &control).await;
         }
-        let mut observations = self.observe_all(&plan).await?;
-        self.finalize(&plan, &observations).await?;
-        if control.desired == DesiredState::Run {
-            // Never add new work while even one source worker or unknown
-            // lifecycle is outstanding. Terminal-but-running is still active.
-            let busy = observations.values().any(|observation| match observation {
-                NativeObservation::Unknown { .. } => true,
-                NativeObservation::Present { status } => !status.terminal_and_drained(),
-                NativeObservation::Absent { .. } => false,
-            });
-            if !busy {
-                for child in plan.children() {
-                    let observation = observations
-                        .get(&child.source_id)
-                        .context("Actual source observation omitted a frozen child")?;
-                    // An authenticated completed child is finalization-only.
-                    // A durable receipt also prohibits replay after source DB
-                    // rollback/corruption/removal; do not duplicate its work.
-                    if self.bindings.completion(id, child)?.is_some() {
-                        ensure!(
-                            matches!(observation, NativeObservation::Present { status }
-                                if status.state==ChildState::Completed && !status.worker_running),
-                            "A finalized child disappeared or regressed in the actual source DB"
-                        );
-                        continue;
-                    }
-                    match observation {
-                        NativeObservation::Absent { .. } => {
-                            let guard = self.guard(&plan, child).await?;
-                            let returned = self.backend.submit(&plan, child, guard).await?;
-                            ensure!(
-                                returned == child.source_id,
-                                "Source admission changed a frozen child ID"
-                            );
-                            break;
-                        }
-                        NativeObservation::Present { status }
-                            if status.state.retryable()
-                                && control.retry_source_ids.contains(&child.source_id) =>
-                        {
-                            if self.bindings.retry_spent(
-                                id,
-                                control.sequence,
-                                child.source_id,
-                                false,
-                            )? {
-                                // A consumed retry followed by FAILED may be a
-                                // failed new attempt OR an interrupted handoff.
-                                // Neither permits another automatic retry.
-                                continue;
-                            }
-                            let guard = self.guard(&plan, child).await?;
-                            self.backend
-                                .reattach(&plan, child, Arc::clone(&guard))
-                                .await?;
-                            // Before side effects: a crash can lose this attempt,
-                            // not duplicate it. A fresh explicit native retry
-                            // may spend a new control record, same source ID.
-                            if self.bindings.retry_spent(
-                                id,
-                                control.sequence,
-                                child.source_id,
-                                true,
-                            )? {
-                                // Another coordinator claimed this exact intent
-                                // while provider reattachment was in progress.
-                                continue;
-                            }
-                            let returned = self.backend.retry(&plan, child, guard).await?;
-                            ensure!(
-                                returned == child.source_id,
-                                "Source retry changed a frozen child ID"
-                            );
-                            break;
-                        }
-                        _ => {}
-                    }
+        let mut observations = match retry_evidence {
+            Some(existing) => existing,
+            None => self.observe_all(plan, true).await?,
+        };
+        self.finalize(plan, &mut observations).await?;
+        drop(serial);
+
+        let mut live = self.summarize(plan, &control, &observations, operations.is_some())?;
+        // Resolve owners from an earlier handoff before admitting fresh work.
+        // Do not hold the admission mutex while cancellation drains a worker.
+        for child in plan.children() {
+            match &observations[&child.source_id] {
+                NativeObservation::Absent { .. } => continue,
+                NativeObservation::Present { status } if status.terminal_and_drained() => continue,
+                _ => {}
+            }
+            if operations.is_none() {
+                return Ok(live);
+            }
+            publish(&live, Some(child.source_id)).await?;
+            match &observations[&child.source_id] {
+                NativeObservation::Unknown { .. } => live.unknown -= 1,
+                NativeObservation::Present { status } => *live.counter(status) -= 1,
+                NativeObservation::Absent { .. } => unreachable!(),
+            }
+            let _serial = self.serial.lock().await;
+            self.refresh_child(plan, child, &mut observations).await?;
+            match &observations[&child.source_id] {
+                NativeObservation::Present { status } if status.terminal_and_drained() => {
+                    live.add_status(status)?;
+                    live.finish();
                 }
-                observations = self.observe_all(&plan).await?;
-                self.finalize(&plan, &observations).await?;
-            } else {
-                // Reattach only non-running persisted children. Never replace a
-                // live source publication guard or silently start a retry.
-                for child in plan.children() {
-                    if matches!(observations.get(&child.source_id),
-                        Some(NativeObservation::Present { status })
-                        if !status.worker_running && !status.state.terminal()
-                            && status.state != ChildState::Unknown)
-                    {
-                        let guard = self.guard(&plan, child).await?;
-                        self.backend.reattach(&plan, child, guard).await?;
-                    }
-                }
+                _ => bail!("The native group has no confirmed child owner"),
             }
         }
-        self.summarize(&plan, &control, &observations)
+
+        fn target(child: &FrozenChildPlan) -> (Uuid, &FrozenChildPlan) {
+            (child.source_id, child)
+        }
+        let targets = plan.children().map(target);
+        let publish = &publish;
+        let control = &control;
+        let ((observations, mut live), finished) = quicksave_noland::run_backup_all_targets(
+            operations.map(|manager| (manager, plan.operation_id)),
+            targets,
+            (observations, live),
+            |_, child, (mut observations, mut live)| async move {
+                let retry = match &observations[&child.source_id] {
+                    NativeObservation::Absent { .. } => false,
+                    NativeObservation::Present { status }
+                        if status.state.retryable()
+                            && control.retry_source_ids.contains(&child.source_id) =>
+                    {
+                        true
+                    }
+                    _ => return Ok(((observations, live), true)),
+                };
+                let transfer = {
+                    let _serial = self.serial.lock().await;
+                    let guard = self.guard(plan, child).await?;
+                    let (returned, transfer) = if retry {
+                        self.backend.retry(plan, child, guard).await?
+                    } else {
+                        self.backend.submit(plan, child, guard).await?
+                    };
+                    ensure!(
+                        returned == child.source_id,
+                        "Source admission changed a frozen child ID"
+                    );
+                    transfer
+                };
+                if operations.is_some() {
+                    live.start_child(&observations[&child.source_id]);
+                    publish(&live, None).await?;
+                }
+                transfer.await;
+                let _serial = self.serial.lock().await;
+                self.refresh_child(plan, child, &mut observations).await?;
+                match &observations[&child.source_id] {
+                    NativeObservation::Present { status } if status.terminal_and_drained() => {
+                        if operations.is_some() {
+                            live.active -= 1;
+                            live.add_status(status)?;
+                        }
+                        Ok(((observations, live), operations.is_some()))
+                    }
+                    _ if operations.is_none() => Ok(((observations, live), false)),
+                    _ => bail!("Joined upload has no drained source operation"),
+                }
+            },
+        )
+        .await?;
+        if !finished
+            || operations.is_some_and(|manager| manager.cancel_requested(plan.operation_id))
+        {
+            // The cancellation caller owns the durable transition and drain.
+            // The dispatch loop has already joined its last admitted transfer.
+            live.cancel_requested = true;
+        }
+        if operations.is_none() {
+            return self.summarize(plan, control, &observations, false);
+        }
+        live.finish();
+        Ok(live)
+    }
+
+    async fn refresh_child(
+        &self,
+        plan: &FrozenPlanSet,
+        child: &FrozenChildPlan,
+        observations: &mut BTreeMap<Uuid, NativeObservation>,
+    ) -> Result<()> {
+        let mut updated = self
+            .backend
+            .observe(plan, std::slice::from_ref(child), false)
+            .await?;
+        ensure!(
+            updated.len() == 1 && updated[0].source_id() == child.source_id,
+            "Source admission returned a different child"
+        );
+        let mut observation = updated.remove(0);
+        self.finalize_observation(plan, child, &mut observation)
+            .await?;
+        observations.insert(child.source_id, observation);
+        Ok(())
     }
 
     /// Read-only status uses native source observations, not a private cached
     /// activity's guessed terminal state. Unknown stays non-terminal.
-    pub async fn status(&self, id: Uuid) -> Result<OperationSummary> {
+    pub async fn status(&self, plan: &FrozenPlanSet) -> Result<OperationSummary> {
         let _serial = self.serial.lock().await;
-        let plan = self.bindings.load(id)?;
-        let control = self.bindings.control(id)?;
-        let observations = self.observe_all(&plan).await?;
-        self.summarize(&plan, &control, &observations)
+        let control = self.bindings.control(plan)?;
+        let observations = self.observe_all(plan, false).await?;
+        self.summarize(plan, &control, &observations, false)
     }
 
-    pub async fn cancel(&self, id: Uuid) -> Result<OperationSummary> {
+    pub async fn cancel(&self, plan: &FrozenPlanSet) -> Result<OperationSummary> {
+        let control = self
+            .bindings
+            .record_control(plan, DesiredState::Cancel, Vec::new(), None)?;
         let _serial = self.serial.lock().await;
-        let plan = self.bindings.load(id)?;
-        if self.bindings.control(id)?.desired != DesiredState::Cancel {
-            self.bindings
-                .record_control(id, DesiredState::Cancel, Vec::new())?;
-        }
-        self.drain(&plan).await?;
-        let observations = self.observe_all(&plan).await?;
-        self.finalize(&plan, &observations).await?;
-        self.summarize(&plan, &self.bindings.control(id)?, &observations)
+        self.finish_cancel(plan, &control).await
+    }
+
+    async fn finish_cancel(
+        &self,
+        plan: &FrozenPlanSet,
+        control: &Control,
+    ) -> Result<OperationSummary> {
+        self.drain(plan).await?;
+        // A cancellation capability proves drain, not a completed submission.
+        let mut observations = self.observe_all(plan, false).await?;
+        self.finalize(plan, &mut observations).await?;
+        self.summarize(plan, control, &observations, false)
     }
 
     /// Call only after new exact native approval of the retained plan. There is
     /// deliberately no API for replacement roots/apps/provider/child IDs.
+    #[cfg(test)]
     pub async fn retry(&self, id: Uuid) -> Result<OperationSummary> {
-        let _serial = self.serial.lock().await;
-        let plan = self.bindings.load(id)?;
-        let observations = self.observe_all(&plan).await?;
+        self.run(&self.bindings.load(id)?, true, None, |_, _| async {
+            Ok(())
+        })
+        .await
+    }
+
+    fn authorize_retry(
+        &self,
+        plan: &FrozenPlanSet,
+        observations: &BTreeMap<Uuid, NativeObservation>,
+        operations: Option<&quicksave_noland::OperationManager>,
+    ) -> Result<Control> {
         let mut retry = Vec::new();
         for child in plan.children() {
             let observation = &observations[&child.source_id];
@@ -1301,19 +1342,10 @@ impl OperationCoordinator {
                         "Drain the real source operation before retry"
                     );
                     if status.state.retryable() {
-                        ensure!(
-                            self.bindings.completion(id, child)?.is_none(),
-                            "A finalized native child can never be retried"
-                        );
                         retry.push(child.source_id);
                     }
                 }
-                NativeObservation::Absent { .. } => {
-                    ensure!(
-                        self.bindings.completion(id, child)?.is_none(),
-                        "A finalized child is missing from its original source DB"
-                    );
-                }
+                NativeObservation::Absent { .. } => {}
             }
         }
         if retry.is_empty()
@@ -1322,11 +1354,10 @@ impl OperationCoordinator {
                 NativeObservation::Present { status } if status.state==ChildState::Completed)
             })
         {
-            self.finalize(&plan, &observations).await?;
-            return self.summarize(&plan, &self.bindings.control(id)?, &observations);
+            return self.bindings.control(plan);
         }
-        self.bindings.record_control(id, DesiredState::Run, retry)?;
-        self.drive_locked(id).await
+        self.bindings
+            .record_control(plan, DesiredState::Run, retry, operations)
     }
 
     async fn guard(
@@ -1334,21 +1365,19 @@ impl OperationCoordinator {
         plan: &FrozenPlanSet,
         child: &FrozenChildPlan,
     ) -> Result<PublicationGuard> {
-        self.bindings.ensure_not_cancelled(plan.operation_id)?;
         let native = self.backend.publication_guard(plan, child).await?;
-        native()?; // Mandatory before admission AND retained for publication.
-        let bindings = Arc::clone(&self.bindings);
-        let parent = plan.operation_id;
-        Ok(Arc::new(move || {
-            bindings.ensure_not_cancelled(parent)?;
-            native()
-        }))
+        native()?;
+        Ok(native)
     }
 
-    async fn observe_all(&self, plan: &FrozenPlanSet) -> Result<BTreeMap<Uuid, NativeObservation>> {
+    async fn observe_all(
+        &self,
+        plan: &FrozenPlanSet,
+        starting: bool,
+    ) -> Result<BTreeMap<Uuid, NativeObservation>> {
         let mut output = BTreeMap::new();
-        for job in &plan.jobs {
-            let observations = self.backend.observe(plan, &job.children).await?;
+        for job in plan.jobs.iter() {
+            let observations = self.backend.observe(plan, &job.children, starting).await?;
             ensure!(
                 observations.len() == job.children.len(),
                 "Source observation page has the wrong fixed child count"
@@ -1379,26 +1408,33 @@ impl OperationCoordinator {
     async fn finalize(
         &self,
         plan: &FrozenPlanSet,
-        observed: &BTreeMap<Uuid, NativeObservation>,
+        observed: &mut BTreeMap<Uuid, NativeObservation>,
     ) -> Result<()> {
         for child in plan.children() {
-            if matches!(observed.get(&child.source_id),
-                Some(NativeObservation::Present { status })
-                if status.state==ChildState::Completed && !status.worker_running)
-                && self
-                    .bindings
-                    .completion(plan.operation_id, child)?
-                    .is_none()
-            {
-                let receipt = self.backend.finalize_completed(plan, child).await?;
-                self.bindings
-                    .record_completion(plan.operation_id, child, receipt)?;
+            if let Some(observation) = observed.get_mut(&child.source_id) {
+                self.finalize_observation(plan, child, observation).await?;
             }
         }
         Ok(())
     }
 
-    async fn drain(&self, plan: &FrozenPlanSet) -> Result<()> {
+    async fn finalize_observation(
+        &self,
+        plan: &FrozenPlanSet,
+        child: &FrozenChildPlan,
+        observation: &mut NativeObservation,
+    ) -> Result<()> {
+        if let NativeObservation::Present { status } = observation {
+            if status.state == ChildState::Completed && !status.worker_running && !status.finalized
+            {
+                self.backend.finalize_completed(plan, child).await?;
+                status.finalized = true;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn drain(&self, plan: &FrozenPlanSet) -> Result<()> {
         let mut failures = 0usize;
         // Drain all fixed source IDs even when one callback errors. An early
         // return here could leave a different real source child publishing.
@@ -1426,6 +1462,7 @@ impl OperationCoordinator {
         plan: &FrozenPlanSet,
         control: &Control,
         observed: &BTreeMap<Uuid, NativeObservation>,
+        dispatching: bool,
     ) -> Result<OperationSummary> {
         let mut output = OperationSummary {
             operation_id: plan.operation_id,
@@ -1446,76 +1483,100 @@ impl OperationCoordinator {
             shutdown_blocked: true,
             progress: Vec::new(),
         };
-        let mut sums = BTreeMap::<(String, String), ProgressSum>::new();
         for child in plan.children() {
-            let receipt = self.bindings.completion(plan.operation_id, child)?;
             match observed
                 .get(&child.source_id)
                 .context("Missing actual source child observation")?
             {
                 NativeObservation::Absent { .. } => {
-                    ensure!(
-                        receipt.is_none(),
-                        "A finalized child is absent from its actual source DB"
-                    );
                     output.not_started += 1;
                 }
-                NativeObservation::Unknown { .. } => output.unknown += 1,
+                NativeObservation::Unknown { .. } => {
+                    output.unknown += 1;
+                }
                 NativeObservation::Present { status } => {
-                    if receipt.is_some() {
-                        ensure!(
-                            status.state == ChildState::Completed && !status.worker_running,
-                            "A finalized child regressed in its actual source DB"
-                        );
-                    }
-                    if status.worker_running || !status.state.terminal() {
-                        if status.state == ChildState::Unknown {
-                            output.unknown += 1;
-                        } else {
-                            output.active += 1;
-                        }
+                    // Joined and retried owners report their final progress once.
+                    if dispatching
+                        && (!status.terminal_and_drained()
+                            || control.retry_source_ids.contains(&child.source_id))
+                    {
+                        *output.counter(status) += 1;
                     } else {
-                        match status.state {
-                            ChildState::Completed => {
-                                if receipt.is_some() {
-                                    output.completed += 1;
-                                } else {
-                                    output.awaiting_finalization += 1;
-                                }
-                            }
-                            ChildState::Failed => output.failed += 1,
-                            ChildState::Cancelled => output.cancelled += 1,
-                            ChildState::Interrupted => output.interrupted += 1,
-                            _ => output.unknown += 1,
-                        }
-                    }
-                    if let Some(progress) = &status.progress {
-                        let sum = sums
-                            .entry((progress.phase.clone(), progress.unit.clone()))
-                            .or_insert_with(|| ProgressSum {
-                                phase: progress.phase.clone(),
-                                unit: progress.unit.clone(),
-                                completed: 0,
-                                total: Some(0),
-                                reporting_children: 0,
-                            });
-                        sum.completed = sum
-                            .completed
-                            .checked_add(progress.completed)
-                            .context("Actual source progress sum overflow")?;
-                        sum.total = match (sum.total, progress.total) {
-                            (Some(left), Some(right)) => Some(
-                                left.checked_add(right)
-                                    .context("Actual source progress total overflow")?,
-                            ),
-                            _ => None,
-                        };
-                        sum.reporting_children += 1;
+                        output.add_status(status)?;
                     }
                 }
             }
         }
-        output.progress = sums.into_values().collect();
+        output.finish();
+        Ok(output)
+    }
+}
+
+impl OperationSummary {
+    fn counter(&mut self, status: &NativeChildStatus) -> &mut usize {
+        match status.state {
+            ChildState::Unknown => &mut self.unknown,
+            _ if !status.terminal_and_drained() => &mut self.active,
+            ChildState::Completed if status.finalized => &mut self.completed,
+            ChildState::Completed => &mut self.awaiting_finalization,
+            ChildState::Failed => &mut self.failed,
+            ChildState::Cancelled => &mut self.cancelled,
+            ChildState::Interrupted => &mut self.interrupted,
+            _ => &mut self.active,
+        }
+    }
+
+    fn start_child(&mut self, previous: &NativeObservation) {
+        match previous {
+            NativeObservation::Absent { .. } => self.not_started -= 1,
+            NativeObservation::Present { status } => *self.counter(status) -= 1,
+            NativeObservation::Unknown { .. } => unreachable!("unknown children cannot dispatch"),
+        }
+        self.active += 1;
+        self.state = ParentState::Running;
+        self.shutdown_blocked = true;
+        self.can_retry = false;
+    }
+
+    fn add_status(&mut self, status: &NativeChildStatus) -> Result<()> {
+        *self.counter(status) += 1;
+        let Some(progress) = &status.progress else {
+            return Ok(());
+        };
+        let index = self
+            .progress
+            .binary_search_by(|sum| (&sum.phase, &sum.unit).cmp(&(&progress.phase, &progress.unit)))
+            .unwrap_or_else(|index| {
+                self.progress.insert(
+                    index,
+                    ProgressSum {
+                        phase: progress.phase.clone(),
+                        unit: progress.unit.clone(),
+                        completed: 0,
+                        total: Some(0),
+                        reporting_children: 0,
+                    },
+                );
+                index
+            });
+        let sum = &mut self.progress[index];
+        sum.completed = sum
+            .completed
+            .checked_add(progress.completed)
+            .context("Actual source progress sum overflow")?;
+        sum.total = match (sum.total, progress.total) {
+            (Some(left), Some(right)) => Some(
+                left.checked_add(right)
+                    .context("Actual source progress total overflow")?,
+            ),
+            _ => None,
+        };
+        sum.reporting_children += 1;
+        Ok(())
+    }
+
+    fn finish(&mut self) {
+        let output = self;
         output.state = if output.unknown > 0 {
             ParentState::Unknown
         } else if output.active > 0 {
@@ -1544,7 +1605,6 @@ impl OperationCoordinator {
         output.can_retry = !output.shutdown_blocked
             && (output.failed + output.cancelled + output.interrupted > 0
                 || output.cancel_requested && output.not_started > 0);
-        Ok(output)
     }
 }
 
@@ -1664,29 +1724,30 @@ fn validate_signature(signature: &Value) -> Result<()> {
 }
 
 fn bounded_json(value: &impl Serialize, max: usize) -> Result<Vec<u8>> {
-    struct Count {
-        size: usize,
+    struct Bounded {
+        bytes: Vec<u8>,
         max: usize,
     }
-    impl Write for Count {
+    impl Write for Bounded {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.size = self
-                .size
-                .checked_add(bytes.len())
-                .ok_or_else(|| std::io::Error::other("Operation record size overflow"))?;
-            if self.size > self.max {
+            if bytes.len() > self.max - self.bytes.len() {
                 return Err(std::io::Error::other(
                     "Operation record exceeds its private bound",
                 ));
             }
+            self.bytes.extend_from_slice(bytes);
             Ok(bytes.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    serde_json::to_writer(&mut Count { size: 0, max }, value)?;
-    Ok(serde_json::to_vec(value)?)
+    let mut output = Bounded {
+        bytes: Vec::new(),
+        max,
+    };
+    serde_json::to_writer(&mut output, value)?;
+    Ok(output.bytes)
 }
 
 #[cfg(test)]
@@ -1727,6 +1788,7 @@ mod tests {
             self.states.lock().unwrap().insert(
                 id,
                 NativeChildStatus {
+                    finalized: false,
                     source_id: id,
                     state,
                     worker_running: running,
@@ -1797,6 +1859,7 @@ mod tests {
             &'a self,
             _: &'a FrozenPlanSet,
             children: &'a [FrozenChildPlan],
+            _: bool,
         ) -> OperationFuture<'a, Vec<NativeObservation>> {
             Box::pin(async move {
                 ensure!(
@@ -1809,36 +1872,20 @@ mod tests {
                     .collect())
             })
         }
-        fn reattach<'a>(
-            &'a self,
-            _: &'a FrozenPlanSet,
-            child: &'a FrozenChildPlan,
-            guard: PublicationGuard,
-        ) -> OperationFuture<'a, ()> {
-            Box::pin(async move {
-                guard()?;
-                self.events
-                    .lock()
-                    .unwrap()
-                    .push(("reattach", child.source_id));
-                ensure!(
-                    self.states.lock().unwrap().contains_key(&child.source_id),
-                    "Fixture original source row missing"
-                );
-                Ok(())
-            })
-        }
         fn submit<'a>(
             &'a self,
             _: &'a FrozenPlanSet,
             child: &'a FrozenChildPlan,
             guard: PublicationGuard,
-        ) -> OperationFuture<'a, Uuid> {
+        ) -> OperationFuture<'a, ChildDispatch> {
             Box::pin(async move {
-                if self.states.lock().unwrap().contains_key(&child.source_id) {
-                    return Ok(child.source_id); // fixture source idempotent replay, no new worker
+                if !self.states.lock().unwrap().contains_key(&child.source_id) {
+                    self.admit(child, guard, "submit")?;
                 }
-                self.admit(child, guard, "submit")
+                Ok((
+                    child.source_id,
+                    Box::pin(async {}) as Pin<Box<dyn Future<Output = ()> + Send>>,
+                ))
             })
         }
         fn retry<'a>(
@@ -1846,7 +1893,7 @@ mod tests {
             _: &'a FrozenPlanSet,
             child: &'a FrozenChildPlan,
             guard: PublicationGuard,
-        ) -> OperationFuture<'a, Uuid> {
+        ) -> OperationFuture<'a, ChildDispatch> {
             Box::pin(async move {
                 let old = self
                     .states
@@ -1859,7 +1906,15 @@ mod tests {
                     old.terminal_and_drained() && old.state.retryable(),
                     "Fixture completed/active source retry rejected"
                 );
-                self.admit(child, guard, "retry")
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(("reattach", child.source_id));
+                self.admit(child, guard, "retry")?;
+                Ok((
+                    child.source_id,
+                    Box::pin(async {}) as Pin<Box<dyn Future<Output = ()> + Send>>,
+                ))
             })
         }
         fn cancel_and_drain<'a>(
@@ -1894,7 +1949,7 @@ mod tests {
             &'a self,
             _: &'a FrozenPlanSet,
             child: &'a FrozenChildPlan,
-        ) -> OperationFuture<'a, CompletionReceipt> {
+        ) -> OperationFuture<'a, ()> {
             Box::pin(async move {
                 let status = self
                     .states
@@ -1912,13 +1967,13 @@ mod tests {
                     .unwrap()
                     .push(("finalize", child.source_id));
                 self.guards.lock().unwrap().remove(&child.source_id);
-                Ok(CompletionReceipt {
-                    source_id: child.source_id,
-                    native_plan_digest: child.native_plan_digest.clone(),
-                    receipt_digest: blake3::hash(child.source_id.as_bytes())
-                        .to_hex()
-                        .to_string(),
-                })
+                self.states
+                    .lock()
+                    .unwrap()
+                    .get_mut(&child.source_id)
+                    .unwrap()
+                    .finalized = true;
+                Ok(())
             })
         }
     }
@@ -1952,11 +2007,19 @@ mod tests {
         )
         .unwrap()
     }
+    fn open_fixture(path: &Path, key: u8) -> Result<OperationBindings> {
+        let db = noland_state_db::StateDb::open(&path.with_extension("sqlite"))?;
+        OperationBindings::open(
+            path,
+            Arc::new(FixtureSigner([key; 32])),
+            quicksave_noland::NativeGroupStore::new(db),
+        )
+    }
+
     fn storage() -> (tempfile::TempDir, PathBuf, Arc<OperationBindings>) {
         let temp = tempfile::tempdir().unwrap();
         let path = std::fs::canonicalize(temp.path()).unwrap().join("bindings");
-        let bindings =
-            Arc::new(OperationBindings::open(&path, Arc::new(FixtureSigner([7; 32]))).unwrap());
+        let bindings = Arc::new(open_fixture(&path, 7).unwrap());
         (temp, path, bindings)
     }
 
@@ -1965,14 +2028,56 @@ mod tests {
         let (_temp, path, bindings) = storage();
         let frozen = plan(129);
         let id = bindings.freeze(frozen.clone()).unwrap();
+        let root = bindings.operation_root(id).unwrap();
+        assert_eq!(root.direct_names().unwrap(), ["binding.json"]);
         assert_eq!(bindings.plan_page(id, 0).unwrap().children.len(), 128);
         assert_eq!(bindings.plan_page(id, 1).unwrap().children.len(), 1);
         drop(bindings);
-        let reopened = OperationBindings::open(&path, Arc::new(FixtureSigner([7; 32]))).unwrap();
+        let reopened = open_fixture(&path, 7).unwrap();
         assert_eq!(reopened.load(id).unwrap(), frozen);
         drop(reopened);
-        let wrong_key = OperationBindings::open(&path, Arc::new(FixtureSigner([8; 32]))).unwrap();
+        let wrong_key = open_fixture(&path, 8).unwrap();
         assert!(wrong_key.load(id).is_err());
+    }
+
+    #[test]
+    fn missing_source_selection_never_falls_back_to_a_historical_job() -> Result<()> {
+        let (_temp, path, bindings) = storage();
+        let plan = plan(1);
+        let id = bindings.freeze(plan.clone())?;
+        let root = bindings.operation_root(id)?;
+        let job = &plan.jobs[0];
+        bindings.write_signed(
+            &root,
+            &format!("job-{}.json", job.job_id),
+            id,
+            "job",
+            job,
+            MAX_CHUNK_BYTES,
+        )?;
+        drop(bindings);
+        let empty =
+            quicksave_noland::NativeGroupStore::new(noland_state_db::StateDb::open_in_memory()?);
+        let reopened = OperationBindings::open(&path, Arc::new(FixtureSigner([7; 32])), empty)?;
+        assert!(reopened.load(id).is_err());
+        // Only a historical device-signed header can select the old reader.
+        let mut header: PlanHeader = reopened
+            .read_signed(&root, "binding.json", id, "binding", MAX_HEADER_BYTES)?
+            .unwrap();
+        header.source_selection = None;
+        std::fs::remove_file(path.join(format!("operation-{id}/binding.json")))?;
+        reopened.write_signed(
+            &root,
+            "binding.json",
+            id,
+            "binding",
+            &header,
+            MAX_HEADER_BYTES,
+        )?;
+        let historical = reopened.load(id)?;
+        assert_eq!(historical.jobs, plan.jobs);
+        assert_eq!(historical.source_cancelled, None);
+        Ok(())
     }
 
     #[test]
@@ -2005,13 +2110,15 @@ mod tests {
     #[test]
     fn frozen_limits_reject_duplicate_apps_ids_roots_and_raw_all() {
         let mut frozen = plan(2);
-        frozen.jobs[0].children[1].app_id = "*".into();
+        Arc::make_mut(&mut frozen.jobs)[0].children[1].app_id = "*".into();
         assert!(frozen.validate().is_err());
         frozen = plan(2);
-        frozen.jobs[0].children[1].source_id = frozen.jobs[0].children[0].source_id;
+        Arc::make_mut(&mut frozen.jobs)[0].children[1].source_id =
+            frozen.jobs[0].children[0].source_id;
         assert!(frozen.validate().is_err());
         frozen = plan(2);
-        frozen.jobs[0].children[1].app_id = frozen.jobs[0].children[0].app_id.clone();
+        Arc::make_mut(&mut frozen.jobs)[0].children[1].app_id =
+            frozen.jobs[0].children[0].app_id.clone();
         assert!(frozen.validate().is_err());
         let max = plan(MAX_APPS_PER_PLAN);
         assert_eq!(max.jobs.len(), 32);
@@ -2045,8 +2152,7 @@ mod tests {
         backend.set(late.source_id, ChildState::Interrupted, false);
         drop(coordinator);
         drop(bindings);
-        let reopened =
-            Arc::new(OperationBindings::open(&path, Arc::new(FixtureSigner([7; 32]))).unwrap());
+        let reopened = Arc::new(open_fixture(&path, 7).unwrap());
         let coordinator = OperationCoordinator::new(reopened, backend.clone());
         let final_state = coordinator.drive(id).await.unwrap();
         assert_eq!(final_state.state, ParentState::Completed);
@@ -2081,7 +2187,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_is_durable_drains_every_real_id_and_revokes_retained_guard() {
+    async fn cancellation_is_durable_and_drains_every_real_id() {
         let (_temp, _path, bindings) = storage();
         let frozen = plan(3);
         let ids = frozen
@@ -2092,21 +2198,16 @@ mod tests {
         let backend = Arc::new(FixtureBackend::new());
         let coordinator = OperationCoordinator::new(bindings.clone(), backend.clone());
         coordinator.drive(id).await.unwrap();
-        let retained = backend
-            .guards
-            .lock()
-            .unwrap()
-            .get(&ids[0])
-            .cloned()
-            .unwrap();
-        retained().unwrap();
         backend.fail_cancellation.lock().unwrap().insert(ids[1]);
-        assert!(coordinator.cancel(id).await.is_err());
+        assert!(coordinator
+            .cancel(&bindings.load(id).unwrap())
+            .await
+            .is_err());
         assert_eq!(backend.admissions("cancel_and_drain"), ids);
-        assert!(bindings.ensure_not_cancelled(id).is_err());
-        assert!(
-            retained().is_err(),
-            "late source publication must not use the old callback"
+        assert_eq!(bindings.load(id).unwrap().source_cancelled, Some(true));
+        assert_eq!(
+            bindings.operation_root(id).unwrap().direct_names().unwrap(),
+            ["binding.json"]
         );
         backend.fail_cancellation.lock().unwrap().clear();
         let status = coordinator.drive(id).await.unwrap();
@@ -2134,6 +2235,15 @@ mod tests {
         );
         coordinator.retry(id).await.unwrap();
         assert_eq!(backend.admissions("retry"), vec![ids[1]]);
+        assert_eq!(
+            coordinator
+                .bindings
+                .operation_root(id)
+                .unwrap()
+                .direct_names()
+                .unwrap(),
+            ["binding.json"]
+        );
         assert_eq!(backend.admissions("reattach"), vec![ids[1]]);
         backend.set(ids[1], ChildState::Failed, false);
         coordinator.drive(id).await.unwrap();
@@ -2167,6 +2277,7 @@ mod tests {
             backend.states.lock().unwrap().insert(
                 *id,
                 NativeChildStatus {
+                    finalized: false,
                     source_id: *id,
                     state: ChildState::Running,
                     worker_running: true,
@@ -2179,7 +2290,10 @@ mod tests {
                 },
             );
         }
-        let status = coordinator.status(id).await.unwrap();
+        let status = coordinator
+            .status(&coordinator.bindings.load(id).unwrap())
+            .await
+            .unwrap();
         assert_eq!(status.progress[0].completed, 15);
         assert_eq!(status.progress[0].total, None);
         assert_eq!(status.progress[0].reporting_children, 2);
@@ -2195,10 +2309,7 @@ mod tests {
         let outside = root.join("outside-fixture");
         ensure_private_directory(&outside).unwrap();
         symlink(&outside, root.join("linked")).unwrap();
-        assert!(
-            OperationBindings::open(&root.join("linked"), Arc::new(FixtureSigner([7; 32])))
-                .is_err()
-        );
+        assert!(open_fixture(&root.join("linked"), 7).is_err());
         assert!(std::fs::read_dir(outside).unwrap().next().is_none());
     }
 }

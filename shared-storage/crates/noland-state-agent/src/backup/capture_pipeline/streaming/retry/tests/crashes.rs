@@ -94,6 +94,243 @@ const FIRST: &[u8] = b"a journaled prefix that must never be recaptured";
 const NEXT: &[u8] = b"the exact next independently sealed payload";
 
 #[test]
+fn fresh_start_hot_updates_do_not_walk_full_metadata_or_sync_each_frame() {
+    let f = Fixture::new();
+    f.owner.restart_only.store(true, Ordering::Release);
+    let mut runtime = f.open().unwrap();
+    runtime.capture(0, 0, chunk(FIRST), FIRST).unwrap();
+    let walks = runtime.owner.lock().unwrap().checkpoint_size_walks;
+    // This boundary is reached only by the durable journal API.
+    inject(&runtime, Fault::AfterAppendFileSync);
+    for ordinal in 1..100 {
+        runtime.capture(0, ordinal, chunk(FIRST), FIRST).unwrap();
+        let o = runtime.owner.lock().unwrap();
+        assert!(serde_json::to_vec(&o.checkpoint).unwrap().len() as u64 <= o.progress_bound);
+    }
+    assert_eq!(runtime.owner.lock().unwrap().checkpoint_size_walks, walks);
+    assert_eq!(runtime.owner.lock().unwrap().verified_local.len(), 1);
+    // Cached hashing never permits a changed native object.
+    let id = runtime.local_by_hash[&chunk(FIRST).hash].artifact;
+    let path = {
+        let o = runtime.owner.lock().unwrap();
+        o.root.path().join(&o.checkpoint.inventory[&id].name)
+    };
+    std::fs::write(path, vec![b'x'; FIRST.len()]).unwrap();
+    assert!(runtime.capture(0, 100, chunk(FIRST), FIRST).is_err());
+    drop(runtime);
+    assert!(f.open().is_err());
+}
+
+#[tokio::test]
+async fn fresh_start_batches_progress_preserves_upload_and_refuses_resume() {
+    let mut saves = Vec::new();
+    for restart_only in [false, true] {
+        let f = Fixture::new();
+        f.owner.restart_only.store(restart_only, Ordering::Release);
+        let mut runtime = f.open().unwrap();
+        for ordinal in 0..12 {
+            let payload = format!("isolated payload {ordinal}");
+            runtime
+                .capture(0, ordinal, chunk(payload.as_bytes()), payload.as_bytes())
+                .unwrap();
+        }
+        runtime.flush_pack(&f.provider, &f.master).await.unwrap();
+        for ordinal in 0..12 {
+            assert_eq!(
+                replay(&runtime, &f.provider, &f.master, ordinal)
+                    .await
+                    .unwrap(),
+                format!("isolated payload {ordinal}").as_bytes()
+            );
+        }
+        runtime.owner.lock().unwrap().persist().unwrap();
+        let checkpoint = f.checkpoint();
+        assert_eq!(checkpoint.uploads.len(), 1);
+        assert!(checkpoint
+            .inventory
+            .values()
+            .filter(|a| a.kind == 1 || a.kind == 2)
+            .all(|a| a.retired));
+        saves.push(runtime.owner.lock().unwrap().checkpoint_saves);
+        drop(runtime);
+        if restart_only {
+            assert!(f
+                .open()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("cannot resume"));
+            // A caller cannot downgrade a durable fresh-start checkpoint.
+            f.owner.restart_only.store(false, Ordering::Release);
+            assert!(f
+                .open()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("cannot resume"));
+        } else {
+            assert!(f.open().is_ok());
+        }
+    }
+    eprintln!(
+        "checkpoint saves: resumable={}, fresh_start={}",
+        saves[0], saves[1]
+    );
+    assert!(
+        saves[1] * 3 < saves[0],
+        "fresh-start must remove most checkpoint writes"
+    );
+}
+
+#[test]
+fn fresh_start_crash_retains_owned_files_and_cannot_replay_partial_capture() {
+    for fault in [
+        Fault::BeforeCreate,
+        Fault::AfterAppendWrite,
+        Fault::AfterTip,
+    ] {
+        let f = Fixture::new();
+        f.owner.restart_only.store(true, Ordering::Release);
+        let mut runtime = f.open().unwrap();
+        inject(&runtime, fault);
+        assert!(runtime.capture(0, 0, chunk(FIRST), FIRST).is_err());
+        drop(runtime);
+        let before = f.owner.data.names().unwrap();
+        assert!(f.open().is_err());
+        assert_eq!(f.owner.data.names().unwrap(), before);
+        assert!(f.checkpoint().restart_only);
+    }
+}
+
+#[test]
+fn fresh_payload_batch_precedes_creation_and_unused_names_cannot_hide_foreign_files() {
+    let f = Fixture::new();
+    f.owner.restart_only.store(true, Ordering::Release);
+    let mut runtime = f.open().unwrap();
+    runtime.capture(0, 0, chunk(FIRST), FIRST).unwrap();
+    let durable = f.checkpoint();
+    let owner = runtime.owner.lock().unwrap();
+    assert!(!owner.payload_pool.is_empty());
+    for lease in &owner.payload_pool {
+        let intent = &durable.inventory[&lease.artifact()];
+        assert!(intent.identity.is_none() && !intent.retired);
+        assert!(intent.bound >= lease.reserved());
+        assert!(!owner.root.path().join(&intent.name).exists());
+    }
+    let id = owner.payload_pool.last().unwrap().artifact();
+    let foreign = owner
+        .root
+        .path()
+        .join(&owner.checkpoint.inventory[&id].name);
+    drop(owner);
+    let charged = runtime.budget.usage().charged;
+    std::fs::write(&foreign, b"foreign replacement").unwrap();
+    assert!(runtime
+        .owner
+        .lock()
+        .unwrap()
+        .release_unused_payloads()
+        .is_err());
+    assert_eq!(runtime.budget.usage().charged, charged);
+    assert_eq!(std::fs::read(foreign).unwrap(), b"foreign replacement");
+    drop(runtime);
+    assert!(f.open().is_err());
+}
+
+#[test]
+fn fresh_start_metadata_ceiling_still_poisons_oversized_progress() {
+    let f = Fixture::new();
+    f.owner.restart_only.store(true, Ordering::Release);
+    let runtime = f.open().unwrap();
+    let durable = f.owner.load().unwrap();
+    let mut owner = runtime.owner.lock().unwrap();
+    owner
+        .checkpoint
+        .completed
+        .insert(0, vec![b'a'; files::CHECKPOINT_MAX as usize]);
+    assert!(owner.save_progress(files::CHECKPOINT_MAX * 6).is_err());
+    assert!(owner.poisoned);
+    assert_eq!(f.owner.load().unwrap(), durable);
+}
+
+#[tokio::test]
+async fn fresh_start_retirement_batch_is_durable_before_any_payload_unlink() {
+    let f = Fixture::new();
+    f.owner.restart_only.store(true, Ordering::Release);
+    let mut runtime = f.open().unwrap();
+    for ordinal in 0..4 {
+        let payload = format!("retirement batch {ordinal}");
+        runtime
+            .capture(0, ordinal, chunk(payload.as_bytes()), payload.as_bytes())
+            .unwrap();
+    }
+    let payloads = runtime
+        .local_by_hash
+        .values()
+        .map(|slice| slice.artifact)
+        .collect::<Vec<_>>();
+    inject(&runtime, Fault::AfterReleaseIntent);
+    assert!(runtime.flush_pack(&f.provider, &f.master).await.is_err());
+    let checkpoint = f.checkpoint();
+    assert_eq!(checkpoint.uploads.len(), 1);
+    // The first durable upload receipt must already contain the deletion
+    // transaction: no redundant receipt-only checkpoint before this boundary.
+    let generation = f.owner.anchor.lock().unwrap().unwrap().0;
+    let mut encrypted = Vec::new();
+    f.owner
+        .receipts
+        .read(&format!("{}.receipt", generation - 1))
+        .unwrap()
+        .read_to_end(&mut encrypted)
+        .unwrap();
+    let previous: Vec<u8> =
+        noland_storage::open_metadata(&[83; 32], f.owner.operation.as_bytes(), encrypted).unwrap();
+    let previous: Checkpoint = serde_json::from_slice(&previous).unwrap();
+    assert!(previous.uploads.is_empty());
+    for id in payloads {
+        assert!(checkpoint.releases.contains_key(&id));
+        assert!(f
+            .owner
+            .data
+            .path()
+            .join(&checkpoint.inventory[&id].name)
+            .is_file());
+    }
+    drop(runtime);
+    assert!(f.open().is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn transfer_clone_has_independent_identity_and_bytes() {
+    use std::io::{Seek, SeekFrom, Write};
+    let f = Fixture::new();
+    let mut runtime = f.open().unwrap();
+    runtime.capture(0, 0, chunk(FIRST), FIRST).unwrap();
+    let source_id = runtime.local_by_hash[&chunk(FIRST).hash].artifact;
+    let mut source = {
+        let o = runtime.owner.lock().unwrap();
+        Held::open(o.root.clone(), &o.checkpoint.inventory[&source_id]).unwrap()
+    };
+    let id = Uuid::new_v4();
+    let bound = files::transfer_allocation(FIRST.len() as u64).unwrap();
+    runtime.owner.lock().unwrap().transfer_headroom = bound;
+    let (mut snapshot, cloned) =
+        files::create_transfer(&runtime.owner, id, bound, &source).unwrap();
+    assert!(
+        cloned,
+        "macOS test fixture must support independent filesystem clones"
+    );
+    assert_ne!(snapshot.identity(), source.identity());
+    assert_eq!(snapshot.hash().unwrap(), source.hash().unwrap());
+    snapshot.seek(SeekFrom::Start(0)).unwrap();
+    snapshot.write_all(b"changed").unwrap();
+    snapshot.sync().unwrap();
+    assert_eq!(source.hash().unwrap(), digest(FIRST));
+    assert_ne!(snapshot.hash().unwrap(), source.hash().unwrap());
+}
+
+#[test]
 fn retry_unix_legacy_append_absence_retires_only_exact_unappended_payload() {
     let f = Fixture::new();
     let mut runtime = f.open().unwrap();
@@ -205,7 +442,7 @@ fn retry_unix_zero_and_torn_enospc_redo_settle_exact_capture_and_preserve_payloa
         }
         let staged = f.checkpoint();
         let intent = staged.pending_frame.as_ref().unwrap();
-        let reserved = files::allocation(intent.end().unwrap()).unwrap();
+        let reserved = files::journal_allocation(intent.end().unwrap()).unwrap();
         assert_eq!(staged.inventory[&staged.journal].bound, reserved);
         assert_native_accounting(&runtime, &f, &staged);
         drop(runtime);
@@ -337,6 +574,46 @@ fn retry_unix_invalid_redo_leaves_journal_checkpoint_and_payload_untouched() {
 }
 
 #[test]
+fn retry_unix_journal_growth_reservation_survives_settlement_and_legacy_recovery() {
+    for legacy in [false, true] {
+        let f = Fixture::new();
+        let mut runtime = f.open().unwrap();
+        runtime.capture(0, 0, chunk(FIRST), FIRST).unwrap();
+        inject(&runtime, Fault::AfterAppendFileSync);
+        assert!(runtime.capture(0, 1, chunk(NEXT), NEXT).is_err());
+        drop(runtime);
+        let mut checkpoint = f.checkpoint();
+        if legacy {
+            let end = checkpoint.pending_frame.as_ref().unwrap().end().unwrap();
+            checkpoint
+                .inventory
+                .get_mut(&checkpoint.journal)
+                .unwrap()
+                .bound = files::allocation(end).unwrap();
+            let previous = f.owner.load().unwrap().unwrap();
+            f.owner
+                .store(
+                    Some(digest(&previous)),
+                    &serde_json::to_vec(&checkpoint).unwrap(),
+                )
+                .unwrap();
+        }
+        let reserved = checkpoint.inventory[&checkpoint.journal].bound;
+        let mut reopened = f.open().unwrap();
+        assert_eq!(
+            f.checkpoint().inventory[&checkpoint.journal].bound,
+            reserved
+        );
+        reopened.capture(0, 2, chunk(FIRST), FIRST).unwrap();
+        let next = f.checkpoint();
+        assert!(
+            next.inventory[&next.journal].bound
+                >= files::journal_allocation(next.journal_bytes.unwrap()).unwrap()
+        );
+    }
+}
+
+#[test]
 fn retry_unix_redo_checkpoint_cap_does_not_fall_back_to_digest_only_or_write() {
     let f = Fixture::new();
     let mut runtime = f.open().unwrap();
@@ -350,8 +627,9 @@ fn retry_unix_redo_checkpoint_cap_does_not_fall_back_to_digest_only_or_write() {
         // creation CAS before arming the append intent we want to reject.
         o.checkpoint.completed.insert(1, Vec::new());
         let bare = serde_json::to_vec(&o.checkpoint).unwrap().len();
-        let pad = (files::CHECKPOINT_MAX as usize - bare - 64) / 2;
-        o.checkpoint.completed.insert(1, vec![0; pad]);
+        // Compact receipts encode printable UTF-8 at one byte per character.
+        let pad = files::CHECKPOINT_MAX as usize - bare - 64;
+        o.checkpoint.completed.insert(1, vec![b'x'; pad]);
         assert!(serde_json::to_vec(&o.checkpoint).unwrap().len() as u64 <= files::CHECKPOINT_MAX);
     }
     let error = runtime.capture(0, 1, chunk(FIRST), FIRST).unwrap_err();
@@ -649,6 +927,11 @@ async fn retry_unix_pack_cache_and_transfer_missing_names_need_durable_release_i
             pack,
         });
         o.save().unwrap();
+        for (entry_index, entry) in o.checkpoint.uploads[0].pack.entries.iter().enumerate() {
+            runtime
+                .uploaded_by_hash
+                .insert(entry.chunk_hash.clone(), (0, entry_index));
+        }
     }
     runtime.transition_and_release(Some(plan)).unwrap();
     inject(&runtime, Fault::AfterUnlink);

@@ -15,8 +15,8 @@
 //! in the ACTUAL source callback; omission must not be advertised as supported.
 //! `NativeBatchRuntime::confirm_core_hooks_installed()` is a native-only
 //! constructor handoff, never an incoming JSON flag.
-//! Also call `before_child_finalization(source_id, work, success).await` inside
-//! run_transfer BEFORE a successful finalize_work. Both hooks are required by
+//! Also call `finalize_child(source_id, work, success).await` inside
+//! run_transfer to authenticate and acknowledge the exact work. Both hooks are required by
 //! `confirm_core_hooks_installed`, not merely a terminal service activity.
 //!
 //! `BatchSourceVerifier::authenticate` MUST use the actual source's private
@@ -45,7 +45,7 @@ use crate::{
         NativeHistoryChild, NativeHistoryMetadata, ReconciliationGap, ReconciliationGapKind,
     },
     operations::{
-        ChildState, CompletionReceipt, FrozenChildPlan, FrozenPlanSet, NativeObservation,
+        ChildDispatch, ChildState, FrozenChildPlan, FrozenPlanSet, NativeObservation,
         NativeOperationBackend, OperationBindings, OperationCoordinator, OperationFuture,
         OperationSummary, ParentState, PublicationGuard, SelectionIntent, StoreSigner,
         MAX_APPS_PER_PLAN, MAX_CHILDREN_PER_JOB,
@@ -151,7 +151,11 @@ impl VerifiedSourceOperation {
 ///
 /// Raw SQL/JSON status is never a successful implementation.
 pub trait BatchSourceVerifier: Send + Sync + 'static {
+    fn operation_manager(&self) -> quicksave_noland::OperationManager;
     fn require_supported(&self) -> Result<()>;
+    fn wait_stopped(&self, _id: Uuid) -> NativeFuture<'_, ()> {
+        Box::pin(async { bail!("Native child drain ownership is unavailable") })
+    }
     fn authenticate<'a>(
         &'a self,
         parent: &'a FrozenPlanSet,
@@ -281,46 +285,30 @@ impl std::fmt::Display for BatchGapError {
 impl std::error::Error for BatchGapError {}
 
 struct ChildAttempt {
-    plan_set_id: Uuid,
+    parent: FrozenPlanSet,
     native_plan_id: Uuid,
     guard: PublicationGuard,
     running: AtomicBool,
-    requires_service_admission: AtomicBool,
-    source_completion: Mutex<Option<VerifiedSourceOperation>>,
-    tracker_receipt_digest: Mutex<Option<String>>,
-    recovered_work: Mutex<Option<Value>>,
-}
-struct GroupState {
-    running: bool,
-    cancelled: Arc<AtomicBool>,
-    activity: Value,
+    requires_service_admission: bool,
 }
 
-struct ExplicitGroupExecution {
-    backend: Arc<WorkingNativeBatchBackend>,
-    id: Uuid,
-}
-impl Drop for ExplicitGroupExecution {
+struct AttemptLease(Arc<ChildAttempt>, Arc<WorkspaceService>);
+
+impl Drop for AttemptLease {
     fn drop(&mut self) {
-        if let Ok(mut active) = self.backend.active_group.lock() {
-            if *active == Some(self.id) {
-                *active = None;
-            }
-        }
+        self.0.running.store(false, Ordering::Release);
+        self.1.lifetime.changed.notify_waiters();
     }
 }
 
 pub struct WorkingNativeBatchBackend {
     service: Weak<WorkspaceService>,
     plans: Arc<FrozenNativePlanStore>,
-    ledger: Arc<OperationBindings>,
     source: Arc<dyn BatchSourceVerifier>,
     recovery: Arc<dyn BatchRecovery>,
     attempts: Mutex<BTreeMap<Uuid, Arc<ChildAttempt>>>,
-    cancellations: Mutex<BTreeMap<Uuid, Arc<AtomicBool>>>,
-    active_group: Mutex<Option<Uuid>>,
+    operations: quicksave_noland::OperationManager,
     hooks_ready: AtomicBool,
-    weak: Weak<WorkingNativeBatchBackend>,
 }
 
 pub struct NativeBatchRuntime {
@@ -329,7 +317,7 @@ pub struct NativeBatchRuntime {
     pub(crate) ledger: Arc<OperationBindings>,
     backend: Arc<WorkingNativeBatchBackend>,
     coordinator: Arc<OperationCoordinator>,
-    groups: Mutex<BTreeMap<Uuid, GroupState>>,
+    groups: Mutex<BTreeSet<Uuid>>,
     root_verifier: Mutex<Option<Arc<dyn BatchRootVerifier>>>,
     history_sources: Mutex<(BTreeSet<Uuid>, BTreeSet<Uuid>)>,
 }
@@ -339,6 +327,7 @@ impl NativeBatchRuntime {
         service: &Arc<WorkspaceService>,
         path: &Path,
         signer: Arc<dyn StoreSigner>,
+        group_store: quicksave_noland::NativeGroupStore,
         source: Arc<dyn BatchSourceVerifier>,
         recovery: Arc<dyn BatchRecovery>,
     ) -> Result<Arc<Self>> {
@@ -350,10 +339,10 @@ impl NativeBatchRuntime {
             &path.join("native-plans"),
             signer.clone(),
         )?);
-        let ledger = Arc::new(OperationBindings::open(
-            &path.join("operation-bindings"),
-            signer,
-        )?);
+        let ledger = Arc::new(
+            OperationBindings::open(&path.join("operation-bindings"), signer, group_store)?
+                .with_history(plans.clone()),
+        );
         plans.attach_history_ledger(&path.join("operation-bindings"))?;
         Self::with_stores(service, plans, ledger, source, recovery)
     }
@@ -365,38 +354,25 @@ impl NativeBatchRuntime {
         recovery: Arc<dyn BatchRecovery>,
     ) -> Result<Arc<Self>> {
         let service_weak = Arc::downgrade(service);
-        let backend = Arc::new_cyclic(|weak| WorkingNativeBatchBackend {
+        let backend = Arc::new(WorkingNativeBatchBackend {
             service: service_weak.clone(),
             plans: plans.clone(),
-            ledger: ledger.clone(),
+            operations: source.operation_manager(),
             source,
             recovery,
             attempts: Mutex::new(BTreeMap::new()),
-            cancellations: Mutex::new(BTreeMap::new()),
-            active_group: Mutex::new(None),
             hooks_ready: AtomicBool::new(false),
-            weak: weak.clone(),
         });
         let coordinator = Arc::new(OperationCoordinator::new(ledger.clone(), backend.clone()));
-        let mut groups = BTreeMap::new();
         // IDs are hints until their device MAC is read, never execution authority.
-        for id in ledger.list_ids()? {
-            groups.insert(
-                id,
-                GroupState {
-                    running: false,
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                    activity: group_activity(id, Value::Null, None),
-                },
-            );
-        }
+        let groups = Mutex::new(ledger.list_ids()?.into_iter().collect());
         Ok(Arc::new(Self {
             service: service_weak,
             plans,
             ledger,
             backend,
             coordinator,
-            groups: Mutex::new(groups),
+            groups,
             root_verifier: Mutex::new(None),
             history_sources: Mutex::new((BTreeSet::new(), BTreeSet::new())),
         }))
@@ -423,12 +399,11 @@ impl NativeBatchRuntime {
         let Ok(id) = Uuid::parse_str(id) else {
             return false;
         };
-        let hinted = self
-            .groups
+        // Routing only. The executing action loads the signed plan once.
+        self.groups
             .lock()
-            .map(|groups| groups.contains_key(&id))
-            .unwrap_or(false);
-        hinted && self.plans.summary(id).is_ok() && self.ledger.load(id).is_ok()
+            .map(|groups| groups.contains(&id))
+            .unwrap_or(false)
     }
 
     pub async fn preview_upload_all(self: &Arc<Self>, params: Value) -> Result<Value> {
@@ -441,8 +416,8 @@ impl NativeBatchRuntime {
         );
         let _active = Active::acquire(&service.lifetime, false)?;
         let provider = dto::id(&params, "providerId")?.to_owned();
-        let snapshot = service.snapshot()?;
-        let provider_record = dto::provider_record(&snapshot, &provider)?;
+        let mut snapshot = service.snapshot()?;
+        let provider_record = dto::provider_record(&snapshot, &provider)?.clone();
         ensure!(
             provider_record["status"] != "disconnected" && provider_record["readOnly"] != true,
             "Choose a connected writable provider before planning an all-app upload"
@@ -450,54 +425,45 @@ impl NativeBatchRuntime {
         let selected = selected_instances(&params)?;
         let mut available = BTreeMap::new();
         for record in snapshot["software"]
-            .as_array()
+            .as_array_mut()
             .context("Native software snapshot missing")?
         {
-            if FrozenNativePlan::is_app_candidate(record, &provider) {
+            if FrozenNativePlan::is_scope_candidate(record, &provider) {
                 let id = dto::id(record, "id")?.to_owned();
                 ensure!(
-                    available.insert(id, record.clone()).is_none(),
+                    available.insert(id, record.take()).is_none(),
                     "Duplicate native software instance ID"
                 );
             }
         }
-        let ids = match selected {
-            Some(ids) => {
-                ensure!(
-                    ids.iter().all(|id| available.contains_key(id)),
-                    "Select tracked applications bound to this provider. Back up Unassigned sources separately by selecting their files."
-                );
-                ids
-            }
-            None => available.keys().cloned().collect(),
+        let records = match selected {
+            Some(ids) => ids.into_iter().map(|id| available.remove(&id).context(
+                "Select tracked applications or approved whole folders bound to this provider. File-only sources require an explicit file selection."
+            )).collect::<Result<Vec<_>>>()?,
+            None => available.into_values().collect(),
         };
         ensure!(
-            !ids.is_empty() && ids.len() <= MAX_APPS_PER_PLAN,
+            !records.is_empty() && records.len() <= MAX_APPS_PER_PLAN,
             "Select 1–4096 tracked applications bound to this provider"
         );
         let id = Uuid::new_v4();
-        let mut plans = Vec::with_capacity(ids.len());
+        let mut plans = Vec::with_capacity(records.len());
         let verifier = self
             .root_verifier
             .lock()
             .map_err(|_| anyhow::anyhow!("Native root verifier lock failed"))?
             .clone();
         if let Some(verifier) = &verifier {
-            let records = ids
-                .iter()
-                .map(|id| available[id].clone())
-                .collect::<Vec<_>>();
             verifier.verify_roots(&provider, &records).await?;
         }
-        for software in &ids {
-            let record = &available[software];
+        for record in &records {
             // Real tracker grant/native-handle verification; no content read or
             // directory discovery is performed by this planner.
             if verifier.is_none() {
                 let pin = service.pin(record.clone()).await?;
                 service.verify_pin(&pin).await?;
             }
-            plans.push(FrozenNativePlan::from_record(id, provider_record, record)?);
+            plans.push(FrozenNativePlan::from_record(id, &provider_record, record)?);
         }
         ensure!(
             !service.inventory_scanning()?,
@@ -509,16 +475,19 @@ impl NativeBatchRuntime {
                 .as_array()
                 .context("Native software snapshot missing")?
                 .iter()
-                .filter(|record| FrozenNativePlan::is_app_candidate(record, &provider))
+                .filter(|record| FrozenNativePlan::is_scope_candidate(record, &provider))
                 .map(|record| dto::id(record, "id"))
                 .collect::<Result<BTreeSet<_>>>()?;
             ensure!(
-                current_ids == ids.iter().map(String::as_str).collect(),
+                current_ids
+                    .into_iter()
+                    .eq(plans.iter().map(|plan| plan.software_id.as_str())),
                 "The native-approved inventory changed; review a new all-app preview"
             );
         }
+        let current = crate::native_plans::GroupSnapshot::new(&current, &provider)?;
         for plan in &plans {
-            plan.verify_snapshot(&current)?;
+            current.verify(plan)?;
         }
         let intent = if params.get("softwareIds").is_some() {
             SelectionIntent::SelectedApps
@@ -528,29 +497,25 @@ impl NativeBatchRuntime {
         let native_store = self.plans.clone();
         let ledger = self.ledger.clone();
         let provider_for_write = provider.clone();
-        tokio::task::spawn_blocking(move || {
-            let frozen = native_store.freeze(id, &provider_for_write, intent, &plans)?;
+        let summary = tokio::task::spawn_blocking(move || {
+            let (frozen, summary) = native_store.freeze(id, &provider_for_write, intent, &plans)?;
             ledger.freeze(frozen)?;
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(summary)
         })
         .await
         .map_err(|_| anyhow::anyhow!("Native batch plan persistence worker failed"))??;
         self.groups
             .lock()
             .map_err(|_| anyhow::anyhow!("Batch state lock failed"))?
-            .insert(
-                id,
-                GroupState {
-                    running: false,
-                    cancelled: Arc::new(AtomicBool::new(false)),
-                    activity: group_activity(id, json!(provider), None),
-                },
-            );
-        self.public_summary(id)
+            .insert(id);
+        Self::describe_summary(summary)
     }
 
     pub fn public_summary(&self, id: Uuid) -> Result<Value> {
-        let mut summary = self.plans.summary(id)?;
+        Self::describe_summary(self.plans.summary(id)?)
+    }
+
+    fn describe_summary(mut summary: Value) -> Result<Value> {
         let count = summary["softwareCount"]
             .as_u64()
             .context("Native batch count missing")?;
@@ -573,7 +538,7 @@ impl NativeBatchRuntime {
             .groups
             .lock()
             .map_err(|_| anyhow::anyhow!("Batch state lock failed"))?
-            .keys()
+            .iter()
             .copied()
             .collect::<Vec<_>>();
         ensure!(
@@ -615,13 +580,7 @@ impl NativeBatchRuntime {
                     );
                 }
             }
-            let live = self
-                .groups
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Batch state lock failed"))?
-                .get(&metadata.plan_set_id)
-                .filter(|group| group.running)
-                .map(|group| group.activity.clone());
+            let live = self.live_activity(metadata.plan_set_id)?;
             let mut activity = if let Some(live) = live {
                 live
             } else {
@@ -647,8 +606,11 @@ impl NativeBatchRuntime {
             activity["batch"]["softwareCount"] = json!(metadata.children.len());
             activity["batch"]["jobCount"] = json!(metadata.job_count);
             activity["batch"]["sourceAppCount"] = json!(apps.len());
-            activity["batch"]["sampleSourceAppIds"] =
-                json!(apps.into_iter().take(16).collect::<Vec<_>>());
+            activity["batch"]["sampleSourceAppIds"] = json!(apps
+                .into_iter()
+                .filter(|id| !id.starts_with("windows-registry:"))
+                .take(16)
+                .collect::<Vec<_>>());
             activity["batch"]["historicalCompleted"] = json!(metadata.completed);
             activity["batch"]["rootDigest"] = json!(metadata.root_digest);
             activity["batch"]["selection"] = json!(metadata.selection);
@@ -690,6 +652,7 @@ impl NativeBatchRuntime {
         let mut cancelled = 0usize;
         let mut interrupted = 0usize;
         let mut completed_known_drained = 0usize;
+        let mut awaiting_finalization = 0usize;
         let mut all_absent = true;
         for page in metadata.children.chunks(MAX_CHILDREN_PER_JOB) {
             let observed = match self
@@ -750,7 +713,7 @@ impl NativeBatchRuntime {
                                 ChildState::Completed if child.completed => {
                                     completed_known_drained += 1
                                 }
-                                ChildState::Completed if !child.completed => unknown += 1,
+                                ChildState::Completed => awaiting_finalization += 1,
                                 ChildState::Failed => failed += 1,
                                 ChildState::Cancelled => cancelled += 1,
                                 ChildState::Interrupted => interrupted += 1,
@@ -796,7 +759,7 @@ impl NativeBatchRuntime {
                 "completed":completed_known_drained,"failed":failed,"cancelled":cancelled,
                 "interrupted":interrupted,"active":active,
                 "notStarted":total-metadata.captured,
-                "unknown":unknown,"awaitingFinalization":metadata.awaiting_finalization,
+                "unknown":unknown,"awaitingFinalization":awaiting_finalization,
                 "reconciliationRequired":metadata.reconciliation_gaps > 0,
                 "reconciliationGapCount":metadata.reconciliation_gaps,
                 "needsNativeReattachment":phase == "needs_native_reattachment",
@@ -816,9 +779,7 @@ impl NativeBatchRuntime {
             "Wait for the native application inventory before approving a batch upload"
         );
         let snapshot = service.snapshot()?;
-        for child in frozen.children() {
-            self.plans.plan(id, child)?.verify_snapshot(&snapshot)?;
-        }
+        self.plans.verify_snapshot(&frozen, &snapshot)?;
         let mut summary = self.public_summary(id)?;
         summary["scopeFingerprint"] = json!(dto::fingerprint(&json!({
             "action":"upload_all","planSetId":id,"rootDigest":frozen.authority_revision,
@@ -843,9 +804,7 @@ impl NativeBatchRuntime {
         );
         let frozen = self.ledger.load(id)?;
         let snapshot = service.snapshot()?;
-        for child in frozen.children() {
-            self.plans.plan(id, child)?.verify_snapshot(&snapshot)?;
-        }
+        self.plans.verify_snapshot(&frozen, &snapshot)?;
         let active = Active::acquire(&service.lifetime, true)?;
         if retry {
             ensure!(
@@ -855,42 +814,16 @@ impl NativeBatchRuntime {
         } else {
             self.plans.admit(&frozen)?;
         }
-        let cancellation = {
-            let mut groups = self
-                .groups
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Batch state lock failed"))?;
-            let group = groups.entry(id).or_insert_with(|| GroupState {
-                running: false,
-                cancelled: Arc::new(AtomicBool::new(false)),
-                activity: group_activity(id, json!(frozen.provider_id), None),
-            });
-            ensure!(
-                !group.running,
-                "This native upload group is already running"
-            );
-            if !retry {
-                ensure!(
-                    !matches!(group.activity["state"].as_str(), Some("completed")),
-                    "This completed group cannot be submitted again; inspect its history"
-                );
-            }
-            group.running = true;
-            group.cancelled.store(false, Ordering::Release);
-            group.activity = group_activity(id, json!(frozen.provider_id), None);
-            group.cancelled.clone()
-        };
-        self.backend
-            .cancellations
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Batch cancellation lock failed"))?
-            .insert(id, cancellation);
         {
             let mut operations = service
                 .operations
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Operation state lock failed"))?;
             if let Some(existing) = operations.get_mut(&id.to_string()) {
+                ensure!(
+                    retry || existing.activity["state"] != "completed",
+                    "This completed group cannot be submitted again; inspect its history"
+                );
                 existing.cancelled = false;
                 existing.activity = group_activity(id, json!(frozen.provider_id), None);
             } else {
@@ -910,48 +843,75 @@ impl NativeBatchRuntime {
             }
         }
         let runtime = self.clone();
-        let task = tokio::spawn(async move {
-            let guard = OperationGuard {
-                active,
-                finalized: false,
-            };
-            runtime.run_group(id, retry, guard).await;
-        });
-        if service.remember_task(task).is_err() {
-            // The admitted group already owns its fixed source IDs. Returning
-            // definitive rejection now could authorize a duplicate submission.
-            service
-                .lifetime
-                .finalization_blocked
-                .store(true, Ordering::Release);
-        }
+        let lifetime = service.lifetime.clone();
+        let accepted = self.backend.operations.spawn(
+            id,
+            async move {
+                // Cancellation must drain the exact child and its receipt handoff
+                // before the source releases this parent lease.
+                let _drain = runtime.backend.operations.finalization_scope(id);
+                let guard = OperationGuard {
+                    active,
+                    finalized: false,
+                };
+                runtime.run_group(frozen, retry, guard).await;
+            },
+            move |_| {
+                lifetime.finalization_blocked.store(true, Ordering::Release);
+            },
+        );
+        ensure!(accepted, "This source group is already running");
         Ok(json!({"operationId":id,"planSetId":id}))
     }
 
-    async fn run_group(self: Arc<Self>, id: Uuid, retry: bool, mut guard: OperationGuard) {
+    async fn run_group(
+        self: Arc<Self>,
+        frozen: FrozenPlanSet,
+        retry: bool,
+        mut guard: OperationGuard,
+    ) {
+        let id = frozen.operation_id;
         let result = async {
-            let _execution = self.backend.enter_explicit_execution(id)?;
-            // This is the only provider-reauthentication entry point. No fresh
-            // child has a retained capture, and UI polling never reaches here.
-            self.backend.reauthenticate_retained(id).await?;
-            if self.backend.cancellation(id)?.load(Ordering::Acquire) {
-                let summary = self.coordinator.cancel(id).await?;
-                self.update_activity(id, &summary)?;
+            if self.backend.operations.cancel_requested(id) {
+                let summary = self.coordinator.cancel(&frozen).await?;
+                self.store_activity(
+                    id,
+                    group_activity(id, json!(frozen.provider_id), Some(&summary)),
+                );
                 return Ok(summary);
             }
-            if retry {
-                self.coordinator.retry(id).await?;
-            }
-            let mut interval = tokio::time::interval(Duration::from_millis(250));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let summary = self.coordinator.drive(id).await?;
-                self.update_activity(id, &summary)?;
-                if !summary.shutdown_blocked {
-                    return Ok::<_, anyhow::Error>(summary);
-                }
-            }
+            let runtime = self.as_ref();
+            let provider = &frozen.provider_id;
+            let summary = self
+                .coordinator
+                .run(
+                    &frozen,
+                    retry,
+                    Some(&self.backend.operations),
+                    |summary, existing| {
+                        runtime
+                            .store_activity(id, group_activity(id, json!(provider), Some(summary)));
+                        let known = summary.unknown == 0;
+                        async move {
+                            if let Some(child) = existing {
+                                if let Some(attempt) = runtime.backend.attempt(child)? {
+                                    runtime.backend.wait_handoff(&attempt).await?;
+                                } else if known {
+                                    runtime.backend.source.wait_stopped(child).await?;
+                                } else {
+                                    bail!("The native source could not confirm child ownership");
+                                }
+                            }
+                            Ok(())
+                        }
+                    },
+                )
+                .await?;
+            self.store_activity(
+                id,
+                group_activity(id, json!(frozen.provider_id), Some(&summary)),
+            );
+            Ok::<_, anyhow::Error>(summary)
         }
         .await;
         match result {
@@ -962,14 +922,20 @@ impl NativeBatchRuntime {
                 // Failed attestation is NOT terminal success/failure of the
                 // native worker. Try every exact source cancellation capability
                 // before deciding that a reconciled gap may release ownership.
-                let drained = self.drain_group(id).await;
-                let had_capture = self.backend.has_captures(id).unwrap_or(true);
+                let drained = match self.backend.cancel_local_flags(id) {
+                    Ok(()) => self.coordinator.drain(&frozen).await,
+                    Err(error) => Err(error),
+                };
                 let gap_persisted = error
                     .downcast_ref::<BatchGapError>()
                     .is_none_or(|gap| gap.baseline_dirty);
-                let safe_gap = drained.is_ok()
-                    && gap_persisted
-                    && self.backend.settle_error_dirty(id).await.is_ok();
+                let settled = if drained.is_ok() && gap_persisted {
+                    self.backend.settle_error_dirty(&frozen).await.ok()
+                } else {
+                    None
+                };
+                let safe_gap = settled.is_some();
+                let had_capture = settled.unwrap_or(true);
                 let activity = json!({
                     "id":id,"kind":"upload","name":"Save approved software group",
                     "state":if safe_gap {if had_capture {"interrupted"} else {"failed"}} else {"running"},
@@ -990,26 +956,18 @@ impl NativeBatchRuntime {
                 }
             }
         }
-        if let Ok(mut groups) = self.groups.lock() {
-            if let Some(group) = groups.get_mut(&id) {
-                group.running = false;
-            }
-        }
     }
 
     pub async fn cancel(&self, id: &str) -> Result<Value> {
         let id = parse_id(id)?;
+        let parent = self.ledger.load(id)?;
+        self.backend.require_admitted(&parent)?;
         // Do this BEFORE waiting on coordinator.serial / metadata preparation.
-        self.ledger.request_cancellation(id)?;
-        if let Ok(mut groups) = self.groups.lock() {
-            if let Some(group) = groups.get_mut(&id) {
-                group.cancelled.store(true, Ordering::Release);
-            }
-        }
         self.backend.cancel_local_flags(id)?;
-        let summary = self.coordinator.cancel(id).await?;
-        self.update_activity(id, &summary)?;
-        self.operation(&id.to_string()).await
+        let summary = self.coordinator.cancel(&parent).await?;
+        let activity = group_activity(id, json!(parent.provider_id), Some(&summary));
+        self.store_activity(id, activity.clone());
+        Ok(activity)
     }
 
     pub async fn operation(&self, id: &str) -> Result<Value> {
@@ -1018,6 +976,9 @@ impl NativeBatchRuntime {
             self.has_batch(&id.to_string()),
             "Unknown native batch group"
         );
+        if let Some(activity) = self.live_activity(id)? {
+            return Ok(activity);
+        }
         if self.plans.admission(id)?.is_none() {
             let summary = self.public_summary(id)?;
             return Ok(json!({
@@ -1027,21 +988,9 @@ impl NativeBatchRuntime {
                 "batch":{"softwareCount":summary["softwareCount"],"previewOnly":true,"closeBlocked":false},
             }));
         }
-        // A live worker owns exact scheduling/finalization. Reading its public
-        // activity does not walk software or acquire provider credentials.
-        if let Some(activity) = self
-            .groups
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Batch state lock failed"))?
-            .get(&id)
-            .filter(|group| group.running)
-            .map(|group| group.activity.clone())
-        {
-            return Ok(activity);
-        }
         let parent = self.ledger.load(id)?;
         let reconciliation = self.backend.reconciliation_status(&parent).await?;
-        let mut activity = match self.coordinator.status(id).await {
+        let mut activity = match self.coordinator.status(&parent).await {
             Ok(summary) => group_activity(id, json!(parent.provider_id), Some(&summary)),
             Err(_) if reconciliation.is_some() => {
                 let mut activity = group_activity(id, json!(parent.provider_id), None);
@@ -1092,8 +1041,8 @@ impl NativeBatchRuntime {
             .context("Empty native capture has no original batch child owner")?;
         self.backend
             .check_child_publication(source_id, attempt.native_plan_id)?;
-        let parent = self.ledger.load(attempt.plan_set_id)?;
-        let child = WorkingNativeBatchBackend::child_for_source(&parent, source_id)?;
+        let parent = &attempt.parent;
+        let child = WorkingNativeBatchBackend::child_for_source(parent, source_id)?;
         let plan = self.plans.plan(parent.operation_id, child)?;
         let capture = self
             .plans
@@ -1107,14 +1056,9 @@ impl NativeBatchRuntime {
         );
         Ok(())
     }
-    pub async fn before_child_finalization(
-        &self,
-        source_id: &str,
-        work: &Value,
-        success: bool,
-    ) -> Result<()> {
+    pub async fn finalize_child(&self, source_id: &str, work: &Value, success: bool) -> Result<()> {
         self.backend
-            .before_child_finalization(parse_id(source_id)?, work, success)
+            .finalize_child(parse_id(source_id)?, work, success)
             .await
     }
     fn service(&self) -> Result<Arc<WorkspaceService>> {
@@ -1122,138 +1066,26 @@ impl NativeBatchRuntime {
             .upgrade()
             .context("Native batch workspace is unavailable")
     }
-    fn update_activity(&self, id: Uuid, summary: &OperationSummary) -> Result<()> {
-        let frozen = self.ledger.load(id)?;
-        self.store_activity(
-            id,
-            group_activity(id, json!(frozen.provider_id), Some(summary)),
-        );
-        Ok(())
+    fn live_activity(&self, id: Uuid) -> Result<Option<Value>> {
+        if !self.backend.operations.is_running(id) {
+            return Ok(None);
+        }
+        Ok(self
+            .service()?
+            .operations
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Operation state lock failed"))?
+            .get(&id.to_string())
+            .map(|operation| operation.activity.clone()))
     }
     fn store_activity(&self, id: Uuid, activity: Value) {
-        if let Ok(mut groups) = self.groups.lock() {
-            if let Some(group) = groups.get_mut(&id) {
-                group.activity = activity.clone();
-            }
-        }
         if let Some(service) = self.service.upgrade() {
             service.patch_operation(&id.to_string(), activity);
         }
     }
-    async fn drain_group(&self, id: Uuid) -> Result<()> {
-        let parent = self.ledger.load(id)?;
-        self.backend.cancel_local_flags(id)?;
-        let mut failed = 0usize;
-        for child in parent.children() {
-            match self.backend.cancel_and_drain(&parent, child).await {
-                Ok(NativeObservation::Absent { .. }) => {}
-                Ok(NativeObservation::Present { status }) if status.terminal_and_drained() => {}
-                _ => failed += 1,
-            }
-        }
-        ensure!(
-            failed == 0,
-            "Some actual source children are still unknown or draining"
-        );
-        Ok(())
-    }
 }
 
 impl WorkingNativeBatchBackend {
-    fn enter_explicit_execution(&self, id: Uuid) -> Result<ExplicitGroupExecution> {
-        let backend = self
-            .weak
-            .upgrade()
-            .context("Native batch backend owner ended")?;
-        let mut active = self
-            .active_group
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Batch execution owner lock failed"))?;
-        ensure!(
-            active.is_none(),
-            "Another native batch group owns execution"
-        );
-        *active = Some(id);
-        Ok(ExplicitGroupExecution { backend, id })
-    }
-
-    fn explicitly_executing(&self, id: Uuid) -> Result<bool> {
-        Ok(*self
-            .active_group
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Batch execution owner lock failed"))?
-            == Some(id))
-    }
-
-    async fn reauthenticate_retained(&self, id: Uuid) -> Result<()> {
-        self.require_ready()?;
-        let parent = self.ledger.load(id)?;
-        self.require_admitted(&parent)?;
-        ensure!(
-            self.explicitly_executing(id)?,
-            "Retained source reauthentication requires explicit native group execution"
-        );
-        for child in parent.children() {
-            if self.cancellation(id)?.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let plan = self.plans.plan(id, child)?;
-            let Some(capture) = self.plans.capture(&plan)? else {
-                continue;
-            };
-            let source = match self
-                .source
-                .reauthenticate_existing(&parent, &plan, &capture)
-                .await
-            {
-                Ok(source)
-                    if source
-                        .validate(&plan, Some(&capture), SourceProofPurpose::Observation)
-                        .is_ok() =>
-                {
-                    source
-                }
-                _ => {
-                    return Err(self
-                        .reconciliation_gap(
-                            &plan,
-                            Some(&capture),
-                            ReconciliationGapKind::SourceAuthentication,
-                            false,
-                        )
-                        .await);
-                }
-            };
-            if self.cancellation(id)?.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            match source.observation {
-                NativeObservation::Absent { .. } => {
-                    return Err(self
-                        .reconciliation_gap(
-                            &plan,
-                            Some(&capture),
-                            ReconciliationGapKind::MissingOriginalWork,
-                            true,
-                        )
-                        .await);
-                }
-                NativeObservation::Unknown { .. } => {
-                    return Err(self
-                        .reconciliation_gap(
-                            &plan,
-                            Some(&capture),
-                            ReconciliationGapKind::SourceAuthentication,
-                            false,
-                        )
-                        .await);
-                }
-                NativeObservation::Present { .. } => {}
-            }
-        }
-        Ok(())
-    }
-
     fn require_ready(&self) -> Result<()> {
         ensure!(
             self.hooks_ready.load(Ordering::Acquire),
@@ -1291,29 +1123,25 @@ impl WorkingNativeBatchBackend {
             .get(&id)
             .cloned())
     }
-    fn cancellation(&self, id: Uuid) -> Result<Arc<AtomicBool>> {
-        let mut flags = self
-            .cancellations
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Batch cancellation lock failed"))?;
-        ensure!(
-            flags.contains_key(&id) || flags.len() < 64,
-            "Too many retained native batch cancellation scopes"
-        );
-        Ok(flags
-            .entry(id)
-            .or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .clone())
+    async fn wait_handoff(&self, attempt: &ChildAttempt) -> Result<()> {
+        let service = self.service()?;
+        loop {
+            let changed = service.lifetime.changed.notified();
+            if !attempt.running.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            changed.await;
+        }
     }
     fn cancel_local_flags(&self, parent: Uuid) -> Result<()> {
-        self.cancellation(parent)?.store(true, Ordering::Release);
+        self.operations.cancel(parent);
         let ids = self
             .attempts
             .lock()
             .map_err(|_| anyhow::anyhow!("Batch child owner lock failed"))?
             .iter()
             .filter(|(_, attempt)| {
-                attempt.plan_set_id == parent && attempt.running.load(Ordering::Acquire)
+                attempt.parent.operation_id == parent && attempt.running.load(Ordering::Acquire)
             })
             .map(|(id, _)| id.to_string())
             .collect::<Vec<_>>();
@@ -1366,13 +1194,13 @@ impl WorkingNativeBatchBackend {
             .context("Source child is not in this frozen group")
     }
 
-    async fn before_child_finalization(&self, id: Uuid, work: &Value, success: bool) -> Result<()> {
+    async fn finalize_child(&self, id: Uuid, work: &Value, success: bool) -> Result<()> {
         self.require_ready()?;
         let attempt = self
             .attempt(id)?
             .context("Native batch finalization owner is missing")?;
-        let parent = self.ledger.load(attempt.plan_set_id)?;
-        let child = Self::child_for_source(&parent, id)?;
+        let parent = &attempt.parent;
+        let child = Self::child_for_source(parent, id)?;
         let plan = self.plans.plan(parent.operation_id, child)?;
         let capture = self
             .plans
@@ -1385,7 +1213,7 @@ impl WorkingNativeBatchBackend {
         if !success {
             return Ok(());
         }
-        if attempt.requires_service_admission.load(Ordering::Acquire) {
+        if attempt.requires_service_admission {
             let admitted_id = self
                 .service()?
                 .operations
@@ -1400,7 +1228,7 @@ impl WorkingNativeBatchBackend {
         }
         let source = match self
             .authenticated(
-                &parent,
+                parent,
                 &plan,
                 Some(&capture),
                 SourceProofPurpose::Observation,
@@ -1437,17 +1265,31 @@ impl WorkingNativeBatchBackend {
                 && receipt["sourceExpectedManifestAuthPreserved"] == true,
             "Actual tracker source receipt did not verify the original work"
         );
-        let digest = native_plans::fingerprint(&json!({
-            "capture":capture.digest()?,"source":source.completion_digest,"receipt":receipt,
+        let capture_digest = capture.digest()?;
+        let tracker_receipt_digest = native_plans::fingerprint(&json!({
+            "capture":capture_digest,"source":source.completion_digest,"receipt":receipt,
         }))?;
-        *attempt
-            .tracker_receipt_digest
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Batch receipt lock failed"))? = Some(digest);
-        *attempt
-            .source_completion
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Batch source proof lock failed"))? = Some(source);
+        let proof = FinalizedNativeChild {
+            source_id: id,
+            native_plan_digest: child.native_plan_digest.clone(),
+            capture_digest,
+            source_proof_digest: source
+                .completion_digest
+                .context("Actual committed source proof missing")?,
+            tracker_receipt_digest,
+            generation: capture.generation,
+        };
+        self.service()?.finalize_work(work, true).await?;
+        if self.plans.finalize(&plan, &proof).is_err() {
+            return Err(self
+                .reconciliation_gap(
+                    &plan,
+                    Some(&capture),
+                    ReconciliationGapKind::TrackerFinalization,
+                    true,
+                )
+                .await);
+        }
         Ok(())
     }
 
@@ -1521,9 +1363,10 @@ impl WorkingNativeBatchBackend {
 
     fn install_attempt(
         &self,
+        parent: &FrozenPlanSet,
         plan: &FrozenNativePlan,
         guard: PublicationGuard,
-        recovered: Option<Value>,
+        requires_service_admission: bool,
     ) -> Result<Arc<ChildAttempt>> {
         let mut attempts = self
             .attempts
@@ -1543,14 +1386,11 @@ impl WorkingNativeBatchBackend {
             "Native batch child-owner budget is full"
         );
         let attempt = Arc::new(ChildAttempt {
-            plan_set_id: plan.plan_set_id,
+            parent: parent.clone(),
             native_plan_id: plan.native_plan_id,
             guard,
             running: AtomicBool::new(false),
-            requires_service_admission: AtomicBool::new(false),
-            source_completion: Mutex::new(None),
-            tracker_receipt_digest: Mutex::new(None),
-            recovered_work: Mutex::new(recovered),
+            requires_service_admission,
         });
         attempts.insert(plan.source_id, attempt.clone());
         Ok(attempt)
@@ -1563,26 +1403,20 @@ impl WorkingNativeBatchBackend {
         work: Value,
         guard: PublicationGuard,
         retry: bool,
-    ) -> Result<Uuid> {
+    ) -> Result<ChildDispatch> {
         self.require_ready()?;
         (guard)()?;
         let service = self.service()?;
-        let capture = self
-            .plans
-            .capture(plan)?
-            .context("Executed capture was not durably bound before admission")?;
-        ensure!(
-            capture.matches_work(plan, &work)?,
-            "Executed capture was not durably bound before admission"
-        );
-        let attempt = self.install_attempt(plan, guard, None)?;
+        let attempt = self.install_attempt(parent, plan, guard, true)?;
         let active = Active::acquire(&service.lifetime, false)?; // group owns admission
         let id = plan.source_id.to_string();
-        let params = json!({
+        let mut params = json!({
             "softwareId":plan.software_id,"providerId":plan.provider_id,
             "_nativeBatchPlanId":plan.native_plan_id.to_string(),
-            "_nativeRetryPolicy":plan.retry_storage_policy,
         });
+        if let Some(policy) = &plan.retry_storage_policy {
+            params["_nativeRetryPolicy"] = policy.clone();
+        }
         let scope = service.source_scope(&params)?;
         let retry_plan = RetryPlan {
             action: "upload".into(),
@@ -1616,158 +1450,43 @@ impl WorkingNativeBatchBackend {
                 retry: None,
             },
         )?;
-        let backend = self
-            .weak
-            .upgrade()
-            .context("Native batch backend owner ended")?;
-        let parent = parent.clone();
-        let native = plan.clone();
-        let worker_service = service.clone();
-        let source_id = plan.source_id;
-        attempt
-            .requires_service_admission
-            .store(true, Ordering::Release);
         attempt.running.store(true, Ordering::Release);
-        let task = tokio::spawn(async move {
-            let operation_guard = OperationGuard {
-                active,
-                finalized: false,
-            };
-            worker_service
-                .clone()
-                .run_transfer(
-                    &id,
-                    retry_plan,
-                    Some(work),
-                    retry.then(|| id.clone()),
-                    operation_guard,
-                )
-                .await;
-            // Only now has actual run_transfer returned from durable tracker
-            // finalization. A source terminal row by itself was not enough.
-            let finished = backend
-                .record_worker_finalization(&parent, &native, &attempt)
-                .await;
-            if finished.is_err() {
-                let captured = backend.plans.capture(&native).ok().flatten();
-                let known_drained = backend
-                    .authenticated(
-                        &parent,
-                        &native,
-                        captured.as_ref(),
-                        SourceProofPurpose::Cancellation,
-                    )
-                    .await
-                    .is_ok_and(|source| match source.observation {
-                        NativeObservation::Absent { .. } => true,
-                        NativeObservation::Present { status } => status.terminal_and_drained(),
-                        NativeObservation::Unknown { .. } => false,
-                    });
-                let capture = backend.plans.capture(&native).ok().flatten();
-                let _ = backend
-                    .reconciliation_gap(
-                        &native,
-                        capture.as_ref(),
-                        ReconciliationGapKind::TrackerFinalization,
-                        known_drained,
+        let lease = AttemptLease(attempt, service.clone());
+        Ok((
+            plan.source_id,
+            Box::pin(async move {
+                let _lease = lease;
+                let operation_guard = OperationGuard {
+                    active,
+                    finalized: false,
+                };
+                service
+                    .run_transfer(
+                        &id,
+                        retry_plan,
+                        Some(work),
+                        retry.then(|| id.clone()),
+                        operation_guard,
                     )
                     .await;
-            }
-            attempt.running.store(false, Ordering::Release);
-        });
-        if service.remember_task(task).is_err() {
-            // Work was accepted and owns its fixed ID/active guard. Never report
-            // definitive rejection after spawning or allocate a replacement ID.
-            service
-                .lifetime
-                .finalization_blocked
-                .store(true, Ordering::Release);
-        }
-        Ok(source_id)
+            }),
+        ))
     }
 
-    async fn record_worker_finalization(
-        &self,
-        _parent: &FrozenPlanSet,
-        plan: &FrozenNativePlan,
-        attempt: &ChildAttempt,
-    ) -> Result<()> {
-        let service = self.service()?;
-        let activity = service
-            .operations
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Operation state lock failed"))?
-            .get(&plan.source_id.to_string())
-            .map(|operation| operation.activity.clone())
-            .context("Actual service child finalization activity is missing")?;
-        if activity["state"] != "completed" || activity["phase"] != "finalized" {
-            // A failed/cancelled child has no successful baseline marker.
-            return Ok(());
-        }
-        ensure!(
-            !service
-                .lifetime
-                .finalization_blocked
-                .load(Ordering::Acquire),
-            "Actual tracker durable finalization is unresolved"
-        );
-        let source = attempt
-            .source_completion
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Batch source proof lock failed"))?
-            .clone()
-            .context("The actual source was not authenticated before tracker finalization")?;
-        let receipt = attempt
-            .tracker_receipt_digest
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Batch receipt lock failed"))?
-            .clone()
-            .context("Actual tracker receipt proof is missing")?;
-        let capture = self
-            .plans
-            .capture(plan)?
-            .context("Original source capture binding disappeared")?;
-        source.validate(plan, Some(&capture), SourceProofPurpose::Observation)?;
-        ensure!(
-            matches!(&source.observation,NativeObservation::Present {status}
-            if status.state==ChildState::Completed && !status.worker_running),
-            "Source finalization was not real joined completion"
-        );
-        self.plans.finalize(
-            plan,
-            &FinalizedNativeChild {
-                source_id: plan.source_id,
-                native_plan_digest: plan.digest()?,
-                capture_digest: capture.digest()?,
-                source_proof_digest: source
-                    .completion_digest
-                    .context("Actual source committed result proof missing")?,
-                tracker_receipt_digest: receipt,
-                generation: capture.generation,
-            },
-        )
-    }
-    fn has_captures(&self, id: Uuid) -> Result<bool> {
-        let parent = self.ledger.load(id)?;
-        for child in parent.children() {
-            if self.plans.capture(&self.plans.plan(id, child)?)?.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-    async fn settle_error_dirty(&self, id: Uuid) -> Result<()> {
-        let parent = self.ledger.load(id)?;
+    async fn settle_error_dirty(&self, parent: &FrozenPlanSet) -> Result<bool> {
+        let id = parent.operation_id;
+        let mut had_capture = false;
         for child in parent.children() {
             let plan = self.plans.plan(id, child)?;
-            if self.plans.finalization(&plan)?.is_some()
-                && self.plans.reconciliation(&plan)?.is_none()
-            {
-                continue;
-            }
             let Some(capture) = self.plans.capture(&plan)? else {
                 continue;
             };
+            had_capture = true;
+            if self.plans.finalization(&plan)?.is_some()
+                && self.plans.reconciliation(id, child)?.is_none()
+            {
+                continue;
+            }
             let receipt = self
                 .recovery
                 .mark_unknown_dirty(
@@ -1786,26 +1505,18 @@ impl WorkingNativeBatchBackend {
                 &plan,
                 &ReconciliationGap {
                     source_id: plan.source_id,
-                    native_plan_digest: plan.digest()?,
+                    native_plan_digest: child.native_plan_digest.clone(),
                     kind: ReconciliationGapKind::TrackerFinalization,
                     baseline_marked_dirty: true,
                     source_known_drained: true,
                 },
             )?;
         }
-        Ok(())
+        Ok(had_capture)
     }
 
     async fn reconciliation_status(&self, parent: &FrozenPlanSet) -> Result<Option<(usize, bool)>> {
-        let mut count = 0usize;
-        let mut settled = true;
-        for child in parent.children() {
-            let plan = self.plans.plan(parent.operation_id, child)?;
-            if let Some(gap) = self.plans.reconciliation(&plan)? {
-                count += 1;
-                settled &= gap.baseline_marked_dirty && gap.source_known_drained;
-            }
-        }
+        let (count, mut settled) = self.plans.group_reconciliation(parent)?;
         if count == 0 {
             return Ok(None);
         }
@@ -1842,11 +1553,12 @@ impl WorkingNativeBatchBackend {
     }
 }
 
-impl NativeOperationBackend for WorkingNativeBatchBackend {
-    fn publication_guard<'a>(
+impl WorkingNativeBatchBackend {
+    fn scoped_guard<'a>(
         &'a self,
         parent: &'a FrozenPlanSet,
         child: &'a FrozenChildPlan,
+        completed: bool,
     ) -> OperationFuture<'a, PublicationGuard> {
         Box::pin(async move {
             self.require_ready()?;
@@ -1855,16 +1567,21 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
             native.verify_snapshot(&service.snapshot()?)?;
             let pin = service.pin(native.registration_record()).await?;
             service.verify_pin(&pin).await?;
-            let cancelled = self.cancellation(parent.operation_id)?;
-            let ledger = self.ledger.clone();
+            // Bind the callback to this execution, even if a later explicit
+            // retry reuses the same durable parent ID.
+            let cancellation = self.operations.cancellation_receiver(parent.operation_id);
+            ensure!(
+                completed || cancellation.is_some(),
+                "Native group execution ended"
+            );
             let weak = Arc::downgrade(&service);
-            let plan_id = parent.operation_id;
             let guard: PublicationGuard = Arc::new(move || {
                 ensure!(
-                    !cancelled.load(Ordering::Acquire),
+                    cancellation
+                        .as_ref()
+                        .is_none_or(|signal| !*signal.borrow() && signal.has_changed().is_ok()),
                     "The native upload group was cancelled"
                 );
-                ledger.ensure_not_cancelled(plan_id)?;
                 let service = weak.upgrade().context("Native group service ended")?;
                 native.verify_snapshot(&service.snapshot()?)?;
                 pin.verify()?;
@@ -1877,13 +1594,26 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
             Ok(guard)
         })
     }
+}
+
+impl NativeOperationBackend for WorkingNativeBatchBackend {
+    fn publication_guard<'a>(
+        &'a self,
+        parent: &'a FrozenPlanSet,
+        child: &'a FrozenChildPlan,
+    ) -> OperationFuture<'a, PublicationGuard> {
+        self.scoped_guard(parent, child, false)
+    }
     fn observe<'a>(
         &'a self,
         parent: &'a FrozenPlanSet,
         children: &'a [FrozenChildPlan],
+        starting: bool,
     ) -> OperationFuture<'a, Vec<NativeObservation>> {
         Box::pin(async move {
             self.require_ready()?;
+            self.require_admitted(parent)?;
+            let explicit = starting && self.operations.is_running(parent.operation_id);
             ensure!(
                 !children.is_empty() && children.len() <= MAX_CHILDREN_PER_JOB,
                 "Native batch observation pages contain 1–128 exact children"
@@ -1896,18 +1626,50 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                 let local_running = attempt
                     .as_ref()
                     .is_some_and(|attempt| attempt.running.load(Ordering::Acquire));
-                let source = match self
-                    .authenticated(
-                        parent,
-                        &plan,
-                        capture.as_ref(),
-                        SourceProofPurpose::Observation,
-                    )
-                    .await
-                {
+                // Reuse the explicit reattachment proof as the first observation.
+                // Status, cancellation and fresh admissions never fetch access.
+                let retained = capture
+                    .as_ref()
+                    .filter(|_| explicit && !self.operations.cancel_requested(parent.operation_id));
+                let result = match retained {
+                    Some(binding) => {
+                        self.source
+                            .reauthenticate_existing(parent, &plan, binding)
+                            .await
+                    }
+                    None => {
+                        self.source
+                            .authenticate(
+                                parent,
+                                &plan,
+                                capture.as_ref(),
+                                SourceProofPurpose::Observation,
+                            )
+                            .await
+                    }
+                }
+                .and_then(|source| {
+                    source.validate(&plan, capture.as_ref(), SourceProofPurpose::Observation)?;
+                    Ok(source)
+                });
+                let source = match result {
+                    Err(_)
+                    | Ok(VerifiedSourceOperation {
+                        observation: NativeObservation::Unknown { .. },
+                        ..
+                    }) if retained.is_some() => {
+                        return Err(self
+                            .reconciliation_gap(
+                                &plan,
+                                capture.as_ref(),
+                                ReconciliationGapKind::SourceAuthentication,
+                                false,
+                            )
+                            .await);
+                    }
                     Ok(source) => source,
                     Err(_) => {
-                        if self.explicitly_executing(parent.operation_id)?
+                        if self.operations.is_running(parent.operation_id)
                             && !local_running
                             && capture.is_some()
                             && self.plans.finalization(&plan)?.is_none()
@@ -1942,6 +1704,24 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                         continue;
                     }
                 };
+                // One desktop acknowledgement, matched directly to the source
+                // commit. A missing/regressed source can never authorize replay.
+                let finalized =
+                    if local_running {
+                        false
+                    } else if let Some(proof) = self.plans.finalization(&plan)? {
+                        ensure!(
+                        matches!(&source.observation, NativeObservation::Present { status }
+                            if status.state == ChildState::Completed && !status.worker_running)
+                            && source.completion_digest.as_ref() == Some(&proof.source_proof_digest)
+                            && source.capture_digest.as_ref() == Some(&proof.capture_digest)
+                            && capture.as_ref().is_some_and(|c| c.generation == proof.generation),
+                        "Authenticated source result differs from the durable tracker finalization"
+                    );
+                        true
+                    } else {
+                        false
+                    };
                 let observation = match source.observation {
                     NativeObservation::Absent { .. } if local_running => {
                         // Accepted local preparation/admission handoff, not a
@@ -1951,7 +1731,7 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                         }
                     }
                     NativeObservation::Absent { .. } if capture.is_some() => {
-                        if !self.explicitly_executing(parent.operation_id)? {
+                        if !self.operations.is_running(parent.operation_id) {
                             observations.push(NativeObservation::Unknown {
                                 source_id: child.source_id,
                             });
@@ -1967,6 +1747,7 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                             .await);
                     }
                     NativeObservation::Present { mut status } => {
+                        status.finalized = finalized;
                         if local_running {
                             status.worker_running = true;
                         }
@@ -1984,7 +1765,7 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
         parent: &'a FrozenPlanSet,
         child: &'a FrozenChildPlan,
         guard: PublicationGuard,
-    ) -> OperationFuture<'a, Uuid> {
+    ) -> OperationFuture<'a, ChildDispatch> {
         Box::pin(async move {
             self.require_ready()?;
             guard()?;
@@ -2008,7 +1789,6 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                     .await);
             }
             let service = self.service()?;
-            plan.verify_snapshot(&service.snapshot()?)?;
             service.engine_call("preflight", None, json!({})).await?;
             // Only first execution may freeze current file metadata, within the
             // exact already-approved whole root set. No file IDs cross IPC.
@@ -2017,6 +1797,7 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                     "prepare_upload_scope",
                     json!({
                         "softwareId":plan.software_id,"providerId":plan.provider_id,
+                        "_freshUpload":plan.retry_storage_policy.is_none(),
                     }),
                 )
                 .await?;
@@ -2039,7 +1820,6 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
             };
             let prepared = (|| -> Result<FrozenCaptureBinding> {
                 guard()?;
-                plan.verify_snapshot(&service.snapshot()?)?;
                 binding
             })();
             let capture = match prepared {
@@ -2066,47 +1846,14 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
             self.launch(parent, &plan, work, guard, false)
         })
     }
-    fn reattach<'a>(
-        &'a self,
-        parent: &'a FrozenPlanSet,
-        child: &'a FrozenChildPlan,
-        guard: PublicationGuard,
-    ) -> OperationFuture<'a, ()> {
-        Box::pin(async move {
-            self.require_ready()?;
-            guard()?;
-            let plan = self.plans.plan(parent.operation_id, child)?;
-            let capture = self
-                .plans
-                .capture(&plan)?
-                .context("Original native capture is unavailable")?;
-            let source = self
-                .authenticated(
-                    parent,
-                    &plan,
-                    Some(&capture),
-                    SourceProofPurpose::Observation,
-                )
-                .await?;
-            ensure!(
-                matches!(&source.observation,NativeObservation::Present {status}
-                if !status.worker_running && status.state!=ChildState::Completed),
-                "A running/completed source child cannot start a replacement attempt"
-            );
-            let work = self
-                .prepare_original_or_fail(parent, &plan, &capture, &source, guard.clone())
-                .await?;
-            self.install_attempt(&plan, guard, Some(work))?;
-            Ok(())
-        })
-    }
     fn retry<'a>(
         &'a self,
         parent: &'a FrozenPlanSet,
         child: &'a FrozenChildPlan,
         guard: PublicationGuard,
-    ) -> OperationFuture<'a, Uuid> {
+    ) -> OperationFuture<'a, ChildDispatch> {
         Box::pin(async move {
+            self.require_ready()?;
             guard()?;
             let plan = self.plans.plan(parent.operation_id, child)?;
             let capture = self
@@ -2126,19 +1873,9 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                 if status.state.retryable() && !status.worker_running),
                 "Retry requires the same authenticated failed/interrupted source child"
             );
-            let attempt = self
-                .attempt(child.source_id)?
-                .context("Original source work was not reattached")?;
-            let work = attempt
-                .recovered_work
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Recovered capture lock failed"))?
-                .take()
-                .context("Original source retry intent was already spent")?;
-            ensure!(
-                capture.matches_work(&plan, &work)?,
-                "Native retry cannot widen captured selection"
-            );
+            let work = self
+                .prepare_original_or_fail(parent, &plan, &capture, &source, guard.clone())
+                .await?;
             self.launch(parent, &plan, work, guard, true)
         })
     }
@@ -2167,39 +1904,41 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                     SourceProofPurpose::Cancellation,
                 )
                 .await?;
-            if matches!(first.observation,NativeObservation::Present {ref status} if status.worker_running)
+            let running = matches!(&first.observation, NativeObservation::Present { status } if status.worker_running);
+            let attempt = self.attempt(child.source_id)?;
+            if !running
+                && !attempt
+                    .as_ref()
+                    .is_some_and(|attempt| attempt.running.load(Ordering::Acquire))
             {
+                return Ok(first.observation);
+            }
+            if running {
                 // Failed cancellation RPC is not a completion signal; keep
                 // observing the actual native owner until it really drains.
                 let _ = service
                     .engine_call("cancel", None, json!({"operationId":child.source_id}))
                     .await;
             }
-            let mut interval = tokio::time::interval(Duration::from_millis(25));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             tokio::time::timeout(Duration::from_secs(120), async {
-                loop {
-                    interval.tick().await;
-                    let source = self
-                        .authenticated(
-                            parent,
-                            &plan,
-                            capture.as_ref(),
-                            SourceProofPurpose::Cancellation,
-                        )
-                        .await?;
-                    let local = self
-                        .attempt(child.source_id)?
-                        .is_some_and(|attempt| attempt.running.load(Ordering::Acquire));
-                    let drained = match &source.observation {
-                        NativeObservation::Absent { .. } => true,
-                        NativeObservation::Present { status } => status.terminal_and_drained(),
-                        NativeObservation::Unknown { .. } => false,
-                    };
-                    if drained && !local {
-                        return Ok::<_, anyhow::Error>(source.observation);
-                    }
+                // Source running leases outlive terminal rows. Wait on the
+                // source owner, then on the host's local receipt handoff.
+                if running {
+                    self.source.wait_stopped(child.source_id).await?;
                 }
+                if let Some(attempt) = attempt {
+                    self.wait_handoff(&attempt).await?;
+                }
+                Ok::<_, anyhow::Error>(
+                    self.authenticated(
+                        parent,
+                        &plan,
+                        capture.as_ref(),
+                        SourceProofPurpose::Cancellation,
+                    )
+                    .await?
+                    .observation,
+                )
             })
             .await
             .context("Actual source cancellation is still draining; retain native ownership")?
@@ -2209,7 +1948,7 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
         &'a self,
         parent: &'a FrozenPlanSet,
         child: &'a FrozenChildPlan,
-    ) -> OperationFuture<'a, CompletionReceipt> {
+    ) -> OperationFuture<'a, ()> {
         Box::pin(async move {
             let plan = self.plans.plan(parent.operation_id, child)?;
             let capture = self
@@ -2229,44 +1968,24 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                 if status.state==ChildState::Completed && !status.worker_running),
                 "Actual source operation is not authenticated durable joined completion"
             );
-            if self.plans.finalization(&plan)?.is_none() {
+            let Some(finalized) = self.plans.finalization(&plan)? else {
                 // No source resubmission, even if its tracker work was lost.
                 // Native recovery must reinstall ONLY the original receipt.
-                let guard = self.publication_guard(parent, child).await?;
+                let _scope = self
+                    .operations
+                    .child_scope(parent.operation_id, child.source_id);
+                let guard = self.scoped_guard(parent, child, true).await?;
                 let work = self
                     .prepare_original_or_fail(parent, &plan, &capture, &source, guard.clone())
                     .await?;
-                let attempt = self.install_attempt(&plan, guard, None)?;
+                let attempt = self.install_attempt(parent, &plan, guard, false)?;
                 attempt.running.store(true, Ordering::Release);
-                let service = self.service()?;
-                let recovered = async {
-                    self.before_child_finalization(child.source_id, &work, true)
-                        .await?;
-                    service.finalize_work(&work, true).await?;
-                    let receipt = attempt
-                        .tracker_receipt_digest
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("Native receipt lock failed"))?
-                        .clone()
-                        .context("Recovered actual tracker receipt proof missing")?;
-                    self.plans.finalize(
-                        &plan,
-                        &FinalizedNativeChild {
-                            source_id: plan.source_id,
-                            native_plan_digest: plan.digest()?,
-                            capture_digest: capture.digest()?,
-                            source_proof_digest: source
-                                .completion_digest
-                                .clone()
-                                .context("Actual committed source proof missing")?,
-                            tracker_receipt_digest: receipt,
-                            generation: capture.generation,
-                        },
-                    )
-                }
-                .await;
-                attempt.running.store(false, Ordering::Release);
-                if recovered.is_err() {
+                let _lease = AttemptLease(attempt, self.service()?);
+                let recovered = self.finalize_child(child.source_id, &work, true).await;
+                if let Err(error) = recovered {
+                    if error.is::<BatchGapError>() {
+                        return Err(error);
+                    }
                     return Err(self
                         .reconciliation_gap(
                             &plan,
@@ -2276,11 +1995,8 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                         )
                         .await);
                 }
-            }
-            let finalized = self
-                .plans
-                .finalization(&plan)?
-                .context("Actual tracker finalization marker missing")?;
+                return Ok(());
+            };
             ensure!(
                 finalized.capture_digest == capture.digest()?
                     && finalized.source_proof_digest
@@ -2290,11 +2006,7 @@ impl NativeOperationBackend for WorkingNativeBatchBackend {
                     && finalized.generation == capture.generation,
                 "Authenticated source result differs from the durable tracker finalization"
             );
-            Ok(CompletionReceipt {
-                source_id: child.source_id,
-                native_plan_digest: child.native_plan_digest.clone(),
-                receipt_digest: native_plans::fingerprint(&serde_json::to_value(finalized)?)?,
-            })
+            Ok(())
         })
     }
 }

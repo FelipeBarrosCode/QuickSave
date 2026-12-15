@@ -5,6 +5,25 @@ running natively**, not a replacement folder copier or a UI over planned
 capabilities. The local-only preview and workspace-v2 checkpoint are historical
 increments, not completion of this scope.
 
+## Architecture replacement directive — December 2026
+
+No Land is the implementation authority, not merely a format or algorithm
+reference. Replace QuickSave's competing implementations as a whole with reused
+No Land code. Preserve the source pipeline's execution order, optimizations,
+concurrency, database model and durability boundaries. Retain adaptations only
+where the host OS requires them, plus the desktop presentation/integration
+boundary.
+
+This applies across discovery/indexing, capture/upload, provider transfer,
+restore, deletion, scheduling and operation lifecycle. Removing individual
+checks from a duplicated QuickSave pipeline does not satisfy this directive.
+When a source implementation is connected, remove its superseded QuickSave
+implementation, callers and dependencies rather than maintaining two paths.
+Record source revision and actual OS differences for derived code.
+
+The reference checkout is read-only. Reuse belongs in `shared-storage/` and
+necessary native adapters; existing source snapshots must not be modified.
+
 ## User requirements
 
 - Overview, Backup and Restore are the only navigation pages.
@@ -50,6 +69,24 @@ Keep the source's FastCDC/BLAKE3, deduplication and unchanged-file/chunk reuse,
 zstd packs, bounded adaptive provider concurrency, immutable batch/staged metadata
 publication, selective pack retrieval, ordered streaming assembly, bounded
 hashers/handles, overlapped verified flush/publication and resumable journals.
+
+### Fresh-start upload policy (December 2026 user revision)
+
+New QuickSave uploads start a new operation from the current approved selection
+after failure. They do not resume the failed operation's capture. Intermediate
+capture checkpoints may remain process-local under an authenticated restart-only
+policy, while artifact ownership, deletion intents, transfer admission, verified
+upload receipts and final publication boundaries remain durable. Batch payload
+retirement is allowed only after all members have exact native release permits.
+Retain historical resumable readers for existing records; never silently convert
+one policy into the other. The UI offers fresh uploads rather than original
+operation/batch retry. Completion verification and explicit restore recovery are
+separate actions.
+
+Transient immutable pack transfers may retry the same sealed bytes within the
+current operation, bounded to three total attempts and only after definitive job
+termination. Ambiguous submissions/status, authentication errors and immutable
+conflicts must not trigger another upload job.
 
 Do not introduce full content scans on UI refresh/status polling, duplicate
 whole-tree hashing in each adapter, one config/vault call per chunk, serial

@@ -40,6 +40,15 @@ use quicksave_state::WorkspaceStore;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+fn child_state(item: &Value) -> Result<ChildState> {
+    serde::Deserialize::deserialize(
+        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(dto::text(
+            item, "state", 32,
+        )?),
+    )
+    .map_err(|_| anyhow::anyhow!("Actual source returned an unsupported native state"))
+}
+
 pub struct NativeBatchAdapters {
     store: WorkspaceStore,
     engine: Arc<NativeEngine>,
@@ -74,7 +83,7 @@ impl NativeBatchAdapters {
         Box::pin(async move {
             self.require_supported()?;
             let binding = source_binding(parent, plan, Some(capture))?;
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 // Retained in-process ownership or authenticated completion
                 // caches need no second vault lookup. Authoritative absence
@@ -113,7 +122,7 @@ impl NativeBatchAdapters {
                     .await?;
                 verified_projection(&raw, plan, Some(capture), SourceProofPurpose::Observation)
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = binding;
                 bail!("Actual batch source attestation is not implemented for this platform")
@@ -123,6 +132,17 @@ impl NativeBatchAdapters {
 }
 
 impl BatchSourceVerifier for NativeBatchAdapters {
+    fn operation_manager(&self) -> quicksave_noland::OperationManager {
+        self.engine.operation_manager()
+    }
+    #[cfg(any(unix, windows))]
+    fn wait_stopped(&self, id: uuid::Uuid) -> NativeFuture<'_, ()> {
+        Box::pin(async move {
+            self.engine.wait_stopped(id).await;
+            Ok(())
+        })
+    }
+
     fn history_owners<'a>(
         &'a self,
         plan_set_id: uuid::Uuid,
@@ -136,7 +156,7 @@ impl BatchSourceVerifier for NativeBatchAdapters {
                 !children.is_empty() && children.len() <= 128,
                 "Native history ownership pages contain 1–128 exact children"
             );
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let keys = json!(children
                     .iter()
@@ -182,16 +202,7 @@ impl BatchSourceVerifier for NativeBatchAdapters {
                                 source_id: child.source_id,
                             }),
                             "present" => {
-                                let state = match dto::text(item, "state", 32)? {
-                                    "queued" => ChildState::Queued,
-                                    "running" => ChildState::Running,
-                                    "completed" => ChildState::Completed,
-                                    "failed" => ChildState::Failed,
-                                    "cancelled" => ChildState::Cancelled,
-                                    "interrupted" => ChildState::Interrupted,
-                                    "unknown" => ChildState::Unknown,
-                                    _ => bail!("Native history source state is unsupported"),
-                                };
+                                let state = child_state(item)?;
                                 let worker_running = item["workerRunning"]
                                     .as_bool()
                                     .context("Native history worker ownership is unavailable")?;
@@ -226,6 +237,7 @@ impl BatchSourceVerifier for NativeBatchAdapters {
                                 // creates NO VerifiedSourceOperation/receipt/hash.
                                 Ok(NativeObservation::Present {
                                     status: NativeChildStatus {
+                                        finalized: false,
                                         source_id: child.source_id,
                                         state,
                                         worker_running,
@@ -238,7 +250,7 @@ impl BatchSourceVerifier for NativeBatchAdapters {
                     })
                     .collect()
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (plan_set_id, root_digest, children);
                 bail!("Native history source ownership is unsupported on this platform")
@@ -255,11 +267,11 @@ impl BatchSourceVerifier for NativeBatchAdapters {
         NativeBatchAdapters::reauthenticate_existing(self, parent, plan, capture)
     }
     fn require_supported(&self) -> Result<()> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.engine.batch_source_verification_supported()
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             bail!("Actual batch source attestation is not implemented for this platform")
         }
@@ -275,7 +287,7 @@ impl BatchSourceVerifier for NativeBatchAdapters {
         Box::pin(async move {
             self.require_supported()?;
             let binding = source_binding(parent, plan, capture)?;
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let purpose_name = match purpose {
                     SourceProofPurpose::Observation => "observation",
@@ -289,7 +301,7 @@ impl BatchSourceVerifier for NativeBatchAdapters {
                     .await?;
                 verified_projection(&raw, plan, capture, purpose)
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 let _ = (binding, purpose);
                 bail!("Actual batch source attestation is not implemented for this platform")
@@ -308,6 +320,7 @@ impl BatchRecovery for NativeBatchAdapters {
         guard: PublishGuard,
     ) -> NativeFuture<'a, Value> {
         Box::pin(async move {
+            #[cfg(unix)]
             let binding = source_binding(parent, plan, Some(capture))?;
             (guard)()?;
             ensure!(
@@ -326,7 +339,7 @@ impl BatchRecovery for NativeBatchAdapters {
                 }
                 _ => bail!("Original source worker is absent, unknown, or still running/draining"),
             };
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let tracking = self.tracking.clone();
                 let record = plan.registration_record();
@@ -344,13 +357,15 @@ impl BatchRecovery for NativeBatchAdapters {
                     })??;
                 original.revalidate()?;
                 let work = original.work()?;
+                #[cfg(unix)]
                 let header = original.header()?;
                 dto::bounded(&work, dto::MAX_WORK_BYTES)?;
                 ensure!(
-                    FrozenCaptureBinding::from_work(plan, &work)? == *capture,
+                    capture.matches_work(plan, &work)?,
                     "Recovered Tracker work is not the original signed batch capture"
                 );
                 let receipt_seal = original.accepted_receipt()?;
+                #[cfg(unix)]
                 let pending_capture = receipt_seal.is_none();
                 if let Some(seal) = &receipt_seal {
                     ensure!(
@@ -370,6 +385,7 @@ impl BatchRecovery for NativeBatchAdapters {
                         "Original work is not awaiting its first native receipt"
                     );
                 }
+                #[cfg(unix)]
                 let controller = Arc::new(OriginalRecoveryController::new(
                     self.tracking.clone(),
                     self.engine.clone(),
@@ -394,38 +410,68 @@ impl BatchRecovery for NativeBatchAdapters {
                 .await
                 .map_err(|_| anyhow::anyhow!("Original capture private access worker failed"))??;
                 (guard)()?;
-                let result = self
-                    .engine
-                    .recover_original_capture(
-                        access,
-                        json!({
-                            "binding":binding,"work":work,
-                            "frozenWork":header["frameReference"],
-                            "captureReceipt":receipt_seal,
-                        }),
-                        guard.clone(),
-                        controller,
+                #[cfg(windows)]
+                {
+                    ensure!(
+                        completed,
+                        "Start a fresh upload from the current approved selection"
+                    );
+                    let _ = parent;
+                    let seal =
+                        receipt_seal.context("Original Windows capture receipt is missing")?;
+                    let receipt = self
+                        .engine
+                        .recover_completed_capture_guarded(
+                            access,
+                            plan.source_id,
+                            original.clone(),
+                            guard.clone(),
+                        )
+                        .await?;
+                    crate::windows_retry::attach_completed(
+                        self.tracking.clone(),
+                        original,
+                        receipt,
+                        seal,
+                        plan.source_id,
                     )
                     .await?;
-                ensure!(
-                    result["sourceOperationId"] == plan.source_id.to_string()
-                        && result["workId"] == capture.work_id
-                        && result["sourceAlreadyCompleted"] == completed
-                        && if pending_capture {
-                            result["pendingCaptureReattached"] == true
-                        } else {
-                            result["originalReceiptReattached"] == true
-                        },
-                    "Actual source did not reattach the original native capture owner"
-                );
+                }
+                #[cfg(unix)]
+                {
+                    let result = self
+                        .engine
+                        .recover_original_capture(
+                            access,
+                            json!({
+                                "binding":binding,"work":work,
+                                "frozenWork":header["frameReference"],
+                                "captureReceipt":receipt_seal,
+                            }),
+                            guard.clone(),
+                            controller,
+                        )
+                        .await?;
+                    ensure!(
+                        result["sourceOperationId"] == plan.source_id.to_string()
+                            && result["workId"] == capture.work_id
+                            && result["sourceAlreadyCompleted"] == completed
+                            && if pending_capture {
+                                result["pendingCaptureReattached"] == true
+                            } else {
+                                result["originalReceiptReattached"] == true
+                            },
+                        "Actual source did not reattach the original native capture owner"
+                    );
+                }
                 (guard)()?;
                 // Same original request, including work ID/generation, exact
                 // IDs, roots/metadata scope and original full-scope grants.
                 Ok(work)
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
-                let _ = (binding, completed);
+                let _ = (parent, completed);
                 bail!("Original native source capture recovery is unsupported on this platform")
             }
         })
@@ -822,7 +868,6 @@ fn source_binding(
     plan: &FrozenNativePlan,
     capture: Option<&FrozenCaptureBinding>,
 ) -> Result<Value> {
-    plan.validate()?;
     ensure!(
         parent.kind == OperationKind::Upload
             && parent.operation_id == plan.plan_set_id
@@ -845,7 +890,7 @@ fn source_binding(
         "version":1,"sourceId":plan.source_id,
         "planSetId":plan.plan_set_id,"rootDigest":parent.authority_revision,
         "nativePlanId":plan.native_plan_id,
-        "nativePlanDigest":plan.digest()?,
+        "nativePlanDigest":child.native_plan_digest,
         "softwareId":plan.software_id,"canonicalAppId":plan.canonical_app_id,
         "trackerAppId":plan.tracker_app_id,"providerId":plan.provider_id,
         "providerDigest":plan.provider_digest,
@@ -899,16 +944,7 @@ fn verified_projection(
             let worker_running = raw["workerRunning"]
                 .as_bool()
                 .context("Actual source worker ownership is unavailable")?;
-            let state = match dto::text(raw, "state", 32)? {
-                "queued" => ChildState::Queued,
-                "running" => ChildState::Running,
-                "completed" => ChildState::Completed,
-                "failed" => ChildState::Failed,
-                "cancelled" => ChildState::Cancelled,
-                "interrupted" => ChildState::Interrupted,
-                "unknown" => ChildState::Unknown,
-                _ => bail!("Actual source returned an unsupported native state"),
-            };
+            let state = child_state(raw)?;
             if purpose == SourceProofPurpose::Observation {
                 ensure!(
                     capture.is_some() && binding_digest.is_some(),
@@ -928,6 +964,7 @@ fn verified_projection(
             }
             NativeObservation::Present {
                 status: NativeChildStatus {
+                    finalized: false,
                     source_id: plan.source_id,
                     state,
                     worker_running,

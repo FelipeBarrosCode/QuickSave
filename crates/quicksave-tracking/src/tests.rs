@@ -80,7 +80,9 @@ impl TrackingStore for FakeVaultStore {
             .lock()
             .unwrap()
             .insert(record["id"].as_str().unwrap().to_owned(), record.clone());
-        if let Some(hook) = self.after_save.lock().unwrap().take() { hook(); }
+        if let Some(hook) = self.after_save.lock().unwrap().take() {
+            hook();
+        }
         Ok(())
     }
     fn supports_guarded_reconcile(&self) -> bool {
@@ -118,7 +120,9 @@ impl TrackingStore for FakeVaultStore {
     fn issue_grant(&self, kind: &str, scope: &Value) -> Result<Value> {
         self.issued_grants.fetch_add(1, Ordering::AcqRel);
         if kind == "bundle_index" {
-            if let Some(hook) = self.on_bundle_index_grant.lock().unwrap().take() { hook(); }
+            if let Some(hook) = self.on_bundle_index_grant.lock().unwrap().take() {
+                hook();
+            }
         }
         if kind == "tracking" {
             if let Some(id) = scope["softwareId"].as_str() {
@@ -199,6 +203,8 @@ fn temporary_authority_failure_is_redacted_isolated_and_requires_explicit_rechec
     let list = h.tracker.software().unwrap();
     let paused = list.iter().find(|value| value["id"] == id).unwrap();
     assert_eq!(paused["authorizationPending"], true);
+    assert_eq!(paused["verificationPending"], true);
+    assert_eq!(paused["previouslyIndexed"], true);
     assert_eq!(paused["tracked"], false);
     assert_eq!(paused["status"], "needs_authorization");
     assert!(paused["bundle"].is_null());
@@ -238,6 +244,15 @@ fn temporary_authority_failure_is_redacted_isolated_and_requires_explicit_rechec
     assert!(h.tracker.file_listing(&id, None, 10).is_err());
     h.tracker.scan(&id).unwrap();
     assert!(!h.tracker.shared.apps().unwrap()[&id].authorization_paused);
+    let refreshed = h.tracker.software().unwrap();
+    let ready = refreshed.iter().find(|value| value["id"] == id).unwrap();
+    assert_eq!(ready["tracked"], true);
+    assert_ne!(ready["verificationPending"], true);
+    assert_ne!(ready["previouslyIndexed"], true);
+    assert!(h
+        .tracker
+        .prepare_upload_scope(&id, "provider-a", None)
+        .is_ok());
 }
 
 #[test]
@@ -461,6 +476,25 @@ impl Harness {
     fn scan(&self, id: &str) -> Value {
         self.tracker.scan(id).unwrap()
     }
+
+    fn mutate_root(&self, id: &str, mutate: impl FnOnce()) {
+        let delivered = self.root_delivery(id);
+        mutate();
+        delivered();
+    }
+
+    fn root_delivery(&self, id: &str) -> impl FnOnce() + use<> {
+        let root = self.tracker.shared.apps().unwrap()[id].record.roots[0].clone();
+        let session = self.tracker.shared.io.sessions.acquire(&root);
+        let revision = session
+            .as_ref()
+            .map(|session| session.test_revision().unwrap());
+        move || {
+            if let (Some(session), Some(revision)) = (session, revision) {
+                session.wait_for_test_revision(revision).unwrap();
+            }
+        }
+    }
 }
 
 #[test]
@@ -477,7 +511,7 @@ fn scans_never_confirm_uploads_and_changed_dirty_is_since_last_confirmed_snapsho
     let work = h.tracker.begin_upload(&id, "provider-a", None).unwrap();
     assert_eq!(h.finish(&work, true)["sourceConfirmed"], true);
     assert_eq!(h.scan(&id)["captureSource"]["changedDirty"], false);
-    fs::write(root.join("save.dat"), b"two").unwrap();
+    h.mutate_root(&id, || fs::write(root.join("save.dat"), b"two").unwrap());
     assert_eq!(h.scan(&id)["captureSource"]["changedDirty"], true);
     assert_eq!(h.scan(&id)["captureSource"]["changedDirty"], true);
     assert_eq!(fs::read(root.join("save.dat")).unwrap(), b"two");
@@ -615,7 +649,7 @@ fn deferred_restart_poll_and_idle_keep_indices_until_exact_upload_or_explicit_re
     assert_eq!(work["roots"].as_array().unwrap().len(), 1);
     assert_eq!(software_row(&tracker, &b_id), b_before);
     let uploaded = tracker.performance_counters();
-    assert_eq!(uploaded["fsWalks"], 2); // One root, inventory plus independent check.
+    assert_eq!(uploaded["fsWalks"], 1); // One source inventory; no duplicate walk.
     if uploaded["watchFallbacks"] == 0 {
         assert_eq!(uploaded["bytesRead"], 0);
         assert_eq!(uploaded["filesHashed"], 0);
@@ -631,7 +665,7 @@ fn deferred_restart_poll_and_idle_keep_indices_until_exact_upload_or_explicit_re
     assert_eq!(refreshed["software"]["fileCount"], 2);
     assert!(software_row(&tracker, &b_id)["refreshRecommended"].is_null());
     let refresh_io = tracker.performance_counters();
-    assert_eq!(refresh_io["fsWalks"], 4);
+    assert_eq!(refresh_io["fsWalks"], 2);
     assert_eq!(refresh_io["watchWalks"], 0);
 
     let before_event = software_row(&tracker, &b_id)["dirtyGeneration"]
@@ -664,17 +698,29 @@ fn deferred_explicit_content_scan_rereads_a_startup_cached_installation_file() {
     let root = h.root("deferred-content");
     let file = root.join("payload.bin");
     fs::write(&file, b"original").unwrap();
-    let record = h.tracker.approve_software(&json!({
-        "appId": "com.example.cached", "name": "Cached software",
-        "providerId": "provider-a", "roots": [{"path": root, "role": "installation"}]
-    })).unwrap();
+    let record = h
+        .tracker
+        .approve_software(&json!({
+            "appId": "com.example.cached", "name": "Cached software",
+            "providerId": "provider-a", "roots": [{"path": root, "role": "installation"}]
+        }))
+        .unwrap();
     let id = record["id"].as_str().unwrap();
     h.scan(id);
     let (tracker, _) = reopen_with_deferred_tracking(&h);
     assert_eq!(tracker.performance_counters()["bytesRead"], 0);
     let current_hash = || {
-        tracker.shared.apps().unwrap()[id].current.as_ref().unwrap()
-            .nodes.values().next().unwrap().hash.clone().unwrap()
+        tracker.shared.apps().unwrap()[id]
+            .current
+            .as_ref()
+            .unwrap()
+            .nodes
+            .values()
+            .next()
+            .unwrap()
+            .hash
+            .clone()
+            .unwrap()
     };
     assert_eq!(current_hash(), blake3::hash(b"original").to_hex().as_str());
 
@@ -743,7 +789,7 @@ fn deferred_autosave_requires_a_routed_event_and_native_grant() {
     );
     assert_eq!(requests[0]["softwareId"], id);
     assert_eq!(requests[0]["automatic"], true);
-    assert_eq!(tracker.performance_counters()["fsWalks"], 2);
+    assert_eq!(tracker.performance_counters()["fsWalks"], 1);
 
     // A queued event/flight is not authorization to execute an upload.
     let scope = tracker.shared.apps().unwrap()[&id].record.autosave_scope();
@@ -830,7 +876,7 @@ fn deleted_file_is_a_dirty_tombstone_not_an_instruction_to_remove_data() {
     let initial = h.tracker.begin_upload(&id, "provider-a", None).unwrap();
     h.finish(&initial, true);
     h.scan(&id);
-    fs::remove_file(root.join("removed.dat")).unwrap(); // Simulated user deletion.
+    h.mutate_root(&id, || fs::remove_file(root.join("removed.dat")).unwrap());
     assert_eq!(h.scan(&id)["captureSource"]["changedDirty"], true);
     let page = h.tracker.file_listing(&id, None, 20).unwrap();
     assert!(page["files"]
@@ -1049,7 +1095,7 @@ fn paged_listing_is_bounded_stable_and_bound_to_the_snapshot_and_software() {
         .as_str()
         .unwrap()
         .to_owned();
-    fs::write(root.join("new.dat"), b"new").unwrap();
+    h.mutate_root(&id, || fs::write(root.join("new.dat"), b"new").unwrap());
     h.scan(&id);
     assert!(h.tracker.file_listing(&id, Some(&old), 2).is_err());
 }
@@ -1205,7 +1251,10 @@ fn queued_autosave_rechecks_original_selection_and_native_grant() {
         let mut apps = h.tracker.shared.apps().unwrap();
         let app = apps.get_mut(&id).unwrap();
         app.watch_ok = true; // Deterministic native watcher fixture.
-        h.tracker.shared.reconcile(app, true).unwrap();
+        h.tracker
+            .shared
+            .reconcile(app, scan::CaptureMode::Content)
+            .unwrap();
         h.tracker
             .shared
             .prepare_upload(app, "provider-a", None, true)

@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+default = ["linux-bpf"]
+linux-bpf = ["dep:libbpf-rs"]
 native-host = []
 
 [dependencies]
@@ -16,5 +18,5 @@ tracing.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libbpf-rs = "0.24"
+libbpf-rs = { version = "0.24", optional = true }
 libc = "0.2"

@@ -6,6 +6,7 @@
 
 pub mod catalog;
 pub mod classify;
+pub mod compact_json;
 pub mod confidence;
 pub mod error;
 pub mod evidence;
@@ -14,6 +15,7 @@ pub mod logical_path;
 pub mod manifest;
 pub mod metrics;
 pub mod native_layout;
+pub mod native_scope;
 pub mod operations;
 pub mod paths;
 pub mod persistence;

@@ -12,8 +12,10 @@ GPL-3.0-only. Protocol references are the active fork derived from No Land
 (`sync`, `rt-multi-thread`, `time`, `process`, `io-util`, `macros`), `sha2`,
 `hmac`, `async-trait`, `bytes`, `noland-state-core`, `noland-state-db`,
 `noland-crypto`, `noland-cas`, `noland-pack`, `noland-storage`,
-`noland-rclone-adapter`, `noland-restore`, `noland-snapshot`. **No `noland-state-agent`,
-`noland-observer`, Linux collector or eBPF dependency.**
+`noland-rclone-adapter`, `noland-restore`, `noland-snapshot`, and
+`noland-state-agent` with `native-host`. The shared state-agent now owns database
+startup and interrupted-operation recovery. Native-host boot does not start
+the Linux collector, procfs discovery, sockets or remote lifecycle code.
 
 `noland-state-db` Windows dependencies additionally require `anyhow` (for the
 platform adapter's error type) and `quicksave-platform`; no Windows SDK dependency
@@ -24,13 +26,22 @@ the full ID from each pinned metadata-only handle.
 `windows-sys` requires `Win32_Foundation`, `Win32_Storage_FileSystem`,
 `Win32_System_LibraryLoader`, `Win32_System_Threading`, `Win32_System_IO`.
 
-`Cargo.toml` now has Unix-only StateAgent/RPC dependencies and separate portable
-Unix-or-Windows / Windows-native dependency groups. `lib.rs` exports
-`windows::{NativeEngine, SourceRuntime, native_capture_root_token}` and reexports
-`windows::capture as capture_control` under Windows. `unsupported` is selected
+`Cargo.toml` has a shared Unix-or-Windows StateAgent dependency, Unix-only RPC
+bridge dependencies and Windows-native dependency groups. `lib.rs` exports
+`windows::{NativeEngine, SourceRuntime, native_capture_root_token}` and uses the
+same `capture_control` module as Unix. `unsupported` is selected
 only by `not(any(unix, windows))`; Unix child/source symbols and the public
-`catalog_control` / `operation_control` modules remain unchanged. No Windows
-export brings `noland-state-agent`, an observer, or eBPF into that target's graph.
+`catalog_control` / `operation_control` modules remain unchanged.
+Fresh Windows captures use the state-agent backup/capture implementation.
+The separate Windows pipeline remains only for historical frozen plans;
+cross-compilation is not runtime parity.
+
+Group uploads use StateAgent's parent/child ownership and the common
+`batch_binding` verifier. The Windows host retains the original provider
+session for joined completion. After restart, explicit reattachment resolves
+the committed manifest and original device-approved work. Monitoring reads
+StateDb projections without obtaining provider credentials. Windows uninstall
+registry IDs remain private catalog keys, excluded from public group samples.
 
 Public engine methods retain the original Unix bridge signatures:
 `open`, `register`, `preflight`, `probe`, `health`,
@@ -42,11 +53,22 @@ Public engine methods retain the original Unix bridge signatures:
 `retry`, `reattach`. Unguarded `download` explicitly rejects missing frozen
 preview/consent instead of using a separate create-only fallback.
 `shutdown` additionally drains and joins native work.
-The one-pass native path also supplies `upload_captured_guarded` with the same
-controller trait/scope/node/receipt facade as Unix, including the Rust-only
-`NativeFullScopeAuthority` / `FullScopeBinding` callback. Widen the service's current
-Unix-only capture dispatch/imports to Unix-or-Windows when wiring it. To resume
-metadata-captured work, call `reattach_captured(access, id, original_controller)`
+All operation scheduling, cancellation and running ownership now use
+`StateAgent::operations`. The bridge retains a native runtime and bounded
+admission, but no separate job queue or active-worker map. Local restore recovery
+uses the same source transfer lane. Native handle readers receive a stop signal
+while the source finalization scope keeps claim/session cleanup joined.
+`upload_captured_guarded` installs the shared source capture coordinator and
+invokes `backup::run_native_backup_with_provider` with the host-owned transport.
+Its scope, nodes, controller and full-scope contract are shared with Unix.
+Source completion follows credential handoff and uses the existing authenticated
+committed-manifest cache, without the retired Windows completion journals.
+Fresh failures require current selections and a new operation ID.
+Completed fresh captures recover through the shared source original-capture
+reattachment and authenticated committed cache. This is completion-only, with
+no transfer session, new upload or replacement grant. The shared failed-capture
+lifecycle query also gates replacement of unpublished failed work.
+To resume historical metadata-captured work, call `reattach_captured(access, id, original_controller)`
 then `retry_guarded`; plain `reattach` explicitly rejects that work instead of
 silently falling back to predicted hashes. The original native tracker must still
 own its frozen scope/accepted receipt; after loss of that authority, start a new
@@ -98,12 +120,14 @@ sharing; retaining a source `read_file` handle would block their legitimate writ
   `noland-cas::{CasLease, CaptureSegments}` likewise must retain:
   protected native creation and native directory barriers must cover `.leases`,
   sealed `.segments`, CAS object publication and owned-lease release.
-* Restore: the restore agent owns `noland_restore::native` and the portable
-  authenticated selective-restore executor. This module consumes that interface,
-  never the Unix restore transaction implementation.
-  The engine consumes the exported `NativeRestorePreview`,
-  `NativeRestoreControl`, `NativeRecoveryAuthority`, `recover_native_restore`,
-  and `RestorePlan::into_shared().with_native_control(...)` APIs.
+* Restore: `noland-state-agent::restore::run_native_restore_with_provider` owns
+  metadata loading, repository admission, progress, transfer and recovery.
+  The bridge translates its signed frozen selection and installs
+  `NativeRestoreControl`; it borrows the same checked provider used by the
+  native session. After that session drains, source finalization publishes
+  completion. Explicit local recovery uses the source control-based entry.
+  Historical Windows workspaces remain under `restore/<operation>/<attempt>`.
+  Native transaction I/O still uses `noland-restore`'s Windows backend.
   Windows directory-link type is retained without traversal in
   `manifest.environment.windowsSymlinkMetadata` entries
   `{logicalRoot, relativePath, targetIsDirectory}` (also indexed by the logical

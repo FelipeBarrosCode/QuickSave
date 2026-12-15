@@ -43,24 +43,8 @@ pub fn seal_metadata_json(key: &[u8; 32], aad: &[u8], json: &[u8]) -> Result<Sea
 }
 
 pub fn compact_json_hash<T: Serialize + ?Sized>(value: &T) -> Result<String> {
-    let mut writer = HashWriter(blake3::Hasher::new());
-    {
-        let mut buffered = BufWriter::with_capacity(64 * 1024, &mut writer);
-        serde_json::to_writer(&mut buffered, value)?;
-        buffered.flush()?;
-    }
-    Ok(format!("blake3:{}", writer.0.finalize().to_hex()))
-}
-
-struct HashWriter(blake3::Hasher);
-impl Write for HashWriter {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+    let (digest, _) = noland_state_core::compact_json::hash(value, u64::MAX, "JSON size overflow")?;
+    Ok(format!("blake3:{}", digest.to_hex()))
 }
 
 struct DocumentWriter {
@@ -222,6 +206,12 @@ mod tests {
             let expected_hash = format!("blake3:{}", blake3::hash(&expected).to_hex());
             assert_eq!(sealed.json_hash, expected_hash);
             assert_eq!(compact_json_hash(&value).unwrap(), expected_hash);
+            let limit = expected.len() as u64;
+            let (raw, bytes) =
+                noland_state_core::compact_json::hash(&value, limit, "limit").unwrap();
+            assert_eq!(raw, blake3::hash(&expected));
+            assert_eq!(bytes, limit);
+            assert!(noland_state_core::compact_json::hash(&value, limit - 1, "limit").is_err());
             let encoded = unwrap_envelope(&key, b"document", &sealed.envelope).unwrap();
             if expected.len() >= COMPRESSION_MIN_BYTES {
                 assert!(encoded.starts_with(COMPRESSED_DOCUMENT_MAGIC));

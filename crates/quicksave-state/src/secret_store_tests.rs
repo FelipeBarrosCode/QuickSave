@@ -219,6 +219,28 @@ fn ambiguous_anchor_write_and_readback_denial_never_restore_old_authority() {
 }
 
 #[test]
+fn reconnect_reseals_with_the_same_key_and_preserves_provider_contents() {
+    let fixture = Fixture::new();
+    let locked = fixture.file.lock().unwrap();
+    let old = read_native_anchor(&fixture.vault, &BINDING).unwrap();
+    let document = decode_document(&locked.read().unwrap().unwrap()).unwrap();
+    LockedSecretAccess::reconnect(&locked, &fixture.vault, [82; 32], document).unwrap();
+    let current = read_native_anchor(&fixture.vault, &[82; 32]).unwrap();
+    assert!(current.key == old.key);
+    assert_eq!(current.revision, old.revision + 1);
+    let access = LockedSecretAccess::new(&locked, &fixture.vault, [82; 32]).unwrap();
+    assert_eq!(
+        access
+            .read(QUICKSAVE_VAULT_SERVICE, "provider.synthetic")
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        "synthetic-private-token"
+    );
+    assert!(LockedSecretAccess::new(&locked, &fixture.vault, BINDING).is_err());
+}
+
+#[test]
 fn rollback_wrong_workspace_missing_anchor_and_reinitialization_fail_closed() {
     let fixture = Fixture::new();
     let locked = fixture.file.lock().unwrap();

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Windows routing to the existing native FrozenPlan and exact Tracker owner.
+//! Windows completion uses the source projection and original signed Tracker work.
+//! Only historical transfer retries have a persisted locator.
 use crate::{dto, OperationGuard, RetryPlan, ServiceTracking, WorkspaceService};
 use anyhow::{ensure, Context, Result};
 use quicksave_noland::capture_control::{
@@ -23,6 +24,34 @@ pub(super) struct Locator {
 }
 
 impl Locator {
+    pub(super) fn from_source(
+        id: Uuid,
+        mut binding: Value,
+        snapshot: &Value,
+    ) -> Result<Option<Self>> {
+        let record = dto::software_record(snapshot, dto::id(&binding, "softwareId")?)?;
+        let provider = dto::id(&binding, "providerId")?;
+        let Some(reference) = crate::ordinary_retry::pending_reference(record, provider) else {
+            return Ok(None);
+        };
+        let pending = &reference["scope"];
+        if pending["stage"] != "source_receipt_accepted" || pending["workId"] != binding["workId"] {
+            return Ok(None);
+        }
+        binding["sourceId"] = json!(id);
+        binding["version"] = json!(1);
+        for key in ["generation", "automatic", "originalReferenceHash"] {
+            binding[key] = pending[key].clone();
+        }
+        let mut locator = Self {
+            binding,
+            scope: String::new(),
+        };
+        locator.scope = WorkspaceService::transfer_scope_from(snapshot, &locator.params())?;
+        Ok(Some(locator))
+    }
+
+    #[cfg(test)]
     pub(super) fn freeze(id: Uuid, plan: &RetryPlan, original: &NativeFrozenWork) -> Result<Self> {
         original.revalidate()?;
         let work = original.work()?;
@@ -124,8 +153,6 @@ impl Locator {
             .context("Original generation is missing")?;
         let original = tracking.original_work(record, work_id, generation)?;
         original.revalidate()?;
-        let work = original.work()?;
-        dto::bounded(&work, dto::MAX_WORK_BYTES)?;
         let header = original.header()?;
         let reference = &header["frameReference"];
         let original_reference = if original.accepted_receipt()?.is_some() {
@@ -134,8 +161,11 @@ impl Locator {
             json!(dto::fingerprint(reference)?)
         };
         ensure!(
-            self.binding["workDigest"] == dto::fingerprint(&work)?
-                && self.binding["originalReferenceHash"] == original_reference,
+            (if let Some(digest) = self.binding.get("workDigest") {
+                digest == &dto::fingerprint(original.request())?
+            } else {
+                original.accepted_receipt()?.is_some()
+            }) && self.binding["originalReferenceHash"] == original_reference,
             "Original Windows Tracker frame changed"
         );
         Ok(original)
@@ -237,30 +267,39 @@ impl WorkspaceService {
             .recover_completed_windows_capture(access, operation, original.clone(), guard.clone())
             .await?;
         Self::check_publication_guard(&guard).await?;
-        let tracking = self.tracking.clone();
-        tokio::task::spawn_blocking(move || {
-            receipt.verify_committed()?;
-            let evidence = receipt.evidence()?;
-            let auth = &evidence["sourceExpectedManifestAuth"];
-            ensure!(
-                auth["operationId"] == operation.to_string()
-                    && seal["scope"]["sourceExpectedManifestAuthHash"] == dto::fingerprint(auth)?,
-                "Windows COMMITTED proof differs from the original accepted source envelope"
-            );
-            let attached = tracking.resume_pending(original, receipt)?;
-            ensure!(
-                attached["originalWorkRestored"] == true
-                    && attached["workId"] == seal["scope"]["workId"]
-                    && attached["generation"] == seal["scope"]["generation"]
-                    && attached["captureSource"]["captureReceipt"] == seal,
-                "Completion-only recovery changed the original Tracker identity or receipt"
-            );
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .context("Windows completion Tracker reattachment did not join")??;
+        attach_completed(self.tracking.clone(), original, receipt, seal, operation).await?;
         Ok((work, guard, lease))
     }
+}
+
+pub(super) async fn attach_completed(
+    tracking: Arc<dyn ServiceTracking>,
+    original: Arc<NativeFrozenWork>,
+    receipt: Arc<dyn quicksave_tracking::NativeCaptureReceipt>,
+    seal: Value,
+    operation: Uuid,
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        receipt.verify_committed()?;
+        let evidence = receipt.evidence()?;
+        let auth = &evidence["sourceExpectedManifestAuth"];
+        ensure!(
+            auth["operationId"] == operation.to_string()
+                && seal["scope"]["sourceExpectedManifestAuthHash"] == dto::fingerprint(auth)?,
+            "Windows COMMITTED proof differs from the original accepted source envelope"
+        );
+        let attached = tracking.resume_pending(original, receipt)?;
+        ensure!(
+            attached["originalWorkRestored"] == true
+                && attached["workId"] == seal["scope"]["workId"]
+                && attached["generation"] == seal["scope"]["generation"]
+                && attached["captureSource"]["captureReceipt"] == seal,
+            "Completion-only recovery changed the original Tracker identity or receipt"
+        );
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("Windows completion Tracker reattachment did not join")?
 }
 
 pub(super) struct RecoveredController {

@@ -444,13 +444,23 @@ async fn linux_launcher_fixture_refreshes_only_app_owned_flatpak_steam_saves() -
     let renamed = later.with_file_name("renamed-slot.sav");
     fs::rename(later, &renamed)?;
     assert_eq!(
-        regular_files(&service, app).await?.into_keys().collect::<BTreeSet<_>>(),
+        regular_files(&service, app)
+            .await?
+            .into_keys()
+            .collect::<BTreeSet<_>>(),
         BTreeSet::from([game.clone(), manifest.clone(), initial.clone()])
     );
-    let approval = service.approval_scope("refresh_app_tracking", &json!({})).await?;
-    service.execute_authorized("refresh_app_tracking", json!({
-        "_scopeFingerprint": approval["scopeFingerprint"],
-    })).await?;
+    let approval = service
+        .approval_scope("refresh_app_tracking", &json!({}))
+        .await?;
+    service
+        .execute_authorized(
+            "refresh_app_tracking",
+            json!({
+                "_scopeFingerprint": approval["scopeFingerprint"],
+            }),
+        )
+        .await?;
     let refreshed = settled_app_tracking(&service).await?;
     assert_eq!(refreshed["state"], "ready", "{refreshed}");
     assert_eq!(refreshed["indexedApplications"], 1);

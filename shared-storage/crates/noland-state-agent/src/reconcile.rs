@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -9,7 +9,7 @@ use noland_snapshot::{SourceMetadata, SourcePath};
 use noland_state_core::*;
 use walkdir_lite::Walk;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::native_host::NativeApprovedPin;
 use crate::StateAgent;
 
@@ -397,9 +397,9 @@ pub fn reconcile_native_app(agent: &StateAgent, app_id: &AppId) -> Result<usize>
     )
 }
 
-/// Seed the source index for a validated never-prepared retry, not a fresh scan.
-/// The caller supplies the original frozen paths and still validates their capture stamps.
-#[cfg(unix)]
+/// Index only the installed native selection, including never-prepared recovery.
+/// Capture still validates original stamps; this never enumerates siblings.
+#[cfg(any(unix, windows))]
 pub(crate) fn reconcile_native_frozen_paths(
     agent: &StateAgent,
     app_id: &AppId,
@@ -556,7 +556,7 @@ fn is_structural_runtime_install_ancestor(
 
 enum ReconcileInput {
     Roots(Vec<PathBuf>),
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     FrozenPaths {
         paths: Vec<PathBuf>,
         pins: Vec<Arc<NativeApprovedPin>>,
@@ -579,7 +579,7 @@ impl From<walkdir_lite::Entry> for ReconcileEntry {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn frozen_entry(
     agent: &StateAgent,
     app_id: &AppId,
@@ -608,11 +608,12 @@ fn frozen_entry(
     let source = if path == pin.path {
         SourcePath::new(&path)?
     } else {
-        SourcePath::new_beneath(&path, &pin.path, pin.identity)?
+        crate::native_capture::capture_path(&path, &pin.path, pin.identity)?
     };
     let metadata = source.metadata()?;
     if path == pin.path
-        && ((metadata.dev(), metadata.ino()) != pin.identity || metadata.is_dir() != pin.directory)
+        && (crate::native_host::root_identity(&metadata)? != pin.identity
+            || metadata.is_dir() != pin.directory)
     {
         return Err(StateError::Conflict(
             "approved native root changed during frozen reconciliation".into(),
@@ -829,7 +830,7 @@ fn reconcile_roots(
     let result = (|| -> Result<usize> {
         let mut walk = None;
         let mut walk_entries;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let mut frozen_entries;
         let input_entries: &mut dyn Iterator<Item = Result<ReconcileEntry>> = match input {
             ReconcileInput::Roots(roots) => {
@@ -840,7 +841,7 @@ fn reconcile_roots(
                     .map(|entry| entry.map(ReconcileEntry::from));
                 &mut walk_entries
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             ReconcileInput::FrozenPaths { paths, pins } => {
                 frozen_entries = paths
                     .into_iter()

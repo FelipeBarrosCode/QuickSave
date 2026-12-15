@@ -7,6 +7,12 @@
 #[path = "native_capture_resume.rs"]
 pub mod resume;
 
+#[cfg(windows)]
+#[path = "native_capture_windows.rs"]
+pub mod windows_metadata;
+#[cfg(windows)]
+use windows_metadata::{NativeMetadata as NodeMetadata, RootCapture};
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -286,7 +292,7 @@ impl NativeCaptureStamp {
     /// Complete stamp of an anchored, no-follow observation, including the
     /// entry's native length even when its logical metadata-node size is zero.
     pub fn from_source_metadata(metadata: &SourceMetadata) -> Result<Self> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let modified = metadata.mtime_ns().ok_or_else(|| {
                 StateError::Invalid("native metadata mtime is not exactly representable".into())
@@ -294,9 +300,14 @@ impl NativeCaptureStamp {
             let changed = metadata.ctime_ns().ok_or_else(|| {
                 StateError::Invalid("native metadata ctime is not exactly representable".into())
             })?;
+            let identity = metadata.native_identity().ok_or_else(|| {
+                StateError::UnsafePath(
+                    "native metadata requires a complete filesystem identity".into(),
+                )
+            })?;
             return Ok(Self {
-                device: metadata.dev(),
-                file_id: [metadata.ino(), 0],
+                device: identity.volume,
+                file_id: identity.file_id,
                 size: metadata.len(),
                 modified_seconds: modified.div_euclid(1_000_000_000),
                 modified_nanoseconds: modified.rem_euclid(1_000_000_000) as u32,
@@ -304,7 +315,7 @@ impl NativeCaptureStamp {
                 changed_nanoseconds: changed.rem_euclid(1_000_000_000) as u32,
             });
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = metadata;
             Err(StateError::Invalid(
@@ -364,6 +375,7 @@ pub trait NativeFullScopeAuthority: Send + Sync + 'static {
     fn revalidate(&self) -> Result<()>;
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RootCapture {
@@ -374,6 +386,37 @@ struct RootCapture {
     owner: u32,
     group: u32,
     link_count: u64,
+}
+
+#[cfg(not(windows))]
+impl RootCapture {
+    fn with_frozen_metadata(
+        &self,
+        stamp: NativeCaptureStamp,
+        metadata: NodeMetadata,
+    ) -> Result<Self> {
+        Ok(Self {
+            id: self.id.clone(),
+            logical_root: self.logical_root.clone(),
+            stamp,
+            mode: metadata.mode,
+            owner: metadata.owner,
+            group: metadata.group,
+            link_count: metadata.link_count,
+        })
+    }
+
+    fn matches_before_capture(&self, live: &Self, directory_without_omissions: bool) -> bool {
+        self == live
+            || (directory_without_omissions
+                && self.id == live.id
+                && self.logical_root == live.logical_root
+                && self.stamp.device == live.stamp.device
+                && self.stamp.file_id == live.stamp.file_id
+                && self.mode == live.mode
+                && self.owner == live.owner
+                && self.group == live.group)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -388,6 +431,7 @@ struct DeletedNode {
     metadata: NodeMetadata,
 }
 
+#[cfg(not(windows))]
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct NodeMetadata {
@@ -395,6 +439,13 @@ struct NodeMetadata {
     owner: u32,
     group: u32,
     link_count: u64,
+}
+
+#[cfg(not(windows))]
+impl NodeMetadata {
+    fn matches_manifest(&self, file: &ManifestFile) -> bool {
+        file.mode == Some(self.mode) && file.uid == Some(self.owner) && file.gid == Some(self.group)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +465,12 @@ struct FullSnapshot {
     roots: Vec<RootCapture>,
 }
 
+#[cfg(windows)]
+fn root_capture(pin: &NativeApprovedPin) -> Result<RootCapture> {
+    RootCapture::capture(pin)
+}
+
+#[cfg(not(windows))]
 fn root_capture(pin: &NativeApprovedPin) -> Result<RootCapture> {
     pin.check()?;
     let metadata = pin.handle.metadata()?;
@@ -437,15 +494,6 @@ fn root_capture(pin: &NativeApprovedPin) -> Result<RootCapture> {
     ))
 }
 
-fn full_snapshot(
-    scope: &NativeCaptureScope,
-    app: &AppId,
-    sink: &dyn NativeCaptureSink,
-    pins: &[Arc<NativeApprovedPin>],
-) -> Result<Option<FullSnapshot>> {
-    full_snapshot_with_roots(scope, app, sink, pins, None)
-}
-
 // Restart uses the original prepared root captures, independently bound by the
 // device checkpoint. Admission still checks today's complete root metadata.
 fn full_snapshot_with_roots(
@@ -454,6 +502,7 @@ fn full_snapshot_with_roots(
     sink: &dyn NativeCaptureSink,
     pins: &[Arc<NativeApprovedPin>],
     historical: Option<&[RootCapture]>,
+    use_current_index: bool,
 ) -> Result<Option<FullSnapshot>> {
     let Some(binding) = &scope.full_scope else {
         return Ok(None);
@@ -490,7 +539,15 @@ fn full_snapshot_with_roots(
     if evidence["version"] != 1
         || evidence["workId"] != scope.work_id
         || evidence["metadataIdentity"] != scope.metadata_identity
-        || evidence["sourceIdentity"]["app_id"].as_str() != Some(app.as_str())
+        || !noland_state_core::native_scope::native_source_identity_matches(
+            app.as_str(),
+            instance,
+            &evidence["sourceIdentity"],
+        )
+        || (evidence["sourceIdentity"].is_null()
+            && pins
+                .iter()
+                .any(|pin| pin.allowed_files.is_some() || !pin.directory))
         || evidence["fullScope"] != true
         || evidence["completeFileList"] != true
         || evidence["keepsVersionHistory"] != true
@@ -544,13 +601,14 @@ fn full_snapshot_with_roots(
     }
     let mut roots = Vec::with_capacity(pins.len());
     for pin in pins {
+        let identity = noland_restore::NativeObjectId::from(pin.identity);
         let root = root_evidence
             .iter()
             .find(|root| root["id"] == pin.id)
             .ok_or_else(|| {
                 StateError::Conflict("approved root omitted from full snapshot".into())
             })?;
-        let actual = if let Some(roots) = historical {
+        let mut actual = if let Some(roots) = historical {
             pin.check()?;
             let original = roots
                 .iter()
@@ -558,7 +616,7 @@ fn full_snapshot_with_roots(
                 .ok_or_else(|| StateError::Integrity("original root capture missing".into()))?;
             if original.logical_root != pin.logical_root
                 || (original.stamp.device, original.stamp.file_id)
-                    != (pin.identity.0, [pin.identity.1, 0])
+                    != (identity.device, identity.file_id)
             {
                 return Err(StateError::Integrity(
                     "original root identity changed".into(),
@@ -568,9 +626,11 @@ fn full_snapshot_with_roots(
         } else {
             root_capture(pin)?
         };
+        #[cfg(windows)]
+        actual.validate_pin(pin)?;
         if root["path"] != json!(pin.path)
             || root["role"] != pin.role.as_str()
-            || root["identity"] != json!({"device":pin.identity.0,"fileId":[pin.identity.1,0]})
+            || root["identity"] != json!({"device":identity.device,"fileId":identity.file_id})
             || root["allowedFiles"] != json!(pin.allowed_files)
         {
             return Err(StateError::Conflict(
@@ -584,16 +644,13 @@ fn full_snapshot_with_roots(
                 serde_json::from_value(evidence["rootStamps"][&pin.id].clone())?;
             let metadata: NodeMetadata =
                 serde_json::from_value(evidence["rootMetadata"][&pin.id].clone())?;
-            if stamp != actual.stamp
-                || metadata.mode != actual.mode
-                || metadata.owner != actual.owner
-                || metadata.group != actual.group
-                || metadata.link_count != actual.link_count
-            {
+            let frozen = actual.with_frozen_metadata(stamp, metadata)?;
+            if !frozen.matches_before_capture(&actual, use_current_index && pin.directory) {
                 return Err(StateError::Conflict(
                     "full snapshot root metadata changed before source capture".into(),
                 ));
             }
+            actual = frozen;
         }
         roots.push(actual);
     }
@@ -672,6 +729,8 @@ fn full_snapshot_with_roots(
         };
         let stamp: NativeCaptureStamp = serde_json::from_value(node["stamp"].clone())?;
         let metadata: NodeMetadata = serde_json::from_value(node["metadata"].clone())?;
+        #[cfg(windows)]
+        metadata.validate_capture(&stamp, kind)?;
         if (kind == "file" && stamp.size != size)
             || stamp.modified_nanoseconds >= 1_000_000_000
             || stamp.changed_nanoseconds >= 1_000_000_000
@@ -893,7 +952,7 @@ fn verify_full_inventory(
 struct RootPin {
     path: PathBuf,
     handle: File,
-    identity: (u64, u64),
+    identity: crate::native_host::NativeRootIdentity,
     counters: Arc<Counters>,
 }
 
@@ -927,8 +986,7 @@ impl RootPin {
 
     fn check_node(&self, node: &NativeCaptureNode) -> Result<()> {
         self.check()?;
-        let source =
-            SourcePath::new_beneath(&self.path.join(&node.path), &self.path, self.identity)?;
+        let source = capture_path(&self.path.join(&node.path), &self.path, self.identity)?;
         let before = source.metadata()?;
         if metadata_kind(&before)? != node.kind
             || NativeCaptureStamp::from_source_metadata(&before)? != node.stamp
@@ -943,7 +1001,9 @@ impl RootPin {
                 self.counters
                     .metadata_file_opens
                     .fetch_add(1, Ordering::Relaxed);
-                if NativeCaptureStamp::from_metadata(&opened.metadata()?)? != node.stamp {
+                if NativeCaptureStamp::from_source_metadata(&SourceMetadata::from_file(&opened)?)?
+                    != node.stamp
+                {
                     return Err(StateError::Conflict(
                         "native file changed while opening its metadata proof".into(),
                     ));
@@ -1005,25 +1065,32 @@ fn metadata_kind(metadata: &SourceMetadata) -> Result<&'static str> {
     }
 }
 
-fn directory_identity(file: &File) -> Result<(u64, u64)> {
+fn directory_identity(file: &File) -> Result<crate::native_host::NativeRootIdentity> {
+    let metadata = SourceMetadata::from_file(file)?;
+    if !metadata.is_dir() {
+        return Err(StateError::UnsafePath(
+            "capture boundary is not a directory".into(),
+        ));
+    }
+    crate::native_host::root_identity(&metadata)
+}
+
+pub(crate) fn capture_path(
+    path: &Path,
+    root: &Path,
+    identity: crate::native_host::NativeRootIdentity,
+) -> Result<SourcePath> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = file.metadata()?;
-        if !metadata.is_dir() {
-            return Err(StateError::UnsafePath(
-                "capture boundary is not a directory".into(),
-            ));
-        }
-        return Ok((metadata.dev(), metadata.ino()));
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        Err(StateError::Invalid(
-            "source capture directory pins are unsupported".into(),
-        ))
-    }
+    return SourcePath::new_beneath(path, root, identity);
+    #[cfg(windows)]
+    return SourcePath::new_beneath_native(
+        path,
+        root,
+        noland_snapshot::NativeIdentity {
+            volume: identity.device,
+            file_id: identity.file_id,
+        },
+    );
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1122,6 +1189,25 @@ pub fn is_installed(agent: &StateAgent, operation: Uuid) -> bool {
     agent.native_bindings.lock().captures.contains(operation)
 }
 
+/// Paths from the original installed Rust capability, never a current scan or
+/// JSON-only selection. Used by source reconciliation to index exact nodes.
+pub(crate) fn selected_paths(agent: &StateAgent, operation: Uuid) -> Result<Option<Vec<PathBuf>>> {
+    session(agent, operation)?
+        .map(|capture| {
+            capture
+                .nodes
+                .keys()
+                .map(|key| {
+                    let root = capture.roots.get(&key.logical_root).ok_or_else(|| {
+                        StateError::Conflict("native selected root missing".into())
+                    })?;
+                    Ok(root.path.join(&key.relative_path))
+                })
+                .collect()
+        })
+        .transpose()
+}
+
 /// Cheap status diagnostics: no source walk, file opens, receipt revalidation,
 /// provider access, key lookup or serialization of the frozen node inventory.
 pub fn counters(agent: &StateAgent, operation: Uuid) -> Result<Option<NativeCaptureCounters>> {
@@ -1137,6 +1223,34 @@ pub fn install(
     scope: NativeCaptureScope,
     sink: Arc<dyn NativeCaptureSink>,
 ) -> Result<Vec<NativeFileKey>> {
+    install_capture(agent, operation, app, scope, sink, false)
+}
+
+/// New manual work uses the just-approved native index and checks each exact
+/// node during capture, without walking unrelated live entries at admission.
+pub fn install_from_current_index(
+    agent: &StateAgent,
+    operation: Uuid,
+    app: &AppId,
+    scope: NativeCaptureScope,
+    sink: Arc<dyn NativeCaptureSink>,
+) -> Result<Vec<NativeFileKey>> {
+    let indexed = scope.node_count != 0
+        && scope
+            .full_scope
+            .as_ref()
+            .is_none_or(|full| full.deleted_count == 0);
+    install_capture(agent, operation, app, scope, sink, indexed)
+}
+
+fn install_capture(
+    agent: &StateAgent,
+    operation: Uuid,
+    app: &AppId,
+    scope: NativeCaptureScope,
+    sink: Arc<dyn NativeCaptureSink>,
+    use_current_index: bool,
+) -> Result<Vec<NativeFileKey>> {
     scope.validate()?;
     if !agent.config.native_host || operation.is_nil() || agent.operations.is_running(operation) {
         return Err(StateError::Conflict(
@@ -1146,7 +1260,14 @@ pub fn install(
     let fingerprint = agent.native_binding_fingerprint(app)?;
     let source_loss_generation = agent.observer.loss_generation();
     let approved = agent.native_capture_root_pins(app)?;
-    let full = full_snapshot(&scope, app, sink.as_ref(), &approved)?;
+    let full = full_snapshot_with_roots(
+        &scope,
+        app,
+        sink.as_ref(),
+        &approved,
+        None,
+        use_current_index,
+    )?;
     let counters = Arc::new(Counters::default());
     let workspace = Arc::new(RootPin::open(
         agent.config.paths.packs.clone(),
@@ -1235,7 +1356,7 @@ pub fn install(
                     Arc::new(RootPin::open(root, counters.clone())?),
                 );
             }
-            if full.is_none() {
+            if full.is_none() && !use_current_index {
                 roots[&node.logical_root].check_node(&node)?;
             }
             let key = NativeFileKey {
@@ -1248,7 +1369,20 @@ pub fn install(
         }
     }
     if let Some(full) = &full {
-        verify_full_inventory(&approved, full, &nodes, &counters)?;
+        if use_current_index {
+            let ids = nodes.values().map(|node| &node.id).collect::<BTreeSet<_>>();
+            if !full.deleted.is_empty()
+                || ids.len() != nodes.len()
+                || full.evidence["expectedFullScope"]["scope"]["expectedNodeIdsHash"]
+                    != metadata_digest(&ids.iter().collect::<Vec<_>>())?
+            {
+                return Err(StateError::Conflict(
+                    "current native index differs from its signed file selection".into(),
+                ));
+            }
+        } else {
+            verify_full_inventory(&approved, full, &nodes, &counters)?;
+        }
     }
     hash_value(&nodes.values().collect::<Vec<_>>())?;
     let keys = nodes.keys().cloned().collect::<Vec<_>>();
@@ -1396,7 +1530,16 @@ pub(crate) fn prepare_history(
                 .iter()
                 .find(|root| root.id == pin.id)
                 .ok_or_else(|| StateError::Integrity("frozen native root proof missing".into()))?;
-            if root_capture(pin)? != *original {
+            // Installation already matched the signed database inventory. An
+            // unrelated directory entry can change its size, timestamps and
+            // link count while repository admission runs. Capture the frozen
+            // nodes, with their own exact metadata checks, and let Tracker
+            // reconcile any later changes instead of expanding the selection.
+            // Keep the complete stamp for file roots and signed omissions.
+            if !original.matches_before_capture(
+                &root_capture(pin)?,
+                pin.directory && full.deleted.is_empty(),
+            ) {
                 return Err(StateError::Conflict(
                     "full native root metadata changed before capture began".into(),
                 ));
@@ -1441,9 +1584,7 @@ pub(crate) fn prepare_history(
                         seconds.checked_add(i64::from(deleted.stamp.modified_nanoseconds))
                     });
                 if file.file_type != deleted.kind
-                    || file.mode != Some(deleted.metadata.mode)
-                    || file.uid != Some(deleted.metadata.owner)
-                    || file.gid != Some(deleted.metadata.group)
+                    || !deleted.metadata.matches_manifest(file)
                     || mtime.is_none()
                     || file.mtime_ns != mtime
                     || match deleted.kind.as_str() {
@@ -2137,7 +2278,7 @@ fn read_proof(
     master: &MasterKey,
 ) -> Result<Option<CaptureProof>> {
     workspace.check()?;
-    let file = match SourcePath::new_beneath(path, &workspace.path, workspace.identity)
+    let file = match capture_path(path, &workspace.path, workspace.identity)
         .and_then(|path| path.open_regular())
     {
         Ok(file) => file,
@@ -2157,7 +2298,7 @@ fn read_proof(
         .read_to_end(&mut bytes)?;
     #[cfg(unix)]
     if SourceMetadata::from_file(&file)? != before
-        || SourcePath::new_beneath(path, &workspace.path, workspace.identity)?.metadata()? != before
+        || capture_path(path, &workspace.path, workspace.identity)?.metadata()? != before
     {
         return Err(StateError::Integrity(
             "native capture proof changed while reading".into(),
@@ -2204,7 +2345,7 @@ fn write_proof(
             ))
         };
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let sealed = noland_storage::seal_metadata(
             &noland_crypto::derive_keys(master).manifest,
@@ -2222,19 +2363,17 @@ fn write_proof(
             sealed.envelope.len() as u64,
         )?;
         let temporary = path.with_extension(format!("native-partial-{}", Uuid::new_v4()));
-        let source = SourcePath::new_beneath(&temporary, &workspace.path, workspace.identity)?;
+        let source = capture_path(&temporary, &workspace.path, workspace.identity)?;
         let mut file = source.open_partial_private(true)?;
         file.write_all(&sealed.envelope)?;
         file.sync_all()?;
-        source.publish_new_to(&SourcePath::new_beneath(
-            path,
-            &workspace.path,
-            workspace.identity,
-        )?)?;
+        // Windows publication takes a control handle denying write sharing.
+        drop(file);
+        source.publish_new_to(&capture_path(path, &workspace.path, workspace.identity)?)?;
         workspace.check()?;
         return Ok(());
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     Err(StateError::Invalid(
         "native source capture checkpoint publication is unsupported".into(),
     ))
@@ -2592,6 +2731,51 @@ pub fn verify_prepared(
     receipt.revalidate()
 }
 
+/// Local completion barrier over the actual accepted source receipt and the
+/// existing authenticated post-COMMITTED cache. No provider read or source scan.
+pub fn verify_completed(
+    agent: &StateAgent,
+    operation: Uuid,
+    storage: &noland_rclone_adapter::EphemeralRcloneSession,
+    master: &MasterKey,
+    authentication: &Value,
+) -> Result<String> {
+    let capture = session(agent, operation)?
+        .ok_or_else(|| StateError::Conflict("original native capture is unavailable".into()))?;
+    let receipt = capture
+        .accepted
+        .lock()
+        .map_err(|_| StateError::Invalid("native receipt lock failed".into()))?
+        .clone()
+        .ok_or_else(|| StateError::Conflict("source receipt was not accepted".into()))?;
+    if authentication["operationId"] != operation.to_string()
+        || authentication["manifestHash"] != receipt.binding.manifest_hash
+        || authentication["envelopeHex"] != hex::encode(&receipt.authentication)
+    {
+        return Err(StateError::Conflict(
+            "source capture has not completed this exact receipt".into(),
+        ));
+    }
+    let manifest = agent.native_completed_capture_manifest(operation, storage, master)?;
+    if manifest.bundle_id != receipt.binding.source_snapshot_id
+        || manifest.app.app_id != capture.app
+        || hash_value(&manifest)? != receipt.binding.manifest_hash
+    {
+        return Err(StateError::Conflict(
+            "committed source revision differs from its capture".into(),
+        ));
+    }
+    verify_prepared(agent, operation, &manifest)?;
+    if capture.scope.full_scope.is_some() {
+        capture
+            .sink
+            .full_scope_authority(&capture.scope)?
+            .ok_or_else(|| StateError::Conflict("original full-scope authority is missing".into()))?
+            .revalidate()?;
+    }
+    Ok(receipt.binding.manifest_hash.clone())
+}
+
 pub fn remove(agent: &StateAgent, operation: Uuid) -> Result<()> {
     if agent.operations.is_running(operation) {
         return Err(StateError::Conflict(
@@ -2627,32 +2811,11 @@ fn hash_value<T: Serialize + ?Sized>(value: &T) -> Result<String> {
 /// Matches Tracker::bundle::digest: bounded serde JSON -> raw BLAKE3 64-hex.
 /// Keep distinct from source wire content/manifest/proof hashes.
 fn metadata_digest<T: Serialize + ?Sized>(value: &T) -> Result<String> {
-    struct BoundedHash {
-        hash: blake3::Hasher,
-        bytes: usize,
-    }
-    impl Write for BoundedHash {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.bytes = self
-                .bytes
-                .checked_add(bytes.len())
-                .filter(|size| *size <= MAX_CAPTURE_DOCUMENT)
-                .ok_or_else(|| {
-                    std::io::Error::other("native capture metadata exceeds bounded document size")
-                })?;
-            self.hash.update(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut writer = BoundedHash {
-        hash: blake3::Hasher::new(),
-        bytes: 0,
-    };
-    serde_json::to_writer(&mut writer, value)?;
-    Ok(writer.hash.finalize().to_hex().to_string())
+    noland_state_core::compact_json::hex(
+        value,
+        MAX_CAPTURE_DOCUMENT as u64,
+        "native capture metadata exceeds bounded document size",
+    )
 }
 
 #[cfg(all(test, unix))]

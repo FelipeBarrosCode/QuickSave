@@ -25,6 +25,10 @@ struct CountingStorage {
     absent_stats: AtomicUsize,
     catalog_checks: AtomicUsize,
     uncertain_delete: AtomicBool,
+    reads: AtomicUsize,
+    lists: AtomicUsize,
+    metadata_delay_ms: AtomicUsize,
+    drive_listing: Option<String>,
 }
 
 impl CountingStorage {
@@ -40,12 +44,24 @@ impl CountingStorage {
             absent_stats: AtomicUsize::new(0),
             catalog_checks: AtomicUsize::new(0),
             uncertain_delete: AtomicBool::new(false),
+            reads: AtomicUsize::new(0),
+            lists: AtomicUsize::new(0),
+            metadata_delay_ms: AtomicUsize::new(0),
+            drive_listing: None,
         }
     }
 }
 
 #[async_trait::async_trait]
 impl SharedStorageProvider for CountingStorage {
+    async fn read_small(&self, key: &RemoteKey, limit: u64) -> Result<Vec<u8>> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let delay = self.metadata_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
+        self.inner.read_small(key, limit).await
+    }
     async fn health_check(&self) -> Result<crate::Health> {
         self.inner.health_check().await
     }
@@ -53,6 +69,10 @@ impl SharedStorageProvider for CountingStorage {
         self.inner.ensure_root().await
     }
     async fn stat(&self, key: &RemoteKey) -> Result<Option<RemoteMeta>> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("preview-stat:{}", key.as_str()));
         self.inner.stat(key).await
     }
     async fn download(&self, key: &RemoteKey, dest: &Path) -> Result<()> {
@@ -62,10 +82,30 @@ impl SharedStorageProvider for CountingStorage {
         self.inner.upload_immutable(local, key).await
     }
     async fn list_prefix(&self, key: &RemoteKey) -> Result<Vec<crate::RemoteEntry>> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("list:{}", key.as_str()));
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        let delay = self.metadata_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
         if key.as_str() == "deletions/bundles" {
             self.catalog_checks.fetch_add(1, Ordering::SeqCst);
         }
-        self.inner.list_prefix(key).await
+        let mut entries = self.inner.list_prefix(key).await?;
+        if key.as_str() == "packs" {
+            if let Some(omit) = &self.drive_listing {
+                entries.retain(|entry| entry.key.as_str() != omit);
+            }
+        }
+        Ok(entries)
+    }
+    fn provider_kind(&self) -> Option<crate::ProviderKind> {
+        self.drive_listing
+            .as_ref()
+            .map(|_| crate::ProviderKind::GoogleDrive)
     }
     async fn put_small_versioned(&self, bytes: Bytes, key: &RemoteKey) -> Result<RemoteMeta> {
         self.inner.put_small_versioned(bytes, key).await
@@ -139,6 +179,97 @@ impl DeletionObserver for Samples {
     }
 }
 
+/// Isolated request-scaling probe, not a cloud bandwidth benchmark. Inject
+/// latency only into metadata reads/listings to expose serialized history walks.
+#[tokio::test]
+#[ignore = "opt-in deletion inventory latency benchmark"]
+async fn deletion_preview_history_latency_benchmark() {
+    for histories in [1, 8, 32] {
+        let (root, local, master) = fixture();
+        let storage = CountingStorage::new(local);
+        let mut selected = None;
+        for index in 0..histories {
+            let payload = pack(&root, &master, format!("history-{index}").as_bytes());
+            let manifest = bundle(
+                &storage,
+                &master,
+                &format!("history-{index}"),
+                &[&payload],
+                None,
+            )
+            .await;
+            if selected.is_none() {
+                selected = Some(target(&manifest));
+            }
+        }
+        let catalog = crate::load_catalog(&storage, &master).await.unwrap();
+        crate::commit::write_catalog(&storage, &master, &catalog)
+            .await
+            .unwrap();
+        storage.reads.store(0, Ordering::SeqCst);
+        storage.lists.store(0, Ordering::SeqCst);
+        storage.metadata_delay_ms.store(15, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let plan = prepare_full_deletion(
+            &storage,
+            &master,
+            &[selected.unwrap()],
+            Uuid::new_v4(),
+            "latency-fixture",
+        )
+        .await
+        .unwrap();
+        let preview_ms = started.elapsed().as_millis();
+        let preview_reads = storage.reads.load(Ordering::SeqCst);
+        let preview_lists = storage.lists.load(Ordering::SeqCst);
+        assert_eq!(plan.targets.len(), 1);
+        let guard = crate::RepositoryGuard::acquire(
+            &storage,
+            &master,
+            plan.operation_id,
+            "latency-fixture",
+        )
+        .await
+        .unwrap();
+        storage.reads.store(0, Ordering::SeqCst);
+        storage.lists.store(0, Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        let samples = Samples::default();
+        execute_full_deletion_observed(&storage, &master, &plan, Some(&samples))
+            .await
+            .unwrap();
+        let elapsed_ms = started.elapsed().as_millis();
+        let stages =
+            samples
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .fold(BTreeMap::new(), |mut stages, sample| {
+                    stages
+                        .entry(sample.phase.clone())
+                        .or_insert(sample.elapsed_ms);
+                    stages
+                });
+        eprintln!(
+            "QUICKSAVE_DELETE_LATENCY {}",
+            serde_json::json!({
+                "historyBundles": histories, "selectedBundles": 1,
+                "injectedMetadataLatencyMs": 15,
+                "previewMs": preview_ms, "previewReads": preview_reads,
+                "previewLists": preview_lists,
+                "executionMs": elapsed_ms,
+                "executionReads": storage.reads.load(Ordering::SeqCst),
+                "executionLists": storage.lists.load(Ordering::SeqCst),
+                "executionPhaseStartMs": stages,
+                "scope": "isolated LocalStorage with a published catalog and synthetic metadata latency",
+            })
+        );
+        guard.release().await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
     let (root, local, master) = fixture();
@@ -166,12 +297,15 @@ async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
     execute_full_deletion_observed(&storage, &master, &plan, Some(&samples))
         .await
         .unwrap();
+    let claim = guard.claim_key();
     guard.release().await.unwrap();
     assert_eq!(storage.peak.load(Ordering::SeqCst), 4);
     assert_eq!(storage.active.load(Ordering::SeqCst), 0);
     {
         let deleted = storage.deletes.lock().unwrap();
-        assert_eq!(deleted.len(), plan.metadata.len() + 115);
+        // Native release uses the same exact-key transport as the frozen plan.
+        assert_eq!(deleted.get(claim.as_str()), Some(&1));
+        assert_eq!(deleted.len(), plan.metadata.len() + 115 + 1);
         assert!(
             deleted.values().all(|count| *count == 1),
             "metadata must not be deleted twice"
@@ -202,6 +336,8 @@ async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
             .iter()
             .any(|sample| sample.completed_packs > 0 && sample.completed_packs < 115));
         let last = samples.last().unwrap();
+        assert_eq!(last.phase, "releasing_repository");
+        assert_eq!(last.verified_objects, last.total_objects);
         assert_eq!(last.completed_objects, last.total_objects);
         assert_eq!(last.completed_packs, 115);
         assert_eq!(last.verified_absent_bytes, plan.physical_bytes());
@@ -224,6 +360,81 @@ async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
         .unwrap(),
         b"unrelated payload"
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn source_preview_lists_packs_and_rejects_a_missing_pack() {
+    let (root, local, master) = fixture();
+    let storage = CountingStorage::new(local);
+    let payload = pack(&root, &master, b"exact selected payload");
+    let manifest = bundle(&storage, &master, "exact", &[&payload], None).await;
+    crate::update_catalog_with_bundle(&storage, &master, &manifest, payload.bytes)
+        .await
+        .unwrap();
+    storage.events.lock().unwrap().clear();
+    let plan = prepare_full_deletion(
+        &storage,
+        &master,
+        &[target(&manifest)],
+        Uuid::new_v4(),
+        "fixture",
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan.packs.len(), 1);
+    {
+        let events = storage.events.lock().unwrap();
+        assert!(events.iter().any(|event| event == "list:packs"));
+        assert!(!events
+            .iter()
+            .any(|event| event.starts_with("preview-stat:packs/")));
+    }
+    assert!(storage.deletes.lock().unwrap().is_empty());
+    std::fs::remove_file(storage.inner.root.join(pack_key(&payload.pack_id))).unwrap();
+    assert!(prepare_full_deletion(
+        &storage,
+        &master,
+        &[target(&manifest)],
+        Uuid::new_v4(),
+        "fixture"
+    )
+    .await
+    .is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+// No Land cc405b1b8cb5b40e6bc18337f446015ba2d02624:
+// reclamation/optimization_tests.rs.
+#[tokio::test]
+async fn drive_pack_listing_replaces_only_matching_preflight_stats() {
+    let (root, local, master) = fixture();
+    let listed = pack(&root, &master, b"present in listing");
+    let omitted = pack(&root, &master, b"omitted by listing");
+    let app = bundle(&local, &master, "selected", &[&listed, &omitted], None).await;
+    let plan = prepare_full_deletion(&local, &master, &[target(&app)], Uuid::new_v4(), "fixture")
+        .await
+        .unwrap();
+    let mut storage = CountingStorage::new(local);
+    let omitted_key = pack_key(&omitted.pack_id);
+    storage.drive_listing = Some(omitted_key.clone());
+    let guard = crate::RepositoryGuard::acquire(&storage, &master, plan.operation_id, "fixture")
+        .await
+        .unwrap();
+    execute_full_deletion(&storage, &master, &plan)
+        .await
+        .unwrap();
+    guard.release().await.unwrap();
+    let events = storage.events.lock().unwrap();
+    let first_delete = events
+        .iter()
+        .position(|event| event.starts_with("delete:"))
+        .unwrap();
+    let pack_stats: Vec<_> = events[..first_delete]
+        .iter()
+        .filter(|event| event.starts_with("stat:packs/"))
+        .collect();
+    assert_eq!(pack_stats, [&format!("stat:{omitted_key}")]);
     std::fs::remove_dir_all(root).unwrap();
 }
 

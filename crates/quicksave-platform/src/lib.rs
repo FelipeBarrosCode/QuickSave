@@ -297,6 +297,14 @@ impl SafeRoot {
         }
     }
 
+    /// Direct names only. Callers open selected records through the pinned root.
+    pub fn direct_names(&self) -> Result<Vec<String>> {
+        #[cfg(any(unix, windows))]
+        return self.inner.direct_names();
+        #[cfg(not(any(unix, windows)))]
+        bail!("safe native directory traversal is unsupported on this platform")
+    }
+
     /// A bounded, deterministic, lexicographically ordered walk.
     /// Any invalid entry fails the whole walk; entries are never skipped.
     pub fn entries(&self) -> Result<Vec<Entry>> {
@@ -346,7 +354,9 @@ impl SafeRoot {
         mut before_enumeration: impl FnMut(&str, &File) -> Result<()>,
     ) -> Result<Vec<MetadataEntry>> {
         #[cfg(any(unix, windows))]
-        return self.inner.metadata_entries_with_directory_visitor(&mut before_enumeration);
+        return self
+            .inner
+            .metadata_entries_with_directory_visitor(&mut before_enumeration);
         #[cfg(not(any(unix, windows)))]
         {
             let _ = &mut before_enumeration;
@@ -928,6 +938,16 @@ pub fn verify_private_file(file: &File) -> Result<()> {
         let _ = file;
         bail!("native private-file ACL verification is unsupported on this platform")
     }
+}
+
+/// Metadata from the same pinned directory handle used for enumeration.
+pub fn directory_stamp(file: &File) -> Result<FileStamp> {
+    #[cfg(unix)]
+    return unix::directory_stamp(file);
+    #[cfg(windows)]
+    return windows::metadata(file, true);
+    #[cfg(not(any(unix, windows)))]
+    bail!("native directory metadata is unsupported")
 }
 
 /// Computes OS-native application paths only. No directories or settings are

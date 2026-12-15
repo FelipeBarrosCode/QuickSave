@@ -45,6 +45,15 @@ pub(crate) fn matching_details(detail: &Value) -> Value {
         Value::Object(out)
     }
     let mut out = fields(detail);
+    #[cfg(windows)]
+    if detail["native_source_capture_v1"] == true {
+        // Native history needs only the lookup keys, never the selected paths.
+        out["source_capture"] = json!({
+            "softwareId":detail["native_software_id"],
+            "providerId":detail["provider_id"],
+            "workId":detail["native_selection"]["capture_scope"]["workId"],
+        });
+    }
     out["retry"] = json!({"params": fields(&detail["retry"]["params"])});
     out
 }
@@ -79,6 +88,7 @@ const RECENT_OPERATIONS: &str =
     "SELECT o.operation_id, o.kind, o.app_id, o.state, o.created_at, o.updated_at, o.last_error,
      COALESCE(p.detail_json,o.detail_json), p.operation_id IS NULL FROM operations o
      LEFT JOIN operation_projections p ON p.operation_id=o.operation_id
+     WHERE o.kind != 'native_backup_selection'
      ORDER BY o.updated_at DESC, o.created_at DESC LIMIT ?1";
 
 const RECENT_APP_OPERATIONS: &str =

@@ -25,6 +25,22 @@ type NativeControls = BTreeMap<(uuid::Uuid, uuid::Uuid), Arc<NativeRestoreContro
 static NATIVE_RESTORE_CONTROLS: OnceLock<Mutex<NativeControls>> = OnceLock::new();
 
 impl StateAgent {
+    /// Called by a native host only after its owned transport/credential guard
+    /// has drained. Uses the source's durable-publication/admission checks.
+    pub fn native_complete_restore_after_session(&self, operation: uuid::Uuid) -> Result<()> {
+        if !self.config.native_host
+            || self
+                .db
+                .get_operation(operation)?
+                .is_none_or(|record| record.kind != "restore")
+        {
+            return Err(StateError::Invalid(
+                "native restore completion has no original operation".into(),
+            ));
+        }
+        crate::operation_diagnostics::complete_after_repository_release(self, operation)
+    }
+
     pub fn native_install_restore_control(
         &self,
         operation_id: uuid::Uuid,
@@ -90,6 +106,7 @@ impl StateAgent {
             if operation.state == "COMPLETED"
                 || operation.detail_json["native_restore_filesystem_committed"].as_bool()
                     == Some(true)
+                || operation.detail_json["native_restore_committed_attempt"].is_string()
             {
                 control.require_committed_recovery();
             }
@@ -172,37 +189,78 @@ impl StateAgent {
         &self,
         operation_id: uuid::Uuid,
     ) -> Result<Vec<NativeRestoreRecoveryReport>> {
-        if !self.config.native_host {
+        self.native_recover_restore_with_control(
+            operation_id,
+            self.native_restore_control(operation_id)?,
+        )
+    }
+
+    /// Local-only recovery may authenticate its device-bound control after the
+    /// operation lane is acquired. It must not replace a running cloud control.
+    pub fn native_recover_restore_with_control(
+        &self,
+        operation_id: uuid::Uuid,
+        control: Arc<NativeRestoreControl>,
+    ) -> Result<Vec<NativeRestoreRecoveryReport>> {
+        if !self.config.native_host || control.preview().job_id != operation_id {
             return Err(StateError::Conflict(
                 "native local recovery requires an owned native restore operation".into(),
             ));
         }
-        let control = self.native_restore_control(operation_id)?;
         control.check_gate()?;
         let operation = self
             .db
             .get_operation(operation_id)?
             .ok_or_else(|| StateError::NotFound(operation_id.to_string()))?;
-        if operation.kind != "restore" {
+        if operation.kind != "restore"
+            || operation.app_id.as_ref() != Some(&control.preview().app_id)
+        {
             return Err(StateError::Invalid(
                 "operation is not a native restore".into(),
             ));
         }
+        if operation.state == "COMPLETED"
+            || operation.detail_json["native_restore_filesystem_committed"] == true
+            || operation.detail_json["native_restore_committed_attempt"].is_string()
+        {
+            control.require_committed_recovery();
+        }
         let attempts = operation.detail_json["native_restore_attempts"].as_array();
+        if operation
+            .detail_json
+            .get("native_restore_attempts")
+            .is_some()
+            && attempts.is_none()
+        {
+            return Err(StateError::Integrity(
+                "invalid native restore attempt history".into(),
+            ));
+        }
         if attempts.is_some_and(|attempts| attempts.len() > 64) {
             return Err(StateError::Invalid(
                 "native restore attempt bound exceeded".into(),
             ));
         }
         let mut reports = Vec::new();
-        for attempt in attempts.into_iter().flatten() {
+        let attempts = attempts.into_iter().flatten();
+        // Windows originally nested attempts beneath their operation. Preserve
+        // that on-disk layout and latest-attempt recovery semantics: earlier
+        // rolled-back attempts must not be compared to a later committed tree.
+        #[cfg(windows)]
+        let attempts = attempts.rev().take(1);
+        for attempt in attempts {
             let id = attempt
                 .as_str()
                 .and_then(|id| uuid::Uuid::parse_str(id).ok())
                 .ok_or_else(|| {
                     StateError::Integrity("invalid native restore attempt identity".into())
                 })?;
-            let workspace = self.config.paths.restore_dir(&id.to_string());
+            if id.is_nil() || id == operation_id {
+                return Err(StateError::Integrity(
+                    "invalid native restore attempt identity".into(),
+                ));
+            }
+            let workspace = native_restore_workspace(self, operation_id, id);
             // A missing/replaced journal is not proof that its destination-side
             // artifacts were cleaned. Preserve every attempt's actual outcome,
             // rather than dropping earlier reports or treating absence as done.
@@ -217,6 +275,23 @@ impl StateAgent {
         }
         Ok(reports)
     }
+}
+
+fn native_restore_workspace(
+    agent: &StateAgent,
+    operation: uuid::Uuid,
+    attempt: uuid::Uuid,
+) -> PathBuf {
+    #[cfg(windows)]
+    if agent.config.native_host {
+        return agent
+            .config
+            .paths
+            .restore_dir(&operation.to_string())
+            .join(attempt.to_string());
+    }
+    let _ = operation;
+    agent.config.paths.restore_dir(&attempt.to_string())
 }
 
 fn elapsed_ms(started: Instant) -> u64 {
@@ -324,7 +399,9 @@ pub async fn run_restore_with_session(
             operation_id,
             provider.as_ref(),
             |tuning| {
-                Ok(RcloneStorage::try_from_session(session, &config)?.with_transfer_tuning(tuning))
+                Ok(RcloneStorage::try_from_session(session, &config)?
+                    .with_transfer_tuning(tuning)
+                    .with_reused_pack_reads(&config))
             },
         )
         .await
@@ -394,6 +471,7 @@ async fn run_restore_with_provider_unfinalized<P: SharedStorageProvider>(
     provider: &dyn SharedStorageProvider,
     create_storage: impl FnOnce(TransferTuning) -> Result<P>,
 ) -> Result<()> {
+    let admission_started = Instant::now();
     let guard = crate::repository::acquire_restore(agent, provider, master, operation_id).await?;
     let result = run_restore_inner(
         agent,
@@ -403,7 +481,12 @@ async fn run_restore_with_provider_unfinalized<P: SharedStorageProvider>(
         session,
         master,
         operation_id,
-        create_storage,
+        elapsed_ms(admission_started),
+        |tuning| {
+            create_storage(tuning).map(|storage| {
+                crate::session_storage::SessionStorage::new(storage, agent, session, master)
+            })
+        },
     )
     .await;
     let _finalization = result
@@ -414,15 +497,58 @@ async fn run_restore_with_provider_unfinalized<P: SharedStorageProvider>(
     guard.finish(result).await
 }
 
-async fn run_restore_inner<P: SharedStorageProvider>(
+/// Native hosts already own a checked provider and its credential guard.
+/// Execute the source restore body and claim lifecycle; the host finalizes the
+/// credentials before publishing the terminal operation result.
+pub async fn run_native_restore_with_provider<P: SharedStorageProvider>(
     agent: &StateAgent,
+    app_id: &AppId,
+    bundle_id: uuid::Uuid,
+    session: &EphemeralRcloneSession,
+    master: &MasterKey,
+    operation_id: uuid::Uuid,
+    provider: &P,
+) -> Result<()> {
+    if !agent.config.native_host {
+        return Err(StateError::Invalid(
+            "native restore requires a native host".into(),
+        ));
+    }
+    agent.native_restore_control(operation_id)?.check_gate()?;
+    let admission_started = Instant::now();
+    let guard = crate::repository::acquire_restore(agent, provider, master, operation_id).await?;
+    let result = run_restore_inner(
+        agent,
+        app_id,
+        bundle_id,
+        RestoreMode::CompleteApplication,
+        session,
+        master,
+        operation_id,
+        elapsed_ms(admission_started),
+        |_| {
+            Ok(crate::session_storage::SessionStorage::borrowed(
+                provider, agent, session, master,
+            ))
+        },
+    )
+    .await;
+    let _finalization = result
+        .is_ok()
+        .then(|| agent.operations.finalization_scope(operation_id));
+    guard.finish(result).await
+}
+
+async fn run_restore_inner<'a, P: SharedStorageProvider + 'a>(
+    agent: &'a StateAgent,
     app_id: &AppId,
     bundle_id: uuid::Uuid,
     mode: RestoreMode,
     session: &EphemeralRcloneSession,
-    master: &MasterKey,
+    master: &'a MasterKey,
     operation_id: uuid::Uuid,
-    create_storage: impl FnOnce(TransferTuning) -> Result<P>,
+    repository_admission_ms: u64,
+    create_storage: impl FnOnce(TransferTuning) -> Result<crate::session_storage::SessionStorage<'a, P>>,
 ) -> Result<()> {
     let total_started = Instant::now();
     let mut metrics = OperationMetrics::default();
@@ -489,7 +615,6 @@ async fn run_restore_inner<P: SharedStorageProvider>(
         "max_inflight_pack_bytes": pipeline_options.max_inflight_pack_bytes,
     });
     let storage = create_storage(tuning)?;
-    let storage = crate::session_storage::SessionStorage::new(storage, agent, session, master);
     let storage_before = storage.operation_metrics();
     let metadata_before = storage.metadata_read_metrics();
 
@@ -514,9 +639,16 @@ async fn run_restore_inner<P: SharedStorageProvider>(
     .await;
     metrics.manifest_duration_ms = elapsed_ms(manifest_started);
     let result = match plan {
-        Ok((plan, index, metadata_diagnostics)) => {
+        Ok(None) => {
+            // The authenticated original transaction was already committed.
+            // Finish its claim/credentials without creating another attempt.
+            progress.detail_json["native_restore_recovered_commit"] = true.into();
+            Ok(())
+        }
+        Ok(Some((plan, index, metadata_diagnostics))) => {
             let plan = plan.into_shared();
             if plan.manifest.files.is_empty()
+                && !agent.config.native_host
                 && (mode == RestoreMode::CompleteApplication || plan.manifest.tombstones.is_empty())
             {
                 return Err(StateError::Invalid(format!(
@@ -539,9 +671,14 @@ async fn run_restore_inner<P: SharedStorageProvider>(
                 "total_files": total_files,
                 "ready_to_launch_reached": false,
                 "milestones": [],
-                "target": "READY_TO_LAUNCH",
+                "target": if agent.config.native_host { "DATA_RESTORED" } else { "READY_TO_LAUNCH" },
                 "transfer_plan": transfer_plan,
                 "remote_metadata": metadata_diagnostics,
+                "restore_startup": {
+                    "repository_admission_ms": repository_admission_ms,
+                    "discovery_ms": metrics.discovery_duration_ms,
+                    "prepare_metadata_ms": metrics.manifest_duration_ms,
+                },
             });
             persist_restore_operation(
                 agent,
@@ -847,6 +984,85 @@ async fn run_restore_inner<P: SharedStorageProvider>(
     result
 }
 
+/// Shared by native preview and execution. Borrow names while projecting the
+/// authenticated manifest so a whole-app restore never clones/sorts every key.
+pub fn select_native_payload<'a>(
+    manifest: &mut BundleManifest,
+    selected: Option<impl ExactSizeIterator<Item = (&'a str, &'a str)>>,
+    retain_omissions: bool,
+) -> Result<()> {
+    use noland_state_core::native_layout::{native_root_layouts, project_native_root_layouts};
+    use std::collections::BTreeSet;
+    const LIMIT: usize = 250_000;
+    if manifest.files.len() > LIMIT
+        || (retain_omissions
+            && manifest
+                .files
+                .len()
+                .saturating_add(manifest.tombstones.len())
+                > LIMIT)
+    {
+        return Err(StateError::Invalid(
+            "native restore manifest entry bound exceeded".into(),
+        ));
+    }
+    native_root_layouts(manifest)?;
+    let mut seen = BTreeSet::new();
+    for file in &manifest.files {
+        crate::native_host::validate_native_relative(&file.relative_path)?;
+        if !seen.insert((file.logical_root.as_str(), file.relative_path.as_str())) {
+            return Err(StateError::Integrity(
+                "duplicate native download file identity".into(),
+            ));
+        }
+        if !matches!(file.file_type.as_str(), "file" | "directory" | "symlink") {
+            return Err(StateError::Invalid(
+                "unsupported native restore entry kind".into(),
+            ));
+        }
+    }
+    let original = manifest.files.len();
+    if let Some(keys) = selected {
+        let count = keys.len();
+        if count == 0 || count > original {
+            return Err(StateError::Invalid(
+                "invalid native download selection size".into(),
+            ));
+        }
+        let keys = keys.collect::<BTreeSet<_>>();
+        if keys.len() != count || !keys.is_subset(&seen) {
+            return Err(StateError::Invalid(
+                "selected download file is not in the authenticated manifest".into(),
+            ));
+        }
+        drop(seen);
+        manifest.files.retain(|file| {
+            keys.contains(&(file.logical_root.as_str(), file.relative_path.as_str()))
+        });
+    }
+    let whole = original == manifest.files.len();
+    if retain_omissions && !whole {
+        return Err(StateError::Invalid(
+            "deletion state requires the entire manifest".into(),
+        ));
+    }
+    if !retain_omissions {
+        manifest.tombstones.clear();
+    }
+    manifest.environment["quicksave_native_download"] = serde_json::json!({
+        "whole_bundle": whole,
+    });
+    project_native_root_layouts(manifest)?;
+    if manifest.files.is_empty()
+        && !native_root_layouts(manifest)?.is_some_and(|layout| !layout.roots.is_empty())
+    {
+        return Err(StateError::Invalid(
+            "native restore has no selected entries".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn prepare_restore_with_metadata(
     agent: &StateAgent,
     provider: &dyn SharedStorageProvider,
@@ -855,11 +1071,13 @@ async fn prepare_restore_with_metadata(
     bundle_id: uuid::Uuid,
     mode: RestoreMode,
     operation_id: uuid::Uuid,
-) -> Result<(
-    RestorePlan,
-    Vec<noland_pack::PackIndexEntry>,
-    serde_json::Value,
-)> {
+) -> Result<
+    Option<(
+        RestorePlan,
+        Vec<noland_pack::PackIndexEntry>,
+        serde_json::Value,
+    )>,
+> {
     let (mut manifest, index, diagnostics) = crate::backup::read_restore_metadata(
         agent,
         provider,
@@ -870,6 +1088,20 @@ async fn prepare_restore_with_metadata(
     )
     .await?;
     if let Some(selection) = agent.native_selection_for_operation(operation_id)? {
+        let operation = agent
+            .db
+            .get_operation(operation_id)?
+            .ok_or_else(|| StateError::NotFound(operation_id.to_string()))?;
+        if let Some(revision) = operation.detail_json.get("native_manifest_revision") {
+            if revision["commit_id"].as_str() != Some(manifest.commit_id.to_string().as_str())
+                || revision["manifest_hash"].as_str()
+                    != Some(noland_storage::compact_json_hash(&manifest)?.as_str())
+            {
+                return Err(StateError::Integrity(
+                    "authenticated restore payload changed from original frozen revision".into(),
+                ));
+            }
+        }
         let destination = selection
             .destination
             .as_ref()
@@ -878,7 +1110,7 @@ async fn prepare_restore_with_metadata(
         let metadata = source.metadata()?;
         if !metadata.is_dir()
             || metadata.is_symlink()
-            || selection.destination_identity != Some((metadata.dev(), metadata.ino()))
+            || selection.destination_identity != Some(crate::native_host::root_identity(&metadata)?)
             || agent
                 .config
                 .capture_exclusions
@@ -889,40 +1121,18 @@ async fn prepare_restore_with_metadata(
                 "native download destination changed".into(),
             ));
         }
-        let mut seen = std::collections::BTreeSet::new();
-        for file in &manifest.files {
-            crate::native_host::validate_native_relative(&file.relative_path)?;
-            if !seen.insert(crate::native_host::NativeFileKey {
-                logical_root: file.logical_root.clone(),
-                relative_path: file.relative_path.clone(),
-            }) {
-                return Err(StateError::Integrity(
-                    "duplicate native download file identity".into(),
-                ));
-            }
-        }
-        if selection
-            .file_keys
-            .as_ref()
-            .is_some_and(|keys| keys.iter().any(|key| !seen.contains(key)))
-        {
-            return Err(StateError::Invalid(
-                "selected download file is not in the authenticated manifest".into(),
-            ));
-        }
-        noland_state_core::native_layout::native_root_layouts(&manifest)?;
         let original_native_file_count = manifest.files.len();
-        manifest
-            .files
-            .retain(|file| selection.contains(&file.logical_root, &file.relative_path));
-        // Selection never implies deletions. Explicit tombstones require their
-        // own complete, native-approved plan; the normal download has none.
-        manifest.tombstones.clear();
-        manifest.environment["quicksave_native_download"] = serde_json::json!({
-            "whole_bundle": original_native_file_count == manifest.files.len(),
-        });
-        noland_state_core::native_layout::project_native_root_layouts(&mut manifest)?;
         let control = agent.native_restore_control(operation_id)?;
+        // Only the MAC-bound native preview, never the RPC selection, may
+        // authorize omission entries. validate_payload binds their exact set.
+        select_native_payload(
+            &mut manifest,
+            selection.file_keys.as_ref().map(|keys| {
+                keys.iter()
+                    .map(|key| (key.logical_root.as_str(), key.relative_path.as_str()))
+            }),
+            !control.preview().tombstones.is_empty(),
+        )?;
         if control.preview().destination != *destination
             || control.preview().destination_identity
                 != noland_restore::NativeObjectId::from(selection.destination_identity.ok_or_else(
@@ -947,6 +1157,10 @@ async fn prepare_restore_with_metadata(
                 "native restore retains unverified recovery artifacts; explicit local recovery is required before any retry".into(),
             ));
         }
+        if recoveries.last().is_some_and(|report| report.committed) {
+            control.validate_payload(&manifest, mode)?;
+            return Ok(None);
+        }
         let roots = control.logical_roots()?;
         if !manifest.environment.is_object() && !manifest.environment.is_null() {
             return Err(StateError::Integrity(
@@ -969,9 +1183,14 @@ async fn prepare_restore_with_metadata(
         control.validate_fresh(&manifest, mode, &roots)?;
     }
     let restore_id = uuid::Uuid::new_v4();
-    let staging = agent.config.paths.restore_dir(&restore_id.to_string());
+    let staging = native_restore_workspace(agent, operation_id, restore_id);
     for child in ["packs", "materialized/.chunks", "pre_restore", "logs"] {
-        if let Err(error) = std::fs::create_dir_all(staging.join(child)) {
+        let create = if agent.config.native_host {
+            noland_cas::native::ensure_private_directory(&staging.join(child)).map(|_| ())
+        } else {
+            std::fs::create_dir_all(staging.join(child)).map_err(StateError::from)
+        };
+        if let Err(error) = create {
             // Only this newly allocated workspace, never the shared pack cache.
             if !agent.config.native_host {
                 let _ = std::fs::remove_dir_all(&staging);
@@ -1007,7 +1226,7 @@ async fn prepare_restore_with_metadata(
         fields.insert("native_restore_cleanup_required".into(), false.into());
         agent.db.upsert_operation(&operation)?;
     }
-    Ok((
+    Ok(Some((
         RestorePlan {
             restore_id,
             staging,
@@ -1017,7 +1236,7 @@ async fn prepare_restore_with_metadata(
         },
         index,
         diagnostics,
-    ))
+    )))
 }
 
 fn steam_restore_prerequisites(

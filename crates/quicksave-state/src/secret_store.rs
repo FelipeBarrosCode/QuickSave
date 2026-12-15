@@ -23,6 +23,44 @@ pub(crate) const ENCRYPTED_VAULT_ACCOUNT: &str = "QuickSaveEncryptedStateVault.v
 const MAX_ANCHOR_BYTES: usize = 4096;
 pub(crate) const INACTIVE_GRANT: &str = r#"{"version":1,"active":false}"#;
 
+#[derive(Debug)]
+pub(crate) enum VaultIntegrityFailure {
+    MissingNativeItem,
+    InvalidNativeItem,
+    DifferentWorkspace,
+    MissingEncryptedState,
+    StateDoesNotMatch,
+    StateAuthenticationFailed,
+}
+
+impl VaultIntegrityFailure {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::MissingNativeItem => "missing_native_item",
+            Self::InvalidNativeItem => "invalid_native_item",
+            Self::DifferentWorkspace => "different_workspace",
+            Self::MissingEncryptedState => "missing_encrypted_state",
+            Self::StateDoesNotMatch => "state_does_not_match",
+            Self::StateAuthenticationFailed => "state_authentication_failed",
+        }
+    }
+}
+
+impl std::fmt::Display for VaultIntegrityFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::MissingNativeItem => "The existing QuickSave encryption-key item could not be found. Explicit recovery is required; no replacement key was created.",
+            Self::InvalidNativeItem => "The existing QuickSave encryption-key item has an invalid or unsupported format. It was not replaced.",
+            Self::DifferentWorkspace => "The existing QuickSave encryption-key item belongs to a different local workspace. It was not replaced.",
+            Self::MissingEncryptedState => "The encrypted local workspace state is missing. The existing encryption-key item was not replaced.",
+            Self::StateDoesNotMatch => "The local workspace state does not match the saved encryption-key item. Explicit recovery is required.",
+            Self::StateAuthenticationFailed => "The encrypted local workspace state failed its integrity check. Explicit recovery is required.",
+        })
+    }
+}
+
+impl std::error::Error for VaultIntegrityFailure {}
+
 /// Request-scoped logical secret operations. Intentionally NOT Send + Sync:
 /// a borrowed OS-lock context must not impersonate a process-global vault.
 pub(crate) trait SecretAccess {
@@ -90,7 +128,7 @@ impl EncryptedSecretsSlots {
                 return Ok(envelope);
             }
         }
-        anyhow::bail!("encrypted state does not match the native vault anchor")
+        Err(VaultIntegrityFailure::StateDoesNotMatch.into())
     }
 }
 
@@ -112,20 +150,27 @@ impl Drop for Anchor {
 }
 
 fn read_native_anchor(vault: &dyn CredentialVault, workspace_binding: &[u8; 32]) -> Result<Anchor> {
+    let anchor = read_anchor_item(vault)?;
+    ensure!(
+        &anchor.workspace_binding == workspace_binding,
+        VaultIntegrityFailure::DifferentWorkspace
+    );
+    Ok(anchor)
+}
+
+fn read_anchor_item(vault: &dyn CredentialVault) -> Result<Anchor> {
     let encoded = vault
         .read(QUICKSAVE_VAULT_SERVICE, ENCRYPTED_VAULT_ACCOUNT)?
-        .context("native encrypted vault item is missing; explicit recovery is required")?;
+        .ok_or(VaultIntegrityFailure::MissingNativeItem)?;
     ensure!(
         encoded.len() <= MAX_ANCHOR_BYTES,
-        "native vault anchor exceeds limit"
+        VaultIntegrityFailure::InvalidNativeItem
     );
-    let anchor: Anchor = serde_json::from_str(&encoded)
-        .map_err(|_| anyhow::anyhow!("native vault anchor is invalid"))?;
+    let anchor: Anchor =
+        serde_json::from_str(&encoded).map_err(|_| VaultIntegrityFailure::InvalidNativeItem)?;
     ensure!(
-        anchor.version == 1
-            && anchor.revision > 0
-            && &anchor.workspace_binding == workspace_binding,
-        "native vault anchor belongs to another workspace or format"
+        anchor.version == 1 && anchor.revision > 0,
+        VaultIntegrityFailure::InvalidNativeItem
     );
     Ok(anchor)
 }
@@ -248,15 +293,18 @@ fn open_selected<'a>(
     let selected = document
         .encrypted_secrets
         .as_ref()
-        .context("encrypted vault disappeared")?
+        .ok_or(VaultIntegrityFailure::MissingEncryptedState)?
         .selected(anchor)?;
-    let contents = selected.open(
-        &anchor.key,
-        workspace_binding,
-        anchor.revision,
-        &anchor.digest,
-    )?;
-    PendingLegacy::from_contents(&contents)?;
+    let contents = selected
+        .open(
+            &anchor.key,
+            workspace_binding,
+            anchor.revision,
+            &anchor.digest,
+        )
+        .map_err(|_| VaultIntegrityFailure::StateAuthenticationFailed)?;
+    PendingLegacy::from_contents(&contents)
+        .map_err(|_| VaultIntegrityFailure::StateAuthenticationFailed)?;
     Ok((selected, contents))
 }
 
@@ -266,7 +314,10 @@ pub(crate) fn verify_existing_encrypted_storage(
     vault: &dyn CredentialVault,
     binding: &[u8; 32],
 ) -> Result<()> {
-    ensure!(document.encrypted_secrets.is_some(), "encrypted workspace storage is not initialized");
+    ensure!(
+        document.encrypted_secrets.is_some(),
+        VaultIntegrityFailure::MissingEncryptedState
+    );
     let anchor = read_native_anchor(vault, binding)?;
     open_selected(document, &anchor, binding)?;
     Ok(())
@@ -322,6 +373,30 @@ pub(crate) struct LockedSecretAccess<'a> {
 }
 
 impl<'a> LockedSecretAccess<'a> {
+    /// Only the explicit reconnect ticket may use the previous directory's
+    /// binding. The native anchor must still select and decrypt this exact
+    /// revision. Never accept a caller-provided old binding, key or revision.
+    pub(crate) fn reconnect(
+        locked: &'a LockedState<'a>,
+        vault: &'a dyn CredentialVault,
+        workspace_binding: [u8; 32],
+        document: WorkspaceDocument,
+    ) -> Result<()> {
+        let anchor = read_anchor_item(vault)?;
+        let (current, contents) = open_selected(&document, &anchor, &anchor.workspace_binding)?;
+        if anchor.workspace_binding == workspace_binding {
+            return Ok(());
+        }
+        let current = current.clone();
+        let access = Self {
+            locked,
+            vault,
+            workspace_binding,
+            persisted: RefCell::new(document),
+        };
+        access.commit_candidate(anchor, current, &contents)
+    }
+
     /// Never initializes, falls back to legacy entries, or acquires another lock.
     pub(crate) fn new(
         locked: &'a LockedState<'a>,
@@ -331,7 +406,7 @@ impl<'a> LockedSecretAccess<'a> {
         let document = decode_document(&locked.read()?.context("workspace state disappeared")?)?;
         ensure!(
             document.encrypted_secrets.is_some(),
-            "encrypted vault requires explicit initialization or migration"
+            VaultIntegrityFailure::MissingEncryptedState
         );
         let access = Self {
             locked,
@@ -560,6 +635,15 @@ impl<'a> LockedSecretAccess<'a> {
             candidate: Some(candidate),
         });
         self.replace_document(prepared)?;
+        if anchor.workspace_binding != self.workspace_binding {
+            // The old directory has its own lock. Do not supersede an
+            // intervening update there while staging the relocated envelope.
+            ensure!(
+                read_anchor_item(self.vault)? == anchor,
+                VaultIntegrityFailure::StateDoesNotMatch
+            );
+            anchor.workspace_binding = self.workspace_binding;
+        }
         anchor.revision = revision;
         anchor.digest = digest;
         self.write_anchor(&anchor)?;
@@ -729,11 +813,16 @@ impl SecretAccess for LockedSecretAccess<'_> {
 
     fn revoke_provider_and_autosave(&self, credential: &str, grants: &[String]) -> Result<()> {
         validate_account(credential)?;
-        ensure!(credential.starts_with("provider.") && grants.len() <= crate::model::MAX_SOFTWARE,
-            "invalid provider revocation batch");
+        ensure!(
+            credential.starts_with("provider.") && grants.len() <= crate::model::MAX_SOFTWARE,
+            "invalid provider revocation batch"
+        );
         for grant in grants {
             validate_account(grant)?;
-            ensure!(grant.starts_with("authority."), "invalid provider autosave authority account");
+            ensure!(
+                grant.starts_with("authority."),
+                "invalid provider autosave authority account"
+            );
         }
         // One anchor-selected mutation revokes the credential and all affected
         // nonces before the outer metadata transaction marks them disconnected.
@@ -752,7 +841,9 @@ impl SecretAccess for LockedSecretAccess<'_> {
                         changed = true;
                     }
                     None if pending => {
-                        contents.entries.insert(account.clone(), INACTIVE_GRANT.into());
+                        contents
+                            .entries
+                            .insert(account.clone(), INACTIVE_GRANT.into());
                     }
                     _ => {}
                 }

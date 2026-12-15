@@ -28,6 +28,22 @@ pub const DEVICE_KEY_ACCOUNT: &str = "QuickSaveAutosaveDeviceKey";
 pub const MAX_VAULT_VALUE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) const MAX_VAULT_ACCOUNTS: usize = 4096;
 
+/// Explicit local macOS debug profile with real host discovery and a separate vault.
+pub fn fresh_mac_workspace() -> bool {
+    cfg!(all(target_os = "macos", debug_assertions))
+        && std::env::var_os("QUICKSAVE_DEV_FRESH_MAC_WORKSPACE").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn mac_vault_service(service: &str, fresh: bool) -> &str {
+    if fresh && service == QUICKSAVE_VAULT_SERVICE {
+        "quicksave.desktop-secrets.local-mac.v1"
+    } else {
+        service
+    }
+}
+
 /// Redacted native status only. Never retain a credential, account, native
 /// provider error body, or password-bearing backend Debug representation.
 #[derive(Clone, Copy, Debug)]
@@ -141,7 +157,9 @@ impl SessionVaultGate {
                         == Some(std::ffi::OsStr::new("1"))
                 {
                     let category = match error.downcast_ref::<NativeVaultFailure>() {
-                        Some(failure) if failure.authorization_required() => "authorization_required",
+                        Some(failure) if failure.authorization_required() => {
+                            "authorization_required"
+                        }
                         Some(_) => "native_access_failure",
                         None => "vault_operation_failed",
                     };
@@ -195,6 +213,8 @@ impl NativeVault {
         any(target_os = "macos", target_os = "linux", target_os = "windows")
     ))]
     fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
+        #[cfg(target_os = "macos")]
+        let service = mac_vault_service(service, fresh_mac_workspace());
         // Do not include an OS error string that could carry account/value data.
         keyring::Entry::new(service, account).map_err(redacted_native_failure)
     }
@@ -299,7 +319,7 @@ impl NativeVault {
             "only QuickSave inventory is permitted"
         );
         #[cfg(all(target_os = "macos", not(test)))]
-        return macos_inventory::accounts(service);
+        return macos_inventory::accounts(mac_vault_service(service, fresh_mac_workspace()));
         #[cfg(target_os = "linux")]
         return linux_inventory::accounts(service);
         #[cfg(windows)]

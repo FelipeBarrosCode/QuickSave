@@ -109,14 +109,7 @@ fn leaves(value: &Value) -> Result<BTreeSet<&str>> {
 
 // Exact producer logical-file-ID domain. The original root ID, not an absolute
 // path or a truncated native inode, is the input to this metadata identifier.
-fn file_id(root_id: &str, path: &str) -> String {
-    let mut hash = blake3::Hasher::new();
-    hash.update(b"QuickSave logical file v1\0");
-    hash.update(&(root_id.len() as u64).to_le_bytes());
-    hash.update(root_id.as_bytes());
-    hash.update(path.as_bytes());
-    format!("file-{}", hash.finalize().to_hex())
-}
+use noland_state_core::native_layout::tracking_file_id as file_id;
 
 struct ManualProof<'a> {
     full: &'a Value,

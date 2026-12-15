@@ -60,12 +60,15 @@ pub fn discover_software_bundles_with_backend(
     planner.report.bundle_plans.sort_by(|a, b| {
         // The small client runtime can be indexed before the much larger game
         // trees, and verified games need not wait for the desktop inventory.
-        let order = |plan: &SoftwareBundlePlan| match (linux, plan.source, plan.product_id.as_deref()) {
-            (true, _, Some("xdg-desktop:steam.desktop")) => 0,
-            (true, "steam_app_manifest", _) => 1,
-            _ => 2,
-        };
-        order(a).cmp(&order(b)).then_with(|| a.app_id.cmp(&b.app_id))
+        let order =
+            |plan: &SoftwareBundlePlan| match (linux, plan.source, plan.product_id.as_deref()) {
+                (true, _, Some("xdg-desktop:steam.desktop")) => 0,
+                (true, "steam_app_manifest", _) => 1,
+                _ => 2,
+            };
+        order(a)
+            .cmp(&order(b))
+            .then_with(|| a.app_id.cmp(&b.app_id))
     });
     planner
         .report
@@ -132,12 +135,16 @@ impl BundleInventoryScope {
                     scope
                         .desktop_directories
                         .push(home.join(".local/share/flatpak/exports/share/applications"));
-                    scope.steam_roots.extend(LINUX_STEAM_HOME_BASES.iter().map(|base| home.join(base)));
+                    scope
+                        .steam_roots
+                        .extend(LINUX_STEAM_HOME_BASES.iter().map(|base| home.join(base)));
                 }
                 scope
                     .desktop_directories
                     .push(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
-                scope.steam_roots.push(PathBuf::from(LINUX_STEAM_SYSTEM_BASE));
+                scope
+                    .steam_roots
+                    .push(PathBuf::from(LINUX_STEAM_SYSTEM_BASE));
             }
             _ => anyhow::bail!(
                 "ambient native software bundle inventory is unsupported on this platform"
@@ -1726,9 +1733,9 @@ impl<'a> Planner<'a> {
                 .and_then(|name| name.strip_suffix(".zip"))
                 .is_some_and(|name| {
                     !name.is_empty()
-                        && name.bytes().all(|c| {
-                            c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'
-                        })
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
                 })
             {
                 continue;
@@ -1736,7 +1743,11 @@ impl<'a> Planner<'a> {
             if plan.source_roots.len() + plan.unresolved_roots.len()
                 >= self.report.limits.max_roots_per_application
             {
-                add_reason(plan, "root_limit", "Additional LibreOffice dependency candidates exceeded the root limit.");
+                add_reason(
+                    plan,
+                    "root_limit",
+                    "Additional LibreOffice dependency candidates exceeded the root limit.",
+                );
                 break;
             }
             self.reviewed_linux_link_file(
@@ -1759,7 +1770,10 @@ impl<'a> Planner<'a> {
         // target or grants a parent directory, even inside an approved base.
         if self.excluded(link)
             || self.excluded(expected)
-            || !matches!(self.backend.matches_reviewed_linux_link(link, expected), Ok(true))
+            || !matches!(
+                self.backend.matches_reviewed_linux_link(link, expected),
+                Ok(true)
+            )
         {
             self.missing(
                 plan,
@@ -1812,14 +1826,25 @@ impl<'a> Planner<'a> {
             || metadata.snap_instance.as_deref() != Some(instance)
             || metadata.absolute_executable.as_deref() != Some(shim.as_path())
         {
-            self.missing(plan, Some(launcher.to_owned()), Runtime, "snap_launcher_mismatch",
-                "The Snap launcher does not match its exact installed application mapping.");
+            self.missing(
+                plan,
+                Some(launcher.to_owned()),
+                Runtime,
+                "snap_launcher_mismatch",
+                "The Snap launcher does not match its exact installed application mapping.",
+            );
             return;
         }
         let base = Path::new(base);
         let link = match self.backend.read_linux_snap_current(base) {
             Ok(link)
-                if link.target.parse::<u32>().is_ok_and(|rev| rev != 0 && rev.to_string() == link.target) => link,
+                if link
+                    .target
+                    .parse::<u32>()
+                    .is_ok_and(|rev| rev != 0 && rev.to_string() == link.target) =>
+            {
+                link
+            }
             _ => {
                 self.missing(plan, Some(base.join("current")), Runtime, "snap_revision_unverified",
                     "The active Snap revision is missing, unapproved or not an exact numeric revision. No launcher or link was followed.");
@@ -1828,7 +1853,11 @@ impl<'a> Planner<'a> {
         };
         // The link supplies only a revision number; neither its referent nor
         // the snapd shim is used as a source. The pinned revision file is opened independently.
-        let executable = base.join(&link.target).join("usr/lib").join(instance).join(instance);
+        let executable = base
+            .join(&link.target)
+            .join("usr/lib")
+            .join(instance)
+            .join(instance);
         let Some(node) = self
             .inspect(&executable)
             .filter(|node| node.executable && node.identity.kind() == RegularFile)
@@ -1847,14 +1876,23 @@ impl<'a> Planner<'a> {
         });
         plan.executable_identity = Some(node.identity);
         let admitted = self.candidate(
-            plan, &executable, Runtime, RegularFile,
-            IdentityConfidence::NativeInstallation, evidence, ownership,
+            plan,
+            &executable,
+            Runtime,
+            RegularFile,
+            IdentityConfidence::NativeInstallation,
+            evidence,
+            ownership,
         );
         if admitted.is_none() {
             plan.executable_identity = None;
             return;
         }
-        if !self.backend.read_linux_snap_current(base).is_ok_and(|current| current == link) {
+        if !self
+            .backend
+            .read_linux_snap_current(base)
+            .is_ok_and(|current| current == link)
+        {
             plan.source_roots.clear();
             plan.executable_identity = None;
             self.missing(plan, Some(base.join("current")), Runtime, "snap_revision_changed",
@@ -1871,15 +1909,24 @@ impl<'a> Planner<'a> {
     fn desktop_document(&mut self, path: &Path) -> (PathBuf, Option<MetadataDocument>) {
         // The Debian client installs this exact launcher link in the user's
         // Desktop Entry directory. The link never supplies a destination path.
-        let steam_alias = self.scope.xdg_data_home.as_ref()
+        let steam_alias = self
+            .scope
+            .xdg_data_home
+            .as_ref()
             .is_some_and(|data| path == data.join("applications/steam.desktop"));
         if steam_alias && !self.excluded(path) {
             if let Some(expected) = debian_steam_launcher(self.scope) {
                 if !self.excluded(&expected)
-                    && matches!(self.backend.matches_reviewed_linux_link(path, &expected), Ok(true))
+                    && matches!(
+                        self.backend.matches_reviewed_linux_link(path, &expected),
+                        Ok(true)
+                    )
                 {
                     let mut document = self.read(&expected, desktop::MAX_DESKTOP_BYTES);
-                    if !matches!(self.backend.matches_reviewed_linux_link(path, &expected), Ok(true)) {
+                    if !matches!(
+                        self.backend.matches_reviewed_linux_link(path, &expected),
+                        Ok(true)
+                    ) {
                         document = None;
                     }
                     return (expected, document);
@@ -1895,18 +1942,27 @@ impl<'a> Planner<'a> {
         launcher: &Path,
         metadata: &desktop::DesktopMetadata,
     ) -> bool {
-        let Some(debian_desktop) = debian_steam_launcher(self.scope) else { return false; };
-        if launcher != debian_desktop && launcher != Path::new("/usr/share/applications/steam.desktop") {
+        let Some(debian_desktop) = debian_steam_launcher(self.scope) else {
+            return false;
+        };
+        if launcher != debian_desktop
+            && launcher != Path::new("/usr/share/applications/steam.desktop")
+        {
             return false;
         }
-        if metadata.no_display || metadata.flatpak_id.is_some() || metadata.snap_instance.is_some()
+        if metadata.no_display
+            || metadata.flatpak_id.is_some()
+            || metadata.snap_instance.is_some()
             || metadata.absolute_executable.as_deref() != Some(Path::new("/usr/games/steam"))
         {
             return false;
         }
-        let Some(base) = debian_desktop.parent().and_then(Path::parent) else { return false; };
+        let Some(base) = debian_desktop.parent().and_then(Path::parent) else {
+            return false;
+        };
         let executable = base.join("ubuntu12_32/steam");
-        let Some(node) = self.inspect(&executable)
+        let Some(node) = self
+            .inspect(&executable)
             .filter(|node| node.executable && node.identity.kind() == NativeNodeKind::RegularFile)
         else {
             self.missing(plan, Some(executable), RootClassification::Runtime, "steam_client_executable_unverified",
@@ -1916,14 +1972,21 @@ impl<'a> Planner<'a> {
         let mut evidence = plan.identity_evidence.clone();
         let ownership = "reviewed_exact_product_mapping";
         evidence.push(IdentityEvidence {
-            kind: ownership, identifier: plan.app_id.clone(), metadata_path: Some(executable.clone()),
+            kind: ownership,
+            identifier: plan.app_id.clone(),
+            metadata_path: Some(executable.clone()),
             native_identity: Some(node.identity.clone()),
         });
         plan.display_name = "Steam".into();
         plan.executable_identity = Some(node.identity);
         plan.installation_identity = self.candidate(
-            plan, &executable, RootClassification::Runtime, NativeNodeKind::RegularFile,
-            IdentityConfidence::NativeInstallation, evidence, ownership,
+            plan,
+            &executable,
+            RootClassification::Runtime,
+            NativeNodeKind::RegularFile,
+            IdentityConfidence::NativeInstallation,
+            evidence,
+            ownership,
         );
         self.missing(plan, None, RootClassification::Install, "steam_client_runtime_only",
             "The verified Steam client executable is included; Steam account data, games and shared runtime tools are not part of the client bundle.");
@@ -2012,7 +2075,10 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 let system_executable = || {
-                    if metadata.no_display || metadata.flatpak_id.is_some() || metadata.snap_instance.is_some() {
+                    if metadata.no_display
+                        || metadata.flatpak_id.is_some()
+                        || metadata.snap_instance.is_some()
+                    {
                         return None;
                     }
                     // Deliberately not PATH resolution: only the matching fixed
@@ -2264,12 +2330,20 @@ impl<'a> Planner<'a> {
                     if let Some(identity) = manifest_identity {
                         let mut evidence = evidence;
                         evidence.push(IdentityEvidence {
-                            kind: "native_mapping_root_handle", identifier: filename_id.to_string(),
-                            metadata_path: Some(metadata_path.clone()), native_identity: Some(identity),
+                            kind: "native_mapping_root_handle",
+                            identifier: filename_id.to_string(),
+                            metadata_path: Some(metadata_path.clone()),
+                            native_identity: Some(identity),
                         });
-                        self.candidate(&mut plan, &metadata_path, RootClassification::Install,
-                            NativeNodeKind::RegularFile, IdentityConfidence::ExactPlatformIdentifier,
-                            evidence, "exact_steam_app_id_and_manifest_install_path");
+                        self.candidate(
+                            &mut plan,
+                            &metadata_path,
+                            RootClassification::Install,
+                            NativeNodeKind::RegularFile,
+                            IdentityConfidence::ExactPlatformIdentifier,
+                            evidence,
+                            "exact_steam_app_id_and_manifest_install_path",
+                        );
                     }
                 }
                 if self

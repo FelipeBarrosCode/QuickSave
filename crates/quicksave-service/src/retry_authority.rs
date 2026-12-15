@@ -25,7 +25,6 @@ use std::{
 };
 use uuid::Uuid;
 
-
 struct Lease {
     generation: u64,
     pack_target: u64,
@@ -42,6 +41,11 @@ impl Lease {
     }
 }
 impl NativeRetryLease for Lease {
+    fn restart_only(&self) -> bool {
+        // This authority is issued only for authenticated historical work.
+        // Fresh uploads use source streaming without a retry-storage owner.
+        false
+    }
     fn revision(&self) -> u64 {
         self.generation
     }
@@ -72,7 +76,9 @@ impl NativeRetryApproval for Approval {
         Ok(serde_json::from_value(self.policy["limits"].clone())?)
     }
     fn approve(&self, scope: &RetryScope) -> Result<Arc<dyn NativeRetryLease>> {
-        self.lease.revalidate()?;
+        // The native caller revalidates the returned lease before using it.
+        // Eligibility here only matches the approved immutable scope.
+        self.lease.check_active()?;
         ensure!(
             scope.operation == self.operation
                 && scope.app == self.app
@@ -122,7 +128,11 @@ impl Registry {
             "Native grants changed during retry admission"
         );
         state.approvals.retain(|_, owner| owner.strong_count() != 0);
-        if let Some(current) = state.approvals.get(&approval.operation).and_then(Weak::upgrade) {
+        if let Some(current) = state
+            .approvals
+            .get(&approval.operation)
+            .and_then(Weak::upgrade)
+        {
             ensure!(
                 Arc::ptr_eq(&current, approval) || current.lease.check_active().is_err(),
                 "The original retry attempt still owns the revocation fence"
@@ -194,6 +204,7 @@ impl Attempt {
         Self { approval, original }
     }
 
+    #[cfg(test)]
     pub fn is_revoked(&self) -> bool {
         self.approval.lease.check_active().is_err()
     }
@@ -226,6 +237,28 @@ impl Drop for Attempt {
     }
 }
 
+fn trace_step<T>(
+    operation: Uuid,
+    stage: &'static str,
+    check: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let started = std::time::Instant::now();
+    let result = check();
+    if result.is_err()
+        || std::env::var_os("QUICKSAVE_DEV_UPLOAD_TIMING").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+    {
+        use std::io::Write;
+        let outcome = if result.is_ok() { "ok" } else { "failed" };
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[QuickSave retry authority] operation={operation} stage={stage} outcome={outcome} elapsed_ms={}",
+            started.elapsed().as_millis(),
+        );
+    }
+    result
+}
+
 /// `record` and `work` come from the approved service operation, not IPC. Fetch
 /// and authenticate the actual original frame before issuing the hot lease.
 pub(super) async fn prepare(
@@ -236,7 +269,7 @@ pub(super) async fn prepare(
     roots_fingerprint: String,
     binding: RetryProviderBinding,
     policy: Value,
-    guard: PublishGuard,
+    pin: Arc<dyn SourceGuard>,
 ) -> Result<Attempt> {
     tokio::task::spawn_blocking(move || -> Result<_> {
         ensure!(
@@ -246,21 +279,26 @@ pub(super) async fn prepare(
         let generation = work["generation"]
             .as_u64()
             .context("Original retry generation missing")?;
-        let original = tracking.original_work(&record, dto::id(&work, "workId")?, generation)?;
-        ensure!(
-            original.work()? == work,
-            "Retry work differs from its device-authenticated original frame"
-        );
-        let pin = tracking.pin_scope(&record)?;
-        let approval = from_original(
-            original.as_ref(),
-            operation,
-            roots_fingerprint,
-            binding,
-            policy,
-            pin,
-        )?;
-        guard()?;
+        let original = trace_step(operation, "open_original_frame", || {
+            tracking.original_work(&record, dto::id(&work, "workId")?, generation)
+        })?;
+        trace_step(operation, "compare_original_work", || {
+            ensure!(
+                original.work()? == work,
+                "Retry work differs from its device-authenticated original frame"
+            );
+            Ok(())
+        })?;
+        let approval = trace_step(operation, "build_replay_approval", || {
+            from_original(
+                original.as_ref(),
+                operation,
+                roots_fingerprint,
+                binding,
+                policy,
+                pin,
+            )
+        })?;
         Ok(Attempt::new(Arc::new(approval), original))
     })
     .await
@@ -275,7 +313,6 @@ pub(super) fn from_original(
     policy: Value,
     pin: Arc<dyn SourceGuard>,
 ) -> Result<Approval> {
-    original.revalidate()?;
     ensure!(
         supported_retry_policy(&policy),
         "Unsupported native retry consent policy"
@@ -321,31 +358,23 @@ pub(super) fn from_original(
     // Read only authenticated frozen metadata, never source content. Compare
     // the complete ordered selection, not merely a hash supplied by the caller.
     let mut keys = BTreeSet::new();
-    let mut offset = 0usize;
     let mut path_bytes = 0usize;
-    while offset < scope.node_count {
-        let requested = 500.min(scope.node_count - offset);
-        let page = original.node_page(offset, requested)?;
-        let nodes = page["nodes"]
-            .as_array()
-            .context("Original native nodes missing")?;
+    original.visit_selected_paths(|root, path| {
+        let root = quicksave_noland::native_capture_root_token(&app, root)?;
+        let path = path.to_owned();
+        path_bytes = path_bytes
+            .checked_add(root.len() + path.len())
+            .context("Retry selection size overflow")?;
         ensure!(
-            nodes.len() == requested,
-            "Original retry node page is incomplete"
+            path_bytes <= 64 << 20 && keys.insert((root, path)),
+            "Retry selection exceeds bounds or duplicates a node"
         );
-        for node in nodes {
-            let root = quicksave_noland::native_capture_root_token(&app, dto::id(node, "rootId")?)?;
-            let path = dto::text(node, "path", 32768)?.to_owned();
-            path_bytes = path_bytes
-                .checked_add(root.len() + path.len())
-                .context("Retry selection size overflow")?;
-            ensure!(
-                path_bytes <= 64 << 20 && keys.insert((root, path)),
-                "Retry selection exceeds bounds or duplicates a node"
-            );
-        }
-        offset += requested;
-    }
+        Ok(())
+    })?;
+    ensure!(
+        keys.len() == scope.node_count,
+        "Original retry selection count changed"
+    );
     let keys: Vec<_> = keys
         .into_iter()
         .map(|(root, path)| json!({"logical_root":root,"relative_path":path}))
@@ -355,7 +384,6 @@ pub(super) fn from_original(
         "expected_files":null,"capture_scope":scope,
         "coverage":if full {"full_approved_scope"} else {"selected_nodes"},
         "software_instance_id":work["appId"]});
-    pin.verify()?;
     let pack_target = policy["packTargetBytes"]
         .as_u64()
         .context("Original pack policy missing")?;

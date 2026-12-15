@@ -245,7 +245,11 @@ async fn native_parallel_stream_bundles_deduplicates_and_checks_reused_pack_boun
         })
         .collect();
     state = State::new_streaming(jobs, None, state.budget).unwrap();
-    assert_eq!(state.ranges, [(0, 2), (2, 4)]);
+    assert_eq!(state.ranges, [(0, 4)]);
+    // No Land's production partition keeps this small input in one range.
+    // Explicitly partition the fixture to exercise two concurrent capture gates;
+    // do not reinstate QuickSave's removed tiny-batch scheduling policy.
+    state.ranges = vec![(0, 2), (2, 4)];
     prepared.capture = Some(state);
     let expected = expected_sources(&prepared);
     let state = prepared.capture.take().unwrap();

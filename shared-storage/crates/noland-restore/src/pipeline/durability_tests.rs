@@ -191,12 +191,8 @@ fn native_staged_durability_keeps_authenticated_completion_and_cancellation_roll
         )
         .unwrap();
         let control = Arc::new(
-            NativeRestoreControl::approve(
-                preview,
-                Arc::new(TestAuthority),
-                Arc::new(|| Ok(())),
-            )
-            .unwrap(),
+            NativeRestoreControl::approve(preview, Arc::new(TestAuthority), Arc::new(|| Ok(())))
+                .unwrap(),
         );
         let mut transaction =
             RestoreTransaction::new_native(&plan, &roots, Arc::clone(&control)).unwrap();
