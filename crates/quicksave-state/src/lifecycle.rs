@@ -239,7 +239,7 @@ impl WorkspaceStore {
                     }
                     // A disconnected import retains its key in this deterministic
                     // QuickSave namespace, independently of deleted credentials.
-                    let expected = if provider.origin == "noland" {
+                    let expected = if matches!(provider.origin.as_str(), "noland" | "token") {
                         format!("repository.import.{id}")
                     } else {
                         REPOSITORY_KEY_ACCOUNT.into()

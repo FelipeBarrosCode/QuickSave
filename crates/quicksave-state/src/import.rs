@@ -539,8 +539,10 @@ pub(crate) fn prepare(input: &Value, vault: &dyn CredentialVault) -> Result<Vec<
                 .context("selected source profile credentials are unavailable")?,
         };
         let (bucket, prefix) = project_legacy_fields(kind, reference, &mut secret)?;
+        // No Land token profiles have independent keys, never the local default.
         let key_hex = shared_key
             .as_deref()
+            .filter(|_| !crate::connection_token::is_portable_id(&reference.id))
             .map(String::as_str)
             .filter(|value| !value.is_empty())
             .or_else(|| {
@@ -561,6 +563,36 @@ pub(crate) fn prepare(input: &Value, vault: &dyn CredentialVault) -> Result<Vec<
         });
     }
     Ok(imported)
+}
+
+pub(crate) fn from_token(
+    mut entry: crate::connection_token::Connection,
+) -> Result<ImportedProfile> {
+    let kind = parse_kind(&entry.provider)?;
+    let reference = SourceReference {
+        id: std::mem::take(&mut entry.id),
+        display_name: std::mem::take(&mut entry.name),
+        provider_label: String::new(),
+        provider: Some(entry.provider.clone()),
+        bucket: entry.bucket.take(),
+        prefix: entry.prefix.take(),
+    };
+    let mut secret = SourceProfileSecret {
+        credentials: entry.credentials.take(),
+        provider_fields: std::mem::take(&mut entry.fields),
+        repository_key_hex: std::mem::take(&mut entry.repository_key_hex),
+    };
+    let (bucket, prefix) = project_legacy_fields(kind, &reference, &mut secret)?;
+    Ok(ImportedProfile {
+        source_id: reference.id,
+        name: reference.display_name,
+        kind: kind.as_str().into(),
+        bucket,
+        prefix,
+        credentials: secret.credentials.take(),
+        fields: std::mem::take(&mut secret.provider_fields),
+        key: decode_key(&secret.repository_key_hex)?,
+    })
 }
 
 #[cfg(test)]

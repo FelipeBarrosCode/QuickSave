@@ -7,6 +7,9 @@ license.workspace = true
 description = "Private atomic workspace settings and native-only provider credentials"
 
 [dependencies]
+aes-kw = "0.2.1"
+base64 = "0.22"
+ring = "0.17"
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

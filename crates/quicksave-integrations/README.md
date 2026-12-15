@@ -173,8 +173,8 @@ when their exact runtime bases are approved. It validates the launcher and reads
 `current` only as a stable numeric revision, then opens the reviewed executable
 independently. This is a runtime-only bundle: it does not copy the Snap shim,
 mount tree, package image, or account/profile data. Other Snap layouts remain
-unverified. Use **Include installation and runtime files and rescan** to approve
-the new bases; ordinary refresh cannot add them.
+unverified. New Linux tracking approvals request installation and runtime bases;
+ordinary refresh cannot add them to a narrower approval.
 
 The approved Linux Steam inventory includes the standard per-user and Debian
 libraries, the Flatpak Steam library, and `/usr/share/steam` when present and

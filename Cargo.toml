@@ -11,6 +11,7 @@ members = [
   "crates/quicksave-noland",
   "crates/quicksave-service",
   "crates/quicksave-oauth",
+  "crates/quicksave-faststore",
   "crates/quicksave-observation",
 ]
 exclude = ["upstream/no-land/state-agent", "shared-storage", "apps/desktop/src-tauri"]

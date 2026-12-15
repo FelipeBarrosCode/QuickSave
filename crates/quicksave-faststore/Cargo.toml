@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-only
+[package]
+name = "quicksave-faststore"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "GPL-3.0-only"
+publish = false
+
+[features]
+default = []
+staging = ["dep:base64", "dep:chrono", "dep:keyring", "dep:libdbus-sys", "dep:rand", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:url", "dep:uuid"]
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+zeroize = { version = "1.8", features = ["derive"] }
+base64 = { version = "0.22", optional = true }
+chrono = { version = "0.4", optional = true }
+rand = { version = "0.8", optional = true }
+reqwest = { version = "0.12.24", default-features = false, features = ["json", "rustls-tls"], optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time"], optional = true }
+url = { version = "2", optional = true }
+uuid = { version = "=1.24.1", features = ["v4"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["apple-native"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["sync-secret-service", "crypto-rust"], optional = true }
+libdbus-sys = { version = "=0.2.7", features = ["vendored"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native"], optional = true }
+
+[dev-dependencies]
+base64 = "0.22"
+chrono = "0.4"
+serde_json = "1"
+static_assertions = "1"
+tokio = { version = "1", features = ["macros", "rt", "time", "io-util"] }
+url = "2"
+uuid = { version = "=1.24.1", features = ["v4"] }

@@ -38,6 +38,8 @@ pub enum Action {
     AuthorizeProviderWrites,
     ReauthorizeProvider,
     ExportRecoveryKey,
+    CopyConnectionToken,
+    ImportConnectionToken,
     DiscoverNolandImport,
     ImportNoland,
     EnableAppTracking,
@@ -74,6 +76,8 @@ impl Action {
             "authorize_provider_writes" => Self::AuthorizeProviderWrites,
             "reauthorize_provider" => Self::ReauthorizeProvider,
             "export_recovery_key" => Self::ExportRecoveryKey,
+            "copy_connection_token" => Self::CopyConnectionToken,
+            "import_connection_token" => Self::ImportConnectionToken,
             "discover_noland_import" => Self::DiscoverNolandImport,
             "import_noland" => Self::ImportNoland,
             "enable_app_tracking" => Self::EnableAppTracking,
@@ -111,6 +115,8 @@ impl Action {
             Self::AuthorizeProviderWrites => "authorize_provider_writes",
             Self::ReauthorizeProvider => "reauthorize_provider",
             Self::ExportRecoveryKey => "export_recovery_key",
+            Self::CopyConnectionToken => "copy_connection_token",
+            Self::ImportConnectionToken => "import_connection_token",
             Self::DiscoverNolandImport => "discover_noland_import",
             Self::ImportNoland => "import_noland",
             Self::EnableAppTracking => "enable_app_tracking",
@@ -148,6 +154,8 @@ impl Action {
             Self::AuthorizeProviderWrites => "Allow uploads to this imported provider",
             Self::ReauthorizeProvider => "Reauthorize this exact provider without changing its repository or root; disable existing autosave grants",
             Self::ExportRecoveryKey => "Write this repository's recovery key to one NEW external private file",
+            Self::CopyConnectionToken => "Copy all saved cloud credentials and their backup encryption keys to the clipboard in an encrypted token? Anyone with both the token and passphrase can access those accounts and backups.",
+            Self::ImportConnectionToken => "Add connections and their backup encryption keys from this token? Only import tokens you trust. Connections start read-only. Existing connections and the main key will be kept.",
             Self::DiscoverNolandImport => "Find No Land's state.json in its standard application-data locations (read only)",
             Self::ImportNoland => {
                 "READ-ONLY import of storage profiles and repository keys into QuickSave's vault"
@@ -222,7 +230,11 @@ impl Request {
         // Validation failures must retire transient credential inputs too.
         let mut params = PrivateInput(params);
         let action = Action::parse(action)?;
-        validate_document(&params)?;
+        // A compact JWE can exceed the ordinary request string limit. This
+        // action accepts exactly two bounded strings, never a nested document.
+        if action != Action::ImportConnectionToken {
+            validate_document(&params)?;
+        }
         let allowed: &[&str] = match action {
             Action::ConnectProvider => {
                 &["kind", "name", "bucket", "prefix", "fields", "credentials"]
@@ -233,6 +245,8 @@ impl Request {
             | Action::AuthorizeProviderWrites => &["providerId"],
             Action::ReauthorizeProvider => &["providerId", "credentials"],
             Action::ExportRecoveryKey => &["providerId", "destination"],
+            Action::CopyConnectionToken => &["passphrase"],
+            Action::ImportConnectionToken => &["passphrase", "token"],
             Action::MigrateVault
             | Action::SetupLocalTracking
             | Action::AuthorizeTrackingStorage
@@ -290,6 +304,23 @@ impl Request {
             }
             Action::ExportRecoveryKey => {
                 absolute_path(required_text(&params, "destination", 4096)?)?;
+            }
+            Action::CopyConnectionToken | Action::ImportConnectionToken => {
+                let pass = required_text(&params, "passphrase", 1024)?;
+                ensure!(
+                    (12..=256).contains(&pass.trim().chars().count()),
+                    "Use a passphrase of 12 to 256 characters"
+                );
+                if action == Action::ImportConnectionToken {
+                    let token = required_text(&params, "token", 192 * 1024)?;
+                    ensure!(
+                        token.split('.').count() == 5
+                            && token
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
+                        "Paste a complete encrypted connection token"
+                    );
+                }
             }
             Action::ImportNoland => {
                 ensure!(
@@ -483,6 +514,30 @@ impl Request {
         );
         if matches!(
             self.action,
+            Action::CopyConnectionToken | Action::ImportConnectionToken
+        ) {
+            fields(
+                &scope,
+                &["workspaceIdentity", "providersDigest", "connectionCount"],
+            )?;
+            for field in ["workspaceIdentity", "providersDigest"] {
+                let digest = required_text(&scope, field, 64)?;
+                ensure!(
+                    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "Invalid transfer scope"
+                );
+            }
+            let count = scope["connectionCount"]
+                .as_u64()
+                .context("Missing saved connection count")?;
+            ensure!(count <= 256, "Too many saved connections");
+            ensure!(
+                count > 0 || self.action == Action::ImportConnectionToken,
+                "No saved connections to copy"
+            );
+        }
+        if matches!(
+            self.action,
             Action::MigrateVault
                 | Action::SetupLocalTracking
                 | Action::AuthorizeTrackingStorage
@@ -640,6 +695,12 @@ impl Request {
             self.action.description()
         };
         let mut message = format!("{description}\n\n");
+        if self.action == Action::CopyConnectionToken {
+            message.push_str(&format!(
+                "Saved connections: {}\nSend the passphrase separately.\n",
+                self.scope["connectionCount"]
+            ));
+        }
         if completion_only {
             message.push_str("Read the original published backup proof and acknowledge only its captured revision. Newer changes remain unsaved. No capture, upload or deletion is authorized.\n\n");
         }
@@ -1675,6 +1736,45 @@ mod tests {
 
     fn request() -> Request {
         Request::new("upload", json!({"softwareId":"app-one","providerId":"provider-one","fileIds":["root-a/save.dat"]})).unwrap()
+    }
+
+    #[test]
+    fn connection_token_ticket_never_displays_secrets_or_accepts_an_override() {
+        let pass = "synthetic passphrase";
+        let token = format!("hdr.wrapped.iv.{}.tag", "a".repeat(40000));
+        let scope = json!({"workspaceIdentity":"ab".repeat(32),"providersDigest":"bc".repeat(32),"connectionCount":2});
+        let mut request = Request::new(
+            "import_connection_token",
+            json!({"passphrase":pass, "token":token}),
+        )
+        .unwrap();
+        request.bind_scope(scope.clone()).unwrap();
+        let message = request.confirmation_message().unwrap();
+        assert!(!message.contains(pass) && !message.contains("wrapped"));
+        assert!(Request::new(
+            "import_connection_token",
+            json!({"passphrase":pass, "token":token, "replace":true})
+        )
+        .is_err());
+        assert!(Request::new(
+            "copy_connection_token",
+            json!({"passphrase":pass, "token":token})
+        )
+        .is_err());
+        assert!(Request::new(
+            "import_connection_token",
+            json!({"passphrase":pass, "token":"unsigned.jwt.payload"})
+        )
+        .is_err());
+        let proof = WorkspaceProofs::pin(&request).unwrap();
+        let ticket = Ticket {
+            request,
+            proof,
+            issued_at: Instant::now(),
+        };
+        let mut changed = scope;
+        changed["providersDigest"] = json!("ee".repeat(32));
+        assert!(ticket.verify(&changed).is_err());
     }
 
     #[test]

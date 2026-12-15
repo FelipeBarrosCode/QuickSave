@@ -867,7 +867,7 @@ impl ProviderRecord {
             "invalid provider status"
         );
         ensure!(
-            matches!(self.origin.as_str(), "quicksave" | "noland"),
+            matches!(self.origin.as_str(), "quicksave" | "noland" | "token"),
             "invalid provider origin"
         );
         ensure!(
