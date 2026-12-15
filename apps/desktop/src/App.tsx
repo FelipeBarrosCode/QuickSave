@@ -834,7 +834,7 @@ function ConnectionTransfer({ model, onConnect }: { model: QuickSave; onConnect:
   return <section className="card connection-transfer" aria-label="Transfer connections">
     <div className="section-heading">
       <div><h3>Transfer connections</h3>
-        <p className="muted">Move saved cloud sign-ins and backup keys between QuickSave and No Land.</p></div>
+        <p className="muted">Copy cloud sign-ins and backup keys to another computer. Use the same app on both computers or switch between QuickSave and No Land.</p></div>
       {!mode && <div className="row-actions">
         <Button variant="secondary" disabled={disabled || !saved} onClick={() => { setMessage(''); setReview(false); setMode('copy') }}>Copy token</Button>
         <Button variant="secondary" disabled={disabled} onClick={() => { setMessage(''); setReview(false); setMode('import') }}>Import token</Button>
