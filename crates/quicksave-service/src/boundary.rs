@@ -28,8 +28,11 @@ pub const OAUTH_SIGN_IN_FAILED: &str = "OAuth sign-in did not complete. Check th
 pub const OAUTH_REFRESH_TOKEN_REQUIRED: &str = "The provider did not issue a refresh token. Approve offline access in a new sign-in; QuickSave has not saved the connection.";
 pub const OAUTH_BROWSER_UNAVAILABLE: &str = "QuickSave could not open the default browser. Check your desktop's default browser and try again. No new credentials were saved.";
 
+pub const FASTSTORE_SIGN_IN_FAILED: &str = "FastStore sign-in or vault storage failed. Use the existing staging tester account and sign in again.";
+
 fn approved_oauth_message(error: &str) -> Option<&'static str> {
     [
+        FASTSTORE_SIGN_IN_FAILED,
         OAUTH_REFRESH_TOKEN_REQUIRED,
         OAUTH_BROWSER_UNAVAILABLE,
         "OneDrive drive IDs and types must be discovered by QuickSave, not supplied manually.",
@@ -305,9 +308,9 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
         | "approve_provider_writes"
         | "authorize_provider_writes" => &["providerId"],
         "reauthorize_provider" => &["providerId", "credentials"],
+        "use_faststore_key" => &["providerId", "sourceProviderId"],
         "export_recovery_key" => &["providerId", "destination"],
-        "discover_noland_import" | "refresh_app_tracking" => &[],
-        "import_noland" => &["sourceId", "stateFile", "profileIds"],
+        "refresh_app_tracking" => &[],
         "enable_app_tracking" => &["enabled", "defaultProviderId", "roles"],
         "track_software" => &["softwareId", "appId", "name", "roots", "providerId"],
         "add_files" => &["softwareId", "name", "paths", "providerId"],
@@ -381,7 +384,16 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
     }
     match action {
         "connect_provider" | "connect_oauth" => {
-            id(input, "kind")?;
+            if id(input, "kind")? == "faststore" {
+                ensure!(
+                    super::faststore_available()
+                        && action == "connect_oauth"
+                        && input.get("_approvedPaths").is_none()
+                        && without_native_fingerprint(input)
+                            == json!({"kind":"faststore","name":"FastStore (staging)"}),
+                    "FastStore requires native staging sign-in without manual credentials"
+                );
+            }
             text(input, "name", 512)?;
         }
         "disconnect_provider"
@@ -399,6 +411,17 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
                 );
                 bounded(credentials, 128 * 1024)?;
             }
+        }
+        "use_faststore_key" => {
+            ensure!(
+                super::faststore_available(),
+                "FastStore recovery unavailable"
+            );
+            let target = id(input, "providerId")?;
+            ensure!(
+                id(input, "sourceProviderId")? != target && !object.contains_key("_approvedPaths"),
+                "Choose a distinct token-imported profile"
+            );
         }
         "export_recovery_key" => {
             id(input, "providerId")?;
@@ -578,35 +601,6 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
         "recover_restore" => {
             id(input, "operationId")?;
         }
-        "import_noland" => {
-            ensure!(
-                input.get("sourceId").is_some() != input.get("stateFile").is_some(),
-                "Select exactly one discovered No Land source or advanced source file"
-            );
-            if input.get("sourceId").is_some() {
-                id(input, "sourceId")?;
-            }
-            if input.get("stateFile").is_some() {
-                absolute(text(input, "stateFile", 32_768)?)?;
-            }
-            if let Some(ids) = input.get("profileIds") {
-                let ids = ids
-                    .as_array()
-                    .ok_or_else(|| anyhow::anyhow!("Invalid profile selection"))?;
-                ensure!(
-                    !ids.is_empty() && ids.len() <= 256,
-                    "Invalid profile selection size"
-                );
-                for item in ids {
-                    ensure!(
-                        item.as_str().is_some_and(|s| !s.is_empty()
-                            && s.len() <= 512
-                            && !s.chars().any(char::is_control)),
-                        "Invalid profile identity"
-                    );
-                }
-            }
-        }
         _ => {}
     }
     Ok(())
@@ -668,6 +662,10 @@ pub fn provider(value: &Value, verified: bool) -> Result<Value> {
         "readOnly": value["readOnly"].as_bool().unwrap_or(true),
         "error": Value::Null,
     });
+    if value["kind"] == "faststore" {
+        output["faststoreKeyBound"] =
+            json!(value["repositoryKeyRef"] == format!("repository.import.{}", id(value, "id")?));
+    }
     if value.get("error").is_some_and(|v| !v.is_null()) {
         output["error"] = json!("Provider access has not been verified. Review the connection.");
     }
@@ -1145,45 +1143,6 @@ pub fn copy_fields(source: &Value, fields: &[&str]) -> Value {
             .filter_map(|field| source.get(*field).map(|v| (field.to_string(), v.clone())))
             .collect::<Map<_, _>>(),
     )
-}
-
-/// Discovery is metadata only. Native proofs, source stamps and credential
-/// account references stay in the source registry rather than in renderer DTOs.
-pub fn noland_discovery(raw: &Value) -> Result<Value> {
-    let candidates = raw["candidates"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("Native No Land discovery has no candidate list"))?;
-    ensure!(
-        candidates.len() <= 32,
-        "Native No Land discovery exceeded its bound"
-    );
-    let mut ids = BTreeSet::new();
-    let candidates = candidates
-        .iter()
-        .map(|source| {
-            let id = id(source, "sourceId")?;
-            ensure!(
-                ids.insert(id.to_owned()),
-                "Native source identifiers are duplicated"
-            );
-            Ok(json!({
-                "id":id, "label":text(source, "name", 512)?,
-                "path":text(source, "pathSafeSummary", 4096)?,
-            }))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut result = json!({"candidates":candidates,"manualFallback":"advanced_only"});
-    if let Some(selected) = raw.get("selectedSourceId").and_then(Value::as_str) {
-        ensure!(
-            ids.contains(selected),
-            "Native source selection is not a discovered candidate"
-        );
-        result["selectedId"] = json!(selected);
-    }
-    if let Some(rejected) = raw["rejectedCandidates"].as_u64() {
-        result["rejectedCandidates"] = json!(rejected);
-    }
-    Ok(result)
 }
 
 #[cfg(test)]

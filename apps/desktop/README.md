@@ -59,12 +59,11 @@ for filesystem identities, confinement, provider verification and all safety.
   top-level and OAuth client fields are passed to the native OAuth action.
   Credential fields are private, transient, cleared when submitting, and never
   stored by the frontend. OAuth is a native action; tokens/keys never return to JS.
-- Import first prepares/executes `discover_noland_import {}`. Its bounded
-  `{candidates:[{id,label,path,modifiedAt?,profileCount?}],selectedId?}` response
-  auto-imports one candidate (or a native-selected ID) using
-  `import_noland {sourceId}`. Only unresolved multiple candidates need a chooser;
-  none is an explicit error. A JSON picker remains under **Advanced import** as
-  `import_noland {stateFile}`. JS never searches or reads the source filesystem.
+- **Import token** uses `import_connection_token {token,passphrase}` to add
+  read-only profiles. FastStore sign-in is separate. Binding a FastStore key
+  requires its own approval for `use_faststore_key {providerId,sourceProviderId}`.
+  Only a non-disconnected, non-FastStore token profile can supply the key.
+  Legacy No Land profiles remain visible but are not key sources.
 - Previously verified connections marked `verifyOnUse` count as connected until
   native health reports otherwise. New imports need **Check connection** before
   restore, then a separate **Enable uploads** (`authorize_provider_writes`)

@@ -37,14 +37,9 @@ necessary native adapters; existing source snapshots must not be modified.
 - A native-approved automatic tracking policy can enroll validated applications
   within its exact identity/root rules. Discovery itself is not content authority.
   Unresolved identities/permissions are diagnostics, not pretend bundles.
-- Import No Land finds `state.json` automatically. The authoritative identifier is
-  **`com.noland.connect`**, using the native application-data directory, not the
-  QuickSave identifier or an arbitrary checkout. One valid source is selected
-  automatically; multiple sources use a chooser. Manual picking is an advanced
-  fallback, not the normal flow.
-- Import is read-only at source and copies only the necessary storage material
-  into QuickSave's own vault. No source migration getter, permission repair,
-  source write, or unapproved credential read.
+- Import connections and repository keys only from an encrypted connection token.
+  Store credentials and keys in QuickSave's own vault after native approval.
+  Never discover or open another application's state or vault for import.
 - Whole-app, selected-app, all-app and individual-file operations use actual
   source capture/pack/commit/restore algorithms and authenticated frozen plans.
   Partial bundles must not be advertised as complete applications.
@@ -108,8 +103,8 @@ New primary service operations:
 | `enable_app_tracking` | Approve/persist identity- and native-base-bound enrollment policy, then materialize actual source-backed bundles |
 | `refresh_app_tracking` | Reconcile actual native application/evidence/index generations |
 | `app_tracking` query | Real enrollment/scanning/index progress and bounded diagnostics |
-| `discover_noland_import` | After native consent, inspect only authoritative standard data locations and retain candidate file proofs |
-| `import_noland {sourceId}` | Use the opaque, pinned discovered source; retain advanced `stateFile` only as an explicit fallback |
+| `import_connection_token` | Import standalone profiles and keys read-only after native consent |
+| `use_faststore_key` | Verify an explicitly selected token profile's key against authenticated nonempty history before binding it read-only |
 | `upload_all` / selected-app upload | Freeze an exact native plan set and durable child IDs; never forward an unguarded raw `*` |
 | `preview_restore` | Freeze source/destination mappings, conflict inventory, mode and recovery authority |
 | `download` / `recover_restore` | Spend the exact approved plan and validate ownership before every publication/rollback step |

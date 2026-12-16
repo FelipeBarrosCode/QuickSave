@@ -58,7 +58,8 @@ impl ProviderSetup {
     /// up by a saved check. Explicit reauthorization resets status to connecting
     /// even for a previously verified account, so it must never re-arm setup.
     pub fn from_saved_profile(profile: &Value) -> Result<Option<Self>> {
-        if profile["origin"] != "quicksave"
+        if profile["kind"] == "faststore"
+            || profile["origin"] != "quicksave"
             || profile["readOnly"] != false
             || profile["repositoryKeyRef"] != crate::REPOSITORY_KEY_ACCOUNT
             || !profile["sourceProfileId"].is_null()
@@ -145,6 +146,7 @@ impl ProviderSetup {
             Some(bucket) => format!("{bucket}/{}", self.prefix),
         };
         !access.read_only
+            && access.session.get("native_faststore_read_only").is_none()
             && access.session["provider"] == self.kind
             && access.session["backend_type"] == kind.backend_type()
             && (RcloneRoot {
@@ -274,6 +276,8 @@ pub(crate) struct SecretProfile {
     pub provider_fields: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified_drive: Option<VerifiedDriveDestination>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faststore: Option<quicksave_faststore::Binding>,
 }
 
 impl Drop for SecretProfile {
@@ -301,6 +305,19 @@ impl SecretProfile {
             self.authority_revision == provider.authority_revision,
             "provider reauthorization authority differs from the native vault"
         );
+        if let Some(binding) = &self.faststore {
+            binding.validate()?;
+            ensure!(
+                self.kind == "faststore"
+                    && binding.profile_id() == self.provider_id
+                    && self.credentials.is_null()
+                    && self.provider_fields.is_empty()
+                    && self.verified_drive.is_none(),
+                "invalid native FastStore binding"
+            );
+        } else {
+            ensure!(self.kind != "faststore", "missing native FastStore binding");
+        }
         ensure!(
             provider.public_scope == public_scope(&self.provider_fields)?,
             "public provider destination scope does not match native-vault authority; a native-consented reconnect is required"
@@ -326,6 +343,50 @@ impl SecretProfile {
             bucket: self.bucket.clone(),
             prefix: self.prefix.clone(),
         });
+        self.adapter_session(operation_id, input)
+    }
+
+    pub(super) fn faststore_session(
+        &self,
+        operation_id: &str,
+        mut grant: quicksave_faststore::Grant,
+        read_only: bool,
+    ) -> Result<Value> {
+        let binding = self
+            .faststore
+            .as_ref()
+            .context("missing FastStore binding")?;
+        // Binding::validate pins the exact HTTPS R2 host. The adapter needs the
+        // tenant label, not the FastStore user ID, to reconstruct that endpoint.
+        let tenant = binding
+            .endpoint
+            .strip_prefix("https://")
+            .and_then(|host| host.strip_suffix(".r2.cloudflarestorage.com"))
+            .context("invalid FastStore endpoint")?;
+        ensure!(
+            grant.expires_at > chrono::Utc::now().timestamp(),
+            "FastStore authorization expired during access"
+        );
+        let input = GuardedInput(AdapterInput {
+            provider: ProviderKind::CloudflareR2,
+            remote_name: format!("quicksave_{}", self.provider_id.replace('-', "_")),
+            credentials: AdapterCredential::S3 {
+                access_key_id: std::mem::take(&mut grant.access_key_id),
+                secret_access_key: std::mem::take(&mut grant.secret_access_key),
+                session_token: Some(std::mem::take(&mut grant.session_token)),
+            },
+            fields: BTreeMap::from([("account_id".into(), tenant.into())]),
+            bucket: Some(binding.bucket.clone()),
+            prefix: Some(binding.prefix.clone()),
+        });
+        let mut session = self.adapter_session(operation_id, input)?;
+        session["expires_at_unix"] = json!(grant.expires_at);
+        session["native_faststore_read_only"] = json!(read_only);
+        Ok(session)
+    }
+
+    fn adapter_session(&self, operation_id: &str, input: GuardedInput) -> Result<Value> {
+        let kind = input.0.provider;
         // Refresh tokens remain operation-scoped, never persistent/global config.
         let mut session = session_from_input(&input.0, operation_id, TokenMode::Operation)
             .map_err(|_| {

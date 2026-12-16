@@ -136,21 +136,39 @@ fn adapter_session_is_provider_agnostic_and_ephemeral() {
         credentials: AdapterCredential::OAuth2 {
             access_token: "access".into(),
             refresh_token: Some("refresh-secret".into()),
-            expires_at: 1_800_000_000,
+            expires_at: chrono::Utc::now().timestamp() + 3600,
         },
-        fields: BTreeMap::from([("folder".into(), "Noland Shared Storage".into())]),
+        fields: BTreeMap::from([
+            ("folder".into(), "Noland Shared Storage".into()),
+            ("client_id".into(), "synthetic-registered-client".into()),
+        ]),
         bucket: None,
         prefix: None,
     };
     let session = session_from_input(&drive, "op", TokenMode::Ephemeral).unwrap();
     assert_eq!(session.backend_type, "drive");
     assert!(!session.config_ini.contains("refresh-secret"));
-    let storage = noland_storage::RcloneStorage::try_from_session(
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("quicksave-adapter-{}", Uuid::new_v4()));
+    // Native OAuth files require a renewable operation and registered private sink.
+    let session =
+        session_from_input(&drive, Uuid::new_v4().to_string(), TokenMode::Operation).unwrap();
+    let _registration = noland_storage::register_native_private_credential_sink(
         &session,
-        std::path::Path::new("/run/noland/storage/op/rclone.conf"),
+        std::sync::Arc::new(|_| panic!("opening a synthetic config must not rotate credentials")),
     )
     .unwrap();
+    let (config, guard) = noland_storage::write_guarded_ephemeral_session(&root, &session).unwrap();
+    let storage = noland_storage::RcloneStorage::try_from_session(&session, &config).unwrap();
     assert_eq!(storage.provider_label(), "rclone:drive");
+    drop(storage);
+    drop(guard);
+    assert!(!config.exists());
+    if root.exists() {
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     let b2 = AdapterInput {
         provider: ProviderKind::BackblazeB2,

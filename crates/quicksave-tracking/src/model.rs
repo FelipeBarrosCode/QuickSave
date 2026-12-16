@@ -611,6 +611,7 @@ impl Snapshot {
             })
     }
 
+    #[cfg(test)]
     pub(crate) fn counts(&self) -> Result<(u64, u64)> {
         let mut count = 0_u64;
         let mut bytes = 0_u64;

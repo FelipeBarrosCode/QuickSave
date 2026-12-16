@@ -1722,7 +1722,7 @@ impl NativeEngine {
                 && manifest.app.app_id == expected.app
                 && manifest.source.instance_id == self.agent.config.instance_id
                 && manifest.mode.as_str() == expected.mode
-                && native_capture::has_stable_file_consistency(&manifest)
+                && native_capture::has_stable_file_consistency(manifest)
                 && manifest.environment["quicksave_native"]["coverage"]
                     == if expected.mode == "complete_application" {
                         "full_approved_scope"

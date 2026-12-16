@@ -105,17 +105,20 @@ impl ProviderProbeClass {
     #[cfg(any(unix, windows))]
     fn from_storage_message(text: &str) -> Self {
         // Match the full native-withheld strings only. Never classify raw stderr.
-        match text {
-            "rclone failed (Authentication); private provider output withheld" => {
-                Self::Authentication
-            }
-            "rclone failed (RateLimited); private provider output withheld" => Self::RateLimited,
-            "rclone failed (Retryable); private provider output withheld" => Self::Retryable,
-            "rclone failed (NotFound); private provider output withheld" => Self::NotFound,
-            "rclone failed (ImmutableConflict); private provider output withheld" => {
-                Self::ImmutableConflict
-            }
-            "rclone failed (Permanent); private provider output withheld" => Self::Permanent,
+        let class = text
+            .strip_prefix("rclone failed (")
+            .and_then(|s| s.strip_suffix("); private provider output withheld"))
+            .or_else(|| {
+                text.strip_prefix("rclone metadata read failed (")
+                    .and_then(|s| s.strip_suffix("); provider diagnostics withheld"))
+            });
+        match class {
+            Some("Authentication") => Self::Authentication,
+            Some("RateLimited") => Self::RateLimited,
+            Some("Retryable") => Self::Retryable,
+            Some("NotFound") => Self::NotFound,
+            Some("ImmutableConflict") => Self::ImmutableConflict,
+            Some("Permanent") => Self::Permanent,
             _ => Self::Unknown,
         }
     }
@@ -138,6 +141,8 @@ impl ProviderProbeClass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderProbeFailure {
     VaultAccess,
+    FastStoreSignIn,
+    FastStoreTemporaryAccess,
     TransportSetup,
     RetainedCredentialInventory,
     RetainedCredentialRecovery,
@@ -145,6 +150,15 @@ pub enum ProviderProbeFailure {
     CatalogHead(ProviderProbeClass),
     NamespaceInventory(ProviderProbeClass),
     MissingCatalogHead,
+    CatalogAuthentication,
+    CatalogInvalid,
+    CatalogIncomplete,
+    CatalogAccessDenied,
+    CatalogRateLimited,
+    CatalogTemporaryFailure,
+    CatalogSessionUnavailable,
+    CatalogTransport,
+    CatalogReadFailed,
     CatalogVerification,
     TransportFinalization,
     PersistHealth,
@@ -152,9 +166,32 @@ pub enum ProviderProbeFailure {
 }
 
 impl ProviderProbeFailure {
+    const NEGATIVE_EVIDENCE: [Self; 11] = [
+        Self::MissingCatalogHead,
+        Self::CatalogAuthentication,
+        Self::CatalogInvalid,
+        Self::CatalogIncomplete,
+        Self::CatalogAccessDenied,
+        Self::CatalogRateLimited,
+        Self::CatalogTemporaryFailure,
+        Self::CatalogSessionUnavailable,
+        Self::CatalogTransport,
+        Self::CatalogReadFailed,
+        Self::CatalogVerification,
+    ];
+
+    /// Decode only the probe's negative evidence, never a provider-supplied message.
+    pub fn from_negative_evidence(evidence: &str) -> Self {
+        Self::NEGATIVE_EVIDENCE
+            .into_iter()
+            .find(|failure| failure.reason() == evidence)
+            .unwrap_or(Self::ReportedUnverified)
+    }
+
     pub fn stage(&self) -> &'static str {
         match self {
             Self::VaultAccess => "vault_access",
+            Self::FastStoreSignIn | Self::FastStoreTemporaryAccess => "faststore_authorization",
             Self::TransportSetup => "transport_setup",
             Self::RetainedCredentialInventory | Self::RetainedCredentialRecovery => {
                 "credential_recovery"
@@ -162,7 +199,16 @@ impl ProviderProbeFailure {
             Self::RootListing(_) => "root_listing",
             Self::CatalogHead(_) | Self::MissingCatalogHead => "catalog_head",
             Self::NamespaceInventory(_) => "namespace_inventory",
-            Self::CatalogVerification => "catalog_verification",
+            Self::CatalogAccessDenied
+            | Self::CatalogRateLimited
+            | Self::CatalogTemporaryFailure
+            | Self::CatalogSessionUnavailable
+            | Self::CatalogTransport
+            | Self::CatalogReadFailed => "catalog_read",
+            Self::CatalogAuthentication
+            | Self::CatalogInvalid
+            | Self::CatalogIncomplete
+            | Self::CatalogVerification => "catalog_verification",
             Self::TransportFinalization => "transport_finalization",
             Self::PersistHealth => "persist_health",
             Self::ReportedUnverified => "probe_report",
@@ -172,6 +218,8 @@ impl ProviderProbeFailure {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::VaultAccess => "private_provider_access_failed",
+            Self::FastStoreSignIn => "faststore_sign_in_unavailable",
+            Self::FastStoreTemporaryAccess => "faststore_temporary_access_failed",
             Self::TransportSetup => "native_transport_setup_failed",
             Self::RetainedCredentialInventory => "retained_session_inventory_failed",
             Self::RetainedCredentialRecovery => "retained_session_recovery_failed",
@@ -179,6 +227,15 @@ impl ProviderProbeFailure {
             | Self::CatalogHead(class)
             | Self::NamespaceInventory(class) => class.reason(),
             Self::MissingCatalogHead => "missing_catalog_head_with_existing_repository_objects",
+            Self::CatalogAuthentication => "catalog_metadata_authentication_failed",
+            Self::CatalogInvalid => "catalog_metadata_invalid",
+            Self::CatalogIncomplete => "catalog_history_incomplete",
+            Self::CatalogAccessDenied => "catalog_access_denied",
+            Self::CatalogRateLimited => "catalog_read_rate_limited",
+            Self::CatalogTemporaryFailure => "catalog_read_retryable",
+            Self::CatalogSessionUnavailable => "catalog_session_unavailable",
+            Self::CatalogTransport => "catalog_read_transport_failed",
+            Self::CatalogReadFailed => "catalog_read_failed",
             Self::CatalogVerification => "catalog_authentication_or_read_failed",
             Self::TransportFinalization => "native_transport_finalization_failed",
             Self::PersistHealth => "verified_health_persistence_failed",
@@ -188,6 +245,8 @@ impl ProviderProbeFailure {
 
     pub fn message(&self) -> &'static str {
         match self {
+            Self::FastStoreSignIn => "FastStore sign-in could not be restored. Sign in again with the same account.",
+            Self::FastStoreTemporaryAccess => "FastStore temporary repository access is unavailable. Check your connection and try again.",
             Self::VaultAccess => {
                 "QuickSave could not load the saved provider access from the native vault."
             }
@@ -208,6 +267,33 @@ impl ProviderProbeFailure {
             Self::MissingCatalogHead => {
                 "Provider access worked, but backup files have no verified catalog. Recover the repository before uploading; signing in again will not repair it."
             }
+            Self::CatalogAuthentication => {
+                "QuickSave could not authenticate the encrypted repository metadata. This workspace may have a different key, or the data may be damaged. Signing in again will not change the key."
+            }
+            Self::CatalogInvalid => {
+                "Repository metadata failed validation. Check the repository format and integrity before uploading."
+            }
+            Self::CatalogIncomplete => {
+                "Repository history is incomplete. Check for missing backup metadata before uploading."
+            }
+            Self::CatalogAccessDenied => {
+                "The provider allowed listing but denied access while QuickSave was reading repository metadata. Check read permissions."
+            }
+            Self::CatalogRateLimited => {
+                "The provider rate-limited repository metadata reads. Try again later."
+            }
+            Self::CatalogTemporaryFailure => {
+                "QuickSave could not read repository metadata due to a temporary error. Try again."
+            }
+            Self::CatalogSessionUnavailable => {
+                "Temporary storage credentials were unavailable during the repository check. Check the connection again."
+            }
+            Self::CatalogTransport => {
+                "The native storage transport could not safely read repository metadata."
+            }
+            Self::CatalogReadFailed => {
+                "QuickSave could list the provider root but could not read repository metadata."
+            }
             Self::CatalogVerification => {
                 "QuickSave could not read and authenticate the existing repository catalog."
             }
@@ -227,16 +313,17 @@ impl ProviderProbeFailure {
     pub fn approved_message(text: &str) -> Option<&'static str> {
         [
             Self::VaultAccess,
+            Self::FastStoreSignIn,
+            Self::FastStoreTemporaryAccess,
             Self::TransportSetup,
             Self::RetainedCredentialInventory,
             Self::RetainedCredentialRecovery,
-            Self::MissingCatalogHead,
-            Self::CatalogVerification,
             Self::TransportFinalization,
             Self::PersistHealth,
             Self::ReportedUnverified,
         ]
         .into_iter()
+        .chain(Self::NEGATIVE_EVIDENCE)
         .chain(ProviderProbeClass::ALL.into_iter().flat_map(|class| {
             [
                 Self::RootListing(class),
@@ -268,6 +355,35 @@ fn root_listing_failure(detail: &str) -> ProviderProbeFailure {
 }
 
 #[cfg(any(unix, windows))]
+fn catalog_failure(error: StateError) -> ProviderProbeFailure {
+    use ProviderProbeClass as Class;
+    use ProviderProbeFailure as Failure;
+
+    // The loader has already handled authoritative absence and recovery. No
+    // error here proves an empty namespace or authorizes head reconciliation.
+    match error {
+        StateError::Integrity(detail) if detail == "decrypt/authenticate failed" => {
+            Failure::CatalogAuthentication
+        }
+        StateError::Integrity(_) | StateError::Json(_) => Failure::CatalogInvalid,
+        StateError::IncompleteCommit | StateError::NotFound(_) => Failure::CatalogIncomplete,
+        StateError::Conflict(detail)
+            if detail == "temporary R2 storage credentials unavailable or stale" =>
+        {
+            Failure::CatalogSessionUnavailable
+        }
+        StateError::Io(_) | StateError::UnsafePath(_) => Failure::CatalogTransport,
+        StateError::Storage(detail) => match Class::from_storage_message(&detail) {
+            Class::Authentication => Failure::CatalogAccessDenied,
+            Class::RateLimited => Failure::CatalogRateLimited,
+            Class::Retryable => Failure::CatalogTemporaryFailure,
+            _ => Failure::CatalogReadFailed,
+        },
+        _ => Failure::CatalogVerification,
+    }
+}
+
+#[cfg(any(unix, windows))]
 pub(crate) async fn probe_repository(
     provider: &dyn SharedStorageProvider,
     master: &noland_crypto::MasterKey,
@@ -289,7 +405,7 @@ pub(crate) async fn probe_repository(
         Ok(Some((_, CatalogEvidence::RecoveredBundles))) => {
             Ok("authenticated_committed_bundle_recovery")
         }
-        Err(_) => Err(Failure::CatalogVerification),
+        Err(error) => Err(catalog_failure(error)),
         Ok(None) => {
             // Missing catalog evidence does not prove absence of payloads.
             if !repository_namespace_has_payloads(provider).await? {
@@ -411,6 +527,57 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn published_catalog_distinguishes_authentication_from_invalid_metadata() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let storage = LocalStorage::new(root);
+            let master = MasterKey::generate();
+            let other = MasterKey::generate();
+            let manifest = commit_fixture_bundle(&storage, &master).await;
+            let catalog = update_catalog_with_bundle(&storage, &master, &manifest, 0)
+                .await
+                .unwrap();
+            let commit = root.join(catalog_commit_key(catalog.catalog_commit_id));
+            let before = repository_snapshot(root);
+            let report = probe_repository(&storage, &other, "fixture").await.unwrap();
+            assert_unverified(&report, Failure::CatalogAuthentication);
+            let report = probe_repository(&storage, &master, "fixture")
+                .await
+                .unwrap();
+            assert_eq!(report["keyVerified"], true);
+            assert_eq!(repository_snapshot(root), before);
+
+            let mut damaged = fs::read(&commit).unwrap();
+            *damaged.last_mut().unwrap() ^= 1;
+            for (bytes, failure) in [
+                (damaged, Failure::CatalogAuthentication),
+                (b"invalid envelope".to_vec(), Failure::CatalogInvalid),
+            ] {
+                fs::write(&commit, bytes).unwrap();
+                let before = repository_snapshot(root);
+                let report = probe_repository(&storage, &master, "fixture")
+                    .await
+                    .unwrap();
+                assert_unverified(&report, failure);
+                assert_eq!(repository_snapshot(root), before);
+            }
+        }
+
+        #[tokio::test]
+        async fn unresolved_pointer_is_incomplete_not_an_empty_repository() {
+            let temp = tempfile::tempdir().unwrap();
+            let storage = LocalStorage::new(temp.path());
+            storage.ensure_root().await.unwrap();
+            fs::write(temp.path().join(catalog_latest_key()), "invalid pointer").unwrap();
+            let before = repository_snapshot(temp.path());
+            let report = probe_repository(&storage, &MasterKey::generate(), "fixture")
+                .await
+                .unwrap();
+            assert_unverified(&report, Failure::CatalogIncomplete);
+            assert_eq!(repository_snapshot(temp.path()), before);
+        }
+
+        #[tokio::test]
         async fn probe_authenticates_committed_history_without_republishing_latest() {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("repository");
@@ -443,7 +610,7 @@ mod tests {
             let report = probe_repository(&storage, &wrong_key, "fixture")
                 .await
                 .unwrap();
-            assert_unverified(&report, Failure::CatalogVerification);
+            assert_unverified(&report, Failure::CatalogAuthentication);
 
             assert!(!latest.try_exists().unwrap());
             assert_eq!(fs::read(commit).unwrap(), commit_contents);
@@ -480,7 +647,7 @@ mod tests {
             let report = probe_repository(&storage, &wrong_key, "fixture")
                 .await
                 .unwrap();
-            assert_unverified(&report, Failure::CatalogVerification);
+            assert_unverified(&report, Failure::CatalogAuthentication);
             assert_eq!(repository_snapshot(&root), before);
         }
 
@@ -582,7 +749,7 @@ mod tests {
             let report = probe_repository(&storage, &master, "fixture")
                 .await
                 .unwrap();
-            assert_unverified(&report, Failure::CatalogVerification);
+            assert_unverified(&report, Failure::CatalogTransport);
             assert_eq!(repository_snapshot(temp.path()), before);
         }
 
@@ -614,9 +781,75 @@ mod tests {
         }
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn catalog_read_failures_use_only_exact_native_categories() {
+        for (class, expected) in [
+            ("Authentication", Failure::CatalogAccessDenied),
+            ("RateLimited", Failure::CatalogRateLimited),
+            ("Retryable", Failure::CatalogTemporaryFailure),
+            ("Permanent", Failure::CatalogReadFailed),
+            ("Unknown", Failure::CatalogReadFailed),
+        ] {
+            for text in [
+                format!("rclone metadata read failed ({class}); provider diagnostics withheld"),
+                format!("rclone failed ({class}); private provider output withheld"),
+            ] {
+                assert_eq!(catalog_failure(StateError::Storage(text.clone())), expected);
+                let private = StateError::Storage(format!("{text} token=secret"));
+                let failure = catalog_failure(private);
+                assert_eq!(failure, Failure::CatalogReadFailed);
+                assert!(!format!("{failure}: {failure:?}").contains("secret"));
+                assert!(std::error::Error::source(&failure).is_none());
+            }
+        }
+        assert_eq!(
+            catalog_failure(StateError::Conflict(
+                "temporary R2 storage credentials unavailable or stale".into()
+            )),
+            Failure::CatalogSessionUnavailable
+        );
+        assert_eq!(
+            catalog_failure(StateError::Integrity(
+                "decrypt/authenticate failed secret".into()
+            )),
+            Failure::CatalogInvalid
+        );
+        assert_eq!(
+            catalog_failure(StateError::Message("decrypt/authenticate failed".into())),
+            Failure::CatalogVerification
+        );
+    }
+
+    #[test]
+    fn negative_evidence_round_trips_without_accepting_private_context() {
+        for failure in Failure::NEGATIVE_EVIDENCE {
+            assert_eq!(Failure::from_negative_evidence(failure.reason()), failure);
+            assert_eq!(
+                Failure::approved_message(failure.message()),
+                Some(failure.message())
+            );
+            assert_eq!(
+                Failure::from_negative_evidence(&format!("{} secret", failure.reason())),
+                Failure::ReportedUnverified
+            );
+            assert!(Failure::approved_message(&format!("{} secret", failure.message())).is_none());
+        }
+    }
+
     #[test]
     fn probe_failure_stages_reasons_and_activity_allowlist_are_fixed() {
         let cases = [
+            (
+                Failure::FastStoreSignIn,
+                "faststore_authorization",
+                "faststore_sign_in_unavailable",
+            ),
+            (
+                Failure::FastStoreTemporaryAccess,
+                "faststore_authorization",
+                "faststore_temporary_access_failed",
+            ),
             (
                 Failure::VaultAccess,
                 "vault_access",

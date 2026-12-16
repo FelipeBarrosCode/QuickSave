@@ -162,7 +162,10 @@ fn windows_planner_to_tracker_persists_nonempty_installation_index() -> Result<(
     let store = WorkspaceStore::open_with_vault(&fixture.data, vault.clone())
         .context("Windows enrollment E2E: create durable isolated workspace (no barrier bypass)")?;
     let tracker = Tracker::open(
-        Arc::new(StoreAdapter(store.clone(), None)),
+        Arc::new(StoreAdapter {
+            store: store.clone(),
+            isolated: false,
+        }),
         Arc::new(|_| bail!("synthetic enrollment never authorizes autosave")),
         TrackingPolicy::new(&fixture.data),
     )
@@ -247,7 +250,10 @@ fn windows_planner_to_tracker_persists_nonempty_installation_index() -> Result<(
     tracker.shutdown()?;
     let reopened_store = WorkspaceStore::open_with_vault(&fixture.data, vault)?;
     let reopened = Tracker::open(
-        Arc::new(StoreAdapter(reopened_store.clone(), None)),
+        Arc::new(StoreAdapter {
+            store: reopened_store.clone(),
+            isolated: false,
+        }),
         Arc::new(|_| bail!("synthetic enrollment never authorizes autosave")),
         TrackingPolicy::new(&fixture.data),
     )?;
@@ -347,7 +353,10 @@ fn windows_package_family_enrolls_exact_state_and_attributes_only_indexed_files(
         WorkspaceStore::open_with_vault(&data, Arc::new(quicksave_state::MemoryVault::default()))?;
     // Keep the background watcher from racing the explicit metadata observations.
     let (tracker, _startup) = Tracker::open_suspended_with_verification_progress(
-        Arc::new(StoreAdapter(store.clone(), None)),
+        Arc::new(StoreAdapter {
+            store: store.clone(),
+            isolated: false,
+        }),
         Arc::new(|_| bail!("synthetic enrollment never authorizes autosave")),
         TrackingPolicy::new(&data),
         &|_, _| {},

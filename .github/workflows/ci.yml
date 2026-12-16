@@ -1,8 +1,11 @@
 name: QuickSave isolated validation
 
 on:
+  workflow_call:
   push:
+    branches: [dev, main]
   pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
   workflow_dispatch:
     inputs:
       native_desktop:
@@ -13,20 +16,66 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
   group: quicksave-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  source:
+    name: QuickSave PR source
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require same-repository dev for main
+        run: |
+          node -e '
+            const {pull_request: pr, repository} = require(process.env.GITHUB_EVENT_PATH);
+            if (pr?.base.ref === "main" && (pr.head.ref !== "dev" || pr.head.repo?.id !== repository.id)) {
+              throw Error("Open the PR against dev, not main");
+            }'
+
+  security:
+    uses: ./.github/workflows/security.yml
+
+  shared-storage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/storage
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - run: sudo apt-get update && sudo apt-get install -y libelf-dev zlib1g-dev libdbus-1-dev libssl-dev pkg-config clang llvm
+      - name: Test the separate native storage fork (no remote agent)
+        run: >-
+          cargo test --locked --manifest-path shared-storage/Cargo.toml
+          --workspace --all-targets --no-default-features --features noland-state-agent/native-host
+          --no-fail-fast -- --test-threads=1
+
+  required:
+    name: QuickSave validation
+    if: always()
+    needs: [source, security, shared-storage, guards-and-lints, native-workspace, frontend]
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "$PASSED" = true
+        env:
+          PASSED: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+
   guards-and-lints:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           components: rustfmt, clippy
       - name: Install Linux native dependency headers
@@ -49,11 +98,14 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
       - name: Install Linux native dependency headers
         if: runner.os == 'Linux'
         run: |
@@ -72,13 +124,17 @@ jobs:
       run:
         working-directory: apps/desktop
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
       - run: npm ci
+      - run: npm test
       - run: npm run build
 
   native-desktop-check:
@@ -89,9 +145,12 @@ jobs:
         os: [windows-latest, macos-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-node@v4
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: "22"
       - name: Update Linux package index

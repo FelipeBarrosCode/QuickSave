@@ -2,13 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import {
-  api, chooseFiles, chooseFolder, chooseNoLandState, chooseRecoveryDestination, FILE_PAGE_SIZE, MAX_SELECTION,
+  api, chooseFiles, chooseFolder, chooseRecoveryDestination, FILE_PAGE_SIZE, MAX_SELECTION,
   normalizeActivity, normalizeAppTracking, normalizeBatchStatus, normalizeBundles, normalizeDashboard, normalizeDeletePreview,
-  normalizeFiles, normalizeNoLandDiscovery, normalizePendingDeletions, normalizeProviderTypes, normalizeRestorePreview,
+  normalizeFiles, normalizePendingDeletions, normalizeProviderTypes, normalizeRestorePreview,
   normalizeUploadBatchPreview, normalizeVaultReadiness, type ActionParams, type RestorePlan,
 } from './api'
 import { retryStorageCounters, retryStorageLimitCounters, retryWaitingStages } from './operationDiagnostics'
-import { activity, appTracking, batchPreview, batchStatus, dashboard, files, importDiscovery, paths, preview, provider, providerTypes, respond, restorePreview, type Call } from './test/fixtures'
+import { activity, appTracking, batchPreview, batchStatus, dashboard, files, paths, preview, provider, providerTypes, respond, restorePreview, type Call } from './test/fixtures'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(() => true) }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }))
@@ -137,6 +137,31 @@ describe('workspace gateway and native consent', () => {
     await expect(pending).rejects.toThrow('cancelled')
     expect(vi.mocked(invoke).mock.calls).toHaveLength(1)
   })
+  it('rejects ambiguous or injected FastStore key sources before IPC and hides native errors', async () => {
+    for (const extra of [{}, { sourceProviderId: 'fs' }, { keyFile: '/file' }, { sourceProviderId: 'saved', keyFile: '/file' },
+      { sourceProviderId: '' }, { sourceProviderId: 'saved', extra: undefined }, { sourceProviderId: 'saved', key: 'private' }]) {
+      await expect(api.action('use_faststore_key', { providerId: 'fs', ...extra } as never)).rejects.toThrow()
+    }
+    expect(invoke).not.toHaveBeenCalled()
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('PRIVATE_SYNTHETIC_VALUE'))
+    await expect(api.action('use_faststore_key', { providerId: 'fs', sourceProviderId: 'saved' })).rejects.toThrow('No other source was tried')
+    expect(invoke).toHaveBeenCalledTimes(1)
+  })
+  it('only forwards exact public FastStore access failures during key selection', async () => {
+    const signIn = 'FastStore sign-in could not be restored. Sign in again with the same account.'
+    for (const message of [signIn, 'FastStore temporary repository access is unavailable. Check your connection and try again.']) {
+      vi.mocked(invoke).mockResolvedValueOnce({ ticketId: 'test' }).mockRejectedValueOnce(message)
+      await expect(api.action('use_faststore_key', { providerId: 'fs', sourceProviderId: 'saved' })).rejects.toThrow(message)
+    }
+    vi.mocked(invoke).mockRejectedValueOnce(signIn + ' PRIVATE_SYNTHETIC_VALUE')
+    await expect(api.action('use_faststore_key', { providerId: 'fs', sourceProviderId: 'saved' })).rejects.toThrow('No other source was tried')
+  })
+  it('preserves the optional FastStore binding boolean without coercion', () => {
+    const parse = (extra: object) => normalizeDashboard({ ...dashboard, providers: [{ ...provider, kind: 'faststore', ...extra }] }).providers[0]
+    expect(parse({}).faststoreKeyBound).toBeUndefined()
+    for (const faststoreKeyBound of [true, false]) expect(parse({ faststoreKeyBound }).faststoreKeyBound).toBe(faststoreKeyBound)
+    expect(() => parse({ faststoreKeyBound: 'false' })).toThrow()
+  })
   it('uses fresh native consent for the separate provider-write grant', async () => {
     await api.action('authorize_provider_writes', { providerId: provider.id })
     expect(calls[0]).toEqual({
@@ -164,17 +189,6 @@ describe('workspace gateway and native consent', () => {
   it('reads app tracking only through the native workspace query', async () => {
     expect(await api.appTracking()).toEqual(appTracking)
     expect(calls).toEqual([{ command: 'workspace_query', args: { query: 'app_tracking', params: {} } }])
-  })
-  it('uses a separate native consent pair for discovery and a discovered-source import', async () => {
-    await api.action('discover_noland_import', {})
-    await api.action('import_noland', { sourceId: importDiscovery.candidates[0].id })
-    expect(calls).toEqual([
-      { command: 'workspace_prepare', args: { action: 'discover_noland_import', params: {} } },
-      { command: 'workspace_execute', args: { ticketId: 'test-ticket' } },
-      { command: 'workspace_prepare', args: { action: 'import_noland', params: { sourceId: 'noland-source-test' } } },
-      { command: 'workspace_execute', args: { ticketId: 'test-ticket' } },
-    ])
-    expect(open).not.toHaveBeenCalled()
   })
   it('captures a restore preview plan before consent and downloads only its opaque frozen preview ID', async () => {
     let finish!: (value: unknown) => void
@@ -232,6 +246,20 @@ describe('workspace gateway and native consent', () => {
       kind: 'test', name: 'test', credentials: { type: 'test', value: { password: 'sensitive-credential-test-only' } },
     })).rejects.not.toThrow('sensitive-credential')
   })
+  it('rejects manual or extended FastStore requests before IPC', async () => {
+    const params = { kind: 'faststore', name: 'FastStore (staging)' }
+    for (const extra of [{ name: 'FastStore' }, { clientId: 'test' }, { clientSecret: 'test' }, { fields: {} },
+      { bucket: 'test' }, { providerId: provider.id }, { credentials: { type: 'test', value: {} } }]) {
+      await expect(api.action('connect_oauth', { ...params, ...extra })).rejects.toThrow('staging browser sign-in')
+    }
+    await expect(api.action('connect_provider', params)).rejects.toThrow('staging browser sign-in')
+    expect(invoke).not.toHaveBeenCalled()
+  })
+  it('does not suggest entering credentials or a folder when FastStore approval fails', async () => {
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('test-private-detail'))
+    await expect(api.action('connect_oauth', { kind: 'faststore', name: 'FastStore (staging)' }))
+      .rejects.toThrow('QuickSave could not prepare FastStore sign-in. Check that staging access is enabled.')
+  })
   it('reports unsupported native OAuth explicitly without echoing arbitrary error content', async () => {
     vi.mocked(invoke).mockRejectedValueOnce(new Error('Native OAuth with private handling is not available. test-private-secret'))
     await expect(api.action('connect_oauth', { kind: 'test', name: 'test', clientSecret: 'test-private-secret' }))
@@ -240,10 +268,9 @@ describe('workspace gateway and native consent', () => {
   it('has no browser action, native picker, fake data, or browser-storage fallback', async () => {
     vi.mocked(isTauri).mockReturnValue(false)
     await expect(api.dashboard()).rejects.toThrow('desktop')
-    await expect(api.action('import_noland', { stateFile: paths.stateFile })).rejects.toThrow('desktop')
+    await expect(api.action('verify_provider', { providerId: provider.id })).rejects.toThrow('desktop')
     await expect(chooseFolder('Test picker')).rejects.toThrow('desktop')
     await expect(chooseFiles()).rejects.toThrow('desktop')
-    await expect(chooseNoLandState()).rejects.toThrow('desktop')
     expect(invoke).not.toHaveBeenCalled()
     expect(open).not.toHaveBeenCalled()
   })
@@ -474,15 +501,6 @@ describe('bounded, sanitized workspace DTOs', () => {
     expect(() => normalizeAppTracking({ ...appTracking, phase: 'secret-token' })).toThrow('unsupported state')
     const error = 'Native indexing or persistence failed. Existing revisions are retained; review approved roots and filesystem permissions.'
     expect(normalizeAppTracking({ ...appTracking, error, phase: 'materializing_real_file_indices' }).error).toBe(error)
-  })
-  it('accepts bounded discovery candidates but never guesses a source from missing data', () => {
-    expect(normalizeNoLandDiscovery(importDiscovery).candidates[0].id).toBe('noland-source-test')
-    expect(normalizeNoLandDiscovery({ candidates: [] }).candidates).toEqual([])
-    expect(() => normalizeNoLandDiscovery({ candidates: [], selectedId: 'invented-source' })).toThrow()
-    expect(() => normalizeNoLandDiscovery({ candidates: [{ id: 'test', label: 'Missing path' }] })).toThrow()
-    expect(() => normalizeNoLandDiscovery({ candidates: Array.from({ length: 65 }, (_, index) => ({
-      id: `test-${index}`, label: 'Test', path: paths.stateFile,
-    })) })).toThrow('bounded')
   })
   it('requires frozen restore counts, conflicts and an explicit native acknowledgement policy', () => {
     expect(normalizeRestorePreview(restorePreview)).toEqual(restorePreview)
@@ -777,21 +795,6 @@ describe('native file pickers', () => {
     expect(await chooseRecoveryDestination()).toBeNull()
     await expect(chooseRecoveryDestination()).rejects.toThrow('absolute')
     expect(invoke).not.toHaveBeenCalled()
-  })
-  it('selects JSON state without reading its contents and leaves final consent to the gateway', async () => {
-    vi.mocked(open).mockResolvedValueOnce(paths.stateFile)
-    expect(await chooseNoLandState()).toBe(paths.stateFile)
-    expect(open).toHaveBeenCalledWith({
-      title: 'Choose No Land state.json', directory: false, multiple: false,
-      filters: [{ name: 'JSON state', extensions: ['json'] }],
-    })
-    expect(invoke).not.toHaveBeenCalled()
-  })
-  it('cancels cleanly and rejects relative or multiple state-file paths', async () => {
-    vi.mocked(open).mockResolvedValueOnce(null).mockResolvedValueOnce('relative/state.json').mockResolvedValueOnce([paths.stateFile])
-    expect(await chooseNoLandState()).toBeNull()
-    await expect(chooseNoLandState()).rejects.toThrow('absolute')
-    await expect(chooseNoLandState()).rejects.toThrow()
   })
   it('bounds manual selections and uses the directory/file picker modes', async () => {
     vi.mocked(open).mockResolvedValueOnce(paths.root).mockResolvedValueOnce([paths.file])

@@ -531,7 +531,10 @@ impl Fixture {
             observation: Mutex::new(None),
             observation_enabled: false,
             bootstrap: Some(TrackingBootstrap {
-                store: Arc::new(StoreAdapter(store.clone(), None)),
+                store: Arc::new(StoreAdapter {
+                    store: store.clone(),
+                    isolated: false,
+                }),
                 enqueue: Arc::new(|_| bail!("this fixture has no automatic enqueue consent")),
                 policy,
             }),
@@ -2547,7 +2550,10 @@ impl Fixture {
             observation: Mutex::new(None),
             observation_enabled: false,
             bootstrap: Some(TrackingBootstrap {
-                store: Arc::new(StoreAdapter(store.clone(), None)),
+                store: Arc::new(StoreAdapter {
+                    store: store.clone(),
+                    isolated: false,
+                }),
                 enqueue: Arc::new(|_| bail!("restarted fixture has no autosave consent")),
                 policy,
             }),

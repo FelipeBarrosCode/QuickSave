@@ -9,24 +9,26 @@ storage-provider/credential formats and import policy:
 
 - `no_land/src-tauri/src/models/application_bundle.rs`: 14 provider identifiers
   and tagged `StorageCredential` (`type`/`value`, snake_case payload fields).
-- `no_land/src-tauri/src/models/app_state.rs`: camelCase storage profile reference
-  and secret-profile projection.
-- `no_land/src-tauri/src/services/shared_storage/provider_profiles.rs`: app-wide
-  repository-key precedence and independent disconnect lifetime.
-- `no_land/src-tauri/src/services/state_secrets.rs`: SHA-256 dynamic profile
-  account names, desktop service namespace.
-- `no_land/src-tauri/src/services/secure_store.rs`: v2 vault document key encoding
-  as a JSON `(service,account)` tuple and explicit-null tombstone meaning.
-- `no_land/src-tauri/tauri.conf.json`, `src/main.rs`, and
-  `src/services/state_store.rs`: authoritative `com.noland.connect` identifier and
-  Tauri native `app_data_dir()/state.json`. The atomic writer was inspected only
-  to document that legacy owner-owned state files can be 0644; no source file is
-  chmodded, migrated or written by import/discovery.
+- No Land `services/shared_storage` portable JWE v1 contract: `src/connection_token.rs`.
+  `src/import.rs` normalizes token fields for QuickSave provider sessions.
+- `no_land/src-tauri/tauri.conf.json`: `com.noland.connect` remains excluded
+  as a recovery-key export destination.
 - `no_land/src-tauri/src/services/shared_storage/oauth_flow.rs` and the
   refresh section of `shared_storage_manager.rs`: concrete OneDrive fields,
   user-supplied registrations and refresh-token rotation semantics. New CAS,
   checked finalization and domain-separated native device MACs are original
   QuickSave code, not the source's stale-credential/error fallback.
+- Native FastStore: No Land checkout `13a0a9178acde5901533d26f5483dc47b6091343`,
+  `src-tauri/src/services/shared_storage/faststore.rs` (`connect`, `authorize`)
+  and `rclone_adapter.rs` (`mint_ephemeral_session`, `map_provider`, R2 transfer
+  profile test) → `src/faststore.rs`, `src/provider.rs`, `src/lib.rs` and
+  `src/faststore_tests.rs`. QuickSave delegates account identity, repository
+  validation and scoped grant issuance to `quicksave-faststore`. Its desktop
+  vault holds the binding instead of exposing routing in workspace metadata;
+  grant acquisition releases the native workspace locks and revalidates the
+  authority before returning a session. The shared adapter owns multipart
+  defaults; the fixture checks R2 selection and the 64 MiB per-object part
+  budget, not a separate FastStore override. No rental or provisioning code is used.
 
 Those original notices remain in their original files. No actual No Land state,
 native-vault entries, provider account, bucket, credentials, remote machine,

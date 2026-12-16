@@ -46,7 +46,7 @@ fn usable(app: &Runtime, uncertainty: u64) -> bool {
         && !app.record.authorization_pending
         && !app.scheduler.paused
         && !app.policy_pending
-        && !(app.scheduler.needs_reconcile && app.record.error.is_some())
+        && (!app.scheduler.needs_reconcile || app.record.error.is_none())
         && app.pending.is_none()
         && app.current.is_some()
         && app.index_identity.is_some()

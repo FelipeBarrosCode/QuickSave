@@ -560,7 +560,10 @@ async fn crash_restart_with_probe(
         observation: Mutex::new(None),
         observation_enabled: false,
         bootstrap: Some(TrackingBootstrap {
-            store: Arc::new(StoreAdapter(store.clone(), None)),
+            store: Arc::new(StoreAdapter {
+                store: store.clone(),
+                isolated: false,
+            }),
             enqueue: Arc::new(|_| bail!("restart fixture has no autosave consent")),
             policy,
         }),
@@ -1518,7 +1521,10 @@ async fn ordinary_service_restart(
         probe_failure,
     });
     let service = WorkspaceService::with_components(
-        Arc::new(StoreAdapter(fixture.store.clone(), None)),
+        Arc::new(StoreAdapter {
+            store: fixture.store.clone(),
+            isolated: false,
+        }),
         engine.clone(),
         fixture.tracking.clone(),
         Arc::new(NativeDiscovery::new(

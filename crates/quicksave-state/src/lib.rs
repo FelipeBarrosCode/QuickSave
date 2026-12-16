@@ -7,8 +7,9 @@ mod cold_grants;
 // Verbatim portable JWE contract from No Land's services/shared_storage.
 mod connection_token;
 mod connection_transfer;
-mod discovery;
 mod encrypted_vault;
+mod faststore;
+pub use faststore::FastStoreKeyCandidate;
 mod grant;
 mod import;
 mod lifecycle;
@@ -31,10 +32,6 @@ mod vault;
 
 pub use admission::{WorkspaceAdmission, MAX_GRANT_BATCH};
 pub use cold_grants::NewTrackingBundleGrants;
-pub use discovery::{KnownDataDirs, NativeNolandSourceProof, NOLAND_APP_IDENTIFIER};
-pub use import::{
-    dynamic_profile_account, NOLAND_DOCUMENT_ACCOUNT, NOLAND_DOCUMENT_SERVICE, NOLAND_STATE_SERVICE,
-};
 pub use lifecycle::{NativeOAuthProfile, NativeRecoveryExport};
 pub use metadata_verification::MetadataProjectionChanged;
 #[cfg(windows)]
@@ -57,7 +54,6 @@ use anyhow::{bail, ensure, Context, Result};
 use provider::{
     fields_from_value, parse_kind, validate_credentials, validate_fields, SecretProfile,
 };
-use quicksave_platform::FileStamp;
 use rand::{rngs::OsRng, RngCore};
 use secret_store::{LegacySecretAccess, SecretAccess};
 use serde_json::{json, Value};
@@ -106,10 +102,8 @@ struct Inner {
     // native encrypted-anchor absence is checked before every legacy cache use.
     device_key: Mutex<Option<Zeroizing<[u8; 32]>>>,
     verified_grants: Mutex<BTreeMap<String, (String, String)>>,
-    noland_sources: Mutex<BTreeMap<String, Arc<NativeNolandSourceProof>>>,
     data_directory: PathBuf,
     data_root: quicksave_platform::SafeRoot,
-    allow_native_discovery: bool,
 }
 
 #[derive(Clone)]
@@ -250,22 +244,13 @@ impl WorkspaceReadSnapshot {
 impl WorkspaceStore {
     /// Creates/loads only private settings. No native vault reads on open.
     pub fn open(data_dir: &Path) -> Result<Self> {
-        Self::open_inner(
+        Self::open_with_vault(
             data_dir,
             Arc::new(vault::SessionVaultGate::new(Arc::new(NativeVault))),
-            true,
         )
     }
 
     pub fn open_with_vault(data_dir: &Path, vault: Arc<dyn CredentialVault>) -> Result<Self> {
-        Self::open_inner(data_dir, vault, false)
-    }
-
-    fn open_inner(
-        data_dir: &Path,
-        vault: Arc<dyn CredentialVault>,
-        allow_native_discovery: bool,
-    ) -> Result<Self> {
         let store = Self {
             inner: Arc::new(Inner {
                 file: state_file::StateFile::open(data_dir)?,
@@ -273,10 +258,8 @@ impl WorkspaceStore {
                 vault,
                 device_key: Mutex::new(None),
                 verified_grants: Mutex::new(BTreeMap::new()),
-                noland_sources: Mutex::new(BTreeMap::new()),
                 data_directory: data_dir.to_path_buf(),
                 data_root: quicksave_platform::SafeRoot::open(data_dir)?,
-                allow_native_discovery,
             }),
         };
         // Initial publication is under the same OS lock as every later update.
@@ -803,6 +786,7 @@ impl WorkspaceStore {
             credentials: credentials.clone(),
             provider_fields: fields,
             verified_drive: None,
+            faststore: None,
         };
         // Validate exact adapter/session shape locally, without provider I/O.
         let mut validation_session = secret.session("configure")?;
@@ -812,7 +796,7 @@ impl WorkspaceStore {
                 document.providers.len() < model::MAX_PROVIDERS,
                 "too many provider profiles"
             );
-            self.repository_key(vault, true)?;
+            self.ensure_repository_key(document, vault)?;
             self.write_secret(vault, &record.credential_ref, &secret)?;
             document.providers.push(record);
             Ok(())
@@ -1039,82 +1023,62 @@ impl WorkspaceStore {
         Ok(serde_json::to_value(provider)?)
     }
 
-    pub fn noland_import_preview(&self, input: &Value) -> Result<Value> {
-        import::preview(input)
-    }
-
-    /// Only call after the parent gateway's native confirmation/file selection.
-    /// No No Land item is modified, migrated, deleted, or used as write authority.
-    pub fn import_noland(&self, input: &Value) -> Result<Value> {
-        let native_input;
-        let input = if let Some(source_id) = input.get("sourceId").and_then(Value::as_str) {
-            let proof = self.noland_source_proof(source_id)?;
-            if let Some(path) = input.get("stateFile") {
-                ensure!(
-                    path.as_str() == proof.state_file().to_str(),
-                    "sourceId cannot authorize a different import path"
-                );
-            }
-            if let Some(handoff) = input.get("_approvedPaths") {
-                ensure!(
-                    handoff == &json!([proof.approved_path_handoff()?]),
-                    "discovered-source native ticket proof does not match the pinned source"
-                );
-            }
-            native_input = {
-                let mut input = input.clone();
-                input["stateFile"] = json!(proof.state_file());
-                input["_approvedPaths"] = json!([proof.approved_path_handoff()?]);
-                input
-            };
-            &native_input
-        } else {
-            input
-        };
-        let imports = import::prepare(input, self.inner.vault.as_ref())?;
-        self.commit_imports(imports, None)?;
-        self.sanitized()
-    }
-
     fn commit_imports(
         &self,
         mut imports: Vec<import::ImportedProfile>,
-        transfer_scope: Option<&Value>,
+        transfer_scope: &Value,
     ) -> Result<usize> {
         self.transaction_with_secrets(|document, vault| {
-            let existing: std::collections::BTreeSet<_> = document.providers.iter()
+            let existing: std::collections::BTreeSet<_> = document
+                .providers
+                .iter()
                 .filter(|p| p.status != "disconnected")
-                .map(connection_transfer::profile_identity).collect();
-            if let Some(scope) = transfer_scope {
-                ensure!(self.transfer_scope_for(document)? == *scope, "Connection transfer scope changed");
-                imports.retain(|item| !existing.contains(&item.source_id));
-            } else {
-                ensure!(
-                    imports.iter().all(|item| !existing.contains(&connection_token::portable_id(&item.source_id))),
-                    "source profile already has a configured import; explicitly disconnect it before a fresh native-consented import"
-                );
-            }
-            ensure!(document.providers.len() + imports.len() <= model::MAX_PROVIDERS, "too many provider profiles");
+                .map(connection_transfer::profile_identity)
+                .collect();
+            ensure!(
+                self.transfer_scope_for(document)? == *transfer_scope,
+                "Connection transfer scope changed"
+            );
+            imports.retain(|item| !existing.contains(&item.source_id));
+            ensure!(
+                document.providers.len() + imports.len() <= model::MAX_PROVIDERS,
+                "too many provider profiles"
+            );
             // Validate every record, destination and adapter session before writing any secret.
             let mut prepared = Vec::with_capacity(imports.len());
             for import in &mut imports {
                 let id = uuid::Uuid::new_v4().to_string();
                 let record = ProviderRecord {
-                    id: id.clone(), name: import.name.clone(), kind: import.kind.clone(),
-                    status: "connecting".into(), origin: if transfer_scope.is_some() { "token" } else { "noland" }.into(), read_only: true,
-                    bucket: import.bucket.clone(), prefix: import.prefix.clone(),
+                    id: id.clone(),
+                    name: import.name.clone(),
+                    kind: import.kind.clone(),
+                    status: "connecting".into(),
+                    origin: "token".into(),
+                    read_only: true,
+                    bucket: import.bucket.clone(),
+                    prefix: import.prefix.clone(),
                     public_scope: provider::public_scope(&import.fields)?,
-                    credential_ref: format!("provider.{id}"), repository_key_ref: format!("repository.import.{id}"),
-                    source_profile_id: Some(import.source_id.clone()), authority_revision: 0, error: None,
+                    credential_ref: format!("provider.{id}"),
+                    repository_key_ref: format!("repository.import.{id}"),
+                    source_profile_id: Some(import.source_id.clone()),
+                    authority_revision: 0,
+                    error: None,
                 };
                 record.validate()?;
                 let secret = SecretProfile {
-                    version: 1, credential_generation: 0, authority_revision: 0, provider_id: id, kind: record.kind.clone(),
-                    bucket: record.bucket.clone(), prefix: record.prefix.clone(), read_only: true,
+                    version: 1,
+                    credential_generation: 0,
+                    authority_revision: 0,
+                    provider_id: id,
+                    kind: record.kind.clone(),
+                    bucket: record.bucket.clone(),
+                    prefix: record.prefix.clone(),
+                    read_only: true,
                     repository_key_ref: record.repository_key_ref.clone(),
                     credentials: std::mem::take(&mut import.credentials),
                     provider_fields: std::mem::take(&mut import.fields),
                     verified_drive: None,
+                    faststore: None,
                 };
                 let mut validation_session = secret.session("import")?;
                 zeroize_json(&mut validation_session);
@@ -1122,10 +1086,19 @@ impl WorkspaceStore {
             }
             for ((record, secret), import) in prepared.into_iter().zip(&imports) {
                 let key_hex = Zeroizing::new(hex::encode(import.key.as_ref()));
-                vault.write(QUICKSAVE_VAULT_SERVICE, &record.repository_key_ref, &key_hex)?;
-                ensure!(vault.read(QUICKSAVE_VAULT_SERVICE, &record.repository_key_ref)?
-                    .as_deref().map(String::as_str) == Some(key_hex.as_str()),
-                    "Imported repository-key persistence failed verification");
+                vault.write(
+                    QUICKSAVE_VAULT_SERVICE,
+                    &record.repository_key_ref,
+                    &key_hex,
+                )?;
+                ensure!(
+                    vault
+                        .read(QUICKSAVE_VAULT_SERVICE, &record.repository_key_ref)?
+                        .as_deref()
+                        .map(String::as_str)
+                        == Some(key_hex.as_str()),
+                    "Imported repository-key persistence failed verification"
+                );
                 self.write_secret(vault, &record.credential_ref, &secret)?;
                 document.providers.push(record);
             }
@@ -1135,7 +1108,13 @@ impl WorkspaceStore {
 
     /// Native bridge only. Includes guarded No Land session JSON, never a UI DTO.
     pub fn provider_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess> {
-        self.provider_access_inner(id, operation_id, None)
+        self.provider_access_inner(id, operation_id, None, false, quicksave_faststore::grant)
+    }
+
+    /// Request a read grant for FastStore. `ProviderAccess::read_only` still
+    /// describes profile authority, not the scope of this temporary grant.
+    pub fn provider_read_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess> {
+        self.provider_access_inner(id, operation_id, None, true, quicksave_faststore::grant)
     }
 
     /// Persist the folder resolved by the native Drive client under the exact
@@ -1186,7 +1165,13 @@ impl WorkspaceStore {
         operation_id: &str,
         profile: &Value,
     ) -> Result<ProviderAccess> {
-        self.provider_access_inner(id, operation_id, Some(profile))
+        self.provider_access_inner(
+            id,
+            operation_id,
+            Some(profile),
+            false,
+            quicksave_faststore::grant,
+        )
     }
 
     fn provider_access_inner(
@@ -1194,11 +1179,13 @@ impl WorkspaceStore {
         id: &str,
         operation_id: &str,
         expected_setup_profile: Option<&Value>,
+        read_grant: bool,
+        grant: impl FnOnce(&quicksave_faststore::Binding, bool) -> Result<quicksave_faststore::Grant>,
     ) -> Result<ProviderAccess> {
         validate_id(id)?;
         validate_id(operation_id)?;
         // Keep state snapshot, routing validation, and vault read under one lock.
-        self.transaction_with_secrets(|document, vault| {
+        let load = |document: &mut WorkspaceDocument, vault: &dyn SecretAccess| -> Result<_> {
             let provider = document
                 .providers
                 .iter()
@@ -1220,19 +1207,67 @@ impl WorkspaceStore {
             let encoded = vault
                 .read(QUICKSAVE_VAULT_SERVICE, &provider.repository_key_ref)?
                 .context("provider repository key is missing from the native vault")?;
-            let repository_key = decode_key(&encoded)?;
-            let session = secret.session(operation_id)?;
-            Ok(ProviderAccess {
-                provider_id: provider.id.clone(),
-                session,
-                repository_key: *repository_key,
-                read_only: secret.read_only,
-            })
+            Ok((secret, decode_key(&encoded)?))
+        };
+        let access = |secret: &SecretProfile, repository_key, session| ProviderAccess {
+            provider_id: id.to_owned(),
+            session,
+            repository_key,
+            read_only: secret.read_only,
+        };
+        enum Access {
+            Ready(ProviderAccess),
+            FastStore(quicksave_faststore::Binding, u64, bool, Zeroizing<[u8; 32]>),
+        }
+        let initial = self.transaction_with_secrets(|document, vault| {
+            let (mut secret, key) = load(document, vault)?;
+            if let Some(binding) = secret.faststore.take() {
+                return Ok(Access::FastStore(
+                    binding,
+                    secret.authority_revision,
+                    secret.read_only,
+                    key,
+                ));
+            }
+            Ok(Access::Ready(access(
+                &secret,
+                *key,
+                secret.session(operation_id)?,
+            )))
+        })?;
+        let (binding, revision, read_only, repository_key) = match initial {
+            Access::Ready(ready) => return Ok(ready),
+            Access::FastStore(binding, revision, policy, key) => (binding, revision, policy, key),
+        };
+        let read_grant = read_grant || read_only;
+        // Native authorization can rotate tokens and block on the network.
+        // Never hold the workspace mutex or OS file lock across it.
+        let authorization = grant(&binding, read_grant)?;
+        self.transaction_with_secrets(|document, vault| {
+            let (current, key) = load(document, vault)?;
+            ensure!(
+                current.faststore.as_ref() == Some(&binding)
+                    && current.authority_revision == revision
+                    && current.read_only == read_only
+                    && *key == *repository_key,
+                "FastStore authority changed during authorization"
+            );
+            let session = current.faststore_session(operation_id, authorization, read_grant)?;
+            Ok(access(&current, *key, session))
         })
     }
 
     /// Separate native consent for exactly this profile/root. JSON is not a grant.
     pub fn grant_provider_write(&self, id: &str) -> Result<()> {
+        self.grant_provider_write_inner(id, None)
+    }
+
+    /// Bind native write consent to the complete provider_record snapshot.
+    pub fn grant_provider_write_for_profile(&self, id: &str, profile: &Value) -> Result<()> {
+        self.grant_provider_write_inner(id, Some(profile))
+    }
+
+    fn grant_provider_write_inner(&self, id: &str, expected: Option<&Value>) -> Result<()> {
         validate_id(id)?;
         self.transaction_with_secrets(|document, vault| {
             let provider = document
@@ -1244,20 +1279,48 @@ impl WorkspaceStore {
                 provider.status != "disconnected",
                 "provider is disconnected"
             );
+            if let Some(profile) = expected {
+                ensure!(
+                    serde_json::to_value(&*provider)? == *profile,
+                    "The approved provider profile changed before granting writes"
+                );
+            }
             let mut secret = self.read_secret_with_access(vault, provider)?;
+            if provider.kind == "faststore" {
+                ensure!(
+                    expected.is_some()
+                        && provider.status == "connected"
+                        && provider.read_only
+                        && provider.repository_key_ref == format!("repository.import.{id}"),
+                    "FastStore writes require an approved connected read-only recovery profile"
+                );
+                let encoded = vault
+                    .read(QUICKSAVE_VAULT_SERVICE, &secret.repository_key_ref)?
+                    .context("FastStore recovery key missing")?;
+                decode_key(&encoded)?;
+            }
             secret.read_only = false;
             self.write_secret(vault, &provider.credential_ref, &secret)?;
             provider.read_only = false;
-            // A changed grant never silently reactivates prior autosave.
-            for software in &mut document.software {
-                if software.provider_id.as_deref() == Some(id) {
-                    self.revoke_bound(vault, "autosave", &json!({"softwareId":software.id}))?;
-                    software.autosave = false;
-                    software.autosave_grant = None;
-                }
-            }
-            Ok(())
+            self.revoke_provider_autosave(document, vault, id)
         })
+    }
+
+    // A changed grant never silently reactivates prior autosave.
+    fn revoke_provider_autosave(
+        &self,
+        document: &mut WorkspaceDocument,
+        vault: &dyn SecretAccess,
+        id: &str,
+    ) -> Result<()> {
+        for software in &mut document.software {
+            if software.provider_id.as_deref() == Some(id) {
+                self.revoke_bound(vault, "autosave", &json!({"softwareId":software.id}))?;
+                software.autosave = false;
+                software.autosave_grant = None;
+            }
+        }
+        Ok(())
     }
 
     pub fn grant_provider_writes(&self, id: &str) -> Result<()> {
@@ -1279,7 +1342,16 @@ impl WorkspaceStore {
             if provider.status != "connected" || provider.read_only {
                 return Ok(false);
             }
-            Ok(!self.read_secret_with_access(vault, provider)?.read_only)
+            let secret = self.read_secret_with_access(vault, provider)?;
+            if secret.faststore.is_some() {
+                let Some(encoded) =
+                    vault.read(QUICKSAVE_VAULT_SERVICE, &secret.repository_key_ref)?
+                else {
+                    return Ok(false);
+                };
+                decode_key(&encoded)?;
+            }
+            Ok(!secret.read_only)
         })
     }
 
@@ -1367,7 +1439,8 @@ impl WorkspaceStore {
             // A modified prefix/ref/read-only flag cannot be legitimized by a
             // health report for some other native credential binding.
             let secret = self.read_secret_with_access(vault, provider)?;
-            let durable = !parse_kind(&provider.kind)?.is_oauth()
+            let durable = secret.faststore.is_some()
+                || !parse_kind(&provider.kind)?.is_oauth()
                 || secret.credentials["value"]["refresh_token"]
                     .as_str()
                     .is_some_and(|token| !token.trim().is_empty());
@@ -2283,6 +2356,22 @@ impl WorkspaceStore {
             None => return Ok(None),
         };
         Ok(Some(key))
+    }
+
+    fn ensure_repository_key(
+        &self,
+        document: &WorkspaceDocument,
+        vault: &dyn SecretAccess,
+    ) -> Result<()> {
+        // Even disconnected profiles retain their key. Connecting another
+        // provider must not silently replace a missing shared master key.
+        let first = !document
+            .providers
+            .iter()
+            .any(|p| p.repository_key_ref == REPOSITORY_KEY_ACCOUNT);
+        self.repository_key(vault, first)?
+            .context("saved repository key is missing; explicit recovery is required")?;
+        Ok(())
     }
 
     fn repository_key(

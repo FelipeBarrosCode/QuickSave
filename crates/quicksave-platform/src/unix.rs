@@ -415,6 +415,10 @@ impl Root {
         Ok(output)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recursive walk shares one output and bounded traversal state"
+    )]
     fn walk_metadata(
         &self,
         directory: &File,
@@ -1225,12 +1229,12 @@ fn modified_time(stat: &libc::stat) -> (i64, i64) {
     (stat.st_mtime as i64, stat.st_mtime_nsec as i64)
 }
 
-// Normalize target-specific libc stat integer aliases into the wire stamp.
-#[allow(clippy::unnecessary_cast)]
 pub(crate) fn directory_stamp(file: &File) -> Result<FileStamp> {
     stamp(&fstat(file)?)
 }
 
+// Normalize target-specific libc stat integer aliases into the wire stamp.
+#[allow(clippy::unnecessary_cast)]
 fn stamp(stat: &libc::stat) -> Result<FileStamp> {
     let (modified_seconds, modified_nanoseconds) = modified_time(stat);
     let changed_seconds = stat.st_ctime as i64;

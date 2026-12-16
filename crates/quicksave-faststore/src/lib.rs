@@ -9,6 +9,23 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::ZeroizeOnDrop;
 
+/// Only the failed phase crosses the native account boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GrantFailure {
+    SignIn,
+    TemporaryAccess,
+}
+
+impl std::fmt::Display for GrantFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SignIn => "FastStore sign-in could not be restored. Sign in again with the same account.",
+            Self::TemporaryAccess => "FastStore temporary repository access is unavailable. Check your connection and try again.",
+        })
+    }
+}
+impl std::error::Error for GrantFailure {}
+
 /// Non-secret configuration. `account_id` is the FastStore user, not the R2 tenant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -110,7 +127,10 @@ mod native {
     pub const fn available() -> bool {
         false
     }
-    pub fn connect(_open: impl FnOnce(&str) -> Result<()> + Send + 'static) -> Result<Binding> {
+    pub fn connect(
+        _expected_profile: Option<String>,
+        _open: impl FnOnce(&str) -> Result<()> + Send + 'static,
+    ) -> Result<Binding> {
         anyhow::bail!(DISABLED)
     }
     pub fn grant(_binding: &Binding, _read_only: bool) -> Result<Grant> {
@@ -122,7 +142,7 @@ mod native {
 
     #[test]
     fn disabled_build_never_opens_browser_or_reports_success() {
-        assert!(connect(|_| panic!("browser opened")).is_err());
+        assert!(connect(None, |_| panic!("browser opened")).is_err());
         assert!(disconnect().is_err());
     }
 }

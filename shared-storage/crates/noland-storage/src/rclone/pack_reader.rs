@@ -59,6 +59,11 @@ impl PackReader {
         config: &Path,
         handoff: Option<Arc<NativeConfigHandoff>>,
     ) -> Option<Self> {
+        // A temporary R2 grant is admitted at each process boundary. Neither
+        // restore nor inventory may serve later requests from an old backend.
+        if handoff.as_ref().is_some_and(|guard| guard.renewable_r2()) {
+            return None;
+        }
         let directory = config.parent()?;
         let info = directory.symlink_metadata().ok()?;
         if !directory.is_absolute() || !info.is_dir() || info.permissions().mode() & 0o077 != 0 {

@@ -41,3 +41,4 @@ quicksave-state = { path = "../../../crates/quicksave-state" }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+faststore-staging = ["quicksave-service/faststore-staging"]

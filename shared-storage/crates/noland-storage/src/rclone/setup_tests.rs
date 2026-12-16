@@ -132,7 +132,7 @@ base=${0%/*}
 if [ "$1" = --config ]; then
   saved_flag=''
   while IFS= read -r line; do
-    case "$line" in 'no_check_container = true') saved_flag=yes;; esac
+    case "$line" in 'no_check_container = true'|'no_check_bucket = true') saved_flag=yes;; esac
   done < "$2"
   [ "$saved_flag" = yes ] || exit 99
   shift 2
@@ -443,6 +443,43 @@ exit 3
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn faststore_only_lists_the_granted_directory_and_never_probes_the_bucket() {
+        use crate::SharedStorageProvider;
+        use std::sync::Arc;
+
+        let fixture = Fixture::new();
+        let session = crate::EphemeralRcloneSession {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            provider: "cloudflare_r2".into(),
+            backend_type: "s3".into(),
+            remote_name: "fixture".into(),
+            root: "bucket/virtual/prefix".into(),
+            config_ini: "[fixture]\ntype = s3\nprovider = Cloudflare\nendpoint = https://fixture.invalid\naccess_key_id = synthetic\nsecret_access_key = secret\nsession_token = token\nno_check_bucket = true\n".into(),
+            expires_at_unix: chrono::Utc::now().timestamp() + 600,
+            upload_concurrency: None,
+        };
+        let _registration = crate::register_native_r2_renewal(
+            &session,
+            Arc::new(|| panic!("fresh grant should not renew")),
+        )
+        .unwrap();
+        let (config, guard) =
+            crate::write_guarded_ephemeral_session(&fixture.0.join("run"), &session).unwrap();
+        let mut storage = RcloneStorage::try_from_session(&session, &config).unwrap();
+        storage.native_scratch = Some(config.parent().unwrap().to_path_buf());
+        storage.control_executable = Some(fixture.0.join("fake-rclone"));
+        for mode in ["virtual_absent", "denied", "exists"] {
+            fixture.reset(mode);
+            let ok = mode == "exists";
+            assert_eq!(storage.health_check().await.unwrap().ok, ok);
+            assert_eq!(storage.ensure_root().await.is_ok(), ok);
+            assert_eq!(storage.list_prefix(&RemoteKey::new("")).await.is_ok(), ok);
+            assert_eq!(fixture.calls(), "lsd fixture:bucket/virtual/prefix/\nlsd fixture:bucket/virtual/prefix/\nlsjson fixture:bucket/virtual/prefix/\n");
+        }
+        guard.finish().unwrap();
     }
 
     #[tokio::test]

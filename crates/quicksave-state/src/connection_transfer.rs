@@ -7,6 +7,13 @@ pub(super) fn profile_identity(profile: &ProviderRecord) -> String {
     portable_id(profile.source_profile_id.as_deref().unwrap_or(&profile.id))
 }
 
+fn portable_profiles(document: &WorkspaceDocument) -> impl Iterator<Item = &ProviderRecord> {
+    document
+        .providers
+        .iter()
+        .filter(|p| p.status != "disconnected" && p.kind != "faststore")
+}
+
 impl WorkspaceStore {
     /// Bind approval to this workspace and every profile, not unrelated file events.
     pub fn connection_transfer_scope(&self) -> Result<Value> {
@@ -17,7 +24,7 @@ impl WorkspaceStore {
         Ok(json!({
             "workspaceIdentity": hex::encode(self.encrypted_workspace_binding()?),
             "providersDigest": hex::encode(Sha256::digest(serde_json::to_vec(&document.providers)?)),
-            "connectionCount": document.providers.iter().filter(|p| p.status != "disconnected").count(),
+            "connectionCount": portable_profiles(document).count(),
         }))
     }
 
@@ -32,11 +39,7 @@ impl WorkspaceStore {
                 "Connection transfer scope changed"
             );
             let mut profiles = Vec::new();
-            for profile in document
-                .providers
-                .iter()
-                .filter(|p| p.status != "disconnected")
-            {
+            for profile in portable_profiles(document) {
                 let mut secret = self.read_secret_with_access(vault, profile)?;
                 let key = vault
                     .read(QUICKSAVE_VAULT_SERVICE, &secret.repository_key_ref)?
@@ -75,6 +78,6 @@ impl WorkspaceStore {
             .into_iter()
             .map(import::from_token)
             .collect::<Result<Vec<_>>>()?;
-        self.commit_imports(imports, Some(scope))
+        self.commit_imports(imports, scope)
     }
 }

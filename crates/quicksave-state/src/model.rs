@@ -849,16 +849,34 @@ impl ProviderRecord {
     pub(crate) fn validate(&self) -> Result<()> {
         validate_id(&self.id)?;
         validate_text(&self.name, 512, "provider name")?;
-        let kind = noland_rclone_adapter::ProviderKind::parse(&self.kind)
-            .context("unknown provider kind")?;
-        ensure!(
-            kind != noland_rclone_adapter::ProviderKind::Local,
-            "local provider is test-only"
-        );
-        ensure!(
-            self.kind == kind.as_str(),
-            "provider kind must use its canonical identifier"
-        );
+        if self.kind == "faststore" {
+            ensure!(
+                self.id.strip_prefix("faststore-").is_some_and(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }) && self.origin == "quicksave"
+                    && self.source_profile_id.is_none()
+                    && (self.repository_key_ref != crate::REPOSITORY_KEY_ACCOUNT
+                        || !self.read_only)
+                    && self.bucket.is_none()
+                    && self.prefix.is_none()
+                    && self.public_scope.is_empty(),
+                "invalid native FastStore profile"
+            );
+        } else {
+            let kind = noland_rclone_adapter::ProviderKind::parse(&self.kind)
+                .context("unknown provider kind")?;
+            ensure!(
+                kind != noland_rclone_adapter::ProviderKind::Local,
+                "local provider is test-only"
+            );
+            ensure!(
+                self.kind == kind.as_str(),
+                "provider kind must use its canonical identifier"
+            );
+        }
         ensure!(
             matches!(
                 self.status.as_str(),
@@ -1162,6 +1180,14 @@ impl WorkspaceDocument {
         ensure!(
             self.settings.keep_local_data,
             "QuickSave never authorizes automatic local deletion"
+        );
+        ensure!(
+            self.providers
+                .iter()
+                .filter(|p| p.kind == "faststore" && p.status != "disconnected")
+                .count()
+                <= 1,
+            "only one FastStore sign-in can be active"
         );
         let mut ids = BTreeSet::new();
         for provider in &self.providers {

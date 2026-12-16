@@ -22,7 +22,6 @@ pub const MAX_SELECTED_FILES: usize = 512;
 // Covers the tracker's 48 real application roots and native restore's bounded
 // 64-layout contract. Confirmation/document byte limits still apply.
 const MAX_ROOTS: usize = 64;
-const MAX_IMPORT_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -36,12 +35,11 @@ pub enum Action {
     VerifyProvider,
 
     AuthorizeProviderWrites,
+    UseFaststoreKey,
     ReauthorizeProvider,
     ExportRecoveryKey,
     CopyConnectionToken,
     ImportConnectionToken,
-    DiscoverNolandImport,
-    ImportNoland,
     EnableAppTracking,
     RefreshAppTracking,
     TrackSoftware,
@@ -74,12 +72,11 @@ impl Action {
             "verify_provider" => Self::VerifyProvider,
 
             "authorize_provider_writes" => Self::AuthorizeProviderWrites,
+            "use_faststore_key" => Self::UseFaststoreKey,
             "reauthorize_provider" => Self::ReauthorizeProvider,
             "export_recovery_key" => Self::ExportRecoveryKey,
             "copy_connection_token" => Self::CopyConnectionToken,
             "import_connection_token" => Self::ImportConnectionToken,
-            "discover_noland_import" => Self::DiscoverNolandImport,
-            "import_noland" => Self::ImportNoland,
             "enable_app_tracking" => Self::EnableAppTracking,
             "refresh_app_tracking" => Self::RefreshAppTracking,
             "track_software" => Self::TrackSoftware,
@@ -113,12 +110,11 @@ impl Action {
             Self::VerifyProvider => "verify_provider",
 
             Self::AuthorizeProviderWrites => "authorize_provider_writes",
+            Self::UseFaststoreKey => "use_faststore_key",
             Self::ReauthorizeProvider => "reauthorize_provider",
             Self::ExportRecoveryKey => "export_recovery_key",
             Self::CopyConnectionToken => "copy_connection_token",
             Self::ImportConnectionToken => "import_connection_token",
-            Self::DiscoverNolandImport => "discover_noland_import",
-            Self::ImportNoland => "import_noland",
             Self::EnableAppTracking => "enable_app_tracking",
             Self::RefreshAppTracking => "refresh_app_tracking",
             Self::TrackSoftware => "track_software",
@@ -151,15 +147,12 @@ impl Action {
             Self::VerifyProvider => {
                 "Check this provider's connection and authenticate its cloud metadata"
             }
-            Self::AuthorizeProviderWrites => "Allow uploads to this imported provider",
+            Self::AuthorizeProviderWrites => "Allow uploads to this read-only provider",
+            Self::UseFaststoreKey => "Use the selected backup key for this signed-in FastStore connection? The connection will be read-only. Uploads require separate approval.",
             Self::ReauthorizeProvider => "Reauthorize this exact provider without changing its repository or root; disable existing autosave grants",
             Self::ExportRecoveryKey => "Write this repository's recovery key to one NEW external private file",
             Self::CopyConnectionToken => "Copy all saved cloud credentials and their backup encryption keys to the clipboard in an encrypted token? Anyone with both the token and passphrase can access those accounts and backups.",
             Self::ImportConnectionToken => "Add connections and their backup encryption keys from this token? Only import tokens you trust. Connections start read-only. Existing connections and the main key will be kept.",
-            Self::DiscoverNolandImport => "Find No Land's state.json in its standard application-data locations (read only)",
-            Self::ImportNoland => {
-                "READ-ONLY import of storage profiles and repository keys into QuickSave's vault"
-            }
             Self::TrackSoftware => "Track only the listed local software folders",
             Self::EnableAppTracking => "Change automatic native application tracking and real bundle indexing",
             Self::RefreshAppTracking => "Reconcile real application identities, approved roots and bundle file indices",
@@ -243,6 +236,7 @@ impl Request {
             Action::DisconnectProvider
             | Action::VerifyProvider
             | Action::AuthorizeProviderWrites => &["providerId"],
+            Action::UseFaststoreKey => &["providerId", "sourceProviderId"],
             Action::ReauthorizeProvider => &["providerId", "credentials"],
             Action::ExportRecoveryKey => &["providerId", "destination"],
             Action::CopyConnectionToken => &["passphrase"],
@@ -251,9 +245,7 @@ impl Request {
             | Action::SetupLocalTracking
             | Action::AuthorizeTrackingStorage
             | Action::ReconnectWorkspace
-            | Action::DiscoverNolandImport
             | Action::RefreshAppTracking => &[],
-            Action::ImportNoland => &["sourceId", "stateFile", "profileIds"],
             Action::EnableAppTracking => &["enabled", "defaultProviderId", "roles"],
             Action::TrackSoftware => &["appId", "name", "roots", "providerId"],
             Action::AddFiles => &["paths", "providerId"],
@@ -284,7 +276,14 @@ impl Request {
         fields(&params, allowed)?;
         match action {
             Action::ConnectProvider | Action::ConnectOauth => {
-                required_text(&params, "kind", 128)?;
+                if required_text(&params, "kind", 128)? == "faststore" {
+                    ensure!(
+                        action == Action::ConnectOauth
+                            && params.0
+                                == serde_json::json!({"kind":"faststore","name":"FastStore (staging)"}),
+                        "FastStore accepts browser sign-in only"
+                    );
+                }
                 required_text(&params, "name", 512)?;
                 if let Some(value) = params.get("fields") {
                     ensure!(value.is_object(), "Provider fields must be an object");
@@ -294,6 +293,14 @@ impl Request {
                 }
             }
 
+            Action::UseFaststoreKey => {
+                let target = required_text(&params, "providerId", 4096)?;
+                let source = required_text(&params, "sourceProviderId", 4096)?;
+                ensure!(
+                    target.trim() == target && source.trim() == source && source != target,
+                    "Choose a distinct token-imported key source"
+                );
+            }
             Action::ReauthorizeProvider => {
                 if let Some(credentials) = params.get("credentials") {
                     ensure!(
@@ -321,18 +328,6 @@ impl Request {
                         "Paste a complete encrypted connection token"
                     );
                 }
-            }
-            Action::ImportNoland => {
-                ensure!(
-                    params.get("sourceId").is_some() != params.get("stateFile").is_some(),
-                    "Import must select one native-discovered source or one advanced source file"
-                );
-                if let Some(source) = params.get("sourceId") {
-                    display_text(source.as_str().context("Invalid native source ID")?, 512)?;
-                } else {
-                    absolute_path(required_text(&params, "stateFile", 4096)?)?;
-                }
-                string_list(&params, "profileIds", 64, false)?;
             }
             Action::EnableAppTracking => {
                 ensure!(
@@ -566,6 +561,17 @@ impl Request {
                 "Local vault format does not match the requested native action"
             );
         }
+        if self.action == Action::UseFaststoreKey {
+            ensure!(
+                scope["provider"]["id"] == self.params["providerId"]
+                    && scope["provider"]["kind"] == "faststore"
+                    && scope["source"]["id"] == self.params["sourceProviderId"]
+                    && scope["source"]["origin"] == "token"
+                    && scope["source"].get("path").is_none(),
+                "FastStore approval requires the selected target and token-imported key source"
+            );
+            required_text(&scope, "scopeFingerprint", 512)?;
+        }
         if let Some(setup) = scope.get("providerSetup") {
             ensure!(
                 scope.get("driveFolder").is_none(),
@@ -704,6 +710,9 @@ impl Request {
         if completion_only {
             message.push_str("Read the original published backup proof and acknowledge only its captured revision. Newer changes remain unsaved. No capture, upload or deletion is authorized.\n\n");
         }
+        if self.action == Action::ConnectOauth && self.params["kind"] == "faststore" {
+            message.push_str("Open quicksave-api-staging.no-land.net in your browser and connect the signed-in tester’s FastStore repository. Store renewable authorization in this computer’s native vault and check read access. Reconnecting resets autosave approval. No bucket creation or backup is authorized.\n\n");
+        }
         let provider_setup = self.scope.get("providerSetup");
         if let Some(setup) = provider_setup {
             ProviderSetup::parse(setup)?.append_confirmation(&mut message);
@@ -725,13 +734,11 @@ impl Request {
             ("Bundle", "bundleId"),
             ("Application", "appId"),
             ("Operation", "operationId"),
-            ("Native No Land source", "sourceId"),
             ("Frozen application plan set", "planSetId"),
             ("Frozen restore preview", "restorePreviewId"),
             ("Frozen deletion preview", "previewId"),
             ("Bucket", "bucket"),
             ("Cloud prefix", "prefix"),
-            ("No Land state file (read only)", "stateFile"),
             ("EMPTY destination", "destination"),
         ] {
             if provider_setup.is_some() && matches!(name, "kind" | "bucket" | "prefix") {
@@ -747,15 +754,14 @@ impl Request {
                 message.push_str(&format!("{label}: {text}\n"));
             }
         }
-        if let Some(source) = self.scope.get("source") {
-            if let Some(path) = source.get("path").and_then(Value::as_str) {
-                display_text(path, 4096)?;
-                message.push_str(&format!(
-                    "Discovered No Land state file (READ ONLY): {path}\n"
-                ));
-            }
+        if self.action == Action::UseFaststoreKey {
+            let id = required_text(&self.params, "sourceProviderId", 4096)?;
+            message.push_str(&format!(
+                "Read only the saved key of token-imported profile: {id}\n"
+            ));
+            message.push_str("Save the key for this connection in QuickSave. Do not try any other source or upload data.\n");
         }
-        for section in ["enrollment", "discovery", "restore", "batch"] {
+        for section in ["enrollment", "restore", "batch"] {
             if let Some(summary) = self
                 .scope
                 .get(section)
@@ -800,9 +806,6 @@ impl Request {
                 }
             }
             message.push_str("Only this exact frozen set is authorized. Later-discovered applications cannot join it; file metadata is captured when each approved child starts.\n");
-        }
-        if self.action == Action::DiscoverNolandImport {
-            message.push_str("Inspect only No Land's standard com.noland.connect application-data locations. Do not modify source files or read credential vaults during discovery.\n");
         }
         if self.action == Action::EnableAppTracking {
             if let Some(roles) = self.params.get("roles").and_then(Value::as_array) {
@@ -910,12 +913,6 @@ impl Request {
         {
             message.push_str(
                 "Capture validates stable files; it is not an application-wide atomic snapshot.\n",
-            );
-        }
-        if self.action == Action::ImportNoland {
-            message.push_str(
-                "Copy storage credentials and repository keys into QuickSave's own native vault. \
-                 Do not modify No Land's state or vault. Imported connections start read-only.\n",
             );
         }
         if self.action == Action::ExportRecoveryKey {
@@ -1433,7 +1430,6 @@ pub fn validate_query(name: &str, params: &Value) -> Result<()> {
         | "resume_saved_connections"
         | "software"
         | "activity"
-        | "noland_import_preview"
         | "app_tracking" => &[],
         "software_files" => &["softwareId", "cursor", "limit"],
         "bundles" => &["providerId", "cursor", "limit"],
@@ -1506,11 +1502,10 @@ struct SelectedFileProof {
     name: String,
     _handle: File,
     stamp: FileStamp,
-    private_import: bool,
 }
 
 impl SelectedFileProof {
-    fn pin(path: &Path, private_import: bool) -> Result<Self> {
+    fn pin(path: &Path) -> Result<Self> {
         let parent = DirectoryProof::pin(
             path.parent()
                 .context("Selected file needs a parent")?
@@ -1522,29 +1517,17 @@ impl SelectedFileProof {
             .context("Selected file must have a UTF-8 name")?
             .to_owned();
         let (file, stamp) = parent.root.read_file(&name)?;
-        if private_import {
-            ensure!(
-                stamp.size <= MAX_IMPORT_BYTES,
-                "No Land state exceeds the import size limit"
-            );
-            quicksave_platform::verify_private_file(&file)?;
-        }
         Ok(Self {
             parent,
             name,
             _handle: file,
             stamp,
-            private_import,
         })
     }
 
     fn verify(&self) -> Result<()> {
         self.parent.verify()?;
         self.parent.root.verify_file(&self.name, &self.stamp)?;
-        if self.private_import {
-            let (file, _) = self.parent.root.read_file(&self.name)?;
-            quicksave_platform::verify_private_file(&file)?;
-        }
         Ok(())
     }
 }
@@ -1583,35 +1566,11 @@ impl WorkspaceProofs {
             );
         }
         let mut files = Vec::new();
-        if request.action == Action::ImportNoland {
-            let path = match request.params.get("stateFile").and_then(Value::as_str) {
-                Some(path) => absolute_path(path)?,
-                None => absolute_path(required_text(
-                    request
-                        .scope
-                        .get("source")
-                        .context("The native-discovered source is unavailable")?,
-                    "path",
-                    4096,
-                )?)?,
-            };
-            // Automatically discovered files have already passed the source's
-            // read-only ownership policy (No Land may have written 0644).
-            // The source registry verifies it again before import. Advanced
-            // arbitrary selections retain the stricter private-file policy.
-            let proof = SelectedFileProof::pin(&path, request.params.get("stateFile").is_some())?;
-            ensure!(
-                proof.stamp.size <= MAX_IMPORT_BYTES,
-                "No Land state exceeds the import size limit"
-            );
-            files.push(proof);
-        }
         if let Some(paths) = request.params.get("paths").and_then(Value::as_array) {
             for path in paths {
-                files.push(SelectedFileProof::pin(
-                    &absolute_path(path.as_str().context("Invalid selected path")?)?,
-                    false,
-                )?);
+                files.push(SelectedFileProof::pin(&absolute_path(
+                    path.as_str().context("Invalid selected path")?,
+                )?)?);
             }
         }
         Ok(Self { directories, files })
@@ -1628,8 +1587,8 @@ impl WorkspaceProofs {
     }
 
     /// Server-only, non-secret identity handoff. The receiving native worker
-    /// must compare these IDs to its own pinned handles BEFORE granting tracking,
-    /// reading an import, or accepting a download destination.
+    /// must compare these IDs to its own pinned handles BEFORE granting tracking
+    /// or accepting a download destination.
     pub fn worker_identities(&self) -> Result<Value> {
         self.verify()?;
         let mut items = Vec::with_capacity(self.directories.len() + self.files.len());
@@ -1736,6 +1695,64 @@ mod tests {
 
     fn request() -> Request {
         Request::new("upload", json!({"softwareId":"app-one","providerId":"provider-one","fileIds":["root-a/save.dat"]})).unwrap()
+    }
+
+    #[test]
+    fn faststore_key_requires_a_distinct_token_imported_source() -> Result<()> {
+        let action = "use_faststore_key";
+        for invalid in [
+            json!({}),
+            json!({"providerId":"fs"}),
+            json!({"sourceProviderId":"saved"}),
+            json!({"providerId":"fs","sourceProviderId":null}),
+            json!({"providerId":"fs","sourceProviderId":" "}),
+            json!({"providerId":" fs","sourceProviderId":"fs"}),
+            json!({"providerId":"fs","sourceProviderId":"fs"}),
+            json!({"providerId":"fs","sourceProviderId":"p","keyFile":"/file"}),
+            json!({"providerId":"fs","keyFile":"/fixture/key"}),
+            json!({"providerId":"fs","keyFile":null}),
+            json!({"providerId":"fs","_scopeFingerprint":"fake"}),
+            json!({"providerId":"fs","_approvedPaths":[]}),
+            json!({"providerId":"fs","key":"rejected"}),
+        ] {
+            assert!(Request::new(action, invalid).is_err());
+        }
+        let mut request = Request::new(
+            action,
+            json!({"providerId":"fs","sourceProviderId":"saved"}),
+        )?;
+        assert_eq!(request.action().name(), action);
+        let mut scope = json!({"provider":{"id":"fs","kind":"faststore"},
+            "source":{"id":"saved","origin":"token","opaque":"NOT_FOR_DISPLAY"}});
+        assert!(request.bind_scope(scope.clone()).is_err());
+        scope["scopeFingerprint"] = json!("ab".repeat(32));
+        for (section, field, value) in [
+            ("provider", "id", "wrong"),
+            ("provider", "kind", "s3"),
+            ("source", "id", "wrong"),
+            ("source", "origin", "noland"),
+            ("source", "origin", "quicksave"),
+            ("source", "path", "/fixture/key"),
+        ] {
+            let mut wrong = scope.clone();
+            wrong[section][field] = json!(value);
+            assert!(request.bind_scope(wrong).is_err());
+        }
+        request.bind_scope(scope.clone())?;
+        let message = request.confirmation_message()?;
+        assert!(message.contains("token-imported profile: saved") && message.contains("read-only"));
+        assert!(!message.contains("NOT_FOR_DISPLAY"));
+        let proof = WorkspaceProofs::pin(&request)?;
+        assert_eq!(proof.worker_identities()?, json!([]));
+        let mut tickets = TicketStore::default();
+        let now = Instant::now();
+        let id = tickets.issue(request, proof, now)?.parse()?;
+        let ticket = tickets.consume(id, now)?;
+        ticket.verify(&scope)?;
+        scope["source"]["id"] = json!("changed");
+        assert!(ticket.verify(&scope).is_err());
+        assert!(tickets.consume(id, now).is_err());
+        Ok(())
     }
 
     #[test]
@@ -2245,7 +2262,7 @@ mod tests {
     }
 
     #[test]
-    fn credentials_never_appear_in_confirmation_and_import_is_read_only() {
+    fn credentials_never_appear_in_confirmation() {
         let request = Request::new(
             "connect_provider",
             json!({
@@ -2263,21 +2280,6 @@ mod tests {
         for secret in ["DO_NOT_DISPLAY", "ALSO_PRIVATE", "HIDDEN_TOO"] {
             assert!(!text.contains(secret));
         }
-        #[cfg(unix)]
-        let request = Request::new(
-            "import_noland",
-            json!({"stateFile":"/fixture/noland/state.json"}),
-        )
-        .unwrap();
-        #[cfg(windows)]
-        let request = Request::new(
-            "import_noland",
-            json!({"stateFile":r"C:\fixture\noland\state.json"}),
-        )
-        .unwrap();
-        let text = request.confirmation_message().unwrap();
-        assert!(text.contains("READ-ONLY"));
-        assert!(text.contains("Do not modify No Land"));
     }
 
     #[test]
@@ -2340,16 +2342,15 @@ mod tests {
     }
 
     #[test]
-    fn automatic_import_and_restore_use_registered_native_handles_not_editable_paths() {
-        assert!(Request::new("discover_noland_import", json!({})).is_ok());
-        assert!(Request::new("discover_noland_import", json!({"searchRoot":"/"})).is_err());
-        assert!(Request::new("import_noland", json!({})).is_err());
-        assert!(Request::new(
-            "import_noland",
-            json!({"sourceId":"native-one","stateFile":"/other/state.json"})
-        )
-        .is_err());
-        assert!(Request::new("import_noland", json!({"sourceId":"native-one"})).is_ok());
+    fn retired_import_routes_are_rejected() {
+        assert!(Request::new("discover_noland_import", json!({})).is_err());
+        assert!(Request::new("import_noland", json!({"sourceId":"native-one"})).is_err());
+        assert!(Request::new("import_noland", json!({"stateFile":"/fixture/state.json"})).is_err());
+        assert!(validate_query("noland_import_preview", &json!({})).is_err());
+    }
+
+    #[test]
+    fn restore_uses_registered_native_handles_not_editable_paths() {
         assert!(Request::new(
             "download",
             json!({"providerId":"p","bundleId":"b","appId":"a","destination":"/arbitrary"})

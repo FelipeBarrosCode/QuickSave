@@ -19,7 +19,7 @@ export default defineConfig({
     restoreMocks: true,
     clearMocks: true,
     maxWorkers: 2,
-    minWorkers: 1,
+
     include: ['src/**/*.test.{ts,tsx}'],
   },
 })

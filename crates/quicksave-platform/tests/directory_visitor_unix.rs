@@ -4,8 +4,8 @@ use quicksave_platform::{EntryKind, SafeRoot, MAX_DEPTH};
 use std::{
     fs,
     os::unix::{
-        ffi::OsStringExt,
         fs::{symlink, MetadataExt},
+        net::UnixListener,
     },
 };
 
@@ -44,12 +44,9 @@ fn callback_error_precedes_invalid_children_and_never_returns_a_partial_inventor
     let temp = tempfile::tempdir().unwrap();
     let path = fs::canonicalize(temp.path()).unwrap();
     fs::create_dir(path.join("nested")).unwrap();
-    fs::write(
-        path.join("nested")
-            .join(std::ffi::OsString::from_vec(vec![255])),
-        b"invalid name",
-    )
-    .unwrap();
+    // APFS rejects non-UTF8 names at creation. A socket is an unsupported
+    // child on every Unix host and exercises the same enumeration ordering.
+    let _socket = UnixListener::bind(path.join("nested/s")).unwrap();
     let root = SafeRoot::open(&path).unwrap();
     let error = root
         .metadata_entries_with_directory_visitor(|relative, _| {

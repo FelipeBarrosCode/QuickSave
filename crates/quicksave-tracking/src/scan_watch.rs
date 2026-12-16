@@ -304,10 +304,8 @@ mod backend {
                                     }))
                         }),
                     };
-                    if relevant {
-                        if crate::increment_epoch(&callback).is_err() {
-                            callback_loss.store(true, Ordering::Release);
-                        }
+                    if relevant && crate::increment_epoch(&callback).is_err() {
+                        callback_loss.store(true, Ordering::Release);
                     }
                 },
                 notify::Config::default().with_follow_symlinks(false),

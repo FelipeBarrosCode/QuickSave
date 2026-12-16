@@ -212,7 +212,12 @@ async fn isolated_host_and_service_share_the_migrated_anchor_without_exposing_ci
     let dashboard = service.query("dashboard", json!({})).await.unwrap();
     assert!(dashboard["software"].as_array().unwrap().is_empty());
     assert!(dashboard.get("encryptedSecrets").is_none());
-    let raw = StoreAdapter(store.clone(), None).snapshot().unwrap();
+    let raw = StoreAdapter {
+        store: store.clone(),
+        isolated: false,
+    }
+    .snapshot()
+    .unwrap();
     assert!(raw.get("encryptedSecrets").is_none());
     assert_eq!(
         store

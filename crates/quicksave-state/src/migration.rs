@@ -171,8 +171,7 @@ impl WorkspaceStore {
         let backing = std::sync::Arc::new(crate::vault::SessionVaultGate::new(
             std::sync::Arc::new(crate::vault::ApprovedMigrationVault),
         ));
-        let store =
-            Self::open_inner(data_dir, backing, false).context(MigrationStage::LoadState)?;
+        let store = Self::open_with_vault(data_dir, backing).context(MigrationStage::LoadState)?;
         store.migrate_to_encrypted_state_scoped(generation, workspace_identity)
     }
 

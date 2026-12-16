@@ -143,7 +143,7 @@ impl WorkspaceStore {
     ) -> Result<Value> {
         let backing = Arc::new(SessionVaultGate::new(Arc::new(ApprovedMigrationVault)));
         let interactive =
-            Self::open_inner(directory, backing, false).context(MigrationStage::LoadState)?;
+            Self::open_with_vault(directory, backing).context(MigrationStage::LoadState)?;
         interactive.access_tracking_storage(generation, identity, reconnect)?;
         let normal = Self::open(directory).context(MigrationStage::LoadState)?;
         normal
@@ -160,8 +160,7 @@ impl WorkspaceStore {
         identity: &str,
     ) -> Result<Value> {
         let backing = Arc::new(SessionVaultGate::new(Arc::new(ApprovedMigrationVault)));
-        let store =
-            Self::open_inner(directory, backing, false).context(MigrationStage::LoadState)?;
+        let store = Self::open_with_vault(directory, backing).context(MigrationStage::LoadState)?;
         store.setup_local_tracking_scoped(generation, identity)
     }
 
