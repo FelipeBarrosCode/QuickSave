@@ -20,8 +20,17 @@ Runner labels are from the
 Standard-runner availability depends on GitHub and account policy; private
 repositories consume included minutes and can incur charges under account
 billing settings. This workflow does not provision larger or self-hosted runners.
-At most three matrix jobs run concurrently; failures do not cancel the other
-platforms.
+All seven targets can start in parallel after preparation, subject to runner
+availability. Cargo uses the runner's available parallelism for compilation;
+native tests still run single-threaded. Failures do not cancel other platforms.
+
+Successful `dev` and `main` push jobs populate Rust caches for Clippy, storage,
+native workspace tests and each unsigned desktop target. PRs restore these
+caches without writing PR-specific Rust archives. Desktop jobs use the Tauri
+manifest and the root lockfile to key the shared target directory. Desktop unit
+tests use the workspace's unoptimized test settings so matching dependencies
+can be reused. Release packages retain their release profile, and protected
+signing jobs build independently of CI caches.
 
 ## Test gates
 
