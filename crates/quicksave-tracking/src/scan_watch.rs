@@ -263,6 +263,10 @@ mod backend {
             let mut watcher = RecommendedWatcher::new(
                 move |event: notify::Result<Event>| {
                     use notify::event::{CreateKind, ModifyKind, RemoveKind};
+                    #[cfg(all(test, windows))]
+                    if let Ok(observed) = &event {
+                        eprintln!("fixture watch event: {:?}", observed.kind);
+                    }
                     if event.as_ref().map_or(true, |event| {
                         event.need_rescan()
                             || event.paths.is_empty()

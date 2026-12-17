@@ -748,7 +748,10 @@ async fn post_catalog_completion_reads_marker_once_without_stat() {
     noland_storage::update_catalog_with_bundle(&provider, &fixture.job.access.master, manifest, 0)
         .await
         .unwrap();
-    assert_eq!(provider.calls.lock().unwrap().as_slice(), ["stat"]);
+    // Catalog publication verifies the committed marker before referencing it.
+    // Measure the independent completion proof only after publication.
+    assert_eq!(provider.calls.lock().unwrap().as_slice(), ["stat", "read"]);
+    provider.calls.lock().unwrap().clear();
 
     let mut different_capture = manifest.clone();
     different_capture.restore_plan = json!({ "different": true });
@@ -764,15 +767,12 @@ async fn post_catalog_completion_reads_marker_once_without_stat() {
         .to_string()
         .contains("differs from immutable prepared capture"));
     assert!(finalize(&fixture.engine.inner, &fixture.job).is_err());
-    assert_eq!(provider.calls.lock().unwrap().as_slice(), ["stat", "read"]);
+    assert_eq!(provider.calls.lock().unwrap().as_slice(), ["read"]);
 
     record_committed(&fixture.engine.inner, &fixture.job, &provider, manifest)
         .await
         .unwrap();
-    assert_eq!(
-        provider.calls.lock().unwrap().as_slice(),
-        ["stat", "read", "read"]
-    );
+    assert_eq!(provider.calls.lock().unwrap().as_slice(), ["read", "read"]);
     drain_publication(&fixture);
     let result = fixture
         .engine

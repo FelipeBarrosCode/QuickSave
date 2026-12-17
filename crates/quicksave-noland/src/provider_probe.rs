@@ -658,7 +658,24 @@ mod tests {
             for entry in fs::read_dir(root).unwrap() {
                 let entry = entry.unwrap();
                 let path = entry.path();
-                let metadata = entry.metadata().unwrap();
+                // NTFS directory enumeration can return stale child timestamps
+                // until the first handle is opened. Query the entry directly.
+                #[cfg(windows)]
+                let metadata = {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    use windows_sys::Win32::Storage::FileSystem::{
+                        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+                    };
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                        .open(&path)
+                        .unwrap()
+                        .metadata()
+                        .unwrap()
+                };
+                #[cfg(not(windows))]
+                let metadata = fs::symlink_metadata(&path).unwrap();
                 let contents = if metadata.is_dir() {
                     snapshot.extend(repository_snapshot(&path));
                     None
