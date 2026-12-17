@@ -260,19 +260,24 @@ async fn crash_restart_with_probe(
     probe_failure: Option<ProviderProbeFailure>,
 ) -> Result<()> {
     use crate::operations::StoreSigner;
-    let mut fixture = if matches!(
+    // Only the scripted source worker should reconcile the original work
+    // before the crash. The reopened tracker starts normally below.
+    let source_kind = if matches!(
         boundary,
         CrashBoundary::StreamingComplete | CrashBoundary::StreamingPartial
     ) {
-        Fixture::create_with_source(FixtureSource::PendingRestart)?
+        FixtureSource::PendingRestart
     } else if boundary.final_preparation() || boundary == CrashBoundary::StreamingUploaded {
         // These cases remove every original file and then index newer changes.
         // Omit the link before initial indexing/watch installation so setup
         // does not race asynchronous notifications during upload preparation.
-        Fixture::create_with_source(FixtureSource::AppWithoutLink)?
+        FixtureSource::AppWithoutLink
     } else {
-        Fixture::create()?
+        FixtureSource::App {
+            session_leaf: false,
+        }
     };
+    let mut fixture = Fixture::with_explicit_scans(source_kind)?;
     let reached = Arc::new(AtomicBool::new(false));
     let prepared = if boundary == CrashBoundary::AcceptedReceipt {
         let reached = reached.clone();
@@ -551,6 +556,7 @@ async fn crash_restart_with_probe(
     drop(prepared); // Release the actual operation flock before reopen.
     let policy = fixture.tracking.bootstrap.as_ref().unwrap().policy.clone();
     fixture.tracking.shutdown()?;
+    drop(fixture._background.take());
     let store = WorkspaceStore::open_with_vault(&fixture.data, fixture.vault.clone())?;
     fixture.tracking = Arc::new(TrackingAdapter {
         tracker: Mutex::new(None),
