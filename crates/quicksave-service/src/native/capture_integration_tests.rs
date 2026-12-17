@@ -350,6 +350,7 @@ struct PreparedWork {
 #[derive(Clone, Copy)]
 enum FixtureSource {
     App { session_leaf: bool },
+    VaultMeasurement,
     DiscoveredSteam,
     AppWithoutLink,
     PendingRestart,
@@ -369,6 +370,7 @@ struct Fixture {
     source: PathBuf,
     data: PathBuf,
     initial_files: BTreeMap<String, Vec<u8>>,
+    _background: Option<quicksave_tracking::StartupAdmission>,
     // Last: all native workers/handles are drained/dropped before temp cleanup.
     _temporary: TempDir,
 }
@@ -539,6 +541,17 @@ impl Fixture {
                 policy,
             }),
         });
+        // The vault log covers every thread. Keep unrelated background grant
+        // checks out of measurements while retaining the live tracker.
+        let background = if matches!(kind, FixtureSource::VaultMeasurement) {
+            Some(
+                tracking
+                    .open_startup_tracker(&|_, _| {}, &mut |_, _, _| {})?
+                    .1,
+            )
+        } else {
+            None
+        };
         assert_eq!(
             tracking
                 .refresh_observation()
@@ -756,6 +769,7 @@ impl Fixture {
             source,
             data,
             initial_files,
+            _background: background,
             _temporary: temporary,
         })
     }
@@ -1441,7 +1455,7 @@ fn assert_marker_order(io: &FixtureIo) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_upload_typed_pages_match_original_without_vault_reads() -> Result<()> {
-    let fixture = Fixture::create()?;
+    let fixture = Fixture::create_with_source(FixtureSource::VaultMeasurement)?;
     let prepared = fixture.prepare(None)?;
     let original = &prepared.retry_attempt.original;
     let before = fixture.vault.access_log()?;
@@ -1466,7 +1480,7 @@ async fn frozen_upload_typed_pages_match_original_without_vault_reads() -> Resul
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_retry_authority_hot_lease_binds_original_scope_without_vault_reads() -> Result<()> {
     use quicksave_noland::retry_control::NativeRetryApproval;
-    let fixture = Fixture::create()?;
+    let fixture = Fixture::create_with_source(FixtureSource::VaultMeasurement)?;
     let prepared = fixture.prepare(None)?;
     let lease = prepared
         .retry_attempt
