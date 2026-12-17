@@ -55,13 +55,11 @@ jobs:
     timeout-minutes: 90
     strategy:
       fail-fast: false
-      max-parallel: 3
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     defaults:
       run:
         shell: bash
     env:
-      CARGO_BUILD_JOBS: "2"
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
@@ -89,8 +87,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1
         with:
-          key: ${{ matrix.name }}
-          cache-on-failure: true
+          # The standalone desktop manifest owns the Tauri dependencies.
+          # Both manifests build into the same CARGO_TARGET_DIR.
+          workspaces: apps/desktop/src-tauri -> ../../../target
+          key: ${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
 
       - name: Verify target execution mode
         run: python scripts/check_ci_native_host.py "${{ matrix.target }}" "${{ matrix.execution || 'native' }}"
@@ -130,7 +132,13 @@ jobs:
         run: cargo test --locked -p quicksave-volume-flush --features service --target "${{ matrix.target }}" -- --test-threads=1 2>&1 | tee artifacts/ci/volume-flush.log
 
       - name: Run native desktop unit tests
-        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target "${{ matrix.target }}" --bin quicksave-desktop -- --test-threads=1 2>&1 | tee artifacts/ci/rust-desktop.log
+        # Match the workspace test profile instead of optimizing dependencies
+        # a second time for the desktop development app.
+        run: >-
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+          --config 'profile.test.opt-level=0' --config 'profile.test.package."*".opt-level=0'
+          --target "${{ matrix.target }}" --bin quicksave-desktop -- --test-threads=1
+          2>&1 | tee artifacts/ci/rust-desktop.log
 
       - name: Build unsigned native packages
         working-directory: apps/desktop
