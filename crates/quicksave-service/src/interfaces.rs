@@ -318,6 +318,11 @@ pub struct ManualUploadRevision {
 /// Implementations verify authenticated tracking grants even for manual reads,
 /// revalidate native identities, and finalize exact captured generations.
 pub trait ServiceTracking: Send + Sync + 'static {
+    #[cfg(all(test, target_os = "linux"))]
+    fn open_for_explicit_scans(&self) -> Result<quicksave_tracking::StartupAdmission> {
+        anyhow::bail!("explicit scan fixture requires native tracking")
+    }
+
     fn call(&self, method: &str, input: &Value) -> Result<Value>;
     /// Hold native Tracker ownership through the durable provider update, then
     /// invalidate affected in-memory autosave entries without saving them again.
