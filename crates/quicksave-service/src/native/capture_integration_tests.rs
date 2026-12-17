@@ -350,7 +350,6 @@ struct PreparedWork {
 #[derive(Clone, Copy)]
 enum FixtureSource {
     App { session_leaf: bool },
-    VaultMeasurement,
     DiscoveredSteam,
     AppWithoutLink,
     PendingRestart,
@@ -391,6 +390,18 @@ impl Fixture {
     fn create_with_extra_files(
         kind: FixtureSource,
         extra: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self> {
+        Self::build(kind, extra, false)
+    }
+
+    fn with_explicit_scans(kind: FixtureSource) -> Result<Self> {
+        Self::build(kind, BTreeMap::new(), true)
+    }
+
+    fn build(
+        kind: FixtureSource,
+        extra: BTreeMap<String, Vec<u8>>,
+        explicit_scans: bool,
     ) -> Result<Self> {
         let benchmark = !extra.is_empty();
         let session_leaf = matches!(kind, FixtureSource::App { session_leaf: true });
@@ -541,9 +552,10 @@ impl Fixture {
                 policy,
             }),
         });
-        // The vault log covers every thread. Keep unrelated background grant
-        // checks out of measurements while retaining the live tracker.
-        let background = if matches!(kind, FixtureSource::VaultMeasurement) {
+        // A concurrent reconciliation can read the measured vault or enter
+        // scheduler backoff midway through a scripted batch of deletions.
+        // Keep watches live but let these tests drive reconciliation explicitly.
+        let background = if explicit_scans {
             Some(
                 tracking
                     .open_startup_tracker(&|_, _| {}, &mut |_, _, _| {})?
@@ -1455,7 +1467,9 @@ fn assert_marker_order(io: &FixtureIo) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_upload_typed_pages_match_original_without_vault_reads() -> Result<()> {
-    let fixture = Fixture::create_with_source(FixtureSource::VaultMeasurement)?;
+    let fixture = Fixture::with_explicit_scans(FixtureSource::App {
+        session_leaf: false,
+    })?;
     let prepared = fixture.prepare(None)?;
     let original = &prepared.retry_attempt.original;
     let before = fixture.vault.access_log()?;
@@ -1480,7 +1494,9 @@ async fn frozen_upload_typed_pages_match_original_without_vault_reads() -> Resul
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_retry_authority_hot_lease_binds_original_scope_without_vault_reads() -> Result<()> {
     use quicksave_noland::retry_control::NativeRetryApproval;
-    let fixture = Fixture::create_with_source(FixtureSource::VaultMeasurement)?;
+    let fixture = Fixture::with_explicit_scans(FixtureSource::App {
+        session_leaf: false,
+    })?;
     let prepared = fixture.prepare(None)?;
     let lease = prepared
         .retry_attempt
@@ -1713,7 +1729,10 @@ async fn newly_approved_index_does_not_admit_unregistered_live_entries() -> Resu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actual_tracker_source_capture_confirms_original_work_and_additive_empty_history(
 ) -> Result<()> {
-    actual_full_capture_history(Fixture::create()?, false).await
+    let fixture = Fixture::with_explicit_scans(FixtureSource::App {
+        session_leaf: false,
+    })?;
+    actual_full_capture_history(fixture, false).await
 }
 
 #[cfg(target_os = "linux")]
@@ -1742,13 +1761,16 @@ async fn linux_split_state_capture_commits_a_leaf_and_tree_without_unapproved_si
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encrypted_state_migration_preserves_actual_capture_empty_history_and_source_optimizations(
 ) -> Result<()> {
-    actual_full_capture_history(Fixture::create()?, true).await
+    let fixture = Fixture::with_explicit_scans(FixtureSource::App {
+        session_leaf: false,
+    })?;
+    actual_full_capture_history(fixture, true).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approved_whole_folder_preserves_empty_directories_and_additive_history() -> Result<()> {
     actual_full_capture_history(
-        Fixture::create_with_source(FixtureSource::Unassigned { leaf: false })?,
+        Fixture::with_explicit_scans(FixtureSource::Unassigned { leaf: false })?,
         false,
     )
     .await
