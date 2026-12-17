@@ -1213,7 +1213,6 @@ impl NativeConfigHandoff {
         )
     }
 
-    #[cfg(unix)]
     pub(crate) fn renewable_r2(&self) -> bool {
         self.r2.is_some()
     }
