@@ -189,22 +189,6 @@ mod backend {
         directories: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    #[cfg(test)]
-    mod budget_tests {
-        use super::*;
-        #[test]
-        fn parallel_roots_share_one_registration_ceiling() {
-            let budget = WatchBudget::default();
-            budget.directories.store(99_999, Ordering::Release);
-            let other = budget.clone();
-            let thread = std::thread::spawn(move || other.reserve().is_ok());
-            let own = budget.reserve().is_ok();
-            assert_ne!(own, thread.join().unwrap());
-            assert_eq!(budget.directories.load(Ordering::Acquire), 100_000);
-            assert!(budget.reserve().is_err());
-        }
-    }
-
     impl WatchBudget {
         #[cfg(test)]
         pub(crate) fn used(&self) -> usize {
@@ -230,6 +214,22 @@ mod backend {
                     Err(actual) => current = actual,
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod budget_tests {
+        use super::*;
+        #[test]
+        fn parallel_roots_share_one_registration_ceiling() {
+            let budget = WatchBudget::default();
+            budget.directories.store(99_999, Ordering::Release);
+            let other = budget.clone();
+            let thread = std::thread::spawn(move || other.reserve().is_ok());
+            let own = budget.reserve().is_ok();
+            assert_ne!(own, thread.join().unwrap());
+            assert_eq!(budget.directories.load(Ordering::Acquire), 100_000);
+            assert!(budget.reserve().is_err());
         }
     }
 }
