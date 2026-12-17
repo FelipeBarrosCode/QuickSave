@@ -3214,6 +3214,10 @@ mod tests {
                         &self.file,
                         b"changed fixture while original index was being imported",
                     )?;
+                    // Race the frozen import, not the replacement scan's
+                    // watch lease. Let macOS deliver the write first.
+                    #[cfg(target_os = "macos")]
+                    std::thread::sleep(Duration::from_millis(100));
                     self.inner.tracker.scan_metadata(&scope.software_id)?;
                 }
                 self.inner.node_page(scope, offset, limit)
