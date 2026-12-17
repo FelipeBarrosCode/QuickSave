@@ -32,6 +32,7 @@ mod upload_inventory;
 type PackReadLease = Arc<pack_reader::PackServer>;
 #[cfg(not(unix))]
 type PackReadLease = ();
+pub(crate) mod session_renewal;
 mod setup;
 use setup::RootListing;
 pub use setup::{DestinationSetupError, DestinationSetupOptions};
@@ -280,12 +281,23 @@ async fn read_capped_output(
     Ok(bytes)
 }
 
+fn spawn_checked(
+    command: &mut Command,
+    handoff: Option<&crate::native_credentials::NativeConfigHandoff>,
+) -> std::io::Result<tokio::process::Child> {
+    if let Some(handoff) = handoff {
+        return handoff.spawn_checked(command);
+    }
+    command.spawn()
+}
+
 async fn reaped_output(
     command: &mut Command,
     handoff: Option<Arc<crate::native_credentials::NativeConfigHandoff>>,
     exact_inventory: bool,
 ) -> std::io::Result<std::process::Output> {
-    let mut child = ReapedChild(command.kill_on_drop(true).spawn()?, handoff);
+    let child = spawn_checked(command.kill_on_drop(true), handoff.as_deref())?;
+    let mut child = ReapedChild(child, handoff);
     let stdout = child.stdout.take().expect("piped rclone stdout");
     let stderr = child.stderr.take().expect("piped rclone stderr");
     let errors = async {
@@ -768,7 +780,18 @@ impl RcloneStorage {
         self.remote_root().key_path(key.as_str())
     }
 
+    fn renewable_r2(&self) -> bool {
+        self.credential_handoff
+            .as_ref()
+            .is_some_and(|guard| guard.renewable_r2())
+    }
+
     fn root_remote(&self) -> String {
+        if self.renewable_r2() {
+            // The grant covers prefix/ but not the bare prefix. Without the
+            // slash rclone can probe it as a file and list its parent on 403.
+            return self.remote_root().key_path("");
+        }
         self.remote_root().remote_path()
     }
 
@@ -935,7 +958,10 @@ impl RcloneStorage {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         Ok((
-            ReapedChild(command.spawn()?, self.credential_handoff.clone()),
+            ReapedChild(
+                spawn_checked(&mut command, self.credential_handoff.as_deref())?,
+                self.credential_handoff.clone(),
+            ),
             None,
         ))
     }
@@ -1374,7 +1400,7 @@ impl RcloneStorage {
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-            let mut child = match cmd.spawn() {
+            let mut child = match spawn_checked(&mut cmd, self.credential_handoff.as_deref()) {
                 Ok(child) => ReapedChild(
                     child,
                     credential_attempt

@@ -36,9 +36,9 @@ acceptance of the new workspace revision.
 - No automatic source deletion, cloud retirement or version pruning is allowed.
   Workspace-v2 explicit cloud deletion requires a fresh frozen preview, native
   confirmation and separate dependent-backup acknowledgement.
-- No Land import is an explicit native-consented, read-only source import into
-  QuickSave's own vault. Development/tests never use actual No Land state or
-  live credential stores.
+- Import connections and backup keys only via encrypted connection tokens.
+  Imported profiles start read-only. Development/tests never use actual No Land
+  state or live credential stores.
 - A file copy is **not** advertised as an application-consistent snapshot.
 
 ## Repository

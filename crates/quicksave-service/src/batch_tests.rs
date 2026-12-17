@@ -31,9 +31,7 @@ impl ServiceStore for FixtureStore {
     fn disconnect_provider(&self, _: &str) -> Result<Value> {
         bail!("Not a fixture action")
     }
-    fn import_noland(&self, _: &Value) -> Result<Value> {
-        bail!("No live No Land state in fixtures")
-    }
+
     fn provider_access(&self, id: &str, operation: &str) -> Result<ProviderAccess> {
         ensure!(
             id == "fixture-provider" && Uuid::parse_str(operation).is_ok(),

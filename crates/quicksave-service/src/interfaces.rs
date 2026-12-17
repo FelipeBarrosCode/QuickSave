@@ -10,6 +10,14 @@ pub type NativeFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + '
 pub type Enqueue = Arc<dyn Fn(Value) -> Result<()> + Send + Sync>;
 pub type PublishGuard = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
+pub type ProbeCommit = Box<dyn FnOnce(&Value) -> Result<()> + Send>;
+
+/// The one-shot commit owns the opaque key candidate paired with this probe.
+pub struct FastStoreProbe {
+    pub access: ProviderAccess,
+    pub commit: ProbeCommit,
+}
+
 /// `snapshot` reads only non-secret QuickSave state, never a credential vault.
 /// Provider references and tracking records are private to the service.
 pub trait ServiceStore: Send + Sync + 'static {
@@ -19,23 +27,18 @@ pub trait ServiceStore: Send + Sync + 'static {
         true
     }
     fn connect_provider(&self, input: &Value) -> Result<Value>;
+    fn connect_faststore(&self, _approved_profile: &Value) -> Result<Value> {
+        anyhow::bail!("Native FastStore sign-in is unavailable")
+    }
     /// Durable disconnect receipt: sanitized provider row and affected software IDs.
     fn disconnect_provider(&self, id: &str) -> Result<Value>;
     fn provider_profile(&self, id: &str) -> Result<Value> {
         Ok(crate::boundary::provider_record(&self.snapshot()?, id)?.clone())
     }
-    fn import_noland(&self, input: &Value) -> Result<Value>;
-    /// Explicit consent precedes discovery. This must not parse source contents
-    /// or access any source/native credential vault.
-    fn discover_noland_sources(&self) -> Result<Value> {
-        anyhow::bail!("Native No Land source discovery is unavailable")
-    }
-    /// Native-only selected-source scope. Includes its pinned path and stamp,
-    /// never credentials and never a webview-provided path substitution.
-    fn noland_source_scope(&self, _source_id: &str) -> Result<Value> {
-        anyhow::bail!("Native No Land source proof is unavailable")
-    }
     fn provider_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess>;
+    fn provider_read_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess> {
+        self.provider_access(id, operation_id)
+    }
     fn provider_setup_access(
         &self,
         id: &str,
@@ -62,6 +65,17 @@ pub trait ServiceStore: Send + Sync + 'static {
         self.record_provider_health(id, report)
     }
 
+    fn prepare_faststore_key(
+        &self,
+        _target: &Value,
+        _source: &Value,
+        _operation: &str,
+    ) -> Result<FastStoreProbe> {
+        anyhow::bail!("Native FastStore recovery is unavailable")
+    }
+    fn grant_provider_write_for_profile(&self, _id: &str, _profile: &Value) -> Result<()> {
+        anyhow::bail!("Native FastStore write approval is unavailable")
+    }
     fn grant_provider_write(&self, id: &str) -> Result<()>;
     fn provider_writable(&self, id: &str) -> Result<bool>;
     fn oauth_reauthorization_profile(
@@ -304,6 +318,11 @@ pub struct ManualUploadRevision {
 /// Implementations verify authenticated tracking grants even for manual reads,
 /// revalidate native identities, and finalize exact captured generations.
 pub trait ServiceTracking: Send + Sync + 'static {
+    #[cfg(all(test, target_os = "linux"))]
+    fn open_for_explicit_scans(&self) -> Result<quicksave_tracking::StartupAdmission> {
+        anyhow::bail!("explicit scan fixture requires native tracking")
+    }
+
     fn call(&self, method: &str, input: &Value) -> Result<Value>;
     /// Hold native Tracker ownership through the durable provider update, then
     /// invalidate affected in-memory autosave entries without saving them again.
@@ -568,8 +587,7 @@ impl NativeDiscovery {
         if cfg!(windows) {
             super::windows_discovery::configure(&mut scope, &mut bases, home, isolated)?;
         }
-        // Source state is always excluded, even when absent. It is accessed only
-        // by the independent read-only, consent-backed No Land import operation.
+        // Keep No Land data out of application tracking even when absent.
         scope.protected_roots.push(if cfg!(target_os = "macos") {
             home.join("Library/Application Support/com.noland.connect")
         } else if cfg!(windows) {

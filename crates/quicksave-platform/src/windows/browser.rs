@@ -41,7 +41,7 @@ fn validate_browser_url(value: &str) -> Result<()> {
             && url.password().is_none()
             && url.fragment().is_none()
             && url.port_or_known_default() == Some(443)
-            && matches!(
+            && (matches!(
                 url.host_str(),
                 Some(
                     "accounts.google.com"
@@ -49,7 +49,9 @@ fn validate_browser_url(value: &str) -> Result<()> {
                         | "www.dropbox.com"
                         | "account.box.com"
                 )
-            ),
+            ) || (cfg!(all(debug_assertions, feature = "faststore-staging"))
+                && url.host_str() == Some("quicksave-api-staging.no-land.net")
+                && url.path() == "/auth/oauth2/authorize")),
         "Native OAuth authorization origin is not allowed"
     );
     ensure!(
@@ -69,7 +71,7 @@ fn checked_shell_launch(success: bool, instance: usize, native_error: u32) -> Re
 }
 
 /// Safe, Windows-only native OAuth handoff. Only canonical HTTPS authorization
-/// origins for Google, Microsoft, Dropbox and Box are allowed. Native consent
+/// origins for configured providers and opt-in debug FastStore are allowed. Native consent
 /// remains the caller's responsibility; this API never authenticates an account.
 /// Errors contain no authorization URL, state, code, client ID, or secret.
 #[cfg(windows)]
@@ -278,6 +280,18 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn faststore_browser_only_accepts_staging_authorization_in_opt_in_debug_builds() {
+        let url = "https://quicksave-api-staging.no-land.net/auth/oauth2/authorize?state=synthetic";
+        assert_eq!(
+            validate_browser_url(url).is_ok(),
+            cfg!(all(debug_assertions, feature = "faststore-staging"))
+        );
+        assert!(validate_browser_url(&url.replace(".net/", ".net.invalid/")).is_err());
+        assert!(validate_browser_url(&url.replace("/authorize", "/token")).is_err());
+        assert!(validate_browser_url(&url.replace("-staging", "")).is_err());
+    }
 
     #[test]
     fn platform_revalidates_all_four_exact_provider_origins_without_os_calls() {

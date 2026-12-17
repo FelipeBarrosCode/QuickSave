@@ -2531,6 +2531,11 @@ mod tests {
         )
         .unwrap();
         fs::write(second_root.join("slot.dat"), b"second synthetic state").unwrap();
+        // As in scan_watch's unit fixtures, let macOS deliver the mkdir batch
+        // before materialization arms its watch. The dependency is built
+        // without cfg(test), so its test-only settling delay does not run here.
+        #[cfg(target_os = "macos")]
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let identity = SafeRoot::open(&second_root).unwrap().identity().unwrap();
         let source = json!({"app_id":"steam:480","display_name":"Synthetic second installation",
             "canonical_executable":second_root.join("game.bin"),"desktop_entry_id":null,"steam_app_id":480,

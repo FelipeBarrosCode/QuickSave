@@ -1,8 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 # Desktop builds and tests
 
-`.github/workflows/desktop-build.yml` runs on main pushes, PRs to main, and manual
-dispatch. `.github/desktop-targets.json` defines six native build/test jobs plus
+`.github/workflows/desktop-build.yml` runs on pushes and PRs to `dev` and `main`, manual
+dispatch, and as a required stage of the release workflow. `.github/desktop-targets.json` defines six native build/test jobs plus
 an explicitly labeled Windows x86/WOW64 job:
 
 | OS | Architecture | Runner | Packages |
@@ -85,5 +85,29 @@ unconfirmed, not as all-green. This read-only check does not rebuild the matrix,
 push fixes, access credentials, publish releases, or pretend to be an autonomous
 coding agent. Fixing failures still requires an active agent session.
 
-The workflow cannot run until pushed to the user's chosen GitHub remote. Local
-matrix/unit tests and a macOS host check are not Windows/Linux acceptance.
+## Promotion and release setup
+
+Use `feature → dev → main`. Bootstrap `dev` from `main`, merge the workflow changes into `dev`, then promote that branch. GitHub cannot prevent opening a PR by head branch. Once on the default branch, `main-source.yml` closes other PRs to main without checking out their code. The regular PR workflow also fails the source check for a fork or any branch other than exactly `dev`.
+
+After bootstrap, run `python3 scripts/require-promotion-checks.py` to preview, then append `--apply` to add the required GitHub Actions checks to `main` without replacing existing rules. Verify all three checks on the next promotion. Keep workflow edits under trusted review; GitHub binds these check names to the Actions app, not to a particular workflow file. Do not approve signing or publication for unreviewed changes.
+
+CI follows No Land’s `.github/workflows/_tests.yml` state-agent workspace pattern, targeting the active `shared-storage/Cargo.toml` with native-host features, not the upstream snapshot. The storage job is isolated because some fixture tests write crate-local `target/` trees. Run it on a disposable clean source copy locally; never relax the provenance check to ignore generated files. `security.yml` runs via CI and daily: Gitleaks, RustSec on all three active lockfiles, and npm audit including development dependencies (high or above blocks). No inherited advisory exemptions.
+
+## Protected environments
+
+In [GitHub Environments](https://github.com/FelipeBarrosCode/QuickSave/settings/environments), restrict each environment to the **branch** `main` only, require owner approval and disallow admin bypass. Use environment secrets, never repository-wide credentials. Configure these values out of band:
+
+| Environment | Secrets | Variables |
+| --- | --- | --- |
+| `macos-signing` | `APPLE_CERTIFICATE` (base64 Developer ID Application PKCS#12 including private key), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_TEAM_ID`, `APPLE_ID`, `APPLE_PASSWORD` (app-specific password) | none |
+| `windows-signing` | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET`, `TRUSTED_SIGNING_ENDPOINT`, `TRUSTED_SIGNING_ACCOUNT_NAME` | `TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME`, `WINDOWS_PUBLISHER_SUBJECT` (exact Authenticode certificate subject) |
+| `linux-signing` | `GPG_PRIVATE_KEY_BASE64` (base64 exported protected signing key), `GPG_PASSPHRASE` | `GPG_FINGERPRINT` (full fingerprint; distribute the corresponding public key separately) |
+| `release` | none; only the publish job requests `contents: write` | none |
+
+For example, from QuickSave use `gh secret set APPLE_ID --env macos-signing` for a hidden prompt. Pipe the certificate directly with `base64 < /secure/path/DeveloperID.p12 | gh secret set APPLE_CERTIFICATE --env macos-signing`. Never paste credentials into issues, chat, or workflow inputs. Limit Azure signing permission to the intended profile. Apple keychains use random temporary passwords. Updater artifacts remain disabled; these are OS/package signatures, not an updater feed.
+
+## Deploy QuickSave desktop
+
+1. Align stable `major.minor.patch` versions in desktop `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, and `tauri.conf.json`; refresh Cargo locks. Review licensing, platform acceptance, dependency findings and the exact `main` SHA before release.
+2. Dispatch `release.yml` on `main`, leaving `publish` off to stage only. CI and unsigned packages run again. Approve the three signing environments only for the reviewed commit. Staging uses real signing services (possibly billable) and submits the macOS application and DMG to Apple. It uploads signed artifacts for seven days without publishing. Inspect and install-test on each OS. The helper is signed **before** compilation so its runtime hash includes the signature.
+3. To publish, dispatch with `publish` enabled. This rebuilds; inspect this run’s signed artifacts before approving `release`. The job checks nine packages, four detached Linux signatures and SHA-256 inventory, refuses stale main or an existing version tag, then creates the tag and GitHub Release. If upload fails after tagging, inspect the existing tag and draft before recovery; never move a published tag. No server or package registry deployment is involved.

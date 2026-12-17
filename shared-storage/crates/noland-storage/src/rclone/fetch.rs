@@ -167,7 +167,7 @@ impl RcloneStorage {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let mut child = ReapedChild(
-            command.spawn().map_err(|error| {
+            spawn_checked(&mut command, self.credential_handoff.as_deref()).map_err(|error| {
                 ReadFailure::Remote(classify_remote_error(None, &error.to_string()))
             })?,
             credential_attempt

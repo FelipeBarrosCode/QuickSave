@@ -282,6 +282,12 @@ impl PrivateDirectory {
     }
 }
 
+impl std::os::windows::io::AsHandle for PrivateLock {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        self.file.as_handle()
+    }
+}
+
 impl PrivateLock {
     pub fn check(&self) -> Result<()> {
         self.root.check()?;

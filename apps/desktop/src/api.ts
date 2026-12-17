@@ -9,8 +9,11 @@ export type Provider = {
   status: 'connected' | 'connecting' | 'disconnected' | 'error'
   origin?: 'quicksave' | 'noland' | 'token'; readOnly?: boolean; error?: string | null
   repositoryRecoveryRequired?: boolean
+  faststoreKeyBound?: boolean
   verifyOnUse?: boolean
 }
+export const isTokenKeySource = (provider: Provider) => provider.origin === 'token'
+  && provider.kind !== 'faststore' && provider.status !== 'disconnected'
 export const providerSelectable = (provider: Provider) => provider.status === 'connected'
   || (provider.status === 'connecting' && provider.verifyOnUse === true)
 
@@ -49,10 +52,6 @@ export type AppTracking = {
   state?: 'disabled' | 'scanning' | 'ready' | 'error' | 'failed'
   error?: string; phase?: typeof trackingPhases[number]; incomplete?: boolean; refreshRecommended?: boolean
 }
-export type NoLandSource = {
-  id: string; label: string; path: string; modifiedAt?: string; profileCount?: number
-}
-export type NoLandDiscovery = { candidates: NoLandSource[]; selectedId?: string }
 export type CaptureCoverage = 'unknown' | 'selected_files' | 'approved_software' | 'personal_state' | 'complete_application'
 export type BackupMode = 'complete_application' | 'personal_state' | 'custom'
 export type BundleReadiness = {
@@ -128,6 +127,7 @@ export type ProviderField = {
   name: string; label: string; required: boolean; secret: boolean; credential: boolean
   type: 'text' | 'password' | 'select' | 'number' | 'toggle'; options?: { value: string; label: string }[]
 }
+export const fastStoreSignIn = { kind: 'faststore', name: 'FastStore (staging)' } as const
 export type ProviderType = {
   kind: string; name: string; auth: 'oauth' | 'credentials'; credentialType: string; fields: ProviderField[]
 }
@@ -170,8 +170,7 @@ export type ActionParams = {
   copy_connection_token: { passphrase: string }
   import_connection_token: { passphrase: string; token: string }
   authorize_provider_writes: { providerId: string }
-  discover_noland_import: Record<string, never>
-  import_noland: { sourceId?: string; stateFile?: string; profileIds?: string[] }
+  use_faststore_key: { providerId: string; sourceProviderId: string }
   enable_app_tracking: { enabled: boolean; defaultProviderId?: string; roles?: TrackingRole[] }
   refresh_app_tracking: Record<string, never>
   track_software: { appId?: string; name: string; roots: { path: string; role?: string }[]; providerId?: string }
@@ -318,8 +317,9 @@ function provider(item: Record<string, unknown>): Provider {
     id: requiredText(item.id), name: requiredText(item.name), kind: requiredText(item.kind),
     status: member(item.status, ['connected', 'connecting', 'disconnected', 'error']),
     origin: item.origin == null ? undefined : member(item.origin, ['quicksave', 'noland', 'token'] as const),
-    readOnly: item.readOnly == null ? item.origin === 'noland' || item.origin === 'token' : bool(item.readOnly), error: text(item.error),
+    readOnly: item.readOnly == null ? item.kind === 'faststore' || item.origin === 'noland' || item.origin === 'token' : bool(item.readOnly), error: text(item.error),
     ...(item.status === 'error' && item.repositoryRecoveryRequired === true ? { repositoryRecoveryRequired: true } : {}),
+    ...(item.kind === 'faststore' && item.faststoreKeyBound != null ? { faststoreKeyBound: bool(item.faststoreKeyBound) } : {}),
     ...(item.status === 'connecting' && item.verifyOnUse === true ? { verifyOnUse: true } : {}),
   }
 }
@@ -493,22 +493,11 @@ export function normalizeAppTracking(value: unknown): AppTracking {
     })),
   }
 }
-export function normalizeNoLandDiscovery(value: unknown): NoLandDiscovery {
-  const item = record(value)
-  if (!item) throw new Error('The native No Land discovery response is invalid.')
-  const candidates = list(item.candidates, 64, (source) => ({
-    id: requiredText(source.id), label: requiredText(source.label), path: requiredText(source.path),
-    modifiedAt: text(source.modifiedAt), profileCount: count(source.profileCount),
-  }))
-  const selectedId = item.selectedId == null ? undefined : requiredText(item.selectedId)
-  if (selectedId && !candidates.some((source) => source.id === selectedId)) {
-    throw new Error('The selected No Land source is not in the native discovery result.')
-  }
-  return { candidates, selectedId }
-}
 export function normalizeProviderTypes(value: unknown): ProviderType[] {
   // The native workspace returns the audited No Land provider definition array.
-  return list(value, 128, (item) => {
+  return list<ProviderType | null>(value, 128, (item) => {
+    // A mismatched FastStore capability must never become a manual credential form.
+    if (item.kind === 'faststore' && (item.isOauth !== true || !Array.isArray(item.fields) || item.fields.length !== 0)) return null
     const fieldNames = new Set<string>()
     const fields = list(item.fields, 40, (field): ProviderField => {
       const name = requiredText(field.key)
@@ -529,7 +518,7 @@ export function normalizeProviderTypes(value: unknown): ProviderType[] {
       auth: bool(item.isOauth) ? 'oauth' : 'credentials',
       credentialType: requiredText(item.credentialType), fields,
     }
-  })
+  }).filter((type) => type !== null)
 }
 export function normalizeFiles(value: unknown): PageResult<FileItem> {
   const item = record(value)
@@ -828,6 +817,18 @@ async function action<A extends Action>(name: A, params: ActionParams[A], signal
       throw new Error('Download requires a frozen native restore preview, not a replacement restore plan.')
     }
   }
+  if (name === 'use_faststore_key') {
+    const providerId = requiredText(captured.providerId)
+    const sourceProviderId = requiredText(captured.sourceProviderId)
+    if (providerId === sourceProviderId || Object.keys(captured).length !== 2
+      || Object.keys(params).some((key) => key !== 'providerId' && key !== 'sourceProviderId')) {
+      throw new Error('Choose a different profile imported with a connection token.')
+    }
+  }
+  if (captured.kind === 'faststore' && (name === 'connect_provider' || name === 'connect_oauth')
+    && (name !== 'connect_oauth' || captured.name !== fastStoreSignIn.name || Object.keys(captured).length !== 2)) {
+    throw new Error('FastStore accepts only the staging browser sign-in request.')
+  }
   if (name === 'reauthorize_provider'
     && Object.keys(captured).some((key) => !['providerId', 'credentials'].includes(key))) {
     throw new Error('Reauthorization cannot change a provider kind, client, root or routing fields.')
@@ -849,6 +850,16 @@ async function action<A extends Action>(name: A, params: ActionParams[A], signal
     return await command('workspace_execute', { ticketId })
   } catch (error) {
     // A backend error must never reflect transient credentials back into the UI.
+    if (name === 'use_faststore_key') {
+      const reason = safeError(error)
+      if (reason === 'Native authorization canceled; no new access was granted') throw new Error('FastStore key approval canceled.')
+      if (reason === 'FastStore sign-in could not be restored. Sign in again with the same account.'
+        || reason === 'FastStore temporary repository access is unavailable. Check your connection and try again.') throw new Error(reason)
+      if (reason === 'QuickSave could not authenticate the encrypted repository metadata. This workspace may have a different key, or the data may be damaged. Signing in again will not change the key.') {
+        throw new Error('The selected key could not authenticate the backup catalog. The key may be different or the catalog may be damaged. No other source was tried.')
+      }
+      throw new Error('Could not confirm the FastStore key. Check the selected source and connection. No other source was tried.')
+    }
     if (name === 'copy_connection_token' || name === 'import_connection_token') {
       if (safeError(error) === 'Native authorization canceled; no new access was granted') throw new Error('Transfer canceled.')
       throw new Error(name === 'copy_connection_token'
@@ -868,6 +879,11 @@ async function action<A extends Action>(name: A, params: ActionParams[A], signal
       }
       if (reason === 'Another native authorization is in progress; finish or cancel it first') {
         throw new Error('Finish or cancel the other QuickSave approval dialog first.')
+      }
+      if (captured.kind === 'faststore') {
+        throw new Error(approved
+          ? 'FastStore sign-in could not start. Check Activity before retrying.'
+          : 'QuickSave could not prepare FastStore sign-in. Check that staging access is enabled.')
       }
       if (reason === 'Text contains unsupported display/control characters') {
         throw new Error('Remove hidden characters or line breaks from the client ID and destination.')
@@ -932,20 +948,6 @@ export async function chooseFiles(): Promise<string[] | null> {
     throw new Error('Choose between 1 and 512 files at a time.')
   }
   return paths.map(requiredText)
-}
-
-export async function chooseNoLandState(): Promise<string | null> {
-  if (!nativeRuntime()) throw new Error('Open QuickSave desktop to import No Land.')
-  const selected = await open({
-    title: 'Choose No Land state.json', directory: false, multiple: false,
-    filters: [{ name: 'JSON state', extensions: ['json'] }],
-  })
-  if (selected === null) return null
-  const path = requiredText(selected)
-  if (!path.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(path)) {
-    throw new Error('The native picker did not return an absolute state-file path.')
-  }
-  return path
 }
 
 export async function chooseRecoveryDestination(): Promise<string | null> {

@@ -25,6 +25,24 @@ static_assertions::assert_not_impl_any!(OAuthTokens: std::fmt::Debug, serde::Ser
 static_assertions::assert_not_impl_any!(FlowSecrets: std::fmt::Debug, serde::Serialize, Clone);
 static_assertions::assert_not_impl_any!(TokenReply: std::fmt::Debug, serde::Serialize, Clone);
 
+#[test]
+fn faststore_browser_requires_the_debug_feature_and_exact_authorization_url() {
+    let url = "https://quicksave-api-staging.no-land.net/auth/oauth2/authorize?state=synthetic";
+    assert_eq!(
+        validate_authorization_browser_url(url).is_ok(),
+        cfg!(all(debug_assertions, feature = "faststore-staging"))
+    );
+    for invalid in [
+        url.replace(".net/", ".net.invalid/"),
+        url.replace(".net/", ".net:8443/"),
+        url.replace("/authorize", "/token"),
+        url.replace("-staging", ""),
+        url.replace("https:", "http:"),
+    ] {
+        assert!(validate_authorization_browser_url(&invalid).is_err());
+    }
+}
+
 const STATE: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ";
 const CALLBACK_PATH: &str = "/oauth/callback/test-only-unpredictable-path";
 const HOST: &str = "127.0.0.1:49152";

@@ -11,6 +11,7 @@
     "test": "vitest run",
     "tauri": "tauri",
     "dev:native": "node native-build.cjs dev",
+    "dev:faststore": "node native-build.cjs dev --features faststore-staging",
     "build:native": "node native-build.cjs build",
     "build:native:local": "node native-build.cjs build-local"
   },
@@ -30,6 +31,6 @@
     "jsdom": "26.1.0",
     "typescript": "5.9.3",
     "vite": "7.3.8",
-    "vitest": "3.2.7"
+    "vitest": "4.1.12"
   }
 }

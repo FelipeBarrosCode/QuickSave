@@ -29,7 +29,7 @@ pub(crate) fn invalidate_stopped_operation(operation: &str) -> Result<()> {
     registry().lock().map_err(|_| failed())?.remove(operation);
     Ok(())
 }
-fn fingerprint(session: &EphemeralRcloneSession) -> blake3::Hash {
+pub(crate) fn fingerprint(session: &EphemeralRcloneSession) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
     for value in [
         &session.operation_id,

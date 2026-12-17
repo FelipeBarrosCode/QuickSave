@@ -1393,11 +1393,10 @@ fn directory_bytes(root: &PrivateRoot) -> Result<u64> {
         native_metadata::identity_from_file(&file)? == root.native_identity(),
         "Retry directory allocation identity changed"
     );
-    Ok(file
-        .metadata()?
+    file.metadata()?
         .blocks()
         .checked_mul(512)
-        .context("Retry directory allocation overflow")?)
+        .context("Retry directory allocation overflow")
 }
 #[cfg(test)]
 fn capture_policy() -> Result<rs::Digest> {

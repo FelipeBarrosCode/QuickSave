@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+faststore-staging = []
+
 [dependencies]
 anyhow.workspace = true
 rand.workspace = true

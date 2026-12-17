@@ -1942,6 +1942,56 @@ impl NativeEngine {
             .inspect_err(upload.on_failure(UploadPhase::Enqueue))
     }
 
+    fn bind_restore_selection(
+        plan: &FrozenPlan,
+        control: &noland_restore::NativeRestoreControl,
+        operation: &mut OperationRecord,
+    ) -> Result<()> {
+        let Work::Download {
+            bundle,
+            commit,
+            manifest_hash,
+            files,
+            destination,
+            identity,
+            ..
+        } = &plan.work
+        else {
+            bail!("native restore plan kind mismatch");
+        };
+        use noland_state_agent::native_host::{NativeCoverage, NativeFileKey, NativeSelection};
+        let selection = NativeSelection {
+            version: 1,
+            file_keys: files.as_ref().map(|keys| {
+                keys.iter()
+                    .map(|(root, path)| NativeFileKey {
+                        logical_root: root.clone(),
+                        relative_path: path.clone(),
+                    })
+                    .collect()
+            }),
+            roots_fingerprint: control
+                .preview()
+                .root_mapping_digest()
+                .map_err(source_error)?,
+            destination: Some(destination.clone()),
+            destination_identity: Some(noland_restore::NativeObjectId {
+                device: identity.device,
+                file_id: identity.file_id,
+            }),
+            snapshot_identity: None,
+            expected_files: None,
+            capture_scope: None,
+            coverage: NativeCoverage::SelectedNodes,
+            software_instance_id: None,
+        };
+        operation.detail_json["bundle_id"] = json!(bundle);
+        operation.detail_json["native_selection"] = serde_json::to_value(selection)?;
+        operation.detail_json["native_manifest_revision"] =
+            json!({"commit_id":commit,"manifest_hash":manifest_hash});
+        Ok(())
+    }
+
     fn enqueue(
         &self,
         plan: Arc<FrozenPlan>,
@@ -2095,47 +2145,8 @@ impl NativeEngine {
                 )
                 .map_err(source_error)?;
         }
-        if let Work::Download {
-            bundle,
-            commit,
-            manifest_hash,
-            files,
-            destination,
-            identity,
-            ..
-        } = &plan.work
-        {
-            use noland_state_agent::native_host::{NativeCoverage, NativeFileKey, NativeSelection};
-            let control = restore.as_ref().context("native restore control missing")?;
-            let selection = NativeSelection {
-                version: 1,
-                file_keys: files.as_ref().map(|keys| {
-                    keys.iter()
-                        .map(|(root, path)| NativeFileKey {
-                            logical_root: root.clone(),
-                            relative_path: path.clone(),
-                        })
-                        .collect()
-                }),
-                roots_fingerprint: control
-                    .preview()
-                    .root_mapping_digest()
-                    .map_err(source_error)?,
-                destination: Some(destination.clone()),
-                destination_identity: Some(noland_restore::NativeObjectId {
-                    device: identity.device,
-                    file_id: identity.file_id,
-                }),
-                snapshot_identity: None,
-                expected_files: None,
-                capture_scope: None,
-                coverage: NativeCoverage::SelectedNodes,
-                software_instance_id: None,
-            };
-            operation.detail_json["bundle_id"] = json!(bundle);
-            operation.detail_json["native_selection"] = serde_json::to_value(selection)?;
-            operation.detail_json["native_manifest_revision"] =
-                json!({"commit_id":commit,"manifest_hash":manifest_hash});
+        if let Some(control) = &restore {
+            Self::bind_restore_selection(&plan, control, &mut operation)?;
         }
         self.inner
             .db

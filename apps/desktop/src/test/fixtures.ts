@@ -52,9 +52,6 @@ export const preview = {
 export const appTracking: AppTracking = {
   enabled: true, scanning: false, completedApps: 1, totalApps: 1, diagnostics: [],
 }
-export const importDiscovery = {
-  candidates: [{ id: 'noland-source-test', label: 'Test No Land source', path: '/isolated-test/noland/state.json', profileCount: 1 }],
-}
 export const restorePreview = {
   previewId: 'restore-preview-test', files: 2, bytes: 5120,
   conflicts: [], requiresOverwriteAcknowledgement: false,
@@ -115,6 +112,5 @@ export function respond(command: string, args?: Record<string, unknown>): unknow
 export const paths = {
   root: '/isolated-test/software-data',
   file: '/isolated-test/one-file.dat',
-  stateFile: '/isolated-test/noland/state.json',
   destination: '/isolated-test/empty-download',
 }

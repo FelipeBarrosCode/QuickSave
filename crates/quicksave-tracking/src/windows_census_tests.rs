@@ -19,6 +19,20 @@ fn fixture() -> Result<(tempfile::TempDir, ApprovedRoot, TrackingPolicy)> {
     Ok((temp, root, TrackingPolicy::new(base.join("state"))))
 }
 
+// Close a handle to each populated directory before arming ReadDirectoryChangesW.
+// NTFS can otherwise publish the fixture's deferred directory updates when the
+// census opens those directories for the first time.
+fn finish_directory_setup(path: &std::path::Path) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?
+        .metadata()?;
+    Ok(())
+}
+
 #[test]
 fn deep_metadata_only_census_matches_legacy_metadata_without_prefix_rebuilds() -> Result<()> {
     let (_temp, root, policy) = fixture()?;
@@ -31,6 +45,12 @@ fn deep_metadata_only_census_matches_legacy_metadata_without_prefix_rebuilds() -
     let mut permissions = fs::metadata(directory.join("payload"))?.permissions();
     permissions.set_readonly(true);
     fs::set_permissions(directory.join("payload"), permissions)?;
+    for path in directory
+        .ancestors()
+        .take_while(|p| p.starts_with(&root.path))
+    {
+        finish_directory_setup(path)?;
+    }
     let stop = AtomicBool::new(false);
     anchor::LEGACY_DESCENDANT_PATHS.set(0);
     let legacy = capture(std::slice::from_ref(&root), None, true, &policy, &stop)?;
@@ -54,7 +74,8 @@ fn deep_metadata_only_census_matches_legacy_metadata_without_prefix_rebuilds() -
     assert_eq!(serde_json::to_value(&rich)?, serde_json::to_value(&legacy)?);
     assert_eq!(
         counters.value(),
-        serde_json::json!({"bytesRead": 0, "filesHashed": 0, "fsWalks": 2, "metadataNodes": 48})
+        serde_json::json!({"bytesRead": 0, "filesHashed": 0, "fsWalks": 2, "metadataNodes": 48,
+            "watchWalks": 0, "watchDirectories": 1, "watchFallbacks": 0})
     );
     let payload = rich
         .nodes
@@ -183,6 +204,8 @@ fn directory_links_are_compared_as_links_not_traversed() -> Result<()> {
         }
         Err(error) => return Err(error.into()),
     }
+    finish_directory_setup(&root.path.join("actual"))?;
+    finish_directory_setup(&root.path)?;
     let stop = AtomicBool::new(false);
     let counters = IoCounters::default();
     let mut before = capture_index(

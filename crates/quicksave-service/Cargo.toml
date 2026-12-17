@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 default = ["native-oauth"]
 native-oauth = ["dep:quicksave-oauth"]
+faststore-staging = ["native-oauth", "quicksave-faststore/staging", "quicksave-oauth/faststore-staging", "quicksave-platform/faststore-staging"]
 
 [dependencies]
 anyhow.workspace = true
@@ -22,6 +23,7 @@ quicksave-integrations.workspace = true
 quicksave-observation.workspace = true
 quicksave-platform.workspace = true
 quicksave-state = { path = "../quicksave-state" }
+quicksave-faststore = { path = "../quicksave-faststore" }
 quicksave-noland = { path = "../quicksave-noland" }
 quicksave-tracking = { path = "../quicksave-tracking" }
 quicksave-oauth = { path = "../quicksave-oauth", optional = true }

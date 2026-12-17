@@ -105,7 +105,7 @@ impl NativeBatchAdapters {
                 let access = tokio::task::spawn_blocking(move || {
                     let snapshot = serde_json::to_value(store.document()?)?;
                     plan_for_access.verify_snapshot(&snapshot)?;
-                    let mut access = store.provider_access(
+                    let mut access = store.provider_read_access(
                         &plan_for_access.provider_id,
                         &plan_for_access.source_id.to_string(),
                     )?;
@@ -398,13 +398,15 @@ impl BatchRecovery for NativeBatchAdapters {
                 let access_plan = plan.clone();
                 let access = tokio::task::spawn_blocking(move || {
                     access_plan.verify_snapshot(&serde_json::to_value(store.document()?)?)?;
-                    let mut access = store.provider_access(
-                        &access_plan.provider_id,
-                        &access_plan.source_id.to_string(),
-                    )?;
-                    if completed {
+                    let operation = access_plan.source_id.to_string();
+                    let access = if completed {
+                        let mut access =
+                            store.provider_read_access(&access_plan.provider_id, &operation)?;
                         access.read_only = true;
-                    }
+                        access
+                    } else {
+                        store.provider_access(&access_plan.provider_id, &operation)?
+                    };
                     Ok::<_, anyhow::Error>(access)
                 })
                 .await

@@ -806,7 +806,7 @@ fn inflight_mutation_is_retained_for_a_followup_and_one_app_cannot_upload_twice(
     let id = h.approve(&root);
     let work = h.tracker.begin_upload(&id, "provider-a", None).unwrap();
     assert!(h.tracker.begin_upload(&id, "provider-a", None).is_err());
-    fs::write(&source, b"during upload").unwrap();
+    h.mutate_root(&id, || fs::write(&source, b"during upload").unwrap());
     native::inject_event(
         &h.tracker.shared,
         Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(source.clone())),

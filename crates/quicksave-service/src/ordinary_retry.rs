@@ -2,11 +2,13 @@
 //! Private, exact-ID locator for ordinary native capture recovery.
 #[cfg(windows)]
 pub(super) use crate::windows_retry::Locator;
+#[cfg(all(unix, test))]
+use crate::RetryPlan;
+#[cfg(unix)]
+use crate::ServiceTracking;
 use crate::{
     dto, native_plans::WorkspaceOperationSigner, operations::StoreSigner, WorkspaceService,
 };
-#[cfg(unix)]
-use crate::{RetryPlan, ServiceTracking};
 use anyhow::{ensure, Context, Result};
 #[cfg(unix)]
 use quicksave_noland::retry_control::{supported_retry_policy, RetryProviderBinding};
@@ -31,7 +33,7 @@ pub(super) fn pending_reference<'a>(record: &'a Value, provider: &str) -> Option
 }
 use uuid::Uuid;
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use std::collections::BTreeSet;
 
 #[cfg(unix)]
@@ -152,6 +154,7 @@ impl Store {
 
 #[cfg(unix)]
 impl Locator {
+    #[cfg(test)]
     pub(super) fn freeze(
         id: Uuid,
         plan: &RetryPlan,

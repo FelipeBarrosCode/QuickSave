@@ -607,7 +607,8 @@ fn retry_authority_rejects_scope_policy_revision_and_concurrent_owners() -> Resu
     assert!(f.open(false).is_err()); // Nonblocking operation flock, no test hang.
     let original = f.header()?;
     owner.authorize(&original)?;
-    let mutations: Vec<Box<dyn Fn(&mut rs::Header)>> = vec![
+    type HeaderMutation = Box<dyn Fn(&mut rs::Header)>;
+    let mutations: Vec<HeaderMutation> = vec![
         Box::new(|h| h.operation = Uuid::new_v4()),
         Box::new(|h| h.revision += 1),
         Box::new(|h| h.scope_digest[0] ^= 1),

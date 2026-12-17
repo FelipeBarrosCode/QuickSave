@@ -1831,179 +1831,6 @@ fn verify_windows_metadata(
 #[path = "windows_census_tests.rs"]
 mod windows_census_tests;
 
-#[cfg(test)]
-mod isolated_capture_tests {
-    use super::*;
-
-    #[test]
-    fn installation_hash_cache_is_metadata_first_but_never_native_continuity_authority() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(temp.path()).unwrap();
-        let path = base.join("source");
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("asset.bin"), b"installation fixture").unwrap();
-        let root = ApprovedRoot {
-            id: "fixture".into(),
-            identity: pin_identity(&path).unwrap(),
-            path,
-            role: "installation".into(),
-            allowed_files: None,
-            source: None,
-        };
-        let policy = TrackingPolicy::new(base.join("state"));
-        let counters = IoCounters::default();
-        let stop = AtomicBool::new(false);
-        let first = capture_index(
-            std::slice::from_ref(&root),
-            None,
-            true,
-            true,
-            &policy,
-            &stop,
-            &counters,
-        )
-        .unwrap();
-        // Exercise the internal cache mechanism with an explicitly supplied
-        // reuse gate; production capture_reconcile cannot grant this today.
-        let before = counters.bytes_read.load(Ordering::Relaxed);
-        policy
-            .faults
-            .deny(&root.path, "open_payload", Some("asset.bin"), 5);
-        let reused = capture_index(
-            std::slice::from_ref(&root),
-            Some(&first),
-            false,
-            true,
-            &policy,
-            &stop,
-            &counters,
-        )
-        .unwrap();
-        assert_eq!(first, reused);
-        assert_eq!(counters.bytes_read.load(Ordering::Relaxed), before);
-        assert!(capture_index(
-            std::slice::from_ref(&root),
-            Some(&first),
-            true,
-            true,
-            &policy,
-            &stop,
-            &counters
-        )
-        .is_err());
-        policy.faults.clear();
-        for relative in [
-            "saves/slot",
-            "Config/settings",
-            "game/SLOT.SAV",
-            "savegames/a",
-            ".config/a",
-        ] {
-            assert!(!reusable_installation_path(&root, relative));
-        }
-        assert!(reusable_installation_path(&root, "assets/texture"));
-        let mut personal = root.clone();
-        for role in ["save", "config", "runtime", "manual", "data", "installer"] {
-            personal.role = role.into();
-            assert!(!reusable_installation_path(&personal, "assets/texture"));
-        }
-    }
-
-    #[test]
-    fn single_pass_inventory_rejects_authority_and_metadata_read_failures() {
-        let temp = tempfile::tempdir().unwrap();
-        let base = std::fs::canonicalize(temp.path()).unwrap();
-        let path = base.join("source");
-        std::fs::create_dir(&path).unwrap();
-        std::fs::write(path.join("data"), b"fixture").unwrap();
-        let policy = TrackingPolicy::new(base.join("state"));
-        let root = ApprovedRoot {
-            id: "fixture-root".into(),
-            identity: pin_identity(&path).unwrap(),
-            path,
-            role: "save".into(),
-            allowed_files: None,
-            source: None,
-        };
-        let stop = AtomicBool::new(false);
-        let counters = IoCounters::default();
-        let first = capture_index(
-            std::slice::from_ref(&root),
-            None,
-            true,
-            false,
-            &policy,
-            &stop,
-            &counters,
-        )
-        .unwrap();
-        assert_eq!(
-            counters.value(),
-            serde_json::json!({"bytesRead":0,"filesHashed":0,"fsWalks":1,"metadataNodes":1,
-                            "watchWalks": 0, "watchDirectories":1, "watchFallbacks":0})
-        );
-        // Preserve incidental read/access time exactly as normal reconciliation does.
-        let second = capture_index(
-            std::slice::from_ref(&root),
-            Some(&first),
-            true,
-            false,
-            &policy,
-            &stop,
-            &counters,
-        )
-        .unwrap();
-        assert_eq!(first.identity().unwrap(), second.identity().unwrap());
-        assert_eq!(counters.fs_walks.load(Ordering::Relaxed), 2);
-        for stage in ["enumerate_metadata", "read_required_metadata"] {
-            policy.faults.deny(
-                &root.path,
-                stage,
-                if stage == "read_required_metadata" {
-                    Some("data")
-                } else {
-                    None
-                },
-                5,
-            );
-            assert!(capture_index(
-                std::slice::from_ref(&root),
-                None,
-                true,
-                false,
-                &policy,
-                &stop,
-                &counters
-            )
-            .is_err());
-            policy.faults.clear();
-        }
-        let mut wrong = root.clone();
-        wrong.identity.file_id[0] ^= 1;
-        assert!(capture_index(&[wrong], None, true, false, &policy, &stop, &counters).is_err());
-        let session = counters.sessions.acquire(&root);
-        let revision = session
-            .as_ref()
-            .map(|session| session.test_revision().unwrap());
-        std::fs::write(root.path.join("data"), b"changed fixture").unwrap();
-        if let (Some(session), Some(revision)) = (session, revision) {
-            session.wait_for_test_revision(revision).unwrap();
-        }
-        let changed = capture_index(
-            &[root],
-            Some(&first),
-            true,
-            false,
-            &policy,
-            &stop,
-            &counters,
-        )
-        .unwrap();
-        assert_ne!(first.identity().unwrap(), changed.identity().unwrap());
-        assert_eq!(counters.bytes_read.load(Ordering::Relaxed), 0);
-    }
-}
-
 fn reserve_path(snapshot: &Snapshot, path_bytes: &mut usize, path: &str) -> Result<()> {
     validate_relative(path)?;
     ensure!(
@@ -2294,4 +2121,178 @@ pub(crate) fn root_request(root: &ApprovedRoot) -> Value {
         value["source"] = source.clone();
     }
     value
+}
+
+#[cfg(test)]
+mod isolated_capture_tests {
+    use super::*;
+
+    #[test]
+    fn installation_hash_cache_is_metadata_first_but_never_native_continuity_authority() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let path = base.join("source");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("asset.bin"), b"installation fixture").unwrap();
+        let root = ApprovedRoot {
+            id: "fixture".into(),
+            identity: pin_identity(&path).unwrap(),
+            path,
+            role: "installation".into(),
+            allowed_files: None,
+            source: None,
+        };
+        let policy = TrackingPolicy::new(base.join("state"));
+        let counters = IoCounters::default();
+        let stop = AtomicBool::new(false);
+        let first = capture_index(
+            std::slice::from_ref(&root),
+            None,
+            true,
+            true,
+            &policy,
+            &stop,
+            &counters,
+        )
+        .unwrap();
+        // Exercise the internal cache mechanism with an explicitly supplied
+        // reuse gate; production capture_reconcile cannot grant this today.
+        let before = counters.bytes_read.load(Ordering::Relaxed);
+        policy
+            .faults
+            .deny(&root.path, "open_payload", Some("asset.bin"), 5);
+        let reused = capture_index(
+            std::slice::from_ref(&root),
+            Some(&first),
+            false,
+            true,
+            &policy,
+            &stop,
+            &counters,
+        )
+        .unwrap();
+        assert_eq!(first, reused);
+        assert_eq!(counters.bytes_read.load(Ordering::Relaxed), before);
+        assert!(capture_index(
+            std::slice::from_ref(&root),
+            Some(&first),
+            true,
+            true,
+            &policy,
+            &stop,
+            &counters
+        )
+        .is_err());
+        policy.faults.clear();
+        for relative in [
+            "saves/slot",
+            "Config/settings",
+            "game/SLOT.SAV",
+            "savegames/a",
+            ".config/a",
+        ] {
+            assert!(!reusable_installation_path(&root, relative));
+        }
+        assert!(reusable_installation_path(&root, "assets/texture"));
+        let mut personal = root.clone();
+        for role in ["save", "config", "runtime", "manual", "data", "installer"] {
+            personal.role = role.into();
+            assert!(!reusable_installation_path(&personal, "assets/texture"));
+        }
+    }
+
+    #[test]
+    fn single_pass_inventory_rejects_authority_and_metadata_read_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let path = base.join("source");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("data"), b"fixture").unwrap();
+        let policy = TrackingPolicy::new(base.join("state"));
+        let root = ApprovedRoot {
+            id: "fixture-root".into(),
+            identity: pin_identity(&path).unwrap(),
+            path,
+            role: "save".into(),
+            allowed_files: None,
+            source: None,
+        };
+        let stop = AtomicBool::new(false);
+        let counters = IoCounters::default();
+        let first = capture_index(
+            std::slice::from_ref(&root),
+            None,
+            true,
+            false,
+            &policy,
+            &stop,
+            &counters,
+        )
+        .unwrap();
+        let walks = if cfg!(windows) { 2 } else { 1 };
+        assert_eq!(
+            counters.value(),
+            serde_json::json!({"bytesRead":0,"filesHashed":0,"fsWalks":walks,"metadataNodes":1,
+                            "watchWalks": 0, "watchDirectories":1, "watchFallbacks":0})
+        );
+        // Preserve incidental read/access time exactly as normal reconciliation does.
+        let second = capture_index(
+            std::slice::from_ref(&root),
+            Some(&first),
+            true,
+            false,
+            &policy,
+            &stop,
+            &counters,
+        )
+        .unwrap();
+        assert_eq!(first.identity().unwrap(), second.identity().unwrap());
+        assert_eq!(counters.fs_walks.load(Ordering::Relaxed), 2 * walks);
+        for stage in ["enumerate_metadata", "read_required_metadata"] {
+            policy.faults.deny(
+                &root.path,
+                stage,
+                if stage == "read_required_metadata" {
+                    Some("data")
+                } else {
+                    None
+                },
+                5,
+            );
+            assert!(capture_index(
+                std::slice::from_ref(&root),
+                None,
+                true,
+                false,
+                &policy,
+                &stop,
+                &counters
+            )
+            .is_err());
+            policy.faults.clear();
+        }
+        let mut wrong = root.clone();
+        wrong.identity.file_id[0] ^= 1;
+        assert!(capture_index(&[wrong], None, true, false, &policy, &stop, &counters).is_err());
+        let session = counters.sessions.acquire(&root);
+        let revision = session
+            .as_ref()
+            .map(|session| session.test_revision().unwrap());
+        std::fs::write(root.path.join("data"), b"changed fixture").unwrap();
+        if let (Some(session), Some(revision)) = (session, revision) {
+            session.wait_for_test_revision(revision).unwrap();
+        }
+        let changed = capture_index(
+            &[root],
+            Some(&first),
+            true,
+            false,
+            &policy,
+            &stop,
+            &counters,
+        )
+        .unwrap();
+        assert_ne!(first.identity().unwrap(), changed.identity().unwrap());
+        assert_eq!(counters.bytes_read.load(Ordering::Relaxed), 0);
+    }
 }

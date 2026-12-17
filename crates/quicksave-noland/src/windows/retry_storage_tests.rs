@@ -637,10 +637,14 @@ async fn v5_native_waves_overlap_blocked_upload_and_bound_capture_admission() ->
                     );
                 }
             }
-            assert!(directory
-                .entries()?
-                .iter()
-                .all(|entry| !entry.relative_path.starts_with("retry-upload-")));
+            // Only inspect receipt names here. A full SafeRoot walk would
+            // open unrelated journal files while another wave replaces them.
+            for entry in std::fs::read_dir(&path)? {
+                assert!(!entry?
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("retry-upload-"));
+            }
             let waiting = Arc::clone(&context);
             let waiting_stop = Arc::new(AtomicBool::new(false));
             let cancel_wait = Arc::clone(&waiting_stop);

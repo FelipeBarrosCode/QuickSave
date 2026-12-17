@@ -75,14 +75,19 @@ pub(super) fn preflight_failure_reason(error: &anyhow::Error) -> &'static str {
     }
 }
 
-pub(super) fn unverified_report(report: &Value) -> ProviderProbeFailure {
-    match report["evidence"].as_str() {
-        Some("missing_catalog_head_with_existing_repository_objects") => {
-            ProviderProbeFailure::MissingCatalogHead
-        }
-        Some("catalog_authentication_or_read_failed") => ProviderProbeFailure::CatalogVerification,
-        _ => ProviderProbeFailure::ReportedUnverified,
+pub(super) fn grant_failure(error: &anyhow::Error) -> Option<ProviderProbeFailure> {
+    use quicksave_faststore::GrantFailure;
+    match error.downcast_ref::<GrantFailure>()? {
+        GrantFailure::SignIn => Some(ProviderProbeFailure::FastStoreSignIn),
+        GrantFailure::TemporaryAccess => Some(ProviderProbeFailure::FastStoreTemporaryAccess),
     }
+}
+
+pub(super) fn unverified_report(report: &Value) -> ProviderProbeFailure {
+    report["evidence"].as_str().map_or(
+        ProviderProbeFailure::ReportedUnverified,
+        ProviderProbeFailure::from_negative_evidence,
+    )
 }
 
 pub(super) struct PrivateInput(pub(super) Value);
@@ -137,7 +142,126 @@ pub(super) fn verify_provider_check_approval(
     Ok(())
 }
 
+pub(super) fn faststore_authority(snapshot: &Value, action: &str, params: &Value) -> Result<Value> {
+    let id = dto::id(params, "providerId")?;
+    let target = dto::provider_record(snapshot, id)?;
+    ensure!(
+        super::faststore_available()
+            && super::faststore_profile(snapshot)?["id"] == id
+            && target["kind"] == "faststore"
+            && target["origin"] == "quicksave"
+            && matches!(
+                target["status"].as_str(),
+                Some("error" | "connecting" | "connected")
+            ),
+        "Select an active FastStore connection"
+    );
+    let mut authority =
+        json!({"action":action,"params":dto::without_native_fingerprint(params),"provider":target});
+    if action == "use_faststore_key" {
+        ensure!(
+            target["repositoryKeyRef"] == quicksave_state::REPOSITORY_KEY_ACCOUNT,
+            "FastStore already has a separate key"
+        );
+        let source_id = dto::id(params, "sourceProviderId")?;
+        let source = dto::provider_record(snapshot, source_id)?;
+        ensure!(
+            source_id != id
+                && source["origin"] == "token"
+                && source["status"] != "disconnected"
+                && source["repositoryKeyRef"] == format!("repository.import.{source_id}"),
+            "Select a configured token-imported profile"
+        );
+        authority["source"] = source.clone();
+    } else {
+        ensure!(
+            target["status"] == "connected"
+                && target["readOnly"] == true
+                && target["repositoryKeyRef"] == format!("repository.import.{id}"),
+            "Select a read-only recovered FastStore connection"
+        );
+    }
+    Ok(authority)
+}
+
 impl WorkspaceService {
+    pub(super) async fn bind_faststore_key(
+        &self,
+        params: Value,
+        fingerprint: Option<&str>,
+    ) -> Result<()> {
+        let id = dto::id(&params, "providerId")?.to_owned();
+        let gate = self.provider_health_gate(&id)?;
+        let _flight = gate.lock().await;
+        let authority = faststore_authority(&self.snapshot()?, "use_faststore_key", &params)?;
+        ensure!(
+            fingerprint == Some(dto::fingerprint(&authority)?.as_str()),
+            "Fresh native key approval required"
+        );
+        let mut expected = authority["provider"].clone();
+        let revision = expected["authorityRevision"]
+            .as_u64()
+            .and_then(|r| r.checked_add(1))
+            .ok_or_else(|| anyhow!("Invalid FastStore revision"))?;
+        expected["authorityRevision"] = json!(revision);
+        expected["repositoryKeyRef"] = json!(format!("repository.import.{id}"));
+        expected["status"] = json!("connected");
+        expected["readOnly"] = json!(true);
+        expected["error"] = Value::Null;
+        let store = self.store.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            store.prepare_faststore_key(
+                &authority["provider"],
+                &authority["source"],
+                &Uuid::new_v4().to_string(),
+            )
+        })
+        .await
+        .map_err(|_| anyhow!("FastStore key worker failed"))?
+        .map_err(|error| {
+            grant_failure(&error)
+                .map(anyhow::Error::new)
+                .unwrap_or_else(|| anyhow!("Could not open the selected FastStore key"))
+        })?;
+        ensure!(
+            probe.access.provider_id == id
+                && probe.access.read_only
+                && probe.access.session["native_faststore_read_only"] == true,
+            "Invalid FastStore read-only session"
+        );
+        let report = self
+            .engine_call("health_check", Some(probe.access), json!({}))
+            .await?;
+        if report["providerId"] != id
+            || report["repositoryEmpty"] != false
+            || report["canList"] != true
+            || report["canRead"] != true
+            || report["repositoryAccessible"] != true
+            || report["keyVerified"] != true
+            || !report["error"].is_null()
+            || !matches!(
+                report["evidence"].as_str(),
+                Some("authenticated_live_catalog" | "authenticated_committed_bundle_recovery")
+            )
+        {
+            return Err(anyhow!(unverified_report(&report)));
+        }
+        #[cfg(unix)]
+        let change = self.retry_authorities.changing(None, Some(&id))?;
+        tokio::task::spawn_blocking(move || {
+            #[cfg(unix)]
+            let _change = change;
+            (probe.commit)(&report)
+        })
+        .await
+        .map_err(|_| anyhow!("FastStore key worker failed"))?
+        .map_err(|_| anyhow!("Could not securely save the verified FastStore key"))?;
+        ensure!(
+            dto::provider_record(&self.snapshot()?, &id)? == &expected,
+            "FastStore changed; verify the connection again"
+        );
+        self.remember_provider_health(&id, provider_health_scope(&expected)?, None)
+    }
     pub(super) async fn prepare_provider_setup(
         &self,
         provider_id: &str,

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Checked native-private rclone token rotation. No serialization/logging APIs.
 
+use crate::rclone::session_renewal::{self, Binding as R2Binding};
 use crate::{EphemeralRcloneSession, ProviderKind};
 use noland_state_core::{Result, StateError};
 use serde::Deserialize;
@@ -501,6 +502,17 @@ pub(crate) fn recovery_scope_for_session(
     Ok(binding.recovery_scope)
 }
 
+pub(crate) fn validate_r2_config(session: &EphemeralRcloneSession) -> Result<()> {
+    let config = ConfigDocument::parse(&session.config_ini, &session.remote_name)?;
+    config.validate_backend(session)?;
+    if config.0.get("provider").map(String::as_str) != Some("Cloudflare")
+        || config.0.get("endpoint").is_none_or(String::is_empty)
+    {
+        return Err(rejected());
+    }
+    Ok(())
+}
+
 struct ConfigDocument(BTreeMap<String, String>);
 impl Drop for ConfigDocument {
     fn drop(&mut self) {
@@ -718,8 +730,10 @@ pub(crate) struct NativeConfigHandoff {
     recovery_original_token: Option<TokenSnapshot>,
     #[cfg(windows)]
     can_protect_live_rewrite: bool,
-    #[cfg(windows)]
-    config_io: Mutex<()>,
+    // A temporary R2 config must match the exact revision this guard installed,
+    // not merely another config with the same non-credential options.
+    r2: Option<Weak<R2Binding>>,
+    config_io: Mutex<Option<blake3::Hash>>,
     last_token: Mutex<Option<TokenSnapshot>>,
     binding: Option<Arc<Binding>>,
     provider: String,
@@ -795,6 +809,7 @@ impl NativeConfigHandoff {
                 retained_original_token(original, session)
             })
             .transpose()?;
+        let r2 = session_renewal::for_session(session)?;
         let handoff = Arc::new(Self {
             path: path.to_path_buf(),
             directory_key: live_key(path.parent().ok_or_else(rejected)?)?,
@@ -804,8 +819,11 @@ impl NativeConfigHandoff {
             recovery_original_token,
             #[cfg(windows)]
             can_protect_live_rewrite: recovery.is_none() && binding.is_some(),
-            #[cfg(windows)]
-            config_io: Mutex::new(()),
+            config_io: Mutex::new(
+                r2.as_ref()
+                    .map(|_| blake3::hash(session.config_ini.as_bytes())),
+            ),
+            r2: r2.as_ref().map(Arc::downgrade),
             last_token: Mutex::new(tokens),
             binding,
             provider: session.provider.clone(),
@@ -868,6 +886,15 @@ impl NativeConfigHandoff {
             config.push_str(if key == "token" { json.as_str() } else { value });
             config.push('\n');
         }
+        self.replace_config(&config)?;
+        if !access_only {
+            *self.last_token.lock().map_err(|_| rejected())? = Some(token);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(unix, windows))]
+    fn replace_config(&self, config: &str) -> Result<()> {
         if config.len() > MAX_CONFIG {
             return Err(rejected());
         }
@@ -910,11 +937,7 @@ impl NativeConfigHandoff {
                 let _ = temporary.delete_leaf(&metadata);
             }
         }
-        published?;
-        if !access_only {
-            *self.last_token.lock().map_err(|_| rejected())? = Some(token);
-        }
-        Ok(())
+        published
     }
 
     pub(crate) fn for_storage(
@@ -926,15 +949,24 @@ impl NativeConfigHandoff {
             .map_err(|_| rejected())?
             .get(path)
             .and_then(Weak::upgrade);
+        let r2 = session_renewal::for_session(session)?;
         if let Some(handoff) = &handoff {
-            if handoff.provider != session.provider
+            let same_registration = match (&handoff.r2, &r2) {
+                (None, None) => true,
+                (Some(bound), Some(current)) => bound.ptr_eq(&Arc::downgrade(current)),
+                _ => false,
+            };
+            if !same_registration
+                || handoff.provider != session.provider
                 || handoff.backend != session.backend_type
                 || handoff.remote != session.remote_name
                 || handoff.root != session.root
             {
                 return Err(rejected());
             }
-        } else if ProviderKind::parse(&session.provider).is_some_and(|kind| kind.is_oauth()) {
+        } else if r2.is_some()
+            || ProviderKind::parse(&session.provider).is_some_and(|kind| kind.is_oauth())
+        {
             return Err(rejected());
         }
         Ok(handoff)
@@ -956,6 +988,7 @@ impl NativeConfigHandoff {
             || self.backend != backend
             || self.remote != remote
             || self.root != root
+            || (self.r2.is_some() && (args.len() != 2 || args[0] != "--config"))
             || config_args.len() != 1
             || Path::new(&config_args[0][1]) != self.path
             || args
@@ -974,12 +1007,14 @@ impl NativeConfigHandoff {
     fn checkpoint_expected(&self, expected_fingerprint: Option<[u8; 32]>) -> Result<()> {
         // Serialize native config protection, readback and token CAS with
         // other checkpoints/config writes, never with child process waits.
-        #[cfg(windows)]
-        let _config = self.config_io.lock().map_err(|_| rejected())?;
+        let config = (cfg!(windows) || self.r2.is_some())
+            .then(|| self.config_io.lock().map_err(|_| rejected()))
+            .transpose()?;
         if self.failed.load(Ordering::Acquire) {
             return Err(rejected());
         }
-        let result = self.checkpoint_inner(expected_fingerprint);
+        let result =
+            self.checkpoint_inner(expected_fingerprint, config.as_deref().copied().flatten());
         if result.is_err() {
             self.failed.store(true, Ordering::Release);
             if let Some(binding) = &self.binding {
@@ -1036,7 +1071,11 @@ impl NativeConfigHandoff {
         self.retired.store(true, Ordering::Release);
     }
 
-    fn checkpoint_inner(&self, expected_fingerprint: Option<[u8; 32]>) -> Result<()> {
+    fn checkpoint_inner(
+        &self,
+        expected_fingerprint: Option<[u8; 32]>,
+        r2_hash: Option<blake3::Hash>,
+    ) -> Result<()> {
         require_confirmed_reaps()?;
         #[cfg(not(any(unix, windows)))]
         return Err(rejected());
@@ -1100,6 +1139,14 @@ impl NativeConfigHandoff {
                 Ok(bytes)
             })()
             .map_err(|error| trace_handoff_failure("config_readback", error))?;
+            // Only exact bytes already parsed and validated by the R2 binding
+            // are allowed; even a credential-only edit on disk is unauthorized.
+            if let Some(expected) = r2_hash {
+                if blake3::hash(&bytes) != expected {
+                    return Err(trace_handoff_failure("config_scope", rejected()));
+                }
+                return Ok(());
+            }
             let current = std::str::from_utf8(&bytes)
                 .map_err(|_| rejected())
                 .and_then(|text| ConfigDocument::parse(text, &self.remote))
@@ -1166,22 +1213,80 @@ impl NativeConfigHandoff {
         )
     }
 
+    pub(crate) fn renewable_r2(&self) -> bool {
+        self.r2.is_some()
+    }
+
+    pub(crate) fn spawn_checked(
+        &self,
+        command: &mut tokio::process::Command,
+    ) -> std::io::Result<tokio::process::Child> {
+        let Some(binding) = &self.r2 else {
+            return command.spawn();
+        };
+        // Observers, stream restart or setup authorization can delay a launch
+        // after admission. Never start on a stale, invalidated or replaced grant.
+        let denied = || std::io::Error::other("temporary R2 launch refused");
+        let _admission = self.admission.lock().map_err(|_| denied())?;
+        if self.closed.load(Ordering::Acquire) || self.checkpoint().is_err() {
+            return Err(denied());
+        }
+        let installed = *self.config_io.lock().map_err(|_| denied())?;
+        binding
+            .upgrade()
+            .ok_or_else(denied)?
+            .with_current(|config| {
+                if installed != Some(blake3::hash(config.as_bytes())) {
+                    return Err(rejected());
+                }
+                Ok(command.spawn())
+            })
+            .map_err(|_| denied())?
+    }
+
     pub(crate) async fn attempt(self: &Arc<Self>) -> Result<NativeCredentialAttempt> {
-        self.start_attempt(false)
+        self.start_attempt(false).await
     }
 
     pub(crate) async fn publication_attempt(self: &Arc<Self>) -> Result<NativeCredentialAttempt> {
-        self.start_attempt(true)
+        self.start_attempt(true).await
     }
 
-    fn start_attempt(self: &Arc<Self>, publication: bool) -> Result<NativeCredentialAttempt> {
+    async fn start_attempt(self: &Arc<Self>, publication: bool) -> Result<NativeCredentialAttempt> {
         require_confirmed_reaps()?;
+        let renewal = self
+            .r2
+            .as_ref()
+            .map(|weak| weak.upgrade().ok_or_else(rejected))
+            .transpose()?;
+        if let Some(binding) = &renewal {
+            if self.closed.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire) {
+                return Err(rejected());
+            }
+            binding.refresh().await?;
+        }
         // Serialize only short command admission/checkpoint IO, never transfers.
         let _admission = self.admission.lock().map_err(|_| rejected())?;
         if self.closed.load(Ordering::Acquire) || self.publication_active.load(Ordering::Acquire) {
             return Err(rejected());
         }
         self.checkpoint()?;
+        #[cfg(any(unix, windows))]
+        if let Some(binding) = renewal {
+            let changed = binding.with_current(|config| {
+                let mut installed = self.config_io.lock().map_err(|_| rejected())?;
+                let hash = blake3::hash(config.as_bytes());
+                if *installed == Some(hash) {
+                    return Ok(false);
+                }
+                self.replace_config(config).map_err(|_| rejected())?;
+                *installed = Some(hash);
+                Ok(true)
+            })?;
+            if changed {
+                self.checkpoint()?;
+            }
+        }
         if let Some(binding) = &self.binding {
             let latest = binding
                 .latest_token

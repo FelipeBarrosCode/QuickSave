@@ -260,7 +260,7 @@ impl WorkspaceService {
         let (guard, lease) = self.publication_guard(attempt, plan, &work, pin);
         Self::check_publication_guard(&guard).await?;
         let access = self
-            .access(dto::id(&work, "providerId")?, source, true)
+            .completion_access(dto::id(&work, "providerId")?, source)
             .await?;
         let receipt = self
             .engine

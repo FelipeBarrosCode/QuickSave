@@ -69,6 +69,9 @@ pub use noland_rclone_adapter::{
 };
 #[cfg(any(unix, windows))]
 pub use rclone::finish_retained_credential_session;
+pub use rclone::session_renewal::{
+    native_r2_same_scope, register_native_r2_renewal, NativeR2RenewalRegistration,
+};
 pub use rclone::upload::UploadTransferDiagnostics;
 pub use rclone::{
     retained_credential_sessions, shred_all_ephemeral_sessions, shred_ephemeral_session,
