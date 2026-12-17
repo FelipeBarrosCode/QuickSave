@@ -97,6 +97,25 @@ async fn settled_app_tracking(service: &WorkspaceService) -> Result<Value> {
     .context("isolated launcher inventory did not finish")?
 }
 
+// Discovery can finish while the tracker ownership lock is still busy.
+// Pending dashboard rows intentionally omit app IDs and approved roots.
+async fn verified_inventory(service: &WorkspaceService) -> Result<Value> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let inventory = service.query("software", json!({})).await?;
+            let rows = inventory["software"]
+                .as_array()
+                .context("missing software")?;
+            if !rows.iter().any(|row| row["verificationPending"] == true) {
+                return Ok(inventory);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("launcher inventory remained pending verification")?
+}
+
 async fn regular_files(
     service: &WorkspaceService,
     source: &Value,
@@ -255,7 +274,7 @@ async fn linux_launcher_fixture_indexes_desktop_flatpak_and_portable_files_witho
             "{name}: {detected:?}"
         );
     }
-    let inventory = service.query("software", json!({})).await?;
+    let inventory = verified_inventory(&service).await?;
     let sources = inventory["software"]
         .as_array()
         .context("missing tracked apps")?;
@@ -346,7 +365,7 @@ async fn linux_steam_shortcut_stays_one_app_when_installation_and_runtime_are_ad
         f.home.join(steam),
     ];
     let data_only = approve_tracking_roles(&service, &bases, &["save", "config"]).await?;
-    let inventory = service.query("software", json!({})).await?;
+    let inventory = verified_inventory(&service).await?;
     let app = &inventory["software"][0];
     assert_eq!(app["name"], "R.E.P.O.", "{inventory}");
     assert_eq!(
@@ -358,7 +377,7 @@ async fn linux_steam_shortcut_stays_one_app_when_installation_and_runtime_are_ad
     );
 
     let expanded = enable_app_tracking(&service, &bases).await?;
-    let inventory = service.query("software", json!({})).await?;
+    let inventory = verified_inventory(&service).await?;
     let sources = inventory["software"]
         .as_array()
         .context("missing tracked sources")?;
@@ -426,7 +445,7 @@ async fn linux_launcher_fixture_refreshes_only_app_owned_flatpak_steam_saves() -
     let status =
         enable_app_tracking(&service, &[f.home.join(".var/app"), f.home.join(steam)]).await?;
     assert_eq!(status["indexedApplications"], 1, "{status}");
-    let inventory = service.query("software", json!({})).await?;
+    let inventory = verified_inventory(&service).await?;
     let app = &inventory["software"][0];
     assert_eq!(app["name"], "Fixture Game", "{inventory}");
     assert_eq!(app["attribution"], "software");
