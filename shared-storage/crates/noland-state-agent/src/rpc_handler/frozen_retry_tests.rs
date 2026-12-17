@@ -396,9 +396,12 @@ async fn exercise(root: PathBuf, case: &str) {
     )
     .await
     .unwrap_err();
-    assert!(first
-        .to_string()
-        .contains("interruption after coherent capture"));
+    assert!(
+        first
+            .to_string()
+            .contains("interruption after coherent capture"),
+        "unexpected failure before the fixture interrupted publication: {first}"
+    );
     drop(interrupted);
     mark_operation_failed(&agent, id, first.to_string(), Instant::now());
     let checkpoint = agent

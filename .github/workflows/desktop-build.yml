@@ -118,6 +118,8 @@ jobs:
         working-directory: apps/desktop
         run: npm run build
 
+      - if: runner.os != 'Linux'
+        run: python scripts/ci_test_temp.py
       - name: Run native Rust workspace tests
         run: |
           mkdir -p artifacts/ci

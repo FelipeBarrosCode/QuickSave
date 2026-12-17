@@ -507,9 +507,10 @@ mod tests {
         #[tokio::test]
         async fn destination_probe_uses_source_roundtrip_without_catalog_or_key_claims() {
             let temp = tempfile::tempdir().unwrap();
-            let storage = LocalStorage::new(temp.path());
-            fs::create_dir(temp.path().join("catalog")).unwrap();
-            let catalog = temp.path().join("catalog/LATEST");
+            let root = temp.path().join("repository");
+            let storage = LocalStorage::new(&root);
+            storage.ensure_root().await.unwrap();
+            let catalog = root.join("catalog/LATEST");
             fs::write(&catalog, b"not an authenticated catalog").unwrap();
             let report = probe_writable_destination(&storage, "fixture")
                 .await
@@ -519,7 +520,7 @@ mod tests {
             assert!(report["repositoryEmpty"].is_null());
             assert_eq!(fs::read(&catalog).unwrap(), b"not an authenticated catalog");
             assert_eq!(
-                fs::read_dir(temp.path().join(".noland-healthcheck"))
+                fs::read_dir(root.join(".noland-healthcheck"))
                     .unwrap()
                     .count(),
                 0
@@ -529,7 +530,7 @@ mod tests {
         #[tokio::test]
         async fn published_catalog_distinguishes_authentication_from_invalid_metadata() {
             let temp = tempfile::tempdir().unwrap();
-            let root = temp.path();
+            let root = &temp.path().join("repository");
             let storage = LocalStorage::new(root);
             let master = MasterKey::generate();
             let other = MasterKey::generate();
@@ -566,9 +567,10 @@ mod tests {
         #[tokio::test]
         async fn unresolved_pointer_is_incomplete_not_an_empty_repository() {
             let temp = tempfile::tempdir().unwrap();
-            let storage = LocalStorage::new(temp.path());
+            let root = temp.path().join("repository");
+            let storage = LocalStorage::new(&root);
             storage.ensure_root().await.unwrap();
-            fs::write(temp.path().join(catalog_latest_key()), "invalid pointer").unwrap();
+            fs::write(root.join(catalog_latest_key()), "invalid pointer").unwrap();
             let before = repository_snapshot(temp.path());
             let report = probe_repository(&storage, &MasterKey::generate(), "fixture")
                 .await
@@ -719,14 +721,11 @@ mod tests {
         #[tokio::test]
         async fn probe_ignores_unreserved_entries_and_empty_scaffolding() {
             let temp = tempfile::tempdir().unwrap();
-            let storage = LocalStorage::new(temp.path());
+            let root = temp.path().join("repository");
+            let storage = LocalStorage::new(&root);
             storage.ensure_root().await.unwrap();
-            fs::create_dir_all(temp.path().join("packs-not-reserved/nested")).unwrap();
-            fs::write(
-                temp.path().join("packs-not-reserved/nested/file"),
-                b"unrelated",
-            )
-            .unwrap();
+            fs::create_dir_all(root.join("packs-not-reserved/nested")).unwrap();
+            fs::write(root.join("packs-not-reserved/nested/file"), b"unrelated").unwrap();
             let before = repository_snapshot(temp.path());
             let master = MasterKey::from_bytes([7; 32]);
 

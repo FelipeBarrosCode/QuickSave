@@ -632,6 +632,8 @@ fn add_fixture_app(shared: &Shared, store: &Store, id: &str) {
 
 #[test]
 fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources() {
+    // Windows revalidates the namespace in a second metadata pass.
+    let walks = if cfg!(windows) { 2 } else { 1 };
     let (_temp, shared, store, clock, receiver) = fixture();
     add_fixture_app(&shared, &store, "second-app");
     let mut watcher = notify::recommended_watcher(|_| {}).unwrap();
@@ -644,7 +646,7 @@ fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources(
     let mut pending = PendingTick::default();
     clock.0.store(10_000, Ordering::Release);
     assert!(tick_pending(&shared, &mut pending).1);
-    assert_eq!(shared.io.value()["fsWalks"], 2);
+    assert_eq!(shared.io.value()["fsWalks"], 2 * walks);
     assert!(shared
         .apps()
         .unwrap()
@@ -655,7 +657,7 @@ fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources(
         clock.0.store(elapsed, Ordering::Release);
         assert!(tick_pending(&shared, &mut pending).1);
     }
-    assert_eq!(shared.io.value()["fsWalks"], 2);
+    assert_eq!(shared.io.value()["fsWalks"], 2 * walks);
     assert_eq!(
         store.verifications.load(Ordering::Relaxed),
         idle_verifications
@@ -665,7 +667,7 @@ fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources(
     assert!(tick_pending(&shared, &mut pending).1);
     assert_eq!(
         shared.io.value()["fsWalks"],
-        2,
+        2 * walks,
         "unknown gap must not start a scan"
     );
     assert!(shared
@@ -692,7 +694,7 @@ fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources(
     assert!(tick_pending(&shared, &mut pending).1);
     assert_eq!(
         shared.io.value()["fsWalks"],
-        3,
+        3 * walks,
         "reconcile only the app with a routed event"
     );
     assert!(
@@ -711,11 +713,12 @@ fn startup_checks_once_then_only_routed_events_or_explicit_refresh_walk_sources(
             .scheduler
             .needs_reconcile
     );
-    assert_eq!(shared.io.value()["fsWalks"], 4);
+    assert_eq!(shared.io.value()["fsWalks"], 4 * walks);
 }
 
 #[test]
 fn same_volume_preparation_and_cached_reads_continue_behind_an_independent_blocker() {
+    let walks = if cfg!(windows) { 2 } else { 1 };
     let (_temp, shared, store, clock, _receiver) = fixture();
     add_fixture_app(&shared, &store, "second-app");
     add_fixture_app(&shared, &store, "third-app");
@@ -769,7 +772,7 @@ fn same_volume_preparation_and_cached_reads_continue_behind_an_independent_block
         assert!(tick.join().unwrap().1);
         assert!(signals.contains(&Ok("first blocked")) && signals.contains(&Ok("second prepared")));
         assert_eq!(
-            counted, 1,
+            counted, walks,
             "B completed a real native capture while A was blocked"
         );
         assert_eq!(
@@ -783,7 +786,7 @@ fn same_volume_preparation_and_cached_reads_continue_behind_an_independent_block
         );
         assert!(ordered_while_blocked.is_empty());
     });
-    assert_eq!(shared.io.value()["fsWalks"], 3);
+    assert_eq!(shared.io.value()["fsWalks"], 3 * walks);
     assert_eq!(
         *merge_order.lock().unwrap(),
         ["fixture-app", "second-app", "third-app"]

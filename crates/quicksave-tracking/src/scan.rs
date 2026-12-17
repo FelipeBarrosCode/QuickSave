@@ -2229,9 +2229,10 @@ mod isolated_capture_tests {
             &counters,
         )
         .unwrap();
+        let walks = if cfg!(windows) { 2 } else { 1 };
         assert_eq!(
             counters.value(),
-            serde_json::json!({"bytesRead":0,"filesHashed":0,"fsWalks":1,"metadataNodes":1,
+            serde_json::json!({"bytesRead":0,"filesHashed":0,"fsWalks":walks,"metadataNodes":1,
                             "watchWalks": 0, "watchDirectories":1, "watchFallbacks":0})
         );
         // Preserve incidental read/access time exactly as normal reconciliation does.
@@ -2246,7 +2247,7 @@ mod isolated_capture_tests {
         )
         .unwrap();
         assert_eq!(first.identity().unwrap(), second.identity().unwrap());
-        assert_eq!(counters.fs_walks.load(Ordering::Relaxed), 2);
+        assert_eq!(counters.fs_walks.load(Ordering::Relaxed), 2 * walks);
         for stage in ["enumerate_metadata", "read_required_metadata"] {
             policy.faults.deny(
                 &root.path,

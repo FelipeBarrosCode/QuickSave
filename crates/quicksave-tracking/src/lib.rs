@@ -1046,7 +1046,7 @@ impl Tracker {
                         shared.project_refresh_recommendation(&runtime, &mut row);
                         RestoredIndex::Verified(row)
                     } else {
-                        let reason = if runtime.policy_pending {
+                        let reason = if runtime.policy_pending && grant_issue.is_none() {
                             "An approved application root is unavailable, changed, or excluded."
                         } else {
                             saved_issue.unwrap_or("No authenticated local index was available.")

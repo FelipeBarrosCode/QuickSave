@@ -4,7 +4,7 @@ use super::*;
 use noland_cas::native::PrivateRoot;
 use quicksave_platform::{PrivateDirectory, PrivateFileVersion, PrivateLock};
 use std::io::{Seek, SeekFrom};
-use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle};
 use windows_sys::Win32::Storage::FileSystem::{
     FileStandardInfo, GetFileInformationByHandleEx, ReOpenFile, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_GENERIC_READ, FILE_SHARE_READ, FILE_STANDARD_INFO,
@@ -14,12 +14,12 @@ pub(super) const METADATA_RESERVATION: u64 = 128 * 1024 * 1024;
 const ANCHOR: &str = "retry-native-tip.enc";
 const ANCHOR_LIMIT: usize = 8 * 1024 * 1024;
 
-pub(super) fn allocation(file: &File) -> Result<u64> {
+pub(super) fn allocation(file: &impl AsHandle) -> Result<u64> {
     let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
     ensure!(
         unsafe {
             GetFileInformationByHandleEx(
-                file.as_raw_handle(),
+                file.as_handle().as_raw_handle(),
                 FileStandardInfo,
                 (&mut info as *mut FILE_STANDARD_INFO).cast(),
                 std::mem::size_of_val(&info) as u32,
@@ -312,6 +312,16 @@ impl Inventory {
                 continue;
             }
             let name = &entry.relative_path;
+            // Our own exclusive writer lock cannot be reopened as a deny-write
+            // source. Charge its actual allocation via the verified held handle.
+            if name == "retry-native.lock" {
+                inventory._lock.check()?;
+                inventory.metadata_allocated = inventory
+                    .metadata_allocated
+                    .checked_add(allocation(&inventory._lock)?.max(4096))
+                    .context("retry lock accounting overflow")?;
+                continue;
+            }
             let (file, _) = inventory.directory.read_file(name)?;
             let allocated = allocation(&file)?;
             if let Some((id, object)) = inventory.anchor.objects.iter().find(|(_, object)| {

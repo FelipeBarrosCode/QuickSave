@@ -54,7 +54,8 @@ fn deep_metadata_only_census_matches_legacy_metadata_without_prefix_rebuilds() -
     assert_eq!(serde_json::to_value(&rich)?, serde_json::to_value(&legacy)?);
     assert_eq!(
         counters.value(),
-        serde_json::json!({"bytesRead": 0, "filesHashed": 0, "fsWalks": 2, "metadataNodes": 48})
+        serde_json::json!({"bytesRead": 0, "filesHashed": 0, "fsWalks": 2, "metadataNodes": 48,
+            "watchWalks": 0, "watchDirectories": 1, "watchFallbacks": 0})
     );
     let payload = rich
         .nodes
