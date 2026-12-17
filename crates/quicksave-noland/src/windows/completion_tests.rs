@@ -261,17 +261,19 @@ async fn freeze_capture_fixture(
     policy.supports_deletion_snapshots = true;
 
     policy.max_file_bytes = 1024 * 1024;
+    // The fixture drives reconciliation explicitly. Keep background writes
+    // out of the private directory while registration verifies the grant ACL.
     let open_tracker = || {
-        Arc::new(
-            Tracker::open(
-                Arc::new(Store(store.clone())),
-                Arc::new(|_| bail!("no automatic enqueue consent in this fixture")),
-                policy.clone(),
-            )
-            .unwrap(),
+        Tracker::open_suspended_with_verification_progress(
+            Arc::new(Store(store.clone())),
+            Arc::new(|_| bail!("no automatic enqueue consent in this fixture")),
+            policy.clone(),
+            &|_, _| {},
+            &mut |_, _, _| {},
         )
+        .unwrap()
     };
-    let mut tracker = open_tracker();
+    let (mut tracker, mut startup) = open_tracker();
     let name = "Native completion fixture";
     let instance = if unassigned { MANUAL } else { INSTANCE };
     let storage_key = if unassigned { MANUAL } else { CANONICAL };
@@ -318,7 +320,7 @@ async fn freeze_capture_fixture(
             .prepare_upload_scope(SOFTWARE, &default_provider, None)
             .unwrap();
         tracker.shutdown().unwrap();
-        tracker = open_tracker();
+        (tracker, startup) = open_tracker();
         tracker.scan_metadata(SOFTWARE).unwrap();
         assert!(tracker
             .prepare_upload_scope(SOFTWARE, &default_provider, None)
@@ -348,6 +350,7 @@ async fn freeze_capture_fixture(
         assert_eq!(record["sourceIdentity"]["app_id"], CANONICAL);
     }
     engine.register(&record).await.unwrap();
+    drop(startup);
     let ids = tracker.file_listing(SOFTWARE, None, 500).unwrap()["files"]
         .as_array()
         .unwrap()
