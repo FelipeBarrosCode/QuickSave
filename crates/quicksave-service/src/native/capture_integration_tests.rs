@@ -1740,6 +1740,30 @@ async fn approved_whole_folder_preserves_empty_directories_and_additive_history(
     .await
 }
 
+// FSEvents can deliver the fixture's own deletions after a scan starts.
+// Discard that invalidated scan and require a fresh, uninterrupted lease.
+async fn scan_after_history_deletion(fixture: &Fixture) -> Result<()> {
+    let scan = || {
+        fixture
+            .tracking
+            .call("scan_metadata", &json!({"softwareId":SOFTWARE}))
+    };
+    #[cfg(target_os = "macos")]
+    for _ in 0..3 {
+        match scan() {
+            Ok(_) => return Ok(()),
+            Err(error)
+                if error.root_cause().to_string()
+                    == "source changed during retained watch lease" =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    scan().map(|_| ())
+}
+
 async fn actual_full_capture_history(fixture: Fixture, encrypted_state: bool) -> Result<()> {
     if encrypted_state {
         fixture.store.migrate_to_encrypted_state()?;
@@ -1838,9 +1862,7 @@ async fn actual_full_capture_history(fixture: Fixture, encrypted_state: bool) ->
     let removed = "profile/slot.dat";
     let removed_id = fixture.file_id(removed)?;
     fs::remove_file(fixture.source.join(removed))?;
-    fixture
-        .tracking
-        .call("scan_metadata", &json!({"softwareId":SOFTWARE}))?;
+    scan_after_history_deletion(&fixture).await?;
     let before = fixture.storage.snapshot();
     let second_work = fixture
         .prepare(None)
@@ -1890,11 +1912,7 @@ async fn actual_full_capture_history(fixture: Fixture, encrypted_state: bool) ->
     for directory in directories {
         fs::remove_dir(fixture.source.join(directory))?;
     }
-    #[cfg(target_os = "macos")]
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    fixture
-        .tracking
-        .call("scan_metadata", &json!({"softwareId":SOFTWARE}))?;
+    scan_after_history_deletion(&fixture).await?;
     let empty_work = fixture
         .prepare(None)
         .context("full history: prepare empty capture")?;
