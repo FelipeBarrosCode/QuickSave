@@ -1785,14 +1785,21 @@ async fn scan_after_history_deletion(fixture: &Fixture) -> Result<()> {
             .call("scan_metadata", &json!({"softwareId":SOFTWARE}))
     };
     #[cfg(target_os = "macos")]
-    for _ in 0..3 {
+    {
+        // Let the deletion batch arrive before opening the next lease.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         match scan() {
             Ok(_) => return Ok(()),
             Err(error)
                 if error.root_cause().to_string()
                     == "source changed during retained watch lease" =>
             {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                // A failed reconciliation starts upload backoff. Even a
+                // successful rescan cannot clear it, so honor it before retrying.
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    quicksave_tracking::scheduler::INITIAL_BACKOFF_MS,
+                ))
+                .await;
             }
             Err(error) => return Err(error),
         }
