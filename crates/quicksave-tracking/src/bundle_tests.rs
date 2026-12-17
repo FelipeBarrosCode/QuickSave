@@ -895,7 +895,7 @@ fn explicit_refresh_rebuilds_missing_display_index_without_losing_backup_history
         .unwrap();
     accept(&h, &work);
     assert_eq!(h.finish(&work, true)["sourceConfirmed"], true);
-    fs::write(root.join("new"), b"unsaved").unwrap();
+    h.mutate_root(&id, || fs::write(root.join("new"), b"unsaved").unwrap());
     h.tracker.scan_metadata(&id).unwrap();
     let before = h.store.records.lock().unwrap()[&id].clone();
     let name = before["bundleIndexSource"]["index"]["name"]
