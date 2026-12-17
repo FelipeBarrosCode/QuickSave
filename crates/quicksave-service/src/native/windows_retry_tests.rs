@@ -232,7 +232,10 @@ fn isolated_service(
     engine: Arc<SourceBoundary>,
 ) -> Result<(Arc<WorkspaceService>, Arc<TrackingAdapter>)> {
     let queue = Queue::new();
-    let adapter = Arc::new(StoreAdapter(store.clone(), None));
+    let adapter = Arc::new(StoreAdapter {
+        store: store.clone(),
+        isolated: false,
+    });
     let mut policy = TrackingPolicy::new(data).with_clock(Arc::new(FastClock(Instant::now())));
     policy.supports_metadata_snapshots = true;
     policy.supports_deletion_snapshots = true;

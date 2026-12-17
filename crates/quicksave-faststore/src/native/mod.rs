@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! No Land quicksave_account.rs: one in-process session and destructive refresh.
-use crate::{protocol::Tokens, Binding, Grant};
+use crate::{protocol::Tokens, Binding, Grant, GrantFailure};
 use anyhow::{anyhow, ensure, Result};
 use std::{
     cell::Cell,
@@ -83,13 +83,20 @@ pub const fn available() -> bool {
 
 /// `open` must launch the system browser and return promptly, without logging
 /// the URL or waiting for the callback. Do not reenter an account operation.
-pub fn connect(open: impl FnOnce(&str) -> Result<()> + Send + 'static) -> Result<Binding> {
+pub fn connect(
+    expected_profile: Option<String>,
+    open: impl FnOnce(&str) -> Result<()> + Send + 'static,
+) -> Result<Binding> {
     complete_operation(move |state, runtime| {
         let installation_id = vault::installation_id()?;
         let (tokens, started, binding) = runtime.block_on(async {
             let client = http::native_client()?;
             http::sign_in(&client, &installation_id, open).await
         })?;
+        ensure!(
+            expected_profile.is_none_or(|id| id == binding.profile_id()),
+            "Disconnect FastStore before changing accounts"
+        );
         // Leave an existing sign-in alone until the replacement is fully bound.
         *state = SessionState::Disconnected;
         vault::clear_refresh_token()?;
@@ -104,35 +111,39 @@ pub fn grant(binding: &Binding, read_only: bool) -> Result<Grant> {
     let binding = binding.clone();
     complete_operation(move |state, runtime| {
         let restore = match &*state {
-            SessionState::Disconnected => return Err(reconnect_error()),
+            SessionState::Disconnected => return Err(GrantFailure::SignIn.into()),
             SessionState::Connected(session) => {
-                ensure!(
-                    session.binding == binding,
-                    "FastStore repository binding changed."
-                );
+                ensure!(session.binding == binding, GrantFailure::SignIn);
                 Instant::now() >= session.usable_until
             }
             SessionState::RestoreFromVault => true,
         };
         let client = runtime.block_on(async { http::native_client() })?;
         if restore {
-            let refresh = vault::take_refresh_token(&binding)?;
+            let refresh = vault::take_refresh_token(&binding).map_err(|_| GrantFailure::SignIn)?;
             // From here, a lost response, failed verification or failed write
             // means reconnect, not another attempt with the consumed token.
             *state = SessionState::Disconnected;
-            let (tokens, started) = runtime.block_on(http::rotate(&client, &binding, refresh))?;
-            *state = SessionState::Connected(save_session(tokens, started, binding.clone())?);
+            let (tokens, started) = runtime
+                .block_on(http::rotate(&client, &binding, refresh))
+                .map_err(|_| GrantFailure::SignIn)?;
+            *state = SessionState::Connected(
+                save_session(tokens, started, binding.clone()).map_err(|_| GrantFailure::SignIn)?,
+            );
         }
         let SessionState::Connected(session) = state else {
-            return Err(reconnect_error());
+            return Err(GrantFailure::SignIn.into());
         };
-        ensure!(
-            Instant::now() < session.usable_until,
-            "FastStore sign-in expired."
-        );
+        ensure!(Instant::now() < session.usable_until, GrantFailure::SignIn);
         let response =
             runtime.block_on(http::credentials(&client, &session.access_token, read_only))?;
         response.validate(&binding, read_only, chrono::Utc::now().timestamp())
+    })
+    .map_err(|error| {
+        anyhow!(error
+            .downcast_ref::<GrantFailure>()
+            .copied()
+            .unwrap_or(GrantFailure::TemporaryAccess))
     })
 }
 

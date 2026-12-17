@@ -66,7 +66,7 @@ fn cold_publication_retains_scan_watch_until_grant_and_durable_record_admission(
         let counters = h.tracker.performance_counters();
         assert_eq!(counters["watchWalks"], 0);
         assert_eq!(counters["watchDirectories"], 2);
-        assert_eq!(counters["fsWalks"], 2);
+        assert_eq!(counters["fsWalks"], 1);
         assert_eq!(counters["bytesRead"], 0);
         assert_eq!(counters["filesHashed"], 0);
     }

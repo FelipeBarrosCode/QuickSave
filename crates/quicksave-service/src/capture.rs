@@ -199,7 +199,7 @@ impl NativeCaptureController for CaptureController {
         receipt.revalidate()?;
         self.tracking
             .accept_capture_receipt(&self.work_id, Arc::new(Receipt(receipt)))
-            .map_err(|error| {
+            .inspect_err(|error| {
                 if std::env::var_os("QUICKSAVE_DEV_UPLOAD_TIMING").as_deref()
                     == Some(std::ffi::OsStr::new("1"))
                 {
@@ -217,7 +217,6 @@ impl NativeCaptureController for CaptureController {
                     }).unwrap_or("receipt_validation_failed");
                     eprintln!("[QuickSave capture receipt] work={} outcome=rejected reason={reason}", self.work_id);
                 }
-                error
             })?;
         Ok(())
     }

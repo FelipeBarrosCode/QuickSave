@@ -261,6 +261,10 @@ fn trace_step<T>(
 
 /// `record` and `work` come from the approved service operation, not IPC. Fetch
 /// and authenticate the actual original frame before issuing the hot lease.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "keep the independent retry authority inputs explicit at admission"
+)]
 pub(super) async fn prepare(
     tracking: Arc<dyn ServiceTracking>,
     record: Value,

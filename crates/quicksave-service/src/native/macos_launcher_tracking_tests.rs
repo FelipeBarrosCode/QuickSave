@@ -131,7 +131,10 @@ fn open_tracker(store: &WorkspaceStore, path: &Path) -> Result<(Arc<Tracker>, St
     // Keep background reconciliation suspended so each listing tests the
     // specific revision we materialized or scanned explicitly.
     Tracker::open_suspended_with_verification_progress(
-        Arc::new(StoreAdapter(store.clone(), None)),
+        Arc::new(StoreAdapter {
+            store: store.clone(),
+            isolated: false,
+        }),
         Arc::new(|_| bail!("macOS launcher fixtures never authorize autosave")),
         TrackingPolicy::new(path),
         &|_, _| {},

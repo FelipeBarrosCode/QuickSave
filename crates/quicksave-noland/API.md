@@ -66,10 +66,10 @@ sessions and native authority objects never cross renderer IPC.
 - `probe(&ProviderAccess).await` (alias `health`) returns
   `{providerId,canList,canRead,repositoryAccessible,repositoryEmpty,keyVerified,
   observedAt,evidence,error}` when it obtains repository evidence and finalizes
-  the native session. It performs an actual rclone root listing, catalog-head
-  stat and authenticated catalog read. Without a head, all source repository
-  namespaces must have no objects; a missing head with existing objects is
-  recovery-required, not an empty/new repository. No probe writes remote
+  the native session. It lists the root and uses Shared Storage's bounded
+  catalog read, including authenticated recovery from committed history or
+  bundles. Only when the loader returns no catalog does an independent inventory
+  check for remaining repository objects. No repository probe writes remote
   objects, creates a repository or acquires a write lease. Empty repository:
   `canList=true`, `repositoryAccessible=true`, `repositoryEmpty=true`, but
   **`canRead=false` and `keyVerified=false`**: no encrypted object exists to prove
@@ -79,10 +79,16 @@ sessions and native authority objects never cross renderer IPC.
   (repositoryEmpty === true || (canRead && keyVerified))`.
   An optional `authenticated` field should mean the existing encrypted-catalog
   proof (`canRead && keyVerified`), **not** merely a configured/empty provider.
-  Preserve `evidence` and `observedAt` when recording the report. The negative
-  evidence codes `missing_catalog_head_with_existing_repository_objects` and
-  `catalog_authentication_or_read_failed` map to `ProviderProbeFailure::MissingCatalogHead`
-  and `ProviderProbeFailure::CatalogVerification`, respectively.
+  Preserve `evidence` and `observedAt` when recording the report. Decode negative
+  evidence with `ProviderProbeFailure::from_negative_evidence`, not `error`:
+  - `catalog_read`: `catalog_access_denied`, `catalog_read_rate_limited`,
+    `catalog_read_retryable`, `catalog_session_unavailable`,
+    `catalog_read_transport_failed` or `catalog_read_failed`.
+  - `catalog_verification`: `catalog_metadata_authentication_failed` (a different
+    key or damaged ciphertext), `catalog_metadata_invalid`, `catalog_history_incomplete`
+    or the generic `catalog_authentication_or_read_failed`.
+  - Only `missing_catalog_head_with_existing_repository_objects` maps to
+    `MissingCatalogHead`. No failed read or verification establishes emptiness.
   On Windows and Unix, other probe failures downcast to `ProviderProbeFailure` (or
   `WindowsRclonePackageUnavailable` for missing/unverified Windows packages).
   Its `stage()`, `reason()` and `message()` are fixed strings; do not retain

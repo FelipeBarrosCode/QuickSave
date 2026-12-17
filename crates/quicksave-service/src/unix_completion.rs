@@ -115,7 +115,7 @@ impl WorkspaceService {
         let (guard, lease) = self.publication_guard(attempt, plan, &work, pin);
         Self::check_publication_guard(&guard).await?;
         let mut access = self
-            .access(dto::id(&work, "providerId")?, source, true)
+            .completion_access(dto::id(&work, "providerId")?, source)
             .await?;
         locator.permit_provider(self.engine.retry_provider_binding(&access)?)?;
         // Retain the live writability check for Tracker authority, but never

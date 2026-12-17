@@ -89,9 +89,6 @@ pub(super) async fn open_with_vault(
         preview_protected.push(previous);
     }
     let discovery = Arc::new(discovery);
-    let import_dirs = isolated.then(|| quicksave_state::KnownDataDirs {
-        bases: vec![home_application_data(home)],
-    });
     let data = data_dir.to_path_buf();
     let home = home.to_path_buf();
     let (store, engine, policy, document, retry) = tokio::task::spawn_blocking(move || {
@@ -152,7 +149,10 @@ pub(super) async fn open_with_vault(
     })?;
     let queue = Queue::new();
     let callback = queue.enqueue();
-    let adapter = Arc::new(StoreAdapter(store.clone(), import_dirs));
+    let adapter = Arc::new(StoreAdapter {
+        store: store.clone(),
+        isolated,
+    });
     let tracking_store: Arc<dyn TrackingStore> = adapter.clone();
     let (resume_saved_indices, resume_tracking) = {
         let resume_saved_indices = document.software.iter().any(|software| {
@@ -400,53 +400,93 @@ fn bump_software_revision(status: &mut Value) {
         .saturating_add(1));
 }
 
-struct StoreAdapter(WorkspaceStore, Option<quicksave_state::KnownDataDirs>);
+struct StoreAdapter {
+    store: WorkspaceStore,
+    isolated: bool,
+}
+
+// Cover the workspace commit as well as the account client's token rotation.
+static FASTSTORE_CHANGE: Mutex<()> = Mutex::new(());
 
 impl ServiceStore for StoreAdapter {
     fn snapshot(&self) -> Result<Value> {
-        Ok(serde_json::to_value(self.0.metadata_document()?)?)
+        Ok(serde_json::to_value(self.store.metadata_document()?)?)
     }
     fn provider_types(&self) -> Value {
-        self.0.provider_types()
+        let mut types = self.store.provider_types();
+        if self.allows_live_provider_connections() && super::faststore_available() {
+            if let Some(entries) = types.as_array_mut() {
+                entries.insert(0, json!({"kind":"faststore","label":"FastStore (staging)","isOauth":true,"credentialType":"o_auth2","fields":[]}));
+            }
+        }
+        types
+    }
+    fn connect_faststore(&self, approved_profile: &Value) -> Result<Value> {
+        ensure!(
+            self.allows_live_provider_connections() && super::faststore_available(),
+            "Staging unavailable"
+        );
+        let _change = FASTSTORE_CHANGE
+            .try_lock()
+            .map_err(|_| anyhow!("FastStore account change in progress"))?;
+        ensure!(
+            &super::faststore_profile(&self.snapshot()?)? == approved_profile,
+            "FastStore connection changed"
+        );
+        let expected = approved_profile["id"].as_str().map(str::to_owned);
+        let binding = quicksave_faststore::connect(expected, crate::oauth::open_oauth_browser)?;
+        match self.store.connect_faststore(&binding) {
+            Ok(id) => Ok(json!({"id":id})),
+            Err(error) => {
+                quicksave_faststore::disconnect()?;
+                Err(error)
+            }
+        }
     }
     fn allows_live_provider_connections(&self) -> bool {
-        self.1.is_none()
+        !self.isolated
     }
     fn connect_provider(&self, input: &Value) -> Result<Value> {
         ensure!(
-            self.1.is_none(),
+            !self.isolated,
             "Isolated development workspaces cannot connect live storage accounts"
         );
-        Ok(json!({"id":self.0.connect_provider_id(input)?}))
+        Ok(json!({"id":self.store.connect_provider_id(input)?}))
     }
     fn disconnect_provider(&self, id: &str) -> Result<Value> {
-        self.0.disconnect_provider_with_result(id)
+        if !id.starts_with("faststore-") {
+            return self.store.disconnect_provider_with_result(id);
+        }
+        ensure!(
+            self.allows_live_provider_connections() && super::faststore_available(),
+            "Use the staging build to disconnect FastStore"
+        );
+        let _change = FASTSTORE_CHANGE
+            .try_lock()
+            .map_err(|_| anyhow!("FastStore account change in progress"))?;
+        ensure!(
+            super::faststore_profile(&self.snapshot()?)?["id"] == id,
+            "FastStore account is not active"
+        );
+        quicksave_faststore::disconnect()?;
+        self.store.disconnect_provider_with_result(id)
     }
     fn provider_profile(&self, id: &str) -> Result<Value> {
-        self.0.provider_record(id)
-    }
-    fn import_noland(&self, input: &Value) -> Result<Value> {
-        self.0.import_noland(input)
-    }
-    fn discover_noland_sources(&self) -> Result<Value> {
-        match &self.1 {
-            Some(dirs) => self.0.discover_noland_sources_in(dirs),
-            None => self.0.discover_noland_sources(),
-        }
-    }
-    fn noland_source_scope(&self, source_id: &str) -> Result<Value> {
-        let proof = self.0.noland_source_proof(source_id)?;
-        Ok(json!({
-            "sourceId":source_id, "path":proof.state_file(),
-            "file":proof.approved_path_handoff()?,
-        }))
+        self.store.provider_record(id)
     }
     fn provider_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess> {
         ensure!(
-            self.1.is_none(),
+            !self.isolated,
             "Isolated development workspaces cannot access live storage accounts"
         );
-        self.0.provider_access(id, operation_id)
+        self.store.provider_access(id, operation_id)
+    }
+    fn provider_read_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess> {
+        ensure!(
+            self.allows_live_provider_connections(),
+            "Isolated development workspaces cannot access live storage accounts"
+        );
+        self.store.provider_read_access(id, operation_id)
     }
     fn provider_setup_access(
         &self,
@@ -455,13 +495,13 @@ impl ServiceStore for StoreAdapter {
         profile: &Value,
     ) -> Result<ProviderAccess> {
         ensure!(
-            self.1.is_none(),
+            !self.isolated,
             "Isolated development workspaces cannot access live storage accounts"
         );
-        self.0.provider_setup_access(id, operation_id, profile)
+        self.store.provider_setup_access(id, operation_id, profile)
     }
     fn record_provider_health(&self, id: &str, report: &Value) -> Result<()> {
-        self.0.record_provider_health(id, report)
+        self.store.record_provider_health(id, report)
     }
     fn record_provider_health_for_profile(
         &self,
@@ -469,32 +509,58 @@ impl ServiceStore for StoreAdapter {
         profile: &Value,
         report: &Value,
     ) -> Result<()> {
-        self.0
+        self.store
             .record_provider_health_for_profile(id, profile, report)
     }
 
+    fn prepare_faststore_key(
+        &self,
+        target: &Value,
+        source: &Value,
+        operation: &str,
+    ) -> Result<crate::interfaces::FastStoreProbe> {
+        ensure!(
+            self.allows_live_provider_connections() && super::faststore_available(),
+            "FastStore recovery unavailable"
+        );
+        let (access, candidate) = self
+            .store
+            .prepare_faststore_key(target, source, operation)?;
+        let store = self.store.clone();
+        Ok(crate::interfaces::FastStoreProbe {
+            access,
+            commit: Box::new(move |report| store.commit_faststore_key(candidate, report)),
+        })
+    }
+    fn grant_provider_write_for_profile(&self, id: &str, profile: &Value) -> Result<()> {
+        ensure!(
+            self.allows_live_provider_connections() && super::faststore_available(),
+            "FastStore write approval unavailable"
+        );
+        self.store.grant_provider_write_for_profile(id, profile)
+    }
     fn grant_provider_write(&self, id: &str) -> Result<()> {
-        self.0.grant_provider_write(id)
+        self.store.grant_provider_write(id)
     }
     fn provider_writable(&self, id: &str) -> Result<bool> {
-        self.0.provider_writable(id)
+        self.store.provider_writable(id)
     }
     fn oauth_reauthorization_profile(
         &self,
         id: &str,
     ) -> Result<quicksave_state::NativeOAuthProfile> {
         ensure!(
-            self.1.is_none(),
+            !self.isolated,
             "Isolated development cannot reauthorize live storage accounts"
         );
-        self.0.oauth_reauthorization_profile(id)
+        self.store.oauth_reauthorization_profile(id)
     }
     fn provider_credential_generation(&self, id: &str) -> Result<u64> {
         ensure!(
-            self.1.is_none(),
+            !self.isolated,
             "Isolated development cannot reauthorize live storage accounts"
         );
-        self.0.provider_credential_generation(id)
+        self.store.provider_credential_generation(id)
     }
     fn complete_provider_reauthorization(
         &self,
@@ -503,10 +569,10 @@ impl ServiceStore for StoreAdapter {
         credentials: &Value,
     ) -> Result<()> {
         ensure!(
-            self.1.is_none(),
+            !self.isolated,
             "Isolated development cannot reauthorize live storage accounts"
         );
-        self.0
+        self.store
             .complete_provider_reauthorization(id, expected, credentials)
             .map(|_| ())
     }
@@ -523,7 +589,7 @@ impl ServiceStore for StoreAdapter {
             .find(|proof| proof["path"].as_str() == parent.to_str() && proof["kind"] == "directory")
             .ok_or_else(|| anyhow!("Native recovery export parent was not approved"))?;
         let parent_identity = serde_json::from_value(proof["identity"].clone())?;
-        self.0
+        self.store
             .export_recovery_key(&quicksave_state::NativeRecoveryExport {
                 provider_id: Some(dto::id(input, "providerId")?.into()),
                 destination: destination.to_path_buf(),
@@ -545,7 +611,7 @@ fn tracking_grant_error(error: anyhow::Error) -> anyhow::Error {
 impl TrackingStore for StoreAdapter {
     fn read_record(&self, software_id: &str) -> Result<Option<Value>> {
         Ok(self
-            .0
+            .store
             .document()?
             .software
             .iter()
@@ -564,14 +630,14 @@ impl TrackingStore for StoreAdapter {
         is_current: &dyn Fn() -> bool,
         build: &mut quicksave_tracking::ReconcileRecordBuilder<'_>,
     ) -> Result<bool> {
-        self.0
+        self.store
             .commit_tracking_reconcile(expected, is_current, build)
             .map_err(tracking_grant_error)
     }
 
     fn load_records(&self) -> Result<Vec<Value>> {
         Ok(self
-            .0
+            .store
             .software()?
             .into_iter()
             .filter(|record| {
@@ -584,7 +650,7 @@ impl TrackingStore for StoreAdapter {
     }
     fn save_record(&self, record: &Value) -> Result<()> {
         if record["authorizationPending"] == true {
-            return self.0.pause_tracking_authorization(record);
+            return self.store.pause_tracking_authorization(record);
         }
         self.save_work_record(record).map(drop)
     }
@@ -595,9 +661,9 @@ impl TrackingStore for StoreAdapter {
         if record.get("pendingWork").is_none() {
             let mut complete = record.clone();
             complete["pendingWork"] = Value::Null;
-            self.0.update_software(&complete)
+            self.store.update_software(&complete)
         } else {
-            self.0.update_software(record)
+            self.store.update_software(record)
         }
     }
     #[cfg(windows)]
@@ -607,7 +673,7 @@ impl TrackingStore for StoreAdapter {
         build: &mut quicksave_tracking::ReconcileRecordBuilder<'_>,
     ) -> Result<Option<quicksave_tracking::NewTrackingBundleGrants>> {
         Ok(self
-            .0
+            .store
             .issue_new_tracking_bundle_grants(tracking, build)?
             .map(|issued| quicksave_tracking::NewTrackingBundleGrants {
                 tracking_grant: issued.tracking_grant,
@@ -623,7 +689,7 @@ impl TrackingStore for StoreAdapter {
         build: &mut quicksave_tracking::ReconcileRecordBuilder<'_>,
     ) -> Result<Option<quicksave_tracking::NewTrackingBundleGrants>> {
         Ok(self
-            .0
+            .store
             .commit_metadata_reenrollment(expected, replacement, is_current, build)?
             .map(|issued| quicksave_tracking::NewTrackingBundleGrants {
                 tracking_grant: issued.tracking_grant,
@@ -631,49 +697,39 @@ impl TrackingStore for StoreAdapter {
             }))
     }
     fn issue_grant(&self, kind: &str, scope: &Value) -> Result<Value> {
-        self.0.issue_grant(kind, scope)
+        self.store.issue_grant(kind, scope)
     }
     fn verify_grant(&self, kind: &str, scope: &Value, grant: &Value) -> Result<bool> {
-        self.0
+        self.store
             .verify_grant(kind, scope, grant)
             .map_err(tracking_grant_error)
     }
     fn verify_grant_batch(&self, checks: &[(&str, &Value, &Value)]) -> Result<Vec<bool>> {
-        if self.0.has_metadata_verification_snapshot() {
+        if self.store.has_metadata_verification_snapshot() {
             anyhow::ensure!(checks.len() <= 256, "tracking grant batch exceeds limit");
             return checks
                 .iter()
                 .map(|&(kind, scope, grant)| self.verify_grant(kind, scope, grant))
                 .collect();
         }
-        self.0
+        self.store
             .verify_grant_batch(checks)
             .map_err(tracking_grant_error)
     }
 
     fn revoke_grant(&self, kind: &str, scope: &Value) -> Result<()> {
-        self.0.revoke_grant(kind, scope)
+        self.store.revoke_grant(kind, scope)
     }
     fn provider_writable(&self, provider_id: &str) -> Result<bool> {
-        self.0.provider_writable(provider_id)
+        self.store.provider_writable(provider_id)
     }
     fn provider_known(&self, provider_id: &str) -> Result<bool> {
         Ok(self
-            .0
+            .store
             .document()?
             .providers
             .iter()
             .any(|provider| provider.id == provider_id))
-    }
-}
-
-fn home_application_data(home: &Path) -> std::path::PathBuf {
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support")
-    } else if cfg!(windows) {
-        home.join("AppData/Roaming")
-    } else {
-        home.join(".local/share")
     }
 }
 
@@ -2377,7 +2433,7 @@ impl ServiceEngine for EngineAdapter {
                     // Empty-root list + absent-head evidence is distinct from
                     // a read/authenticated encrypted catalog. Never invent
                     // authenticated/canRead/keyVerified flags.
-                    let output = dto::copy_fields(
+                    let mut output = dto::copy_fields(
                         &report,
                         &[
                             "canList",
@@ -2390,6 +2446,9 @@ impl ServiceEngine for EngineAdapter {
                             "providerId",
                         ],
                     );
+                    if !report["error"].is_null() {
+                        output["error"] = json!(true);
+                    }
                     Ok(output)
                 }
                 "upload" => {
@@ -2493,7 +2552,10 @@ mod tests {
         let vault = Arc::new(quicksave_state::MemoryVault::default());
         let store = WorkspaceStore::open_with_vault(&data, vault.clone()).unwrap();
         let tracker = Tracker::open(
-            Arc::new(StoreAdapter(store.clone(), None)),
+            Arc::new(StoreAdapter {
+                store: store.clone(),
+                isolated: false,
+            }),
             Arc::new(|_| bail!("no autosave in this fixture")),
             TrackingPolicy::new(&data),
         )
@@ -2558,7 +2620,10 @@ mod tests {
             .unwrap()
             .len();
         let refreshed = Tracker::open(
-            Arc::new(StoreAdapter(store.clone(), None)),
+            Arc::new(StoreAdapter {
+                store: store.clone(),
+                isolated: false,
+            }),
             Arc::new(|_| bail!("no autosave in this fixture")),
             TrackingPolicy::new(&data),
         )
@@ -2650,7 +2715,10 @@ mod tests {
         )
         .unwrap();
         let tracker = Tracker::open(
-            Arc::new(StoreAdapter(store.clone(), None)),
+            Arc::new(StoreAdapter {
+                store: store.clone(),
+                isolated: false,
+            }),
             Arc::new(|_| bail!("no autosave in this fixture")),
             TrackingPolicy::new(&data),
         )
@@ -2758,7 +2826,10 @@ mod tests {
                 Arc::new(quicksave_state::MemoryVault::default()),
             )?;
             let tracker = Tracker::open(
-                Arc::new(StoreAdapter(store.clone(), None)),
+                Arc::new(StoreAdapter {
+                    store: store.clone(),
+                    isolated: false,
+                }),
                 Arc::new(|_| bail!("no autosave in this fixture")),
                 TrackingPolicy::new(&data),
             )?;
@@ -2915,7 +2986,10 @@ mod tests {
             Arc::new(quicksave_state::MemoryVault::default()),
         )?;
         let tracker = Tracker::open(
-            Arc::new(StoreAdapter(store.clone(), None)),
+            Arc::new(StoreAdapter {
+                store: store.clone(),
+                isolated: false,
+            }),
             Arc::new(|_| bail!("no autosave in this fixture")),
             TrackingPolicy::new(&data),
         )?;
@@ -3022,7 +3096,10 @@ mod tests {
         let policy = TrackingPolicy::new(&data);
         // Measure polling independently of asynchronous watcher reconciliation.
         let (tracker, _startup_admission) = Tracker::open_suspended_with_verification_progress(
-            Arc::new(StoreAdapter(store.clone(), None)),
+            Arc::new(StoreAdapter {
+                store: store.clone(),
+                isolated: false,
+            }),
             Arc::new(|_| bail!("synthetic autosave is not enabled")),
             policy,
             &|_, _| {},
@@ -3146,7 +3223,10 @@ mod tests {
             Arc::new(quicksave_state::MemoryVault::default()),
         )
         .unwrap();
-        let persistence = Arc::new(StoreAdapter(store.clone(), None));
+        let persistence = Arc::new(StoreAdapter {
+            store: store.clone(),
+            isolated: false,
+        });
         let tracker = Tracker::open(
             persistence,
             Arc::new(|_| bail!("synthetic autosave is not enabled")),
@@ -3186,7 +3266,12 @@ mod tests {
             .is_some_and(|id| id.starts_with("quicksave.manual.")));
         let guard = adapter.pin_scope(&record).unwrap();
         guard.verify().unwrap();
-        let loaded = StoreAdapter(store.clone(), None).load_records().unwrap();
+        let loaded = StoreAdapter {
+            store: store.clone(),
+            isolated: false,
+        }
+        .load_records()
+        .unwrap();
         assert_eq!(loaded[0]["trackingGrant"], record["trackingGrant"]);
         assert_eq!(
             loaded[0]["roots"][0]["allowedFiles"],
@@ -3218,7 +3303,10 @@ mod tests {
             observation: Mutex::new(None),
             observation_enabled: false,
             bootstrap: Some(TrackingBootstrap {
-                store: Arc::new(StoreAdapter(store, None)),
+                store: Arc::new(StoreAdapter {
+                    store,
+                    isolated: false,
+                }),
                 enqueue: Arc::new(|_| bail!("no synthetic autosave authority")),
                 policy: TrackingPolicy::new(&data),
             }),

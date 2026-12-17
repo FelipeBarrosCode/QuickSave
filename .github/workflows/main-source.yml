@@ -1,0 +1,24 @@
+name: Main promotion policy
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, edited, synchronize, ready_for_review]
+permissions: {}
+jobs:
+  reject:
+
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: write
+    steps:
+      # Never check out or execute PR content in this privileged workflow.
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        with:
+          script: |
+            const params = {...context.repo, pull_number: context.payload.number};
+            const {data: pr} = await github.rest.pulls.get(params);
+            if (pr.state === 'open' && pr.base.ref === 'main' &&
+                (pr.head.repo?.id !== context.payload.repository.id || pr.head.ref !== 'dev')) {
+              await github.rest.pulls.update({...params, state: 'closed'});
+              core.setFailed('Target dev first. Only this repository’s dev branch promotes to main.');
+            }

@@ -319,7 +319,7 @@ export function useQuickSave() {
       const result = await api.action(action, params, consent.signal)
       if (!mounted.current) return undefined
       if (action === 'preview_delete' || action === 'preview_restore' || action === 'preview_upload_all'
-        || action === 'discover_noland_import' || action === 'copy_connection_token') return result
+        || action === 'copy_connection_token') return result
       // A newly accepted user operation gets its own bounded status budget.
       setPollIssue(null)
       setPollRound((round) => round + 1)

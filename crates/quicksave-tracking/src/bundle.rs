@@ -1160,7 +1160,7 @@ mod summary_tests {
         model::Node {
             root_id: format!("root-{root}"),
             path: format!("node-{index}"),
-            directory: index % 4 == 0,
+            directory: index.is_multiple_of(4),
             size: 17,
             stamp: None,
             hash: None,
@@ -1224,7 +1224,7 @@ mod summary_tests {
         let workers: Vec<_> = (1..=4)
             .map(|size| {
                 std::thread::spawn(move || {
-                    let mut nodes = vec![node(0, 1)];
+                    let mut nodes = [node(0, 1)];
                     nodes[0].size = size;
                     assert_eq!(summarize_roots(nodes.iter()).unwrap()["root-0"].bytes, size);
                     nodes[0].size += 10;
@@ -1238,7 +1238,7 @@ mod summary_tests {
         for worker in workers {
             worker.join().unwrap();
         }
-        let mut nodes = vec![node(0, 1), node(0, 2)];
+        let mut nodes = [node(0, 1), node(0, 2)];
         nodes[0].size = u64::MAX;
         assert!(summarize_roots(nodes.iter()).is_err());
         assert!(summarize_roots(std::iter::empty()).unwrap().is_empty());

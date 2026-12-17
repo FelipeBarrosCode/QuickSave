@@ -18,6 +18,7 @@ chrono.workspace = true
 blake3.workspace = true
 rand.workspace = true
 quicksave-platform.workspace = true
+quicksave-faststore = { path = "../quicksave-faststore" }
 noland-rclone-adapter = { path = "../../shared-storage/crates/noland-rclone-adapter" }
 hmac = "0.12"
 sha2 = "0.10"

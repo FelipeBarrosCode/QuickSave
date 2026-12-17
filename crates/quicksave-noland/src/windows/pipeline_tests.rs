@@ -357,6 +357,7 @@ async fn small_file_capture_fixture(metadata_only: bool, outside_alias: bool) {
                 .contains("unproven reuse hints")
         );
         // An old operation with no reuse hints remains eligible for exact replay.
+        std::fs::remove_file(directory_path.join("unchanged.enc")).unwrap();
         write_document(
             &directory,
             "unchanged.enc",

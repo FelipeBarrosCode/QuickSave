@@ -189,22 +189,6 @@ mod backend {
         directories: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    #[cfg(test)]
-    mod budget_tests {
-        use super::*;
-        #[test]
-        fn parallel_roots_share_one_registration_ceiling() {
-            let budget = WatchBudget::default();
-            budget.directories.store(99_999, Ordering::Release);
-            let other = budget.clone();
-            let thread = std::thread::spawn(move || other.reserve().is_ok());
-            let own = budget.reserve().is_ok();
-            assert_ne!(own, thread.join().unwrap());
-            assert_eq!(budget.directories.load(Ordering::Acquire), 100_000);
-            assert!(budget.reserve().is_err());
-        }
-    }
-
     impl WatchBudget {
         #[cfg(test)]
         pub(crate) fn used(&self) -> usize {
@@ -230,6 +214,22 @@ mod backend {
                     Err(actual) => current = actual,
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod budget_tests {
+        use super::*;
+        #[test]
+        fn parallel_roots_share_one_registration_ceiling() {
+            let budget = WatchBudget::default();
+            budget.directories.store(99_999, Ordering::Release);
+            let other = budget.clone();
+            let thread = std::thread::spawn(move || other.reserve().is_ok());
+            let own = budget.reserve().is_ok();
+            assert_ne!(own, thread.join().unwrap());
+            assert_eq!(budget.directories.load(Ordering::Acquire), 100_000);
+            assert!(budget.reserve().is_err());
         }
     }
 }
@@ -263,6 +263,10 @@ mod backend {
             let mut watcher = RecommendedWatcher::new(
                 move |event: notify::Result<Event>| {
                     use notify::event::{CreateKind, ModifyKind, RemoveKind};
+                    #[cfg(all(test, windows))]
+                    if let Ok(observed) = &event {
+                        eprintln!("fixture watch event: {:?}", observed.kind);
+                    }
                     if event.as_ref().map_or(true, |event| {
                         event.need_rescan()
                             || event.paths.is_empty()
@@ -304,10 +308,8 @@ mod backend {
                                     }))
                         }),
                     };
-                    if relevant {
-                        if crate::increment_epoch(&callback).is_err() {
-                            callback_loss.store(true, Ordering::Release);
-                        }
+                    if relevant && crate::increment_epoch(&callback).is_err() {
+                        callback_loss.store(true, Ordering::Release);
                     }
                 },
                 notify::Config::default().with_follow_symlinks(false),
@@ -834,11 +836,28 @@ mod tests {
             let (snapshot, fallback) = capture_fixture(&root, &counters).unwrap();
             assert!(!fallback.covered());
             assert!(fallback.verify().is_ok());
+            assert!(snapshot.nodes.values().all(|node| node.hash.is_none()));
+            assert_eq!(counters.bytes_read.load(Ordering::Acquire), 0);
+            assert_eq!(counters.watch_fallbacks.load(Ordering::Acquire), 1);
+            // Inventory is metadata-only. A content capture still needs a
+            // full read when there is no watcher to support cached reuse.
+            let policy = crate::TrackingPolicy::new(temp.path().join("private-state"));
+            let (snapshot, _) = crate::scan::capture_index_observed_with_pin(
+                std::slice::from_ref(&root),
+                Some(&snapshot),
+                false,
+                crate::scan::CaptureMode::Content,
+                &policy,
+                &AtomicBool::new(false),
+                &counters,
+                None,
+                None,
+            )
+            .unwrap();
             assert!(snapshot.nodes.values().all(|node| node.hash.is_some()));
             assert_eq!(counters.bytes_read.load(Ordering::Acquire), 7);
-            assert_eq!(counters.watch_fallbacks.load(Ordering::Acquire), 1);
+            assert_eq!(counters.watch_fallbacks.load(Ordering::Acquire), 2);
             assert!(counters.sessions.acquire(&root).is_none());
-            let policy = crate::TrackingPolicy::new(temp.path().join("private-state"));
             policy
                 .faults
                 .deny(&root.path, "open_payload", Some("file"), 5);

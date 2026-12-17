@@ -8,7 +8,7 @@ No Land wire-format references.
 Tests MUST use `MemoryVault`. No default test constructor touches native accounts.
 
 The v2 contract methods are `sanitized`, `provider_types`, `connect_provider`,
-`disconnect_provider`, `import_noland`, `provider_access`, `software`, and
+`disconnect_provider`, `import_connection_token`, `provider_access`, `software`, and
 `update_software`. Cross-component records are `serde_json::Value`.
 
 Additional service/tracker APIs:
@@ -52,6 +52,25 @@ Additional service/tracker APIs:
   `canRead:true,keyVerified:true` for a nonempty repository. No `authenticated`
   field is required or fabricated. Configuration/import alone returns
   `connecting`, never fake health. UI errors are deliberately opaque.
+- `connect_faststore(&Binding)` is for completed native sign-in only. It saves
+  a vault-only binding and a `connecting` profile, not a static provider or a
+  portable connection. Disconnect before switching accounts. Reconnecting the
+  same account preserves its ID, key and position, advances authority and
+  revokes autosave. The caller owns browser sign-in, single-flight coordination,
+  FastStore sign-out, health checks and renewal. No bucket setup is permitted.
+  `provider_read_access` and `provider_access` request new read and transfer
+  grants respectively, capped at read for read-only profiles (including renewal).
+  `native_faststore_read_only` identifies the grant scope;
+  `ProviderAccess.read_only` remains the profile policy. For other providers
+  both access methods return the ordinary operation session.
+- After native consent, pass exact `provider_record` snapshots to
+  `prepare_faststore_key(profile, source, operation_id)`. The source must be a
+  saved connection-token profile, not a legacy import or a recovery file.
+  Keep the returned candidate native and paired with its read
+  access. Pass only that access's unmodified native repository probe report to
+  `commit_faststore_key(candidate, report)`, not connection-only health or IPC
+  data. On failure drop the candidate. Recovery binds a separate, read-only key,
+  revokes autosave and leaves the default key alone. Grant writes separately.
 - `ProviderSetup` derives the effective bucket/folder from the same path mapping
   as the private adapter. It is a non-secret consent projection, not a write
   grant. `provider_setup_access` compares the entire approved profile under the
@@ -59,6 +78,9 @@ Additional service/tracker APIs:
 - `grant_provider_write(id)` is a **separate native-consented** grant, stored in
   QuickSave's vault; editing `readOnly` in JSON cannot grant write access.
   `grant_provider_writes(id)` and `authorize_provider_writes(id)` are aliases.
+  FastStore requires `grant_provider_write_for_profile(id, profile)` instead:
+  the exact approved `provider_record` must still be connected and read-only
+  with its own recovery key. Other providers also support this checked method.
   `provider_writable(id)` requires connected health plus the native-vault binding.
 - `update_oauth_credentials(provider_id, credentials: &Value) -> Result<()>` is
   native-only and accepts exactly
@@ -119,15 +141,19 @@ the exact No Land `EphemeralRcloneSession` JSON. The bridge owns guarded 0600
 temporary config creation under a 0700 directory and must not use global rclone
 configuration.
 
-`import_noland({sourceId,profileIds?})` is the normal flow after native consent.
-`stateFile` remains an advanced native-confirmed fallback, not a mandatory picker.
-It opens the explicitly selected file read-only with native no-follow handles,
-projects only storage profiles/profile fields/repository keys, reads selected
-No Land vault items read-only, and writes only QuickSave's namespace. It never
-calls No Land's migrating `secure_store::get`. Null vault tombstones suppress all
-fallbacks. Import is read-only by default and does not perform provider health
-checks. An import preview reads no credentials.
-An already-imported source profile is rejected while **any** previous matching
+## Portable connection tokens
+
+After native consent, use `connection_transfer_scope()` to bind approval to the
+workspace and provider list. `export_connection_token(scope, passphrase)` excludes
+FastStore and disconnected profiles. `import_connection_token(scope, token, passphrase)`
+rechecks that scope under the workspace lock and returns the number added. There is
+no local state-file or source-vault import. Existing `noland` records remain usable
+with their saved QuickSave secrets. Workspace migration and recovery-key export
+are separate operations.
+
+Import is read-only by default and does not perform provider health
+checks.
+A matching portable identity is skipped while **any** previous matching
 record is connecting, connected, or error. After every previous match has been
 explicitly disconnected, a fresh native-consented import creates a **new** UUID,
 read-only profile and new credential/key references. Disconnected records, keys
@@ -136,50 +162,10 @@ reattached or re-enabled for the new provider; uploads/autosave need fresh,
 separate native authority. An error profile can retry health using its retained
 QuickSave credentials without importing or reading the No Land source vault.
 
-The gateway's native-only `_approvedPaths` handoff is enforced when present:
-exactly one matching `{path,kind:"file",identity,stamp,parentIdentity}` is required.
-Both identities use `{device,fileId}`; `stamp` uses the platform `FileStamp`'s
-default snake_case fields. The opened parent native ID, file native ID, and full
-file stamp must match **before any source bytes, JSON, or vault entries are read**.
-Missing, malformed, duplicate, or mismatched proofs fail closed, never silently
-repin a replacement. A second stable-file check precedes JSON parsing. Trusted
-native standalone callers without this field retain the existing behavior;
-the gateway must reject this private key from webview inputs and supply its own
-server-held proof.
-
 Durable replacement/locking is implemented locally under `src/state_file.rs`;
 no platform crate edits are required. Unsupported native durability fails
 explicitly. Only the parent runs workspace compilation/tests using the shared
 target with jobs=1.
-
-## Automatic No Land import (native gateway)
-
-```rust,ignore
-store.discover_noland_sources() -> Result<Value>;
-store.discover_noland_sources_in(&KnownDataDirs { bases: Vec<PathBuf> }) -> Result<Value>;
-store.noland_source_proof(source_id) -> Result<Arc<NativeNolandSourceProof>>;
-store.noland_import_source_scope(source_id) -> Result<Value>; // NATIVE ticket only
-proof.state_file() -> &Path;
-proof.approved_path_handoff() -> Result<Value>;
-```
-
-After initial native discovery consent, inspect only
-`<native application-data base>/com.noland.connect/state.json`: macOS Application
-Support, Windows Local/Roaming KnownFolders, Linux XDG data with native account-home
-fallback. No home/disk recursion, checkout path, capture-home override, source JSON,
-vault access, chmod or source write. No Land's actual writer can create 0644 files;
-discovery permits owner-owned, non-writable-by-others, single-link regular files,
-pins file/full stamp/parent and never follows symlinks. Advanced manual policy is
-separate. Exactly one candidate gets `selectedSourceId`; multiple require a native
-chooser; none returns `hasData:false` and a real error, never imported profiles.
-UI receives opaque IDs and redacted names/path summaries only.
-
-IDs are store-bound and expire after 10 minutes. `noland_import_source_scope`
-contains the exact native path/proof for the one-use ticket and must never be an
-IPC response or accepted as incoming JavaScript authority. Import resolves the ID
-again and checks the same proof before any source content/vault read.
-`open_with_vault` disables default native discovery; isolated tests must inject
-`KnownDataDirs`. `open` is the actual native-account product constructor.
 
 ## Checked credentials, reauthorization and external recovery
 

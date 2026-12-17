@@ -8,7 +8,7 @@ import App from './App'
 import { record, type Activity, type AppTracking, type Software } from './api'
 import { POLL_INTERVAL_MS } from './useQuickSave'
 import { bytes } from './format'
-import { activity, appTracking, batchPreview, batchStatus, bundle, dashboard, files, importDiscovery, paths, preview, provider, providerTypes, respond, restorePreview, software, type Call } from './test/fixtures'
+import { activity, appTracking, batchPreview, batchStatus, bundle, dashboard, files, paths, preview, provider, providerTypes, respond, restorePreview, software, type Call } from './test/fixtures'
 import { createLocalInventoryFixture } from './test/localInventory'
 import { catalogBackendFixture } from './test/backendFixtures'
 
@@ -17,7 +17,6 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }))
 let calls: Call[]
 let nativeDashboard = structuredClone(dashboard)
 let nativeTracking: AppTracking
-let nativeDiscovery: unknown
 let nativeRestorePreview: unknown
 let nativeBatchPreview: unknown
 let executeResult: unknown
@@ -27,7 +26,6 @@ beforeEach(() => {
   action = ''
   nativeDashboard = structuredClone(dashboard)
   nativeTracking = structuredClone(appTracking)
-  nativeDiscovery = structuredClone(importDiscovery)
   nativeRestorePreview = structuredClone(restorePreview)
   nativeBatchPreview = structuredClone(batchPreview)
   executeResult = undefined
@@ -41,7 +39,6 @@ beforeEach(() => {
       if (action === 'preview_delete') return preview
       if (action === 'preview_restore') return nativeRestorePreview
       if (action === 'preview_upload_all') return nativeBatchPreview
-      if (action === 'discover_noland_import') return nativeDiscovery
       if (action === 'enable_app_tracking' || action === 'refresh_app_tracking') {
         return executeResult ?? { appTracking: nativeTracking }
       }
@@ -187,6 +184,123 @@ describe('provider sheet and native privacy', () => {
     expect(preparations()).toEqual([])
   })
   const driveProvider = { ...provider, kind: 'google_drive' }
+  const fastStore = { kind: 'faststore', name: 'FastStore (staging)' }
+  const fastStoreType = { kind: 'faststore', label: 'FastStore (staging)', isOauth: true, credentialType: 'o_auth2', fields: [] }
+  function withFastStore(schema: unknown = fastStoreType) {
+    const original = vi.mocked(invoke).getMockImplementation()!
+    vi.mocked(invoke).mockImplementation(async (command, args) => record(args)?.query === 'provider_types'
+      ? [...providerTypes, schema] : original(command, args))
+  }
+
+  it.each(['error', 'connecting'] as const)('offers key selection for unbound %s FastStore without a recovery flag', async status => {
+    withFastStore()
+    nativeDashboard.providers = [{ ...provider, ...fastStore, status, faststoreKeyBound: false,
+      error: status === 'error' ? 'Wrong backup key' : null }]
+    const sheet = within(await providers())
+    fireEvent.click(sheet.getByText('Choose a FastStore backup key'))
+    expect(sheet.getByText(/Use Import token above/)).toBeTruthy()
+    expect(sheet.getByRole<HTMLButtonElement>('button', { name: 'Copy token' }).disabled).toBe(true)
+    expect(preparations()).toHaveLength(0)
+  })
+  it('hides the FastStore chooser for disconnected targets and bound profiles even on errors', async () => {
+    withFastStore()
+    nativeDashboard.providers = [
+      { ...provider, ...fastStore, status: 'disconnected' },
+      { ...provider, ...fastStore, id: 'bound', status: 'error', repositoryRecoveryRequired: true, faststoreKeyBound: true },
+      { ...provider, ...fastStore, id: 'pending', status: 'connecting', faststoreKeyBound: true },
+    ]
+    const sheet = within(await providers())
+    expect(sheet.queryByText('Choose a FastStore backup key')).toBeNull()
+  })
+  it('binds only the selected token profile after approval and requires a separate upload grant', async () => {
+    withFastStore()
+    const source = { ...provider, id: 'saved', name: 'Imported', origin: 'token' as const, readOnly: true }
+    nativeDashboard.providers = [{ ...provider, ...fastStore, status: 'error', repositoryRecoveryRequired: true },
+      source, { ...source, id: 'removed', status: 'disconnected' }, { ...source, id: 'legacy', origin: 'noland' },
+      { ...source, id: 'local', origin: 'quicksave' }, { ...source, id: 'other', kind: 'faststore', faststoreKeyBound: true }]
+    const sheet = within(await providers())
+    fireEvent.click(sheet.getByText('Choose a FastStore backup key'))
+    expect(preparations()).toHaveLength(0)
+    expect(sheet.getAllByRole('button', { name: /Use .*profile:/ })).toHaveLength(1)
+    executeResult = { ...nativeDashboard, providers: [{ ...provider, ...fastStore, readOnly: true, faststoreKeyBound: true }, source] }
+    fireEvent.click(sheet.getByRole('button', { name: 'Use token profile: Imported (saved)' }))
+    await sheet.findByText('Connected · Read-only')
+    expect(sheet.queryByText('Choose a FastStore backup key')).toBeNull()
+    expect(preparations().map(call => call.args)).toEqual([{ action: 'use_faststore_key', params: { providerId: provider.id, sourceProviderId: 'saved' } }])
+    expect(calls.filter(call => call.command === 'workspace_execute').map(call => call.args)).toEqual([{ ticketId: 'ticket-use_faststore_key' }])
+    fireEvent.click(within(sheet.getByTitle(fastStore.name).closest('li')!).getByRole('button', { name: 'Enable uploads' }))
+    await waitFor(() => expect(preparations()[1]?.args).toEqual({ action: 'authorize_provider_writes', params: { providerId: provider.id } }))
+  })
+  it('does not infer FastStore sign-in from a saved connection without the native capability', async () => {
+    nativeDashboard.providers = [{ ...provider, ...fastStore }]
+    const sheet = within(await providers())
+    expect(sheet.queryByRole('option', { name: /FastStore/ })).toBeNull()
+    expect(sheet.queryByRole('button', { name: /sign in|reauthorize/i })).toBeNull()
+    expect(sheet.queryByText(/existing tester/i)).toBeNull()
+    expect(sheet.getByRole('button', { name: 'Continue with Google Drive' })).toBeTruthy()
+    expect(preparations()).toHaveLength(0)
+  })
+  it.each([{ isOauth: false }, { fields: providerTypes[0].fields }, { fields: providerTypes[2].fields }])(
+    'does not offer malformed FastStore capability %# or break normal providers', async (change) => {
+      withFastStore({ ...fastStoreType, ...change })
+      const sheet = within(await providers())
+      expect(sheet.queryByRole('option', { name: /FastStore/ })).toBeNull()
+      expect(sheet.getByLabelText('Client ID (optional)')).toBeTruthy()
+      fireEvent.change(sheet.getByLabelText('Cloud provider'), { target: { value: 's3' } })
+      expect(sheet.getByLabelText('Bucket')).toBeTruthy()
+      expect(sheet.getByLabelText<HTMLInputElement>('Secret key').type).toBe('password')
+      expect(preparations()).toHaveLength(0)
+    })
+  it('signs in through native Activity with no fields and makes connected FastStore available for restore', async () => {
+    nativeDashboard.providers = []
+    nativeDashboard.summary.connectedProviders = 0
+    withFastStore()
+    const dialog = await providersWithManualPolling()
+    const sheet = within(dialog)
+    fireEvent.change(sheet.getByLabelText('Client secret (optional)'), { target: { value: 'unrelated-test-secret' } })
+    fireEvent.change(sheet.getByLabelText('Cloud provider'), { target: { value: 'faststore' } })
+    expect(sheet.getByRole<HTMLOptionElement>('option', { name: fastStore.name }).selected).toBe(true)
+    expect(sheet.getByText(/testing only.*existing tester account.*browser.*original repository key/i)).toBeTruthy()
+    expect(dialog.querySelector('input, textarea')).toBeNull()
+    expect(sheet.getAllByRole('combobox')).toHaveLength(1)
+    expect(dialog.textContent).not.toMatch(/bucket|folder|prefix|client id|secret/i)
+    mockProviderActivity()
+    nativeDashboard.activity = [{ ...connectOperation, phase: 'authorizing_oauth' }]
+    await act(async () => { fireEvent.click(sheet.getByRole('button', { name: 'Sign in with FastStore' })) })
+    expect(sheet.getByText('Waiting for sign-in in your browser…')).toBeTruthy()
+    expect(sheet.getByRole<HTMLButtonElement>('button', { name: 'Connecting…' }).disabled).toBe(true)
+    expect(calls.filter((call) => call.command !== 'workspace_query')).toStrictEqual([
+      { command: 'workspace_prepare', args: { action: 'connect_oauth', params: fastStore } },
+      { command: 'workspace_execute', args: { ticketId: 'ticket-connect_oauth' } },
+    ])
+    nativeDashboard.activity = [{ ...connectOperation, state: 'completed', providerId: provider.id }]
+    nativeDashboard.providers = [{ ...provider, ...fastStore }]
+    nativeDashboard.summary.connectedProviders = 1
+    await act(async () => { await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS) })
+    expect(sheet.getByText(/Connection saved and read access verified/)).toBeTruthy()
+    expect(sheet.queryByRole('button', { name: 'Reauthorize' })).toBeNull()
+    fireEvent.click(sheet.getByRole('button', { name: 'Close connect providers' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Restore' }))
+    expect(screen.getByRole('button', { name: /FastStore \(staging\) Connected/ })).toBeTruthy()
+    expect(preparations()).toHaveLength(1)
+  })
+  it.each(['connected', 'error', 'disconnected'] as const)('reconnects %s FastStore by browser without submitting or clearing another draft', async (status) => {
+    nativeDashboard.providers = [{ ...provider, ...fastStore, status }]
+    withFastStore()
+    const sheet = within(await providers())
+    const draft = sheet.getByLabelText<HTMLInputElement>('Client secret (optional)')
+    fireEvent.change(draft, { target: { value: 'unrelated-test-secret' } })
+    const row = within(sheet.getByTitle(fastStore.name).closest('li')!)
+    expect(row.queryByRole('button', { name: 'Reauthorize' })).toBeNull()
+    expect(row.getByText(/Keep the original repository key\. Signing in cannot recover it/)).toBeTruthy()
+    if (status === 'error') expect(row.getByRole('button', { name: 'Check connection' }).title).not.toMatch(/create|folder|bucket/i)
+    mockProviderActivity()
+    nativeDashboard.activity = [{ ...connectOperation, state: 'completed' }]
+    fireEvent.click(row.getByRole('button', { name: 'Sign in again with FastStore' }))
+    await sheet.findByText(/Connection saved and read access verified/)
+    expect(preparations().map((call) => call.args)).toStrictEqual([{ action: 'connect_oauth', params: fastStore }])
+    expect(draft.value).toBe('unrelated-test-secret')
+  })
 
   it('loads provider schemas on demand and connects Google Drive with its configured folder in one native ticket', async () => {
     const original = vi.mocked(invoke).getMockImplementation()!
@@ -205,7 +319,7 @@ describe('provider sheet and native privacy', () => {
     expect(within(dialog).getByRole<HTMLOptionElement>('option', { name: 'Google Drive' }).selected).toBe(true)
     expect(within(dialog).getByText(/leave it blank to use the QuickSave folder/)).toBeTruthy()
     expect(within(dialog).getByText(/QuickSave may create that path only if the provider confirms it is missing/)).toBeTruthy()
-    expect(within(dialog).getByText('Already use No Land?')).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: 'Import token' })).toBeTruthy()
     expect(within(dialog).queryByRole('button', { name: /create.*folder/i })).toBeNull()
     const secret = within(dialog).getByLabelText('Client secret (optional)') as HTMLInputElement
     const folder = within(dialog).getByLabelText('Folder / prefix (optional)') as HTMLInputElement
@@ -270,7 +384,7 @@ describe('provider sheet and native privacy', () => {
       credentials: { type: 'backblaze_b2', value: { key_id: 'test-id', application_key: 'test-key' } },
     } })
   })
-  it('sends No Land credential type/value and separate bucket/prefix fields without leaking secrets', async () => {
+  it('sends provider credential type/value and separate bucket/prefix fields without leaking secrets', async () => {
     const dialog = await providers()
     fireEvent.change(within(dialog).getByLabelText('Cloud provider'), { target: { value: 's3' } })
     for (const [label, value] of [
@@ -382,104 +496,22 @@ describe('provider sheet and native privacy', () => {
     expect(within(dialog).getByRole<HTMLOptionElement>('option', { name: 'Google Drive' }).selected).toBe(true)
     expect((within(dialog).getByLabelText('Client secret (optional)') as HTMLInputElement).value).toBe('')
   })
-  it('automatically discovers and imports one native No Land source without asking for a file path', async () => {
-    const dialog = await providers()
-    const secret = within(dialog).getByLabelText('Client secret (optional)') as HTMLInputElement
-    fireEvent.change(secret, { target: { value: 'test-draft-secret' } })
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Import No Land' }))
-    await waitFor(() => expect(preparations()).toHaveLength(2))
-    expect(secret.value).toBe('test-draft-secret')
-    expect(preparations().map((call) => call.args)).toEqual([
-      { action: 'discover_noland_import', params: {} },
-      { action: 'import_noland', params: { sourceId: 'noland-source-test' } },
-    ])
-    expect(calls[ calls.findIndex((call) => call.command === 'workspace_prepare') + 1 ]).toEqual({
-      command: 'workspace_execute', args: { ticketId: 'ticket-discover_noland_import' },
-    })
+  it('imports an encrypted token from Connect providers without a picker or automatic write grant', async () => {
+    nativeDashboard.providers = []
+    const sheet = within(await providers())
+    expect(sheet.getByText(/token does not include FastStore.*Sign in to FastStore separately/)).toBeTruthy()
+    fireEvent.click(sheet.getByRole('button', { name: 'Import token' }))
+    fireEvent.change(sheet.getByLabelText('Transfer token'), { target: { value: 'fixture.token' } })
+    fireEvent.change(sheet.getByLabelText('Transfer passphrase'), { target: { value: 'synthetic passphrase' } })
+    executeResult = { count: 1 }
+    fireEvent.click(sheet.getByRole('button', { name: 'Add connections' }))
+    await sheet.findByText(/Added 1 read-only connection/)
+    expect(preparations().map(call => call.args)).toEqual([{ action: 'import_connection_token', params: {
+      token: 'fixture.token', passphrase: 'synthetic passphrase',
+    } }])
+    expect(calls.filter(call => call.command === 'workspace_execute').map(call => call.args)).toEqual([{ ticketId: 'ticket-import_connection_token' }])
     expect(open).not.toHaveBeenCalled()
-    expect(within(dialog).queryByLabelText('No Land source')).toBeNull()
-    expect(calls.some((call) => call.args.query === 'noland_import_preview')).toBe(false)
-    expect(calls.every((call) => !/state|keychain|vault/.test(call.command))).toBe(true)
-  })
-  it('does not execute discovery or import when native discovery consent is cancelled', async () => {
-    const dialog = await providers()
-    vi.mocked(invoke).mockRejectedValueOnce(new Error('Native discovery cancelled'))
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Import No Land' }))
-    await within(dialog).findByText('Native discovery cancelled')
-    expect(preparations()).toHaveLength(0)
-    expect(calls.some((call) => call.command === 'workspace_execute')).toBe(false)
-    expect(open).not.toHaveBeenCalled()
-  })
-  it('asks for a source only when native discovery returns several unresolved candidates', async () => {
-    nativeDiscovery = { candidates: [
-      importDiscovery.candidates[0],
-      { id: 'noland-source-other', label: 'Other isolated No Land source', path: '/isolated-test/other/state.json', profileCount: 2 },
-    ] }
-    const dialog = await providers()
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Import No Land' }))
-    const chooser = await within(dialog).findByLabelText('No Land source')
-    expect(preparations().map((call) => call.args.action)).toEqual(['discover_noland_import'])
-    expect(open).not.toHaveBeenCalled()
-    fireEvent.change(chooser, { target: { value: 'noland-source-other' } })
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Import selected No Land source' }))
-    await waitFor(() => expect(preparations()).toHaveLength(2))
-    expect(preparations()[1].args).toEqual({ action: 'import_noland', params: { sourceId: 'noland-source-other' } })
-    expect(open).not.toHaveBeenCalled()
-  })
-  it('cancels multiple-source selection without importing or opening a file picker', async () => {
-    nativeDiscovery = { candidates: [
-      importDiscovery.candidates[0],
-      { id: 'noland-source-other', label: 'Other isolated source', path: '/isolated-test/other/state.json' },
-    ] }
-    const dialog = await providers()
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Import No Land' }))
-    await within(dialog).findByLabelText('No Land source')
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel source selection' }))
-    expect(within(dialog).queryByLabelText('No Land source')).toBeNull()
-    expect(preparations().map((call) => call.args.action)).toEqual(['discover_noland_import'])
-    expect(open).not.toHaveBeenCalled()
-  })
-  it('uses a native-selected source without a redundant chooser or a JS path search', async () => {
-    nativeDiscovery = { candidates: [
-      importDiscovery.candidates[0],
-      { id: 'noland-selected', label: 'Native selected source', path: '/isolated-test/native-selected/state.json' },
-    ], selectedId: 'noland-selected' }
-    const dialog = await providers()
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Import No Land' }))
-    await waitFor(() => expect(preparations()).toHaveLength(2))
-    expect(preparations()[1].args).toEqual({ action: 'import_noland', params: { sourceId: 'noland-selected' } })
-    expect(within(dialog).queryByLabelText('No Land source')).toBeNull()
-    expect(open).not.toHaveBeenCalled()
-  })
-  it('reports no discovered source without creating a candidate or asking for a state-file path', async () => {
-    nativeDiscovery = { candidates: [] }
-    const dialog = await providers()
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Import No Land' }))
-    await within(dialog).findByText(/couldn’t find No Land/)
-    expect(within(dialog).queryByLabelText('No Land source')).toBeNull()
-    expect(preparations().map((call) => call.args.action)).toEqual(['discover_noland_import'])
-    expect(open).not.toHaveBeenCalled()
-    expect(within(dialog).getByText('Advanced import').closest('details')?.open).toBe(false)
-  })
-  it('retains an explicitly advanced manual JSON picker and does nothing when it is cancelled', async () => {
-    const dialog = await providers()
-    fireEvent.click(within(dialog).getByText('Advanced import'))
-    vi.mocked(open).mockResolvedValueOnce(null).mockResolvedValueOnce(paths.stateFile)
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Choose state.json manually' }))
-    await waitFor(() => expect(open).toHaveBeenCalledTimes(1))
-    await waitFor(() => expect((within(dialog).getByRole('button', { name: 'Choose state.json manually' }) as HTMLButtonElement).disabled).toBe(false))
-    expect(preparations()).toHaveLength(0)
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Choose state.json manually' }))
-    await waitFor(() => expect(preparations()).toHaveLength(1))
-    expect(preparations()[0].args).toEqual({ action: 'import_noland', params: { stateFile: paths.stateFile } })
-  })
-  it('rejects an invalid native selected source instead of deriving one from its path', async () => {
-    nativeDiscovery = { ...importDiscovery, selectedId: 'not-discovered' }
-    const dialog = await providers()
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Import No Land' }))
-    await within(dialog).findByText('The selected No Land source is not in the native discovery result.')
-    expect(preparations().map((call) => call.args.action)).toEqual(['discover_noland_import'])
-    expect(open).not.toHaveBeenCalled()
+    expect(sheet.queryByLabelText('Transfer token')).toBeNull()
   })
   it('offers a separate native write grant for read-only imports and does not claim it early', async () => {
     nativeDashboard.providers[0].readOnly = true

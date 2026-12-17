@@ -352,6 +352,7 @@ fn local_store_error(error: anyhow::Error, stage: &'static str) -> String {
 // Never forward raw vault, OAuth, provider HTTP or subprocess errors into the
 // webview. Validation errors are separately constructed by our pure policies.
 fn public_error(error: anyhow::Error) -> String {
+
     if let Some(reason) = error.downcast_ref::<quicksave_service::IsolatedProviderConnection>() {
         return reason.to_string();
     }
@@ -376,7 +377,7 @@ fn public_error(error: anyhow::Error) -> String {
     } else if text.contains("unsupported") || text.contains("not supported") {
         "This operation is not supported by the current native engine on this platform.".into()
     } else if text.contains("read-only") || text.contains("read only") {
-        "This imported connection is read-only. Explicitly allow uploads before changing cloud data.".into()
+        "This connection is read-only. Explicitly allow uploads before changing cloud data.".into()
     } else if text.contains("rclone") && (text.contains("not found") || text.contains("missing")) {
         "QuickSave’s bundled rclone is unavailable. Reinstall QuickSave or rebuild it with the bundled helper.".into()
     } else if text.contains("scope") || text.contains("identity") || text.contains("grant") {
@@ -717,10 +718,8 @@ fn validate_isolated_selection(params: &Value) -> Result<(), String> {
         }
         Ok(())
     };
-    for field in ["stateFile", "destination"] {
-        if let Some(value) = params.get(field) {
-            check(value)?;
-        }
+    if let Some(value) = params.get("destination") {
+        check(value)?;
     }
     for value in params
         .get("paths")
@@ -750,12 +749,7 @@ pub async fn workspace_query(
 ) -> Result<Value, String> {
     let params = params.unwrap_or_else(|| json!({}));
     validate_query(&query, &params).map_err(|error| error.to_string())?;
-    // Discovery is a separate consent-backed action, not a startup query.
-    if query == "noland_import_preview" {
-        return Ok(
-            json!({"requiresNativeDiscovery":true,"readOnly":true,"manualFallback":"advanced_only"}),
-        );
-    }
+
     let host = Arc::clone(host.inner());
     asynchronous(Arc::clone(state.inner()), Lane::Read, async move {
         if query == "vault_status" || query == "vault_readiness" {
@@ -833,6 +827,7 @@ pub async fn workspace_prepare(
     )?;
     let connecting = matches!(action.as_str(), "connect_oauth" | "connect_provider");
     let mut request = Request::new(&action, params).map_err(|error| error.to_string())?;
+
     let host = Arc::clone(host.inner());
     trace.stage("dialog_admission");
     asynchronous(Arc::clone(state.inner()), Lane::Dialog, async move {
@@ -892,6 +887,7 @@ pub async fn workspace_prepare(
             let window = app
                 .get_webview_window("main")
                 .ok_or_else(|| "The main QuickSave window is unavailable".to_owned())?;
+
             let approved = app
                 .dialog()
                 .message(confirmation)

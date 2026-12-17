@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Fail-closed, native handle-anchored filesystem access for QuickSave"
 
+[features]
+faststore-staging = []
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true

@@ -330,7 +330,10 @@ impl InstallationProjectionFixture {
             observation: Mutex::new(None),
             observation_enabled: true,
             bootstrap: Some(TrackingBootstrap {
-                store: Arc::new(StoreAdapter(store.clone(), None)),
+                store: Arc::new(StoreAdapter {
+                    store: store.clone(),
+                    isolated: false,
+                }),
                 enqueue: Arc::new(move |_| {
                     queued.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     bail!("synthetic fixture cannot enqueue autosave")
@@ -927,7 +930,10 @@ fn saved_index_startup(
     let mut tracking_policy = TrackingPolicy::new(&data);
     tracking_policy.supports_metadata_snapshots = cfg!(windows);
     let tracker = Arc::new(Tracker::open(
-        Arc::new(StoreAdapter(store.clone(), None)),
+        Arc::new(StoreAdapter {
+            store: store.clone(),
+            isolated: false,
+        }),
         Arc::new(|_| bail!("synthetic fixture cannot authorize autosave")),
         tracking_policy,
     )?);
@@ -995,7 +1001,10 @@ fn saved_index_startup(
                 submissions: Mutex::new(Vec::new()),
             });
             let service = WorkspaceService::with_components(
-                Arc::new(StoreAdapter(store.clone(), None)),
+                Arc::new(StoreAdapter {
+                    store: store.clone(),
+                    isolated: false,
+                }),
                 probe.clone(),
                 adapter.clone(),
                 Arc::new(NativeDiscovery::new(&home, &data, true)?),
@@ -1207,7 +1216,7 @@ fn saved_index_startup(
     assert_eq!(engine.native_index_import_metrics()?["transactions"], 0);
     tokio::runtime::Runtime::new()?.block_on(async {
         let queue = Queue::new();
-        let records = TrackingStore::load_records(&StoreAdapter(store.clone(), None))?;
+        let records = TrackingStore::load_records(&StoreAdapter { store: store.clone(), isolated: false })?;
         let (next, next_started, resume_next) = Pause::new();
         let exercise_partial_progress = synthetic_source_opt_in && !paused;
         let source_preparations = Arc::new(AtomicUsize::new(0));
@@ -1228,7 +1237,7 @@ fn saved_index_startup(
             observation_enabled: synthetic_source_opt_in,
             bootstrap: Some(TrackingBootstrap {
                 store: Arc::new(BlockNextStartupApp {
-                    store: StoreAdapter(store.clone(), None),
+                    store: StoreAdapter { store: store.clone(), isolated: false },
                     second: records[1]["id"].as_str().unwrap().to_owned(),
                     gate: exercise_partial_progress.then_some(next),
                 }),
@@ -1237,7 +1246,7 @@ fn saved_index_startup(
             }),
         });
         let service = WorkspaceService::assemble(
-            Arc::new(StoreAdapter(store.clone(), None)),
+            Arc::new(StoreAdapter { store: store.clone(), isolated: false }),
             Arc::new(EngineAdapter(engine.clone())),
             tracking.clone(),
             Arc::new(NativeDiscovery::new(&home, &data, true)?),

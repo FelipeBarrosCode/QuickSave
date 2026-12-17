@@ -1,30 +1,43 @@
 name: Desktop builds and tests
 
 on:
+  workflow_call:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
-    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+    branches: [main, dev]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-build-${{ github.ref }}
+  group: desktop-build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  required:
+    name: QuickSave desktop matrix
+    needs: [prepare, desktop]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "$PREPARE" = success && test "$DESKTOP" = success
+        env:
+          PREPARE: ${{ needs.prepare.result }}
+          DESKTOP: ${{ needs.desktop.result }}
+
   prepare:
     name: Validate repository and target matrix
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.13"
       - run: python scripts/verify_repository.py
@@ -55,26 +68,26 @@ jobs:
       - name: Preserve audited source bytes
         run: git config --global core.autocrlf false
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: apps/desktop/package-lock.json
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.13"
           architecture: ${{ matrix.python_arch }}
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1
         with:
           key: ${{ matrix.name }}
           cache-on-failure: true
@@ -105,6 +118,8 @@ jobs:
         working-directory: apps/desktop
         run: npm run build
 
+      - if: runner.os != 'Linux'
+        run: python scripts/ci_test_temp.py
       - name: Run native Rust workspace tests
         run: |
           mkdir -p artifacts/ci
@@ -122,7 +137,7 @@ jobs:
         run: npm run build:native -- --ci --no-sign --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" -- --locked
 
       - name: Upload native packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: quicksave-${{ matrix.name }}-unsigned-${{ github.sha }}
           path: |
@@ -135,7 +150,7 @@ jobs:
 
       - name: Retain test evidence even on failure
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: tests-${{ matrix.name }}-${{ github.sha }}
           path: artifacts/ci/

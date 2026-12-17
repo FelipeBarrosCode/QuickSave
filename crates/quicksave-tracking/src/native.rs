@@ -81,7 +81,8 @@ impl BackgroundAdmission {
     pub(crate) fn suspended() -> Self {
         Self {
             active: AtomicUsize::new(1),
-            ..Self::default()
+            #[cfg(test)]
+            reconcile_hook: Mutex::new(None),
         }
     }
 

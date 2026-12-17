@@ -20,19 +20,18 @@ fn synthetic_path(path: &str) -> String {
 }
 
 struct FakeStore {
-    document: Mutex<Value>,
+    document: Arc<Mutex<Value>>,
     access_reads: AtomicUsize,
     connected: AtomicUsize,
     writable: AtomicBool,
     received_credentials: Mutex<Option<Value>>,
     setup_session_override: Mutex<Option<Value>>,
-    discovery_reads: AtomicUsize,
-    import_reads: AtomicUsize,
+    grant_failure: Mutex<Option<quicksave_faststore::GrantFailure>>,
 }
 impl FakeStore {
     fn new(read_only: bool) -> Arc<Self> {
         Arc::new(Self {
-            document: Mutex::new(json!({
+            document: Arc::new(Mutex::new(json!({
                 "generation":1,
                 "providers":[{"id":"provider-1","name":"Synthetic provider","kind":"s3","status":"connected","origin":"noland","readOnly":read_only,"credentialRef":"provider.provider-1","repositoryKeyRef":"repository.import.provider-1","bucket":"synthetic","prefix":"approved"}],
                 "software":[{
@@ -41,14 +40,13 @@ impl FakeStore {
                     "dirty":true,"dirtyGeneration":1,"trackingGrant":{"opaque":"native signature"},
                     "roots":[{"id":"root-1","path":synthetic_path("/synthetic/approved"),"role":"manual","identity":{"device":7,"fileId":[11,0]},"allowedFiles":null}],
                 }],
-            })),
+            }))),
             access_reads: AtomicUsize::new(0),
             connected: AtomicUsize::new(0),
             writable: AtomicBool::new(!read_only),
             received_credentials: Mutex::new(None),
             setup_session_override: Mutex::new(None),
-            discovery_reads: AtomicUsize::new(0),
-            import_reads: AtomicUsize::new(0),
+            grant_failure: Mutex::new(None),
         })
     }
 
@@ -90,6 +88,16 @@ impl ServiceStore for FakeStore {
     fn provider_types(&self) -> Value {
         json!({"providers":[{"kind":"s3","fields":[{"name":"bucket","required":true}]}]})
     }
+    fn connect_faststore(&self, approved: &Value) -> Result<Value> {
+        ensure!(
+            approved == &faststore_profile(&self.snapshot()?)?,
+            "Stale FastStore approval"
+        );
+        self.connected.fetch_add(1, Ordering::SeqCst);
+        let mut document = self.document.lock().unwrap();
+        document["providers"][0] = json!({"id":"provider-1", "kind":"faststore", "name":"FastStore", "origin":"quicksave", "status":"connecting", "readOnly":false, "authorityRevision":1});
+        Ok(json!({"id":"provider-1"}))
+    }
     fn connect_provider(&self, input: &Value) -> Result<Value> {
         self.connected.fetch_add(1, Ordering::SeqCst);
         *self.received_credentials.lock().unwrap() = input.get("credentials").cloned();
@@ -126,30 +134,12 @@ impl ServiceStore for FakeStore {
         }
         Ok(json!({"provider":profile,"affectedSoftwareIds":affected}))
     }
-    fn import_noland(&self, _input: &Value) -> Result<Value> {
-        self.import_reads.fetch_add(1, Ordering::SeqCst);
-        self.document.lock().unwrap()["providers"][0]["readOnly"] = json!(true);
-        self.document.lock().unwrap()["providers"][0]["status"] = json!("connecting");
-        self.writable.store(false, Ordering::SeqCst);
-        Ok(json!({}))
-    }
-    fn discover_noland_sources(&self) -> Result<Value> {
-        self.discovery_reads.fetch_add(1, Ordering::SeqCst);
-        Ok(
-            json!({"candidates":[{"sourceId":"native-source-1","name":"No Land","pathSafeSummary":"…/com.noland.connect/state.json"}],
-            "selectedSourceId":"native-source-1","requiresChoice":false,"hasData":true,
-            "credentialReads":false,"manualFallback":"advanced_only"}),
-        )
-    }
-    fn noland_source_scope(&self, source: &str) -> Result<Value> {
-        ensure!(source == "native-source-1", "unregistered native source");
-        Ok(
-            json!({"sourceId":source,"path":"/synthetic/com.noland.connect/state.json",
-            "file":{"kind":"file","identity":{"device":7,"fileId":[43,0]}}}),
-        )
-    }
+
     fn provider_access(&self, id: &str, _operation: &str) -> Result<ProviderAccess> {
         self.access_reads.fetch_add(1, Ordering::SeqCst);
+        if let Some(failure) = *self.grant_failure.lock().unwrap() {
+            return Err(anyhow!(failure).context(SECRET));
+        }
         let document = self.document.lock().unwrap();
         let provider = dto::provider_record(&document, id)?;
         ensure!(provider["status"] != "disconnected", "disconnected");
@@ -198,6 +188,47 @@ impl ServiceStore for FakeStore {
         Ok(())
     }
 
+    fn prepare_faststore_key(
+        &self,
+        target: &Value,
+        source: &Value,
+        operation: &str,
+    ) -> Result<interfaces::FastStoreProbe> {
+        ensure!(source["origin"] == "token", "Expected a token source");
+        assert_eq!(source, &self.snapshot()?["providers"][0]);
+        assert!(Uuid::parse_str(operation).is_ok());
+        let document = self.document.clone();
+        let target = target.clone();
+        Ok(interfaces::FastStoreProbe {
+            access: ProviderAccess {
+                provider_id: "fast-1".into(),
+                session: json!({"native_faststore_read_only":true}),
+                read_only: true,
+                repository_key: [42; 32],
+            },
+            commit: Box::new(move |report| {
+                assert_eq!(report["evidence"], "authenticated_live_catalog");
+                let mut doc = document.lock().unwrap();
+                let row = &mut doc["providers"][1];
+                ensure!(row == &target, "{SECRET}");
+                row["repositoryKeyRef"] = json!("repository.import.fast-1");
+                row["readOnly"] = json!(true);
+                row["status"] = json!("connected");
+                row["error"] = Value::Null;
+                row["authorityRevision"] = json!(2);
+                Ok(())
+            }),
+        })
+    }
+    fn grant_provider_write_for_profile(&self, id: &str, profile: &Value) -> Result<()> {
+        let mut doc = self.document.lock().unwrap();
+        ensure!(
+            id == "fast-1" && &doc["providers"][1] == profile,
+            "{SECRET}"
+        );
+        doc["providers"][1]["readOnly"] = json!(false);
+        Ok(())
+    }
     fn grant_provider_write(&self, _id: &str) -> Result<()> {
         self.writable.store(true, Ordering::SeqCst);
         self.document.lock().unwrap()["providers"][0]["readOnly"] = json!(false);
@@ -812,6 +843,12 @@ impl ServiceEngine for FakeEngine {
                         return Err(anyhow!(failure).context(SECRET));
                     }
                     let good = self.healthy.load(Ordering::SeqCst);
+                    if let Some(candidate) = access.as_ref().filter(|a| a.provider_id == "fast-1") {
+                        assert!(candidate.read_only && candidate.repository_key == [42; 32]);
+                        return Ok(
+                            json!({"providerId":"fast-1","canList":true,"canRead":true,"repositoryAccessible":true,"repositoryEmpty":!good,"keyVerified":true,"evidence":"authenticated_live_catalog"}),
+                        );
+                    }
                     Ok(
                         json!({"providerId":access.as_ref().map(|access| &access.provider_id),"canList":good,"canRead":good,"repositoryAccessible":good,"repositoryEmpty":false,"keyVerified":good,"credentials":SECRET}),
                     )
@@ -1158,56 +1195,26 @@ async fn configuration_is_not_connection_and_discovery_is_not_tracking() {
 }
 
 #[tokio::test]
-async fn automatic_noland_finder_is_consent_only_and_import_uses_opaque_source() {
+async fn removed_noland_import_actions_and_preview_are_rejected() {
     let fixture = Fixture::new(false);
-    fixture.service.query("dashboard", json!({})).await.unwrap();
-    let scope = fixture
-        .service
-        .approval_scope("discover_noland_import", &json!({}))
-        .await
-        .unwrap();
-    assert!(scope["discovery"]["summary"]
-        .as_str()
-        .unwrap()
-        .contains("com.noland.connect"));
-    assert_eq!(fixture.store.discovery_reads.load(Ordering::SeqCst), 0);
-    assert_eq!(fixture.store.import_reads.load(Ordering::SeqCst), 0);
-    let result = fixture
-        .service
-        .execute_authorized("discover_noland_import", json!({}))
-        .await
-        .unwrap();
-    assert_eq!(result["selectedId"], "native-source-1");
-    assert_eq!(
-        result["candidates"][0],
-        json!({
-            "id":"native-source-1","label":"No Land","path":"…/com.noland.connect/state.json",
-        })
-    );
-    assert_eq!(result["manualFallback"], "advanced_only");
-    assert_eq!(fixture.store.access_reads.load(Ordering::SeqCst), 0);
-    let params = json!({"sourceId":result["selectedId"]});
-    let scope = fixture
-        .service
-        .approval_scope("import_noland", &params)
-        .await
-        .unwrap();
-    assert_eq!(
-        scope["source"]["path"],
-        "/synthetic/com.noland.connect/state.json"
-    );
-    assert!(!scope.to_string().contains(SECRET));
-    assert!(fixture
-        .service
-        .approval_scope("import_noland", &json!({"sourceId":"unregistered"}))
+    let service = &fixture.service;
+    let before = fixture.store.snapshot().unwrap();
+    for (action, params) in [
+        ("discover_noland_import", json!({})),
+        ("import_noland", json!({"sourceId":"native-source-1"})),
+        (
+            "import_noland",
+            json!({"stateFile":synthetic_path("/synthetic/source/state.json")}),
+        ),
+    ] {
+        assert!(service.approval_scope(action, &params).await.is_err());
+        assert!(service.execute_authorized(action, params).await.is_err());
+    }
+    assert!(service
+        .query("noland_import_preview", json!({}))
         .await
         .is_err());
-    fixture
-        .service
-        .execute_authorized("import_noland", params)
-        .await
-        .unwrap();
-    assert_eq!(fixture.store.import_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.store.snapshot().unwrap(), before);
     assert_eq!(fixture.store.access_reads.load(Ordering::SeqCst), 0);
     fixture.service.shutdown().await.unwrap();
 }
@@ -2154,6 +2161,74 @@ async fn saved_object_setup_needs_an_eligible_unchanged_profile_and_explicit_app
     }
 }
 
+#[test]
+fn provider_report_preserves_catalog_failures_without_trusting_error_text() {
+    use quicksave_noland::ProviderProbeFailure as Failure;
+    for (evidence, expected) in [
+        (
+            "catalog_metadata_authentication_failed",
+            Failure::CatalogAuthentication,
+        ),
+        ("catalog_metadata_invalid", Failure::CatalogInvalid),
+        ("catalog_history_incomplete", Failure::CatalogIncomplete),
+        ("catalog_access_denied", Failure::CatalogAccessDenied),
+        ("catalog_read_rate_limited", Failure::CatalogRateLimited),
+        ("catalog_read_retryable", Failure::CatalogTemporaryFailure),
+        (
+            "catalog_session_unavailable",
+            Failure::CatalogSessionUnavailable,
+        ),
+        ("catalog_read_transport_failed", Failure::CatalogTransport),
+        ("catalog_read_failed", Failure::CatalogReadFailed),
+        (
+            "catalog_authentication_or_read_failed",
+            Failure::CatalogVerification,
+        ),
+        (SECRET, Failure::ReportedUnverified),
+    ] {
+        let report = json!({
+            "canList":true,"canRead":false,"keyVerified":false,
+            "repositoryAccessible":false,"repositoryEmpty":false,
+            "evidence":evidence,"error":SECRET,
+        });
+        assert!(!verified_health(&report));
+        let failure = provider_control::unverified_report(&report);
+        assert_eq!(failure, expected);
+        assert_ne!(failure, Failure::MissingCatalogHead);
+        let error = anyhow!(failure);
+        assert_eq!(provider_health_diagnostic(&error), Some(expected.message()));
+        assert!(!error.to_string().contains(SECRET));
+    }
+}
+
+#[tokio::test]
+async fn faststore_grant_failure_is_not_a_vault_or_catalog_failure() {
+    use quicksave_faststore::GrantFailure;
+    use quicksave_noland::ProviderProbeFailure as Failure;
+    let f = Fixture::new(false);
+    let profile = f.store.provider_profile("provider-1").unwrap();
+    let operation = Uuid::new_v4().to_string();
+    let trace = provider_control::ProviderTrace::new(&operation, "check_provider");
+    for (grant, expected) in [
+        (GrantFailure::SignIn, Failure::FastStoreSignIn),
+        (
+            GrantFailure::TemporaryAccess,
+            Failure::FastStoreTemporaryAccess,
+        ),
+    ] {
+        *f.store.grant_failure.lock().unwrap() = Some(grant);
+        let error = f
+            .service
+            .probe_connection_health("provider-1", &operation, &profile, &trace)
+            .await
+            .unwrap_err();
+        assert_eq!(provider_health_diagnostic(&error), Some(expected.message()));
+        assert!(!format!("{error:#}").contains(SECRET));
+    }
+    assert_eq!(f.engine.count("health_check"), 0);
+    f.service.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn provider_check_returns_the_typed_probe_failure_without_private_context() {
     use quicksave_noland::{ProviderProbeClass, ProviderProbeFailure};
@@ -2910,16 +2985,16 @@ async fn file_pagination_is_bounded_and_cursor_scope_cannot_be_reused() {
 }
 
 #[tokio::test]
-async fn imported_profiles_stay_read_only_without_a_separate_native_write_action() {
-    let fixture = Fixture::new(false);
-    let result = fixture
-        .service
-        .execute_authorized(
-            "import_noland",
-            json!({"stateFile":synthetic_path("/synthetic/read-only-source/state.json")}),
-        )
-        .await
-        .unwrap();
+async fn token_profiles_stay_read_only_without_a_separate_native_write_action() {
+    let fixture = Fixture::new(true);
+    {
+        let mut document = fixture.store.document.lock().unwrap();
+        let profile = &mut document["providers"][0];
+        profile["origin"] = json!("token");
+        profile["status"] = json!("connecting");
+    }
+    let result = fixture.service.query("dashboard", json!({})).await.unwrap();
+    assert_eq!(result["providers"][0]["origin"], "token");
     assert_eq!(result["providers"][0]["readOnly"], true);
     assert_ne!(result["providers"][0]["status"], "connected");
     assert_eq!(fixture.store.access_reads.load(Ordering::SeqCst), 0);
@@ -3087,6 +3162,126 @@ fn oauth_setup_fixture(oauth: Arc<dyn ServiceOAuth>) -> Fixture {
         tracker,
         engine,
     }
+}
+
+#[cfg(all(debug_assertions, feature = "faststore-staging"))]
+#[tokio::test]
+async fn faststore_candidate_requires_exact_consent_nonempty_history_and_separate_writes() {
+    assert!(faststore_available());
+    let f = Fixture::new(false);
+    let s = &f.service;
+    let action = "use_faststore_key";
+    let target = json!({"id":"fast-1","name":"FastStore","kind":"faststore","origin":"quicksave","status":"error","readOnly":false,"authorityRevision":1,"repositoryKeyRef":quicksave_state::REPOSITORY_KEY_ACCOUNT});
+    f.store.document.lock().unwrap()["providers"]
+        .as_array_mut()
+        .unwrap()
+        .push(target.clone());
+    let request = json!({"providerId":"fast-1"});
+    let imported = json!({"providerId":"fast-1","sourceProviderId":"provider-1"});
+    assert!(s.approval_scope(action, &imported).await.is_err());
+    f.store.document.lock().unwrap()["providers"][0]["origin"] = json!("token");
+    let path = synthetic_path("/synthetic/key");
+    for invalid in [
+        json!({}),
+        json!({"sourceProviderId":null}),
+        json!({"sourceProviderId":"missing"}),
+        json!({"keyFile":path}),
+        json!({"keyFile":"relative"}),
+        json!({"keyFile":path,"sourceProviderId":"provider-1"}),
+        json!({"sourceProviderId":"fast-1"}),
+        json!({"key":SECRET}),
+    ] {
+        let mut p = invalid;
+        p["providerId"] = json!("fast-1");
+        assert!(s.approval_scope(action, &p).await.is_err());
+    }
+    assert!(s
+        .execute_authorized(action, imported.clone())
+        .await
+        .is_err());
+    let (stale, scope) = provider_ticket(s, action, imported.clone()).await;
+    assert_eq!(scope["source"]["origin"], "token");
+    assert_eq!(scope["source"]["id"], "provider-1");
+    assert!(!scope.to_string().contains("repositoryKeyRef"));
+    f.store.document.lock().unwrap()["providers"][0]["authorityRevision"] = json!(7);
+    assert!(s.execute_authorized(action, stale).await.is_err());
+    assert_eq!(f.engine.count("health_check"), 0);
+    f.engine.healthy.store(false, Ordering::SeqCst);
+    let (empty, _) = provider_ticket(s, action, imported.clone()).await;
+    assert!(s.execute_authorized(action, empty).await.is_err());
+    assert_eq!(f.engine.count("health_check"), 1);
+    assert_eq!(f.store.snapshot().unwrap()["providers"][1], target);
+    f.engine.healthy.store(true, Ordering::SeqCst);
+    let (approved, _) = provider_ticket(s, action, imported.clone()).await;
+    let dashboard = s.execute_authorized(action, approved).await.unwrap();
+    assert!(!dashboard.to_string().contains(SECRET));
+    let row = dto::provider_record(&dashboard, "fast-1").unwrap();
+    assert_eq!(row["faststoreKeyBound"], true);
+    assert_eq!(row["readOnly"], true);
+    assert_eq!(row["status"], "connected");
+    assert!(s.approval_scope(action, &imported).await.is_err());
+    let writes = "authorize_provider_writes";
+    assert!(s.execute_authorized(writes, request.clone()).await.is_err());
+    let (approved, _) = provider_ticket(s, writes, request).await;
+    s.execute_authorized(writes, approved).await.unwrap();
+    assert_eq!(
+        f.store.snapshot().unwrap()["providers"][1]["readOnly"],
+        false
+    );
+    s.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn faststore_requires_exact_native_ticket_and_only_probes_the_bound_repository() {
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let request = json!({"kind":"faststore", "name":"FastStore (staging)"});
+    for field in [
+        "clientId",
+        "clientSecret",
+        "fields",
+        "bucket",
+        "prefix",
+        "credentials",
+    ] {
+        let mut invalid = request.clone();
+        invalid[field] = json!(SECRET);
+        assert!(service
+            .approval_scope("connect_oauth", &invalid)
+            .await
+            .is_err());
+    }
+    assert!(service
+        .approval_scope("connect_provider", &request)
+        .await
+        .is_err());
+    assert!(service
+        .execute_authorized("connect_oauth", request.clone())
+        .await
+        .is_err());
+    let scope = service.approval_scope("connect_oauth", &request).await;
+    assert_eq!(scope.is_ok(), faststore_available());
+    if faststore_available() {
+        let (approved, scope) = provider_ticket(service, "connect_oauth", request).await;
+        assert!(scope.get("providerSetup").is_none());
+        assert!(scope["faststoreProfile"].is_null());
+        let accepted = service
+            .execute_authorized("connect_oauth", approved.clone())
+            .await
+            .unwrap();
+        fixture.join().await;
+        let receipt = service.query("operation", accepted).await.unwrap();
+        assert_eq!(receipt["state"], "completed", "{receipt}");
+        assert!(!receipt.to_string().contains(SECRET));
+        assert_eq!(fixture.engine.count("health_check"), 1);
+        assert_eq!(fixture.engine.count("prepare_provider_destination"), 0);
+        assert!(service
+            .execute_authorized("connect_oauth", approved)
+            .await
+            .is_err());
+        assert_eq!(fixture.store.connected.load(Ordering::SeqCst), 1);
+    }
+    service.shutdown().await.unwrap();
 }
 
 #[tokio::test]

@@ -364,18 +364,27 @@ async fn finish_and_restore(fixture: &FrozenCapture, transport: &LocalTransport,
         inner.check(access.provider.clone(), false, None, stop.clone()),
     )
     .unwrap();
+    let control = Arc::new(control);
+    let mut operation = OperationRecord {
+        operation_id: restore_id,
+        kind: "restore".into(),
+        app_id: Some(app.clone()),
+        state: "RUNNING".into(),
+        created_at: plan.created_at,
+        updated_at: plan.created_at,
+        last_error: None,
+        detail_json: json!({}),
+    };
+    // The fixture starts at the worker boundary, after enqueue normally
+    // persists the exact approved selection and registers its live control.
+    NativeEngine::bind_restore_selection(&plan, &control, &mut operation).unwrap();
+    inner.db.upsert_operation(&operation).unwrap();
+    inner
+        .native_install_restore_control(restore_id, Arc::clone(&control))
+        .unwrap();
     inner
         .db
-        .upsert_operation(&OperationRecord {
-            operation_id: restore_id,
-            kind: "restore".into(),
-            app_id: Some(app.clone()),
-            state: "RUNNING".into(),
-            created_at: plan.created_at,
-            updated_at: plan.created_at,
-            last_error: None,
-            detail_json: json!({}),
-        })
+        .set_operation_progress(restore_id, Some(&OperationProgress::new("queued", 0)))
         .unwrap();
     let restore_job = Job {
         plan: Arc::new(plan),
@@ -383,7 +392,7 @@ async fn finish_and_restore(fixture: &FrozenCapture, transport: &LocalTransport,
         guard: None,
         stop,
         controller: None,
-        restore: Some(Arc::new(control)),
+        restore: Some(control),
     };
     // Discard observations from retry replay; only the restore can satisfy this.
     transport.fetched.lock().unwrap().clear();

@@ -176,15 +176,58 @@ impl WorkspaceStore {
             changed.status = "connecting".into();
             changed.error = None;
             changed.authority_revision = secret.authority_revision;
-            for software in &mut document.software {
-                if software.provider_id.as_deref() == Some(provider_id) {
-                    self.revoke_bound(vault, "autosave", &json!({"softwareId":software.id}))?;
-                    software.autosave = false;
-                    software.autosave_grant = None;
-                }
-            }
+            self.revoke_provider_autosave(document, vault, provider_id)?;
             Ok(secret.credential_generation)
         })
+    }
+
+    pub(super) fn check_recovery_location(
+        &self,
+        document: &crate::WorkspaceDocument,
+        path: &Path,
+        file: Option<&quicksave_platform::FileStamp>,
+    ) -> Result<()> {
+        ensure!(
+            !path.starts_with(&self.inner.data_directory),
+            "Recovery key must be external to QuickSave state"
+        );
+        let parent = path.parent().context("Recovery path has no parent")?;
+        ensure!(
+            !parent.components().any(|part| part
+                .as_os_str()
+                .to_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case("com.noland.connect"))),
+            "Recovery key must be external to No Land application state"
+        );
+        // Bound ancestor-ID checks, not a full home/disk scan.
+        let identity = self.inner.data_root.identity()?;
+        let mut forbidden = BTreeSet::from([(identity.device, identity.file_id)]);
+        for source in document
+            .software
+            .iter()
+            .flat_map(|software| &software.roots)
+        {
+            ensure!(
+                !path.starts_with(&source.path)
+                    && !file.is_some_and(|stamp| {
+                        stamp.device == source.identity.device
+                            && stamp.file_id == source.identity.file_id
+                    }),
+                "Recovery key must be external to approved capture sources"
+            );
+            if source.directory {
+                forbidden.insert((source.identity.device, source.identity.file_id));
+            }
+        }
+        for (index, ancestor) in parent.ancestors().enumerate() {
+            ensure!(index <= 128, "Recovery path has too many ancestors");
+            let identity = SafeRoot::open(ancestor)?.identity()?;
+            ensure!(
+                !forbidden.contains(&(identity.device, identity.file_id)),
+                "Recovery key must be external to QuickSave state and approved capture roots"
+            );
+        }
+        Ok(())
     }
 
     /// Recovery key bytes go directly vault -> external private file, with
@@ -203,13 +246,7 @@ impl WorkspaceStore {
         let parent_path = destination
             .parent()
             .context("Recovery destination has no parent")?;
-        ensure!(
-            !parent_path.components().any(|part| part
-                .as_os_str()
-                .to_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(crate::NOLAND_APP_IDENTIFIER))),
-            "Recovery export cannot write inside No Land application state"
-        );
+
         let name = destination
             .file_name()
             .and_then(|name| name.to_str())
@@ -239,7 +276,10 @@ impl WorkspaceStore {
                     }
                     // A disconnected import retains its key in this deterministic
                     // QuickSave namespace, independently of deleted credentials.
-                    let expected = if matches!(provider.origin.as_str(), "noland" | "token") {
+                    let expected = if matches!(provider.origin.as_str(), "noland" | "token")
+                        || (provider.kind == "faststore"
+                            && provider.repository_key_ref != REPOSITORY_KEY_ACCOUNT)
+                    {
                         format!("repository.import.{id}")
                     } else {
                         REPOSITORY_KEY_ACCOUNT.into()
@@ -252,31 +292,7 @@ impl WorkspaceStore {
                 }
                 None => REPOSITORY_KEY_ACCOUNT.into(),
             };
-            // Bound ancestor-ID checks, not a full home/disk scan. No key may be
-            // published inside QuickSave state or any approved capture directory.
-            let mut forbidden = BTreeSet::new();
-            let data = SafeRoot::open(&self.inner.data_directory)?;
-            let identity = data.identity()?;
-            forbidden.insert((identity.device, identity.file_id));
-            for software in &document.software {
-                for source in &software.roots {
-                    ensure!(
-                        destination != Path::new(&source.path),
-                        "Recovery key must not replace an approved capture source"
-                    );
-                    if source.directory {
-                        forbidden.insert((source.identity.device, source.identity.file_id));
-                    }
-                }
-            }
-            for (index, ancestor) in parent_path.ancestors().enumerate() {
-                ensure!(index <= 128, "Recovery destination has too many ancestors");
-                let identity = SafeRoot::open(ancestor)?.identity()?;
-                ensure!(
-                    !forbidden.contains(&(identity.device, identity.file_id)),
-                    "Recovery key must be external to QuickSave state and approved capture roots"
-                );
-            }
+            self.check_recovery_location(document, destination, None)?;
             let encoded = vault
                 .read(QUICKSAVE_VAULT_SERVICE, &account)?
                 .context("The selected repository key is unavailable in the native vault")?;

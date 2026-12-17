@@ -63,6 +63,24 @@ use tokio::{
 use upload_trace::{NativeCancelCause, StatusOutage};
 use uuid::Uuid;
 
+fn faststore_available() -> bool {
+    cfg!(all(debug_assertions, feature = "faststore-staging")) && quicksave_faststore::available()
+}
+
+fn faststore_profile(snapshot: &Value) -> Result<Value> {
+    let mut active = snapshot["providers"]
+        .as_array()
+        .context("Missing providers")?
+        .iter()
+        .filter(|p| p["kind"] == "faststore" && p["status"] != "disconnected");
+    let profile = active
+        .next()
+        .map(|p| dto::copy_fields(p, &["id", "authorityRevision"]))
+        .unwrap_or(Value::Null);
+    ensure!(active.next().is_none(), "Ambiguous FastStore account");
+    Ok(profile)
+}
+
 const AUTOSAVE_QUEUE: usize = 16;
 const PREVIEW_LIMIT: usize = 32;
 const PREVIEW_LIFETIME: Duration = Duration::from_secs(10 * 60);
@@ -641,15 +659,41 @@ impl WorkspaceService {
         let store = self.store.clone();
         let id = provider_id.to_owned();
         let op = operation_id.to_owned();
-        let access = tokio::task::spawn_blocking(move || store.provider_access(&id, &op))
-            .await
-            .map_err(|_| anyhow!("The native credential worker failed"))?
-            .map_err(|_| anyhow!("Native provider access is unavailable"))?;
+        let access = tokio::task::spawn_blocking(move || {
+            if write {
+                store.provider_access(&id, &op)
+            } else {
+                store.provider_read_access(&id, &op)
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("The native credential worker failed"))?
+        .map_err(|error| {
+            provider_control::grant_failure(&error)
+                .map(anyhow::Error::new)
+                .unwrap_or_else(|| anyhow!("Native provider access is unavailable"))
+        })?;
         ensure!(
             access.provider_id == provider_id,
             "Native provider access scope mismatch"
         );
         ensure!(!write || !access.read_only, "This imported provider is read-only; explicitly enable uploads with native consent first");
+        Ok(access)
+    }
+
+    // Completion verifies a previously published capture. Tracker still requires
+    // a write-capable profile, but the remote grant need only authorize reads.
+    #[cfg(any(unix, windows))]
+    async fn completion_access(
+        &self,
+        provider: &str,
+        operation: &str,
+    ) -> Result<quicksave_state::ProviderAccess> {
+        let access = self.access(provider, operation, false).await?;
+        ensure!(
+            !access.read_only,
+            "Completion requires the original write authority"
+        );
         Ok(access)
     }
 
@@ -758,10 +802,6 @@ impl WorkspaceService {
                 );
                 self.operation(dto::id(&params, "operationId")?).await
             }
-            "noland_import_preview" => Ok(json!({
-                "requiresNativeDiscovery":true, "requiresNativeConsent":true, "manualFallback":"advanced_only",
-                "profiles":[], "message":"Find No Land automatically in its standard application-data locations after native consent. A chooser is needed only for multiple sources; manual file selection is an advanced fallback."
-            })),
             _ => bail!("This workspace query is not supported"),
         }
     }
@@ -825,6 +865,14 @@ impl WorkspaceService {
                     });
                 let verified = checked.is_some_and(|entry| entry.issue.is_none());
                 let mut dto = dto::provider(provider, verified)?;
+                if provider["kind"] == "faststore"
+                    && provider["status"] != "disconnected"
+                    && !(faststore_available() && self.store.allows_live_provider_connections())
+                {
+                    dto["status"] = json!("error");
+                    dto["error"] = json!("FastStore requires the staging desktop build.");
+                    return Ok(dto);
+                }
                 // A previously verified connection may be selected before this
                 // process has probed it. Actual use still checks native access.
                 if provider["status"] == "connected" && checked.is_none() {
@@ -988,7 +1036,11 @@ impl WorkspaceService {
     fn check_provider_connection_admission(&self, action: &str) -> Result<()> {
         if matches!(
             action,
-            "connect_provider" | "connect_oauth" | "reauthorize_provider" | "verify_provider"
+            "connect_provider"
+                | "connect_oauth"
+                | "reauthorize_provider"
+                | "verify_provider"
+                | "use_faststore_key"
         ) && !self.store.allows_live_provider_connections()
         {
             return Err(IsolatedProviderConnection.into());
@@ -1018,6 +1070,13 @@ impl WorkspaceService {
             json!({"action":action,"params":dto::without_native_fingerprint(params)});
         // New connections bind only the submitted configuration and effective
         // destination. They have no existing provider or inventory to resolve.
+        if action == "connect_oauth" && params["kind"] == "faststore" {
+            let profile = faststore_profile(&self.snapshot()?)?;
+            authority["faststoreProfile"] = profile.clone();
+            summary["faststoreProfile"] = profile;
+            summary["scopeFingerprint"] = json!(dto::fingerprint(&authority)?);
+            return Ok((summary, None));
+        }
         if matches!(action, "connect_provider" | "connect_oauth") {
             let setup =
                 quicksave_state::ProviderSetup::from_connection(params, action == "connect_oauth")?;
@@ -1069,6 +1128,28 @@ impl WorkspaceService {
             // Full non-secret native profile binds configuration/reference
             // changes without revealing account references to the webview.
             authority["provider"] = provider.clone();
+            if action == "use_faststore_key"
+                || (provider["kind"] == "faststore"
+                    && matches!(
+                        action,
+                        "authorize_provider_writes" | "approve_provider_writes"
+                    ))
+            {
+                authority = provider_control::faststore_authority(&snapshot, action, params)?;
+                if action == "use_faststore_key" {
+                    summary["provider"] = dto::copy_fields(provider, &["id", "kind", "name"]);
+                    summary["source"] =
+                        dto::copy_fields(&authority["source"], &["id", "name", "kind", "origin"]);
+                } else {
+                    ensure!(
+                        self.store.allows_live_provider_connections()
+                            && self.provider_verified(provider_id, provider)?,
+                        "Verify FastStore before enabling uploads"
+                    );
+                }
+                summary["scopeFingerprint"] = json!(dto::fingerprint(&authority)?);
+                return Ok((summary, None));
+            }
         }
         if let Some(software_id) = params.get("softwareId").and_then(Value::as_str) {
             let software = dto::software_record(&snapshot, software_id)?;
@@ -1163,26 +1244,6 @@ impl WorkspaceService {
             );
             authority["batch"] = batch;
             authority["provider"] = provider.clone();
-        }
-        if action == "import_noland" {
-            if let Some(source) = params.get("sourceId").and_then(Value::as_str) {
-                let store = self.store.clone();
-                let id = source.to_owned();
-                let pinned = tokio::task::spawn_blocking(move || store.noland_source_scope(&id))
-                    .await
-                    .map_err(|_| anyhow!("Native No Land source verification failed"))??;
-                dto::bounded(&pinned, 16 * 1024)?;
-                ensure!(
-                    pinned["sourceId"] == source,
-                    "Native No Land source scope mismatch"
-                );
-                summary["source"] = pinned.clone();
-                authority["source"] = pinned;
-            }
-        }
-        if action == "discover_noland_import" {
-            summary["discovery"] = json!({"summary":
-                "Locate state.json only in No Land's authoritative com.noland.connect application-data directories. Discovery inspects file metadata only; it does not read state contents or credential vaults."});
         }
         if action == "enable_app_tracking" && params["enabled"] == true {
             let mut native = self.discovery.tracking_scope()?;
@@ -1313,6 +1374,7 @@ impl WorkspaceService {
         };
         let approval_fingerprint = params["_scopeFingerprint"].as_str().map(str::to_owned);
         let mut approved_provider_setup = None;
+        let mut approved_faststore = None;
         #[cfg(any(unix, windows))]
         let mut approved_completion_only = None;
         let manual_upload = if approval_fingerprint.is_some() || action == "upload" {
@@ -1322,6 +1384,7 @@ impl WorkspaceService {
                     scope["scopeFingerprint"] == expected,
                     "The approved workspace scope changed; obtain new native approval"
                 );
+                approved_faststore = scope.get("faststoreProfile").cloned();
                 if let Some(setup) = scope.get("providerSetup") {
                     approved_provider_setup = Some(serde_json::from_value::<
                         quicksave_state::ProviderSetup,
@@ -1346,7 +1409,10 @@ impl WorkspaceService {
         }
         match action {
             "connect_oauth" | "connect_provider" => {
-                if action == "connect_oauth" {
+                if action == "connect_oauth" && params["kind"] == "faststore" {
+                    params["_faststoreProfile"] =
+                        approved_faststore.context("FastStore requires native approval")?;
+                } else if action == "connect_oauth" {
                     let kind = approved_provider_setup
                         .as_ref()
                         .map(|setup| setup.kind.as_str())
@@ -1613,49 +1679,46 @@ impl WorkspaceService {
                 self.verify_saved_provider(&provider, &profile).await?;
                 self.dashboard().await
             }
+            "use_faststore_key" => {
+                let _active = Active::acquire(&self.lifetime, false)?;
+                self.bind_faststore_key(params, approval_fingerprint.as_deref())
+                    .await?;
+                self.dashboard().await
+            }
             "authorize_provider_writes" | "approve_provider_writes" => {
                 let _active = Active::acquire(&self.lifetime, false)?;
                 let store = self.store.clone();
                 let provider = dto::id(&params, "providerId")?.to_owned();
+                let gate = self.provider_health_gate(&provider)?;
+                let flight = gate.lock().await;
+                let snapshot = self.snapshot()?;
+                let profile = dto::provider_record(&snapshot, &provider)?.clone();
+                if profile["kind"] == "faststore" {
+                    let authority =
+                        provider_control::faststore_authority(&snapshot, action, &params)?;
+                    ensure!(
+                        store.allows_live_provider_connections()
+                            && approval_fingerprint == Some(dto::fingerprint(&authority)?)
+                            && self.provider_verified(&provider, &profile)?,
+                        "Fresh native FastStore write approval required"
+                    );
+                }
                 #[cfg(unix)]
                 let change = self.retry_authorities.changing(None, Some(&provider))?;
                 tokio::task::spawn_blocking(move || {
                     #[cfg(unix)]
                     let _change = change;
-                    store.grant_provider_write(&provider)
+                    if profile["kind"] == "faststore" {
+                        store.grant_provider_write_for_profile(&provider, &profile)
+                    } else {
+                        store.grant_provider_write(&provider)
+                    }
                 })
                 .await
                 .map_err(|_| anyhow!("The native write-authority worker failed"))?
                 .map_err(|_| anyhow!("Native provider write authority could not be sealed"))?;
+                drop(flight);
                 self.dashboard().await
-            }
-            "import_noland" => {
-                let _active = Active::acquire(&self.lifetime, false)?;
-                let store = self.store.clone();
-                #[cfg(unix)]
-                let change = self.retry_authorities.changing(None, None)?;
-                tokio::task::spawn_blocking(move || {
-                    #[cfg(unix)]
-                    let _change = change;
-                    store.import_noland(&params)
-                })
-                .await
-                .map_err(|_| anyhow!("The native read-only import worker failed"))?
-                .map_err(|_| {
-                    anyhow!("The read-only No Land import could not be committed safely")
-                })?;
-                // Import alone never proves cloud authentication and never
-                // automatically grants uploads or starts provider health I/O.
-                self.dashboard().await
-            }
-            "discover_noland_import" => {
-                let _active = Active::acquire(&self.lifetime, false)?;
-                let store = self.store.clone();
-                let result = tokio::task::spawn_blocking(move || store.discover_noland_sources())
-                    .await.map_err(|_| anyhow!("The native No Land discovery worker failed"))?
-                    .map_err(|_| anyhow!("No Land discovery could not inspect the known application-data locations safely"))?;
-                dto::bounded(&result, 64 * 1024)?;
-                dto::noland_discovery(&result)
             }
             _ => bail!("This workspace action is not supported"),
         }
@@ -2027,7 +2090,13 @@ impl WorkspaceService {
                 Ok(_) => trace.event("preflight", "ok", "none"),
             }
         }
-        if oauth {
+        let faststore = oauth && input["kind"] == "faststore";
+        if faststore {
+            self.patch_operation(
+                id,
+                json!({"state":"running","phase":"authorizing_oauth","canCancel":false}),
+            );
+        } else if oauth {
             trace.event("oauth_authorization", "started", "none");
             self.patch_operation(
                 id,
@@ -2043,9 +2112,9 @@ impl WorkspaceService {
                     return;
                 }
             }
-            if !input["credentials"]["value"]["refresh_token"]
+            if input["credentials"]["value"]["refresh_token"]
                 .as_str()
-                .is_some_and(|token| !token.trim().is_empty())
+                .is_none_or(|token| token.trim().is_empty())
             {
                 trace.event("oauth_authorization", "failed", "refresh_token_missing");
                 self.finish_with_message(
@@ -2069,12 +2138,31 @@ impl WorkspaceService {
             }
             trace.event("oauth_authorization", "ok", "none");
         }
-        self.patch_operation(
-            id,
-            json!({"state":"running","phase":"storing_native_credentials","canCancel":false}),
-        );
+        if !faststore {
+            self.patch_operation(
+                id,
+                json!({"state":"running","phase":"storing_native_credentials","canCancel":false}),
+            );
+        }
         let store = self.store.clone();
-        let result = tokio::task::spawn_blocking(move || store.connect_provider(&input)).await;
+        #[cfg(unix)]
+        let authorities = self.retry_authorities.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if faststore {
+                let approved = input
+                    .get("_faststoreProfile")
+                    .context("Missing FastStore approval")?;
+                #[cfg(unix)]
+                let _change = approved["id"]
+                    .as_str()
+                    .map(|provider| authorities.changing(None, Some(provider)))
+                    .transpose()?;
+                store.connect_faststore(approved)
+            } else {
+                store.connect_provider(&input)
+            }
+        })
+        .await;
         let provider_id = match result {
             Ok(Ok(value)) => value
                 .get("id")
@@ -2089,7 +2177,11 @@ impl WorkspaceService {
                 "failed",
                 "provider_profile_not_acknowledged",
             );
-            self.finish(id, "failed", true);
+            if faststore {
+                self.finish_with_message(id, "failed", true, Some(dto::FASTSTORE_SIGN_IN_FAILED));
+            } else {
+                self.finish(id, "failed", true);
+            }
             guard.finalized = true;
             return;
         };
@@ -2154,7 +2246,11 @@ impl WorkspaceService {
         let access = self
             .access(provider_id, operation_id, false)
             .await
-            .map_err(|_| quicksave_noland::ProviderProbeFailure::VaultAccess)?;
+            .map_err(|error| {
+                error
+                    .downcast::<quicksave_noland::ProviderProbeFailure>()
+                    .unwrap_or(quicksave_noland::ProviderProbeFailure::VaultAccess)
+            })?;
         ensure!(
             self.store.provider_profile(provider_id)? == *profile,
             quicksave_noland::ProviderRootCreationFailure::AuthorityChanged
@@ -2251,17 +2347,21 @@ impl WorkspaceService {
                 let snapshot = self.snapshot()?;
                 let mut checked = false;
                 for profile in snapshot["providers"].as_array().into_iter().flatten() {
+                    let faststore = profile["kind"] == "faststore"
+                        && faststore_available()
+                        && self.store.allows_live_provider_connections();
                     if !matches!(profile["status"].as_str(), Some("connected" | "error"))
-                        || !matches!(
-                            profile["kind"].as_str(),
-                            Some(
-                                "google_drive"
-                                    | "microsoft_onedrive"
-                                    | "microsoft_one_drive"
-                                    | "dropbox"
-                                    | "box"
+                        || !faststore
+                            && !matches!(
+                                profile["kind"].as_str(),
+                                Some(
+                                    "google_drive"
+                                        | "microsoft_onedrive"
+                                        | "microsoft_one_drive"
+                                        | "dropbox"
+                                        | "box"
+                                )
                             )
-                        )
                     {
                         continue;
                     }

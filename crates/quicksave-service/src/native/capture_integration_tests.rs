@@ -531,7 +531,10 @@ impl Fixture {
             observation: Mutex::new(None),
             observation_enabled: false,
             bootstrap: Some(TrackingBootstrap {
-                store: Arc::new(StoreAdapter(store.clone(), None)),
+                store: Arc::new(StoreAdapter {
+                    store: store.clone(),
+                    isolated: false,
+                }),
                 enqueue: Arc::new(|_| bail!("this fixture has no automatic enqueue consent")),
                 policy,
             }),
@@ -2156,6 +2159,11 @@ async fn actual_source_capture_publishes_old_bytes_but_never_confirms_later_trac
         file.write_all(&newer)?;
         file.set_times(fs::FileTimes::new().set_modified(modified))?;
         file.sync_all()?;
+        drop(file);
+        // Deliver the intentional mutation before the next scan lease starts.
+        // A notification during that lease correctly invalidates the scan.
+        #[cfg(target_os = "macos")]
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let tracked = fixture
             .tracking
             .call("scan_metadata", &json!({"softwareId":SOFTWARE}))?;
@@ -2547,7 +2555,10 @@ impl Fixture {
             observation: Mutex::new(None),
             observation_enabled: false,
             bootstrap: Some(TrackingBootstrap {
-                store: Arc::new(StoreAdapter(store.clone(), None)),
+                store: Arc::new(StoreAdapter {
+                    store: store.clone(),
+                    isolated: false,
+                }),
                 enqueue: Arc::new(|_| bail!("restarted fixture has no autosave consent")),
                 policy,
             }),

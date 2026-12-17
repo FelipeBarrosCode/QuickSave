@@ -5446,6 +5446,14 @@ mod tests {
         .unwrap();
         assert_eq!(repeated.bundle_id, excluded.bundle_id);
         let parent_operation = policy_operation(&agent, None, "exclude");
+        // Freeze only our synthetic app, not the runner's system .desktop entries.
+        // Marking the app dirty here would invalidate the no-op assertion below.
+        let mut parent = agent.db.get_operation(parent_operation).unwrap().unwrap();
+        parent.detail_json["backup_children_v1"] = serde_json::json!([group::Child {
+            app_id: app.clone(),
+            operation_id: Uuid::new_v4(),
+        }]);
+        agent.db.upsert_operation(&parent).unwrap();
         let all = run_backup_all(
             &agent,
             BackupMode::CompleteApplication,

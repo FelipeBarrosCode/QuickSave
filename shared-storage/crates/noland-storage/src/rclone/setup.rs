@@ -75,6 +75,7 @@ impl RcloneStorage {
     fn guarded_destination(&self, authorized: Authority<'_>) -> Result<Destination<'_>> {
         require_authority(authorized)?;
         if self.credential_handoff.is_none()
+            || self.renewable_r2()
             || !crate::native_runtime::enabled()
             || self.backend_type != self.provider_kind.backend_type()
             || self.remote.is_empty()
@@ -215,6 +216,8 @@ impl RcloneStorage {
             .await
         {
             Ok((output, _)) => Ok(Some(output)),
+            // A FastStore grant cannot corroborate absence outside its prefix.
+            Err(err) if self.renewable_r2() => Err(err),
             Err(err) => {
                 let Some(base) = virtual_base.filter(|_| err.class == RemoteErrorClass::NotFound)
                 else {

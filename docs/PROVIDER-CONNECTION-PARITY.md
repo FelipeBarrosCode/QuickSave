@@ -19,15 +19,23 @@ Comparison source: local No Land commit `b08eeba911591aa07c43853d7d4c74c2afd99e4
 | Dropbox | Registered public PKCE client and durable token, optional folder relative to the registered application's accessible root. |
 | Box | Registered confidential client ID and secret, durable token, optional folder. |
 
+## FastStore staging pilot
+
+From `apps/desktop`, run `npm run dev:faststore` with `QUICKSAVE_DEV_WORKSPACE` unset. This uses the normal QuickSave workspace, OS vault and pinned helper; do not use it for automated tests. The native capability requires a debug build with `faststore-staging`. Normal builds and isolated development workspaces cannot start a staging sign-in.
+
+1. Choose **Connect providers → FastStore (staging)**, approve the native prompt, and use an existing allowlisted account in the browser. Signup is closed. This pilot is not paid managed storage. There are no manual endpoint, bucket, client ID or key fields.
+2. Wait for the read-only check. QuickSave initially uses its default workspace key. FastStore checks only the assigned prefix. A denied or missing-directory response is not an empty repository and does not authorize a bucket-wide check. Signing in does **not** import a No Land key. If history cannot be authenticated, do not initialize over it. Authentication failure can also mean damaged data.
+3. Import an encrypted connection token as described below. Select the token-imported profile that uses the same backup key as the FastStore history. Native approval permits a read-only check. Only authenticated nonempty history allows QuickSave to save a separate key for this connection. The default stays unchanged. There is no automatic fallback or replacement.
+4. Browse and test a restore while read-only. Choose **Enable uploads** separately when ready. Reconnecting a bound profile requires fresh upload approval.
+5. For operator acceptance, upload disposable files, check the catalog, restore into an empty folder and compare hashes. Repeat with one changed file, a batch and a transfer spanning a grant expiry. Restart, recheck and restore again. Verify that disconnect disables autosave and removes local access without deleting remote backups. Reconnecting requires fresh autosave consent.
+
+The native client and grant validation derive from No Land `d333875a4d4eeaefcd00c067e411ec5e21e44a11` (see `crates/quicksave-faststore/PROVENANCE.md`). Only the staging repository API supplies the account-bound R2 prefix. No bucket setup or disposable single-file transfer API is used. The encrypted Shared Storage pipeline uses R2’s 128 MiB cutoff, 32 MiB chunks and two concurrent parts. At guarded launches it checks whether a 60-second refresh is due and rejects changed authority, scope or stale credentials. An already-running rclone process does not reload a new grant; an expired request may require a retry. Disconnect forgets local authorization, not remote device registration or already-issued grants.
+
 ## Importing No Land connections
 
-Compared with No Land `d333875a4d4eeaefcd00c067e411ec5e21e44a11` using source and isolated fixtures. The 14 providers above share the desktop `sharedStorageProfiles` reference and typed credential formats. QuickSave recognizes No Land's `digital_ocean_spaces` and `microsoft_one_drive` spellings. Its importer uses the `com.noland.connect` application data location, the `noland-connect.desktop-secrets.v2` vault document and the desktop state namespace. It looks up each profile by the SHA-256 of its ID and uses the shared repository key before a legacy per-profile key.
+Encrypted connection tokens are the only way to import keys. QuickSave does not scan for No Land, open its state or vault, or accept raw key files. Existing legacy profiles remain usable but cannot supply a new FastStore binding.
 
-**Connect providers → Import No Land** selects a source, not individual profiles. The import is transactional. A FastStore profile (which needs No Land's hosted grants) or an already imported, still-configured profile can block the entire selection. Manually choosing the same `state.json` does not change this. On macOS, the source Keychain read is noninteractive; an item that requires an OS prompt can block import even after the native import confirmation. A denied read never falls back to less protected credentials.
-
-**Restore → Transfer connections** supports No Land **Settings → Cloud Storage**
-and QuickSave in either direction. Use **Copy token**, choose a new passphrase
-and approve the native prompt. On the other computer, use **Import token** and
+Use **Settings → Cloud Storage → Copy token** in No Land or **Connect providers → Copy token** in QuickSave. Choose a new passphrase and approve the native prompt. In QuickSave choose **Connect providers → Import token** and
 enter the passphrase separately. Anyone with both can recover account credentials
 and backup keys; read-only is a local QuickSave policy, not a provider restriction.
 The token is reusable. Rotated or expired provider credentials may need sign-in again.
@@ -36,14 +44,10 @@ The token is reusable. Rotated or expired provider credentials may need sign-in 
 from No Land `src-tauri/src/services/shared_storage/connection_token.rs`, developed
 in tandem. It uses compact JWE (`PBES2-HS512+A256KW`, `A256GCM`), at most 256
 profiles and a 192 KiB token. It carries only standalone storage profiles and
-their effective keys. No Land excludes FastStore. Neither app exports local vault
+their effective keys. Both apps exclude FastStore. Neither app exports local vault
 anchors, unrelated accounts, pending OAuth sessions or device permissions.
-Imported profile identities survive re-export. Direct No Land file imports also
-recognize the `token-` + 64 hex namespace and never fall back to the main key
-for such profiles. A synthetic round trip covered all 14 standalone providers,
-including both SFTP auth modes and Google Drive with and without a named folder.
-
-An isolated cross-project check used No Land's profile and credential serializers, static form normalization, vault naming and destination rules. QuickSave discovered and imported 16 synthetic profiles covering all 14 providers, including SFTP with both authentication methods and Google Drive with and without an explicit folder. Each native session matched the source backend, root and shared key. The source file and in-memory vault document stayed byte-identical. Adding FastStore rejected the mixed import before any writes; passing only the 16 standalone `profileIds` to `WorkspaceStore::import_noland` succeeded. The desktop currently sends no profile selection. This check did not use a real Keychain or contact cloud accounts.
+Imported profile identities survive re-export. FastStore requires separate sign-in.
+A FastStore-only account cannot transfer its key with v1: a standalone profile must carry that same key.
 
 Imported profiles start read-only. **Check connection** verifies access for restore. **Enable uploads** requires separate native approval. Previously verified profiles marked `verifyOnUse` appear as connected on restart; an explicit check or actual use can report a new failure. Newly imported, unverified profiles do not count as connected.
 

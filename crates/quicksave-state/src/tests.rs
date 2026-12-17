@@ -8,6 +8,9 @@ use noland_rclone_adapter::{EphemeralRcloneSession, ProviderKind};
 use std::{fs, path::PathBuf, thread};
 use tempfile::TempDir;
 
+#[path = "faststore_tests.rs"]
+mod faststore_tests;
+
 fn temporary() -> TempDir {
     let base = std::env::temp_dir().canonicalize().unwrap();
     let approved = base.join("opencode");
@@ -278,65 +281,29 @@ fn unix_manual_leaves_keep_exact_native_names_in_the_tracking_grant() {
     assert!(!store.verify_tracking_grant("native-names").unwrap());
 }
 
-fn source_file(temp: &TempDir, secret: Option<Value>) -> PathBuf {
-    let path = temp.path().join("selected-noland-state.json");
-    fs::write(&path, serde_json::to_vec(&json!({
-        "sharedStorageProfiles":[{
-            "id":"source-profile","displayName":"Imported storage","providerLabel":"Backblaze B2",
-            "provider":"backblaze_b2","bucket":"synthetic-bucket","prefix":"old-repository",
-        }],
-        "sharedStorageCredentials":{
-            "repositoryKeyHex":"",
-            "profiles":secret.map(|value| json!({"source-profile":value})).unwrap_or_else(||json!({})),
-            "oauthSessions":{"unrelated":{"credentials":{"type":"o_auth2","value":{"access_token":"DO-NOT-COPY-OAUTH-SESSION"}}}},
-        },
-        "credentials":{"vastApiKey":"DO-NOT-COPY-VAST","appPassword":"DO-NOT-COPY-APP-PASSWORD"},
-        "ssh":{"sshPassword":"DO-NOT-COPY-SSH","privateKeyPath":"/unrelated/forbidden"},
-        "wireguard":{"privateKey":"DO-NOT-COPY-WIREGUARD"},
-    })).unwrap()).unwrap();
-    path
+fn b2_connection() -> connection_token::Connection {
+    connection_token::Connection {
+        id: connection_token::portable_id("source-profile"),
+        name: "Imported storage".into(),
+        provider: "backblaze_b2".into(),
+        bucket: Some("synthetic-bucket".into()),
+        prefix: Some("old-repository".into()),
+        credentials: json!({"type":"backblaze_b2","value":{"key_id":"import-key-id","application_key":"import-secret"}}),
+        fields: BTreeMap::new(),
+        repository_key_hex: "cc".repeat(32),
+    }
 }
 
-fn source_secret(key: &str) -> Value {
-    json!({
-        "credentials":{"type":"backblaze_b2","value":{"key_id":"import-key-id","application_key":"import-secret"}},
-        "providerFields":{},"repositoryKeyHex":key,
-    })
-}
-
-fn source_document(vault: &MemoryVault, entries: Vec<(&str, Option<String>)>) {
-    let entries: BTreeMap<String, Option<String>> = entries
-        .into_iter()
-        .map(|(account, value)| {
-            (
-                serde_json::to_string(&(NOLAND_STATE_SERVICE, account)).unwrap(),
-                value,
-            )
-        })
-        .collect();
-    vault
-        .seed(
-            NOLAND_DOCUMENT_SERVICE,
-            NOLAND_DOCUMENT_ACCOUNT,
-            &serde_json::to_string(&json!({"entries":entries})).unwrap(),
-        )
-        .unwrap();
-}
-
-fn import_file_handoff(path: &std::path::Path) -> Value {
-    let parent = quicksave_platform::SafeRoot::open(path.parent().unwrap()).unwrap();
-    let (_file, stamp) = parent
-        .read_file(path.file_name().unwrap().to_str().unwrap())
-        .unwrap();
-    json!({
-        "path":path,"kind":"file",
-        "identity":{"device":stamp.device,"fileId":stamp.file_id},
-        "stamp":stamp,"parentIdentity":parent.identity().unwrap(),
-    })
+fn import_one(store: &WorkspaceStore, connection: connection_token::Connection) -> usize {
+    let pass = "synthetic transfer passphrase";
+    let token = connection_token::seal(vec![connection], pass).unwrap();
+    store
+        .import_connection_token(&store.connection_transfer_scope().unwrap(), &token, pass)
+        .unwrap()
 }
 
 #[test]
-fn open_queries_and_import_preview_never_read_vault_or_selected_file() {
+fn open_queries_and_transfer_scope_never_read_vault() {
     let (_temp, vault, store) = fixture();
     vault.deny_access(true).unwrap();
     assert!(store.sanitized().unwrap()["providers"]
@@ -345,10 +312,7 @@ fn open_queries_and_import_preview_never_read_vault_or_selected_file() {
         .is_empty());
     assert_eq!(store.provider_types().as_array().unwrap().len(), 14);
     assert!(store.software().unwrap().is_empty());
-    let preview = store
-        .noland_import_preview(&json!({"stateFile":"/does-not-exist/state.json"}))
-        .unwrap();
-    assert_eq!(preview["nativeSelectionRequired"], true);
+    assert!(store.connection_transfer_scope().is_ok());
     assert_eq!(vault.access_log().unwrap()["reads"], json!([]));
     assert_eq!(vault.access_log().unwrap()["writes"], json!([]));
 }
@@ -1034,101 +998,47 @@ fn failed_vault_writes_never_publish_configured_profiles() {
 }
 
 #[test]
-fn noland_file_import_uses_token_subkey_instead_of_default() {
+fn token_import_uses_its_own_key_and_only_quicksave_vault() {
     let (temp, vault, store) = fixture();
-    let path = source_file(&temp, None);
-    let id = connection_token::portable_id("incoming");
-    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    data["sharedStorageProfiles"][0]["id"] = json!(id);
-    fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
-    let account = dynamic_profile_account(&id);
-    source_document(
-        &vault,
-        vec![
-            (&account, Some(source_secret(&"bb".repeat(32)).to_string())),
-            ("shared-storage.repository-key", Some("aa".repeat(32))),
-        ],
-    );
-    let result = store.import_noland(&json!({"stateFile":path})).unwrap();
-    let id = result["providers"][0]["id"].as_str().unwrap();
-    assert_eq!(
-        store.provider_access(id, "test").unwrap().repository_key,
-        [0xbb; 32]
-    );
-}
-
-#[test]
-fn noland_v2_import_is_read_only_source_unchanged_storage_only_and_new_namespace() {
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, None);
-    let source_before = fs::read(&path).unwrap();
-    let account = dynamic_profile_account("source-profile");
-    source_document(
-        &vault,
-        vec![
-            (&account, Some(source_secret(&"bb".repeat(32)).to_string())),
-            ("shared-storage.repository-key", Some("aa".repeat(32))),
-            ("credentials.vast-api-key", Some("DO-NOT-COPY-VAST".into())),
-            ("ssh.password", Some("DO-NOT-COPY-SSH".into())),
-        ],
-    );
-    let source_vault_before = vault
-        .read(NOLAND_DOCUMENT_SERVICE, NOLAND_DOCUMENT_ACCOUNT)
-        .unwrap()
+    vault
+        .seed(
+            QUICKSAVE_VAULT_SERVICE,
+            REPOSITORY_KEY_ACCOUNT,
+            &"aa".repeat(32),
+        )
         .unwrap();
-    let result = store.import_noland(&json!({"stateFile":path})).unwrap();
+    assert_eq!(import_one(&store, b2_connection()), 1);
+    let result = store.sanitized().unwrap();
     let id = result["providers"][0]["id"].as_str().unwrap();
-    assert_eq!(result["providers"][0]["origin"], "noland");
+    assert_eq!(result["providers"][0]["origin"], "token");
     assert_eq!(result["providers"][0]["status"], "connecting");
     assert_eq!(result["providers"][0]["readOnly"], true);
     let access = store.provider_access(id, "read-imported").unwrap();
     assert!(access.read_only);
-    assert_eq!(
-        access.repository_key, [0xaa; 32],
-        "global No Land key has source precedence"
-    );
-    assert_eq!(fs::read(&path).unwrap(), source_before);
-    assert_eq!(
-        vault
-            .read(NOLAND_DOCUMENT_SERVICE, NOLAND_DOCUMENT_ACCOUNT)
-            .unwrap()
-            .unwrap()
-            .as_str(),
-        source_vault_before.as_str()
-    );
+    assert_eq!(access.repository_key, [0xcc; 32]);
     let log = vault.access_log().unwrap();
+    for read in log["reads"].as_array().unwrap() {
+        assert_eq!(read[0], QUICKSAVE_VAULT_SERVICE);
+    }
     for write in log["writes"].as_array().unwrap() {
         assert_eq!(write[0], QUICKSAVE_VAULT_SERVICE);
     }
     let state = fs::read_to_string(temp.path().join("workspace/state.json")).unwrap();
     for secret in [
-        "DO-NOT-COPY",
+        "import-key-id",
         "import-secret",
         &"aa".repeat(32),
-        &"bb".repeat(32),
+        &"cc".repeat(32),
     ] {
         assert!(!state.contains(secret));
-    }
-    for provider in store.document().unwrap().providers {
-        let secret = vault
-            .read(QUICKSAVE_VAULT_SERVICE, &provider.credential_ref)
-            .unwrap()
-            .unwrap();
-        assert!(!secret.contains("DO-NOT-COPY"));
     }
 }
 
 #[test]
 fn imported_write_authority_requires_separate_vault_grant_not_json_false() {
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, None);
-    let account = dynamic_profile_account("source-profile");
-    source_document(
-        &vault,
-        vec![(&account, Some(source_secret(&"cc".repeat(32)).to_string()))],
-    );
-    let result = store.import_noland(&json!({"stateFile":path})).unwrap();
-    let id = result["providers"][0]["id"].as_str().unwrap().to_owned();
+    let (_temp, _vault, store) = fixture();
+    assert_eq!(import_one(&store, b2_connection()), 1);
+    let id = store.document().unwrap().providers[0].id.clone();
     store
         .transaction(|document| {
             document.providers[0].read_only = false;
@@ -1150,120 +1060,6 @@ fn imported_write_authority_requires_separate_vault_grant_not_json_false() {
     let access = store.provider_access(&id, "native-granted-write").unwrap();
     assert!(!access.read_only);
     assert_eq!(access.repository_key, [0xcc; 32]);
-}
-
-#[test]
-fn tombstoned_profile_never_falls_back_to_raw_legacy_or_plaintext() {
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, Some(source_secret(&"dd".repeat(32))));
-    let account = dynamic_profile_account("source-profile");
-    source_document(&vault, vec![(&account, None)]);
-    vault
-        .seed(
-            NOLAND_STATE_SERVICE,
-            &account,
-            &source_secret(&"ee".repeat(32)).to_string(),
-        )
-        .unwrap();
-    assert!(store.import_noland(&json!({"stateFile":path})).is_err());
-    let log = vault.access_log().unwrap();
-    assert!(!log["reads"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|read| read[0] == NOLAND_STATE_SERVICE && read[1] == account));
-    assert_eq!(log["writes"], json!([]));
-}
-
-#[test]
-fn tombstoned_global_key_does_not_resurrect_plaintext_or_legacy_key() {
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, None);
-    let mut selected: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    selected["sharedStorageCredentials"]["repositoryKeyHex"] = json!("ff".repeat(32));
-    fs::write(&path, serde_json::to_vec(&selected).unwrap()).unwrap();
-    let account = dynamic_profile_account("source-profile");
-    source_document(
-        &vault,
-        vec![
-            (&account, Some(source_secret("").to_string())),
-            ("shared-storage.repository-key", None),
-        ],
-    );
-    vault
-        .seed(
-            NOLAND_STATE_SERVICE,
-            "shared-storage.repository-key",
-            &"ff".repeat(32),
-        )
-        .unwrap();
-    assert!(store.import_noland(&json!({"stateFile":path})).is_err());
-    let log = vault.access_log().unwrap();
-    assert!(!log["reads"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|read| read[0] == NOLAND_STATE_SERVICE && read[1] == "shared-storage.repository-key"));
-}
-
-#[test]
-fn absent_v2_entries_allow_only_read_only_legacy_lookup() {
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, None);
-    let account = dynamic_profile_account("source-profile");
-    vault
-        .seed(
-            NOLAND_STATE_SERVICE,
-            &account,
-            &source_secret(&"ab".repeat(32)).to_string(),
-        )
-        .unwrap();
-    let result = store.import_noland(&json!({"stateFile":path})).unwrap();
-    assert_eq!(result["providers"][0]["readOnly"], true);
-    assert!(vault.access_log().unwrap()["writes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|entry| entry[0] == QUICKSAVE_VAULT_SERVICE));
-}
-
-#[test]
-fn source_vault_denial_or_corruption_does_not_attempt_legacy_fallback() {
-    for denied in [true, false] {
-        let (temp, vault, store) = fixture();
-        let path = source_file(&temp, Some(source_secret(&"ab".repeat(32))));
-        if denied {
-            vault.deny_access(true).unwrap();
-        } else {
-            vault
-                .seed(
-                    NOLAND_DOCUMENT_SERVICE,
-                    NOLAND_DOCUMENT_ACCOUNT,
-                    "invalid-vault-document",
-                )
-                .unwrap();
-        }
-        assert!(store.import_noland(&json!({"stateFile":path})).is_err());
-        vault.deny_access(false).unwrap();
-        let log = vault.access_log().unwrap();
-        assert!(log["reads"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|entry| entry[0] == NOLAND_DOCUMENT_SERVICE));
-        assert_eq!(log["writes"], json!([]));
-    }
-}
-
-#[test]
-fn selected_source_symlink_is_rejected_before_any_vault_read() {
-    use std::os::unix::fs::symlink;
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, Some(source_secret(&"ab".repeat(32))));
-    let alias = temp.path().join("source-alias.json");
-    symlink(path, &alias).unwrap();
-    assert!(store.import_noland(&json!({"stateFile":alias})).is_err());
-    assert_eq!(vault.access_log().unwrap()["reads"], json!([]));
 }
 
 #[test]
@@ -2900,98 +2696,6 @@ fn oauth_generation_cas_rejects_parallel_old_refresh_and_disconnect_resurrection
 }
 
 #[test]
-fn automatic_noland_discovery_is_metadata_only_opaque_and_store_bound() {
-    let (temp, vault, store) = fixture();
-    let base = temp.path().join("known-data");
-    let directory = base.join(NOLAND_APP_IDENTIFIER);
-    fs::create_dir_all(&directory).unwrap();
-    // Deliberately invalid JSON: discovery must not parse or read its contents.
-    let path = directory.join("state.json");
-    fs::write(&path, b"SYNTHETIC-PRIVATE-NOT-JSON").unwrap();
-    vault.deny_access(true).unwrap();
-    let found = store
-        .discover_noland_sources_in(&KnownDataDirs { bases: vec![base] })
-        .unwrap();
-    assert_eq!(found["hasData"], true);
-    assert_eq!(found["requiresChoice"], false);
-    let id = found["selectedSourceId"].as_str().unwrap();
-    assert_ne!(id, path.to_str().unwrap());
-    assert!(!found.to_string().contains(temp.path().to_str().unwrap()));
-    let proof = store.noland_source_proof(id).unwrap();
-    assert_eq!(proof.state_file(), path);
-    let scope = store.noland_import_source_scope(id).unwrap();
-    assert_eq!(scope["_approvedPaths"][0]["kind"], "file");
-    assert!(store.import_noland(&json!({"sourceId":id})).is_err());
-    assert_eq!(vault.access_log().unwrap()["reads"], json!([]));
-    assert_eq!(vault.access_log().unwrap()["writes"], json!([]));
-    fs::write(&path, b"SYNTHETIC-REPLACEMENT").unwrap();
-    assert!(proof.approved_path_handoff().is_err());
-    assert!(store.noland_source_proof(id).is_err());
-}
-
-#[test]
-fn automatic_noland_discovery_none_multiple_symlinks_and_unsafe_modes_never_fake_import_success() {
-    use std::os::unix::fs::{symlink, PermissionsExt};
-    let (temp, vault, store) = fixture();
-    let first = temp.path().join("known-local");
-    let second = temp.path().join("known-roaming");
-    let dirs = KnownDataDirs {
-        bases: vec![first.clone(), second.clone()],
-    };
-    let none = store.discover_noland_sources_in(&dirs).unwrap();
-    assert_eq!(none["hasData"], false);
-    assert!(none["error"].as_str().is_some());
-    for base in [&first, &second] {
-        fs::create_dir_all(base.join(NOLAND_APP_IDENTIFIER)).unwrap();
-        fs::write(base.join(NOLAND_APP_IDENTIFIER).join("state.json"), b"{}").unwrap();
-    }
-    let multiple = store.discover_noland_sources_in(&dirs).unwrap();
-    assert_eq!(multiple["candidates"].as_array().unwrap().len(), 2);
-    assert_eq!(multiple["requiresChoice"], true);
-    assert!(multiple["selectedSourceId"].is_null());
-    let target = first.join(NOLAND_APP_IDENTIFIER).join("state.json");
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o666)).unwrap();
-    let second_path = second.join(NOLAND_APP_IDENTIFIER).join("state.json");
-    fs::remove_file(&second_path).unwrap();
-    symlink(&target, &second_path).unwrap();
-    let rejected = store.discover_noland_sources_in(&dirs).unwrap();
-    assert_eq!(rejected["hasData"], false);
-    assert_eq!(rejected["rejectedCandidates"], 2);
-    assert!(store.import_noland(&json!({"sourceId":target})).is_err());
-    assert!(store.sanitized().unwrap()["providers"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    assert_eq!(vault.access_log().unwrap()["reads"], json!([]));
-}
-
-#[test]
-fn discovered_noland_source_import_remains_read_only_and_source_is_unchanged() {
-    let (temp, vault, store) = fixture();
-    let original = source_file(&temp, Some(source_secret(&"73".repeat(32))));
-    let base = temp.path().join("known-data");
-    let directory = base.join(NOLAND_APP_IDENTIFIER);
-    fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("state.json");
-    fs::copy(original, &path).unwrap();
-    let before = fs::read(&path).unwrap();
-    let found = store
-        .discover_noland_sources_in(&KnownDataDirs { bases: vec![base] })
-        .unwrap();
-    let id = found["selectedSourceId"].as_str().unwrap();
-    let scope = store.noland_import_source_scope(id).unwrap();
-    let imported = store.import_noland(&scope).unwrap();
-    assert_eq!(imported["providers"][0]["readOnly"], true);
-    assert_eq!(imported["providers"][0]["status"], "connecting");
-    assert_eq!(fs::read(&path).unwrap(), before);
-    assert!(vault.access_log().unwrap()["writes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|entry| entry[0] == QUICKSAVE_VAULT_SERVICE));
-}
-
-#[test]
 fn recovery_export_is_private_external_create_new_and_never_returns_key_material() {
     let (temp, _vault, store) = fixture();
     let id = connected(&store);
@@ -3041,7 +2745,7 @@ fn recovery_export_is_private_external_create_new_and_never_returns_key_material
             parent_identity: source_root.identity().unwrap(),
         })
         .is_err());
-    let noland = temp.path().join(NOLAND_APP_IDENTIFIER);
+    let noland = temp.path().join("com.noland.connect");
     fs::create_dir(&noland).unwrap();
     let noland_root = quicksave_platform::SafeRoot::open(&noland).unwrap();
     assert!(store
@@ -3208,26 +2912,23 @@ fn oauth_refresh_missing_token_preserves_previous_rotation_and_rejects_empty_tok
 }
 
 #[test]
-fn oauth_refresh_imported_profile_never_updates_source_or_grants_cloud_writes() {
+fn oauth_refresh_token_profile_only_updates_quicksave_without_granting_writes() {
     let (temp, vault, store) = fixture();
-    let path = source_file(&temp, None);
-    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["sharedStorageProfiles"][0]["provider"] = json!("google_drive");
-    state["sharedStorageProfiles"][0]["providerLabel"] = json!("Google Drive");
-    state["sharedStorageProfiles"][0]["bucket"] = Value::Null;
-    fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-    let account = dynamic_profile_account("source-profile");
-    source_document(&vault, vec![(&account, Some(json!({
-        "credentials":oauth_credentials("PRIVATE-SOURCE-ACCESS",Some("PRIVATE-SOURCE-REFRESH")),
-        "providerFields":{"client_id":"source-client","client_secret":"PRIVATE-SOURCE-CLIENT-SECRET"},
-        "repositoryKeyHex":"ca".repeat(32),
-    }).to_string()))]);
-    let before_source_file = fs::read(&path).unwrap();
-    let before_source_vault = vault
-        .read(NOLAND_DOCUMENT_SERVICE, NOLAND_DOCUMENT_ACCOUNT)
-        .unwrap()
-        .unwrap();
-    let dashboard = store.import_noland(&json!({"stateFile":path})).unwrap();
+    let mut connection = b2_connection();
+    connection.provider = "google_drive".into();
+    connection.bucket = None;
+    connection.credentials =
+        oauth_credentials("PRIVATE-SOURCE-ACCESS", Some("PRIVATE-SOURCE-REFRESH"));
+    connection.fields = BTreeMap::from([
+        ("client_id".into(), "source-client".into()),
+        (
+            "client_secret".into(),
+            "PRIVATE-SOURCE-CLIENT-SECRET".into(),
+        ),
+    ]);
+    connection.repository_key_hex = "ca".repeat(32);
+    assert_eq!(import_one(&store, connection), 1);
+    let dashboard = store.sanitized().unwrap();
     let id = dashboard["providers"][0]["id"].as_str().unwrap();
     tracked(&store, id);
     let before_document = store.document().unwrap();
@@ -3256,15 +2957,6 @@ fn oauth_refresh_imported_profile_never_updates_source_or_grants_cloud_writes() 
         .session
         .to_string()
         .contains("PRIVATE-IMPORT-ROTATED-REFRESH"));
-    assert_eq!(fs::read(path).unwrap(), before_source_file);
-    assert_eq!(
-        vault
-            .read(NOLAND_DOCUMENT_SERVICE, NOLAND_DOCUMENT_ACCOUNT)
-            .unwrap()
-            .unwrap()
-            .as_str(),
-        before_source_vault.as_str()
-    );
     assert!(vault.access_log().unwrap()["writes"]
         .as_array()
         .unwrap()
@@ -3549,128 +3241,6 @@ fn provider_definition_field_types_match_native_ui_normalization_contract() {
 }
 
 #[test]
-fn import_handoff_matches_native_ids_and_platform_snake_case_stamp() {
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, Some(source_secret(&"ab".repeat(32))));
-    let handoff = import_file_handoff(&path);
-    assert!(handoff["identity"]["fileId"].is_array());
-    assert!(handoff["parentIdentity"]["fileId"].is_array());
-    assert!(handoff["stamp"]["file_id"].is_array());
-    assert!(handoff["stamp"].get("fileId").is_none());
-    let result = store
-        .import_noland(&json!({
-            "stateFile":path,"_approvedPaths":[handoff],
-        }))
-        .unwrap();
-    assert_eq!(result["providers"][0]["origin"], "noland");
-    assert_eq!(result["providers"][0]["readOnly"], true);
-    assert!(!vault.access_log().unwrap()["reads"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
-fn import_rejects_replaced_approved_file_before_read_parse_or_any_vault_operation() {
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, Some(source_secret(&"ab".repeat(32))));
-    let handoff = import_file_handoff(&path);
-    let before_workspace = fs::read(temp.path().join("workspace/state.json")).unwrap();
-    // Keep the old inode alive under another name so the replacement cannot
-    // happen to reuse its ID. The new bytes must never reach the JSON parser.
-    fs::rename(&path, temp.path().join("old-approved-state.json")).unwrap();
-    let replacement = b"NOT-JSON: UNAPPROVED REPLACEMENT MUST NOT BE READ OR PARSED";
-    fs::write(&path, replacement).unwrap();
-    let error = store
-        .import_noland(&json!({
-            "stateFile":path,"_approvedPaths":[handoff],
-        }))
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("native-approved No Land state file identity or contents changed"));
-    assert!(!error.to_string().contains("invalid storage projection"));
-    assert_eq!(vault.access_log().unwrap()["reads"], json!([]));
-    assert_eq!(vault.access_log().unwrap()["writes"], json!([]));
-    assert_eq!(
-        fs::read(temp.path().join("workspace/state.json")).unwrap(),
-        before_workspace
-    );
-    assert_eq!(fs::read(path).unwrap(), replacement);
-}
-
-#[test]
-fn import_rejects_replaced_parent_even_when_file_id_and_full_stamp_are_unchanged() {
-    let (temp, vault, store) = fixture();
-    let source = source_file(&temp, Some(source_secret(&"ab".repeat(32))));
-    let first_parent = temp.path().join("approved-source");
-    let replacement_parent = temp.path().join("replacement-source");
-    fs::create_dir(&first_parent).unwrap();
-    fs::create_dir(&replacement_parent).unwrap();
-    let path = first_parent.join("state.json");
-    fs::rename(source, &path).unwrap();
-    // Establish both links before approval; changing only directory names later
-    // does not change the regular file's native ID, mtime, length, or ctime.
-    fs::hard_link(&path, replacement_parent.join("state.json")).unwrap();
-    let handoff = import_file_handoff(&path);
-    let expected: quicksave_platform::FileStamp =
-        serde_json::from_value(handoff["stamp"].clone()).unwrap();
-    fs::rename(&first_parent, temp.path().join("retired-source")).unwrap();
-    fs::rename(&replacement_parent, &first_parent).unwrap();
-    let new_parent = quicksave_platform::SafeRoot::open(&first_parent).unwrap();
-    let (_file, observed) = new_parent.read_file("state.json").unwrap();
-    assert_eq!(
-        observed, expected,
-        "this test isolates the parent-ID handoff, not file replacement"
-    );
-    let error = store
-        .import_noland(&json!({
-            "stateFile":path,"_approvedPaths":[handoff],
-        }))
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("native-approved No Land state parent identity changed"));
-    assert_eq!(vault.access_log().unwrap()["reads"], json!([]));
-    assert_eq!(vault.access_log().unwrap()["writes"], json!([]));
-}
-
-#[test]
-fn import_present_handoff_never_falls_back_for_missing_malformed_or_ambiguous_proofs() {
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, Some(source_secret(&"ab".repeat(32))));
-    let handoff = import_file_handoff(&path);
-    let mut other_path = handoff.clone();
-    other_path["path"] = json!(temp.path().join("another-source.json"));
-    let mut wrong_kind = handoff.clone();
-    wrong_kind["kind"] = json!("directory");
-    let mut missing_stamp = handoff.clone();
-    missing_stamp.as_object_mut().unwrap().remove("stamp");
-    let mut wrong_stamp = handoff.clone();
-    wrong_stamp["stamp"]["size"] = json!(handoff["stamp"]["size"].as_u64().unwrap() + 1);
-    let mut wrong_identity = handoff.clone();
-    wrong_identity["identity"]["fileId"] = json!([0, 0]);
-    for proof in [
-        Value::Null,
-        json!({}),
-        json!([]),
-        json!([other_path]),
-        json!([wrong_kind]),
-        json!([missing_stamp]),
-        json!([wrong_stamp]),
-        json!([wrong_identity]),
-        json!([handoff.clone(), handoff]),
-    ] {
-        assert!(store
-            .import_noland(&json!({"stateFile":path,"_approvedPaths":proof}))
-            .is_err());
-        assert_eq!(vault.access_log().unwrap()["reads"], json!([]));
-        assert_eq!(vault.access_log().unwrap()["writes"], json!([]));
-    }
-    assert!(store.document().unwrap().providers.is_empty());
-}
-
-#[test]
 fn manual_provider_public_scope_names_destinations_without_copying_credentials() {
     let (temp, _vault, store) = fixture();
     let cases = [
@@ -3740,22 +3310,20 @@ fn manual_provider_public_scope_names_destinations_without_copying_credentials()
 
 #[test]
 fn imported_custom_endpoint_is_publicly_bound_without_storage_or_app_secrets() {
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, None);
-    let mut selected: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    selected["sharedStorageProfiles"][0]["provider"] = json!("generic_s3");
-    selected["sharedStorageProfiles"][0]["providerLabel"] = json!("Generic S3");
-    fs::write(&path, serde_json::to_vec(&selected).unwrap()).unwrap();
-    let account = dynamic_profile_account("source-profile");
-    source_document(&vault, vec![(&account, Some(json!({
-        "credentials":{"type":"s3","value":{"access_key_id":"PRIVATE-IMPORTED-SCOPE-KEY","secret_access_key":"PRIVATE-IMPORTED-SCOPE-SECRET","session_token":null}},
-        "providerFields":{"endpoint":"https://imported-storage.example.invalid","region":"imported-region"},
-        "repositoryKeyHex":"de".repeat(32),
-    }).to_string()))]);
-    let handoff = import_file_handoff(&path);
-    let result = store
-        .import_noland(&json!({"stateFile":path,"_approvedPaths":[handoff]}))
-        .unwrap();
+    let (temp, _vault, store) = fixture();
+    let mut connection = b2_connection();
+    connection.provider = "generic_s3".into();
+    connection.credentials = json!({"type":"s3","value":{"access_key_id":"PRIVATE-IMPORTED-SCOPE-KEY","secret_access_key":"PRIVATE-IMPORTED-SCOPE-SECRET","session_token":null}});
+    connection.fields = BTreeMap::from([
+        (
+            "endpoint".into(),
+            "https://imported-storage.example.invalid".into(),
+        ),
+        ("region".into(), "imported-region".into()),
+    ]);
+    connection.repository_key_hex = "de".repeat(32);
+    assert_eq!(import_one(&store, connection), 1);
+    let result = store.sanitized().unwrap();
     let id = result["providers"][0]["id"].as_str().unwrap();
     let record = store.document().unwrap().providers.remove(0);
     assert_eq!(
@@ -3912,21 +3480,9 @@ fn public_scope_projection_excludes_secret_fields_and_bounds_destination_values(
 }
 
 #[test]
-fn disconnected_noland_profile_reimports_as_fresh_readonly_identity_without_old_grants() {
+fn disconnected_token_profile_reimports_as_fresh_readonly_identity_without_old_grants() {
     let (temp, vault, store) = fixture();
-    let path = source_file(&temp, None);
-    let account = dynamic_profile_account("source-profile");
-    source_document(
-        &vault,
-        vec![
-            (&account, Some(source_secret(&"bb".repeat(32)).to_string())),
-            ("shared-storage.repository-key", Some("aa".repeat(32))),
-        ],
-    );
-    let input = json!({
-        "stateFile":path,"profileIds":["source-profile"],"_approvedPaths":[import_file_handoff(&path)],
-    });
-    store.import_noland(&input).unwrap();
+    assert_eq!(import_one(&store, b2_connection()), 1);
     let first_id = store.document().unwrap().providers[0].id.clone();
     store.grant_provider_writes(&first_id).unwrap();
     store
@@ -3969,7 +3525,7 @@ fn disconnected_noland_profile_reimports_as_fresh_readonly_identity_without_old_
         .unwrap()
         .is_none());
 
-    store.import_noland(&input).unwrap();
+    assert_eq!(import_one(&store, b2_connection()), 1);
     let after = store.document().unwrap();
     assert_eq!(after.providers.len(), 2);
     assert_eq!(after.providers[0].id, first_id);
@@ -3982,7 +3538,10 @@ fn disconnected_noland_profile_reimports_as_fresh_readonly_identity_without_old_
     assert_ne!(fresh.id, first_id);
     assert_ne!(fresh.credential_ref, old_record.credential_ref);
     assert_ne!(fresh.repository_key_ref, old_record.repository_key_ref);
-    assert_eq!(fresh.source_profile_id.as_deref(), Some("source-profile"));
+    assert_eq!(
+        fresh.source_profile_id,
+        Some(connection_token::portable_id("source-profile"))
+    );
     assert_eq!(fresh.status, "connecting");
     assert!(fresh.read_only);
     assert!(
@@ -4030,7 +3589,7 @@ fn disconnected_noland_profile_reimports_as_fresh_readonly_identity_without_old_
         .as_array()
         .unwrap()
         .len();
-    assert!(store.import_noland(&input).is_err());
+    assert_eq!(import_one(&store, b2_connection()), 0);
     assert_eq!(
         fs::read(temp.path().join("workspace/state.json")).unwrap(),
         before
@@ -4043,7 +3602,7 @@ fn disconnected_noland_profile_reimports_as_fresh_readonly_identity_without_old_
         writes
     );
     store.disconnect_provider(&fresh.id).unwrap();
-    store.import_noland(&input).unwrap();
+    assert_eq!(import_one(&store, b2_connection()), 1);
     let third = store.document().unwrap();
     assert_eq!(third.providers.len(), 3);
     assert!(third.providers[..2]
@@ -4072,17 +3631,10 @@ fn disconnected_noland_profile_reimports_as_fresh_readonly_identity_without_old_
 }
 
 #[test]
-fn connecting_connected_and_error_noland_profiles_reject_duplicate_import_without_replacement() {
+fn connecting_connected_and_error_token_profiles_skip_duplicate_import_without_replacement() {
     for status in ["connecting", "connected", "error"] {
         let (temp, vault, store) = fixture();
-        let path = source_file(&temp, None);
-        let account = dynamic_profile_account("source-profile");
-        source_document(
-            &vault,
-            vec![(&account, Some(source_secret(&"ab".repeat(32)).to_string()))],
-        );
-        let input = json!({"stateFile":path,"_approvedPaths":[import_file_handoff(&path)]});
-        store.import_noland(&input).unwrap();
+        assert_eq!(import_one(&store, b2_connection()), 1);
         let id = store.document().unwrap().providers[0].id.clone();
         if status != "connecting" {
             let healthy = status == "connected";
@@ -4107,8 +3659,7 @@ fn connecting_connected_and_error_noland_profiles_reject_duplicate_import_withou
             .as_array()
             .unwrap()
             .len();
-        let error = store.import_noland(&input).unwrap_err();
-        assert!(error.to_string().contains("explicitly disconnect"));
+        assert_eq!(import_one(&store, b2_connection()), 0);
         assert_eq!(store.document().unwrap().providers.len(), 1);
         assert_eq!(
             fs::read(temp.path().join("workspace/state.json")).unwrap(),
@@ -4134,14 +3685,8 @@ fn connecting_connected_and_error_noland_profiles_reject_duplicate_import_withou
 
 #[test]
 fn imported_error_profile_health_retry_uses_only_retained_quicksave_credentials() {
-    let (temp, vault, store) = fixture();
-    let path = source_file(&temp, None);
-    let account = dynamic_profile_account("source-profile");
-    source_document(
-        &vault,
-        vec![(&account, Some(source_secret(&"ab".repeat(32)).to_string()))],
-    );
-    store.import_noland(&json!({"stateFile":path})).unwrap();
+    let (_temp, vault, store) = fixture();
+    assert_eq!(import_one(&store, b2_connection()), 1);
     let id = store.document().unwrap().providers[0].id.clone();
     store
         .record_provider_health(&id, &json!({"canList":false,"repositoryAccessible":false}))
