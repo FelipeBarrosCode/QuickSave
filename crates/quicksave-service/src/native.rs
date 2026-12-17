@@ -1856,6 +1856,12 @@ impl TrackingAdapter {
     }
 }
 impl ServiceTracking for TrackingAdapter {
+    #[cfg(all(test, target_os = "linux"))]
+    fn open_for_explicit_scans(&self) -> Result<quicksave_tracking::StartupAdmission> {
+        let (_, admission) = self.open_startup_tracker(&|_, _| {}, &mut |_, _, _| {})?;
+        Ok(admission)
+    }
+
     #[cfg(unix)]
     fn release_failed_upload(&self, work: &str, generation: u64) -> Result<()> {
         self.tracker()?.release_failed_upload(work, generation)

@@ -359,6 +359,10 @@ async fn linux_steam_shortcut_stays_one_app_when_installation_and_runtime_are_ad
     )?;
 
     let service = f.open().await?;
+    // Compare the two explicitly approved revisions. Background reconciliation
+    // can otherwise observe the old grant after policy replacement but before
+    // the new discovery result arrives, leaving a paused authorization.
+    let _admission = service.tracking.open_for_explicit_scans()?;
     let bases = [
         f.home.join(".local/share/applications"),
         f.home.join(".local/share"),
@@ -377,7 +381,9 @@ async fn linux_steam_shortcut_stays_one_app_when_installation_and_runtime_are_ad
     );
 
     let expanded = enable_app_tracking(&service, &bases).await?;
-    let inventory = verified_inventory(&service).await?;
+    let inventory = verified_inventory(&service)
+        .await
+        .with_context(|| format!("Steam policy expansion: {expanded}"))?;
     let sources = inventory["software"]
         .as_array()
         .context("missing tracked sources")?;
