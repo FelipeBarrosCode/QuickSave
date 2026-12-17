@@ -2163,6 +2163,10 @@ fn root_timestamp_changes_cannot_be_marked_clean_even_when_file_bytes_are_unchan
     h.tracker
         .accept_capture_receipt(work["workId"].as_str().unwrap(), Arc::new(receipt))
         .unwrap();
+    // Let the real FSEvents notification arrive before completion starts
+    // its scan. Mid-scan invalidation correctly prevents baseline publication.
+    #[cfg(target_os = "macos")]
+    let delivered = h.root_delivery(&id);
     fs::File::open(&root)
         .unwrap()
         .set_times(
@@ -2171,6 +2175,8 @@ fn root_timestamp_changes_cannot_be_marked_clean_even_when_file_bytes_are_unchan
             ),
         )
         .unwrap();
+    #[cfg(target_os = "macos")]
+    delivered();
     // No injected notify hint: the actual root stamp must discover this itself.
     let result = h.finish(&work, true);
     assert_eq!(result["software"]["dirty"], true);
