@@ -22,6 +22,8 @@ fn preview() -> NativeRestorePreview {
         entries: Vec::new(),
         tombstones: Vec::new(),
         root_mappings: BTreeMap::new(),
+        placements: BTreeMap::new(),
+        file_destination: None,
         root_layout: None,
         entire_manifest: true,
         source_full_scope: false,

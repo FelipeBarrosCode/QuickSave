@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod native_layout;
 pub mod native_scope;
 pub mod operations;
+pub mod path_reconciliation;
 pub mod paths;
 pub mod persistence;
 pub mod policy;

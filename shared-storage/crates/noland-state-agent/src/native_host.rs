@@ -618,7 +618,7 @@ impl StateAgent {
         }
         if selection.software_instance_id.is_some() {
             if manifest.environment["quicksave_native_root_layouts"]
-                != self.native_selection_layouts(&manifest.app.app_id, &selection)?
+                != self.native_selection_layouts(&manifest.app.app_id, &selection, None)?
             {
                 return Err(StateError::Conflict(
                     "prepared native root-layout descriptor differs from actual held roots".into(),
@@ -1027,6 +1027,7 @@ impl StateAgent {
         &self,
         app: &AppId,
         selection: &NativeSelection,
+        capture: Option<&mut noland_state_core::BundleManifest>,
     ) -> Result<serde_json::Value> {
         let instance = selection.software_instance_id.as_deref().ok_or_else(|| {
             StateError::Invalid("native root layouts require a software instance".into())
@@ -1036,16 +1037,51 @@ impl StateAgent {
                 .map(|key| key.logical_root.as_str())
                 .collect::<BTreeSet<_>>()
         });
-        root_layouts_from_pins(
-            app,
-            instance,
-            &self.native_capture_root_pins(app)?,
-            if selection.coverage == NativeCoverage::FullApprovedScope {
-                None
-            } else {
-                selected.as_ref()
-            },
-        )
+        let pins = self.native_capture_root_pins(app)?;
+        let filter = if selection.coverage == NativeCoverage::FullApprovedScope {
+            None
+        } else {
+            selected.as_ref()
+        };
+        let layout = root_layouts_from_pins(app, instance, &pins, filter)?;
+        if let Some(manifest) = capture {
+            self.restore_anchors.record(
+                manifest,
+                pins.iter()
+                    .filter(|pin| {
+                        pin.directory
+                            && filter
+                                .is_none_or(|tokens| tokens.contains(pin.logical_root.as_str()))
+                    })
+                    .map(|pin| {
+                        (
+                            pin.logical_root.as_str(),
+                            pin.path.as_path(),
+                            pin.role.as_str(),
+                        )
+                    }),
+            )?;
+        }
+        Ok(layout)
+    }
+
+    pub fn restore_path_knowledge(
+        &self,
+        app: &AppId,
+    ) -> Result<noland_state_core::path_reconciliation::PathKnowledge> {
+        use noland_state_core::path_reconciliation::{Evidence, PathKnowledge};
+        let mut knowledge = PathKnowledge::default();
+        let bindings = self.native_bindings.lock();
+        for root in bindings.apps.get(app).into_iter().flatten() {
+            if root.directory && root.allowed_files.is_none() {
+                knowledge.observe(
+                    &root.logical.as_token(),
+                    root.path.clone(),
+                    Evidence::Observed,
+                )?;
+            }
+        }
+        Ok(knowledge)
     }
 
     pub fn native_approved_roots(&self, app: &AppId) -> Result<Vec<PathBuf>> {

@@ -8,6 +8,7 @@ use noland_restore::{
     NativeConflictMode, NativeExpectedGate, NativeObjectId, NativeRestoreControl,
     NativeRestorePreview, NativeRestoreRecoveryReport,
 };
+#[cfg(test)]
 use noland_state_core::RestoreMode;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -224,24 +225,47 @@ impl NativeEngine {
             selected.as_ref(),
             crate::restore_preview::apply_omissions(&selection)?,
         )?;
-        let layout =
-            noland_state_core::native_layout::native_restore_layout(&payload, &destination)
-                .map_err(source_error)?;
-        let roots = noland_state_core::native_layout::logical_root_map(&layout.roots)
-            .map_err(source_error)?;
-        let preview = NativeRestorePreview::prepare_for_mode(
+        use noland_state_core::path_reconciliation::{Evidence, PathKnowledge};
+        let mut knowledge = PathKnowledge::default();
+        {
+            let software = self
+                .inner
+                .software
+                .lock()
+                .map_err(|_| anyhow::anyhow!("native registration lock poisoned"))?;
+            let instance = payload.environment["quicksave_native_root_layouts"]
+                ["software_instance_id"]
+                .as_str();
+            for binding in software.values().filter(|binding| {
+                binding.app == payload.app.app_id && Some(binding.instance.as_str()) == instance
+            }) {
+                for root in &binding.roots {
+                    if root.spec.allowed_files.is_none() {
+                        knowledge
+                            .observe(
+                                &root.spec.logical,
+                                root.spec.path.clone(),
+                                Evidence::Observed,
+                            )
+                            .map_err(source_error)?;
+                    }
+                }
+            }
+        }
+        let (preview, remember) = crate::restore_preview::reconcile(
             job_id,
             &payload,
-            &roots,
             &destination,
             NativeObjectId {
                 device: identity.device,
                 file_id: identity.file_id,
             },
             mode,
-            RestoreMode::CompleteApplication,
-        )
-        .map_err(source_error)?;
+            &self.inner.restore_anchors,
+            knowledge,
+            &selection,
+            &private.master,
+        )?;
         let id = Uuid::new_v4();
         let (digest, metadata_bytes) = preview.digest_and_size().map_err(source_error)?;
         drop(digest);
@@ -256,6 +280,7 @@ impl NativeEngine {
             created: Instant::now(),
         });
         let mut result = scope(id, &frozen)?;
+        result["_rememberPlacements"] = remember;
         let page = preview_page(id, &frozen.preview, 0, 200)?;
         let summary = result["summary"].clone();
         for (key, value) in summary

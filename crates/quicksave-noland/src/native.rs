@@ -363,6 +363,9 @@ pub struct NativeEngine {
 }
 
 impl NativeEngine {
+    pub fn cache_placements(&self, hints: Option<&Value>) {
+        *self.agent.placement_cache.lock() = hints.cloned();
+    }
     pub fn open(data_dir: &Path, home: &Path) -> Result<Self> {
         ensure!(
             data_dir.is_absolute() && home.is_absolute(),
@@ -437,7 +440,8 @@ impl NativeEngine {
             native_host: true,
             capture_exclusions: vec![data_dir.to_path_buf()],
         };
-        let agent = StateAgent::boot(config).map_err(public_source_error)?;
+        let mut agent = StateAgent::boot(config).map_err(public_source_error)?;
+        agent.restore_anchors = crate::restore_preview::session_anchors(home);
         ensure!(
             data.identity()? == data_identity
                 && private_root.identity()? == private_identity
