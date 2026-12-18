@@ -1583,7 +1583,8 @@ async fn run_backup_inner(
         });
         if selection.software_instance_id.is_some() {
             manifest.environment["quicksave_native_root_layouts"] =
-                agent.native_selection_layouts(app_id, selection)?;
+                agent.native_selection_layouts(app_id, selection, Some(&mut manifest))?;
+            agent.capture_placements(&mut manifest, master)?;
         }
     }
     crate::native_capture::bind_manifest_history(agent, op_id, &mut manifest)?;

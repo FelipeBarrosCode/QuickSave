@@ -1714,6 +1714,27 @@ describe('provider-based restore and frozen deletion', () => {
     expect(calls.filter((call) => call.command === 'workspace_execute').map((call) => call.args))
       .toEqual([{ ticketId: 'ticket-preview_restore' }, { ticketId: 'ticket-download' }])
   })
+  it('reviews corrected paths and sends only the frozen preview on download', async () => {
+    nativeRestorePreview = {
+      ...restorePreview, rootChanges: [{ destinationRelative: 'Moved/Saves', action: 'create' }],
+      fileDestination: 'Moved/Saves/slot-2.sav',
+    }
+    await restore()
+    fireEvent.click(screen.getByText('Restore options'))
+    fireEvent.change(screen.getByLabelText(/Save or settings subfolder/), { target: { value: 'Moved/Saves' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Browse individual files' }))
+    fireEvent.change(screen.getByLabelText(/New path within/), { target: { value: 'slot-2.sav' } })
+    fireEvent.click(await screen.findByRole('checkbox', { name: `Select ${files[0].path}` }))
+    vi.mocked(open).mockResolvedValueOnce(paths.destination)
+    fireEvent.click(screen.getByRole('button', { name: 'Download selected (1)' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Review restore' })
+    expect(preparations()[0].args.params).toMatchObject({ restoreSubfolder: 'Moved/Saves', restoreFilePath: 'slot-2.sav' })
+    expect(within(dialog).getByText('Create on restore')).toBeTruthy()
+    expect(within(dialog).getByText('Restore file as: Moved/Saves/slot-2.sav')).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Restore files' }))
+    await waitFor(() => expect(preparations()).toHaveLength(2))
+    expect(preparations()[1].args.params).toEqual({ restorePreviewId: restorePreview.previewId, overwriteAcknowledgement: false })
+  })
   it('restores an affected app through native preview independently of the local scan', async () => {
     mockPartialSavedIndexCheck()
     await restore()

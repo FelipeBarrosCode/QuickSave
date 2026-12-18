@@ -26,6 +26,8 @@ mod unix;
 mod windows;
 
 mod directories;
+#[cfg(windows)]
+pub use directories::known_folder;
 
 /// Includes ctime/change-time as well as length and mtime, so replacing a file
 /// or modifying it and restoring its mtime does not pass normal revalidation.

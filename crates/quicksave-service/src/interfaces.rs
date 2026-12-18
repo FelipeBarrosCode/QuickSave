@@ -22,6 +22,9 @@ pub struct FastStoreProbe {
 /// Provider references and tracking records are private to the service.
 pub trait ServiceStore: Send + Sync + 'static {
     fn snapshot(&self) -> Result<Value>;
+    fn remember_placement(&self, _key: &str, _relative: &str) -> Result<()> {
+        anyhow::bail!("Restore placement memory unavailable")
+    }
     fn provider_types(&self) -> Value;
     fn allows_live_provider_connections(&self) -> bool {
         true
@@ -105,6 +108,7 @@ pub trait ServiceStore: Send + Sync + 'static {
 /// A submission error must mean definitive admission failure. Ambiguous
 /// acceptance must return an operation ID with a retained native journal.
 pub trait ServiceEngine: Send + Sync + 'static {
+    fn cache_placements(&self, _hints: Option<&Value>) {}
     #[cfg(unix)]
     fn register_group_child(
         &self,

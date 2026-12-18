@@ -6,7 +6,9 @@
 //! source application state, production provider, or repository key by itself.
 use crate::restore_preview::{needs_ack, summary, PREVIEW_TTL};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -16,8 +18,11 @@ use noland_restore::{
     NativeRestoreControl, NativeRestorePreview,
 };
 use noland_state_agent::{native_host::NativeFileKey, StateAgent};
+#[cfg(test)]
 use noland_state_core::native_layout::{logical_root_map, native_restore_layout};
-use noland_state_core::{BundleManifest, RestoreMode, StateError};
+#[cfg(test)]
+use noland_state_core::RestoreMode;
+use noland_state_core::{BundleManifest, StateError};
 use quicksave_platform::SafeRoot;
 use quicksave_state::ProviderAccess;
 use serde::{Deserialize, Serialize};
@@ -293,6 +298,7 @@ impl NativeRestoreController {
         })
     }
 
+    #[cfg(test)]
     pub fn preview(
         &self,
         job_id: Uuid,
@@ -545,7 +551,27 @@ impl super::NativeEngine {
             crate::restore_preview::apply_omissions(&selection)?,
         )
         .map_err(source_error)?;
-        let preview = controller.preview(
+        let instance =
+            manifest.environment["quicksave_native_root_layouts"]["software_instance_id"].as_str();
+        let same_instance = {
+            let registered = self
+                .software
+                .lock()
+                .map_err(|_| anyhow::anyhow!("native registration lock poisoned"))?;
+            let mut matches = registered.values().filter(|b| b.app == manifest.app.app_id);
+            matches
+                .next()
+                .is_some_and(|b| Some(b.instance.as_str()) == instance)
+                && matches.next().is_none()
+        };
+        let knowledge = if same_instance {
+            self.agent
+                .restore_path_knowledge(&manifest.app.app_id)
+                .map_err(source_error)?
+        } else {
+            Default::default()
+        };
+        let (preview, remember) = crate::restore_preview::reconcile(
             job_id,
             &manifest,
             &destination,
@@ -554,6 +580,10 @@ impl super::NativeEngine {
                 file_id: native_identity.file_id,
             },
             mode,
+            &self.agent.restore_anchors,
+            knowledge,
+            &selection,
+            &private.master,
         )?;
         // The provider identity is frozen too; credentials themselves are not
         // retained in previews or written to the durable recovery plan.
@@ -583,6 +613,7 @@ impl super::NativeEngine {
         let summary = &scope.summary;
         Ok(json!({
             "previewId":scope.preview_id,"operationId":job_id,
+            "_rememberPlacements":remember,
             "fileCount":summary["fileCount"],"logicalBytes":summary["logicalBytes"],
             "tombstoneCount":summary["tombstoneCount"],"removalCount":summary["removalCount"],
             "conflictCount":summary["conflictCount"],"replacementCount":summary["replacementCount"],
@@ -592,6 +623,7 @@ impl super::NativeEngine {
             "rootMappingFingerprint":summary["rootMappingFingerprint"],
             "reconstruction":summary["reconstruction"],"readiness":summary["readiness"],
             "rootChanges":summary["rootChanges"],"sourcePlatform":summary["sourcePlatform"],
+            "fileDestination":summary["fileDestination"],
             "platformCompatible":summary["platformCompatible"],
             "requiresOverwriteAcknowledgement":scope.requires_overwrite_acknowledgement,
             "roots":[{"id":format!("restore-destination-{}",scope.preview_id),"path":destination}],
@@ -1428,6 +1460,73 @@ mod recovery_tests {
                 approved.control,
             ))
         }
+    }
+
+    #[test]
+    fn confirmed_paths_travel_in_subsequent_captures_without_device_identity() -> Result<()> {
+        use noland_state_core::{
+            native_layout::native_logical_root,
+            path_reconciliation::{Anchor, Anchors},
+        };
+        let fixture = Fixture::new()?;
+        fixture.engine.install_restore_authority(Arc::new(|bytes| {
+            Ok(*blake3::keyed_hash(&[0x64; 32], bytes).as_bytes())
+        }))?;
+        let (plan, _) = fixture.plan()?;
+        let mut manifest = plan.manifest;
+        let app = manifest.app.app_id.as_str();
+        let token = native_logical_root(app, "save").as_token();
+        manifest.files[0].logical_root = token.clone();
+        manifest.environment = json!({
+            "quicksave_native":{"platform":"linux","software_instance_id":"profile","coverage":"selected_nodes"},
+            "quicksave_native_root_layouts":{"version":1,"platform":"linux","app_id":app,
+                "software_instance_id":"profile","roots":[{"root_id":"save","logical_root":token,
+                "role":"save","source_kind":"directory","leaf_name":"Saves"}]},
+            "quicksave_native_download":{"whole_bundle":false}
+        });
+        let master = noland_crypto::MasterKey::generate();
+        let preview = |bundle: &BundleManifest, base: &Path, selection: Value| {
+            let mut anchors = Anchors::default();
+            anchors.bind(Anchor::Data, base.to_path_buf());
+            let id = SafeRoot::open(base)?.identity()?;
+            crate::restore_preview::reconcile(
+                Uuid::new_v4(),
+                bundle,
+                base,
+                NativeObjectId {
+                    device: id.device,
+                    file_id: id.file_id,
+                },
+                NativeConflictMode::CreateOnly,
+                &anchors,
+                Default::default(),
+                &selection,
+                &master,
+            )
+        };
+        let (_, sealed) = preview(
+            &manifest,
+            &fixture.destination,
+            json!({"fileIds":["selected"],"restoreSubfolder":"Game/Profile","restoreFilePath":"new.sav"}),
+        )?;
+        assert!(!sealed.to_string().contains("Profile"));
+        fixture.engine.cache_placements(Some(&sealed));
+        manifest.environment["quicksave_native"]["coverage"] = json!("full_approved_scope");
+        fixture
+            .engine
+            .agent
+            .capture_placements(&mut manifest, &master)?;
+        assert!(!manifest.environment.to_string().contains("device"));
+        manifest.environment["quicksave_native"]["coverage"] = json!("selected_nodes");
+        let next = fixture.root.join("other-machine");
+        fs::create_dir(&next)?;
+        let (restored, _) = preview(&manifest, &next, json!({"fileIds":["selected"]}))?;
+        assert_eq!(
+            restored.entries[0].destination_relative,
+            "Game/Profile/new.sav"
+        );
+        assert!(!next.join("Game").exists());
+        Ok(())
     }
 
     #[test]

@@ -932,6 +932,10 @@ pub struct WorkspaceSettings {
     pub keep_local_data: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_tracking: Option<AppTrackingSettings>,
+    /// Local suggestions only; not grants. Keys bind provider, source and
+    /// destination identity. Never store a source device's absolute path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub restore_placements: BTreeMap<String, String>,
 }
 
 impl Default for WorkspaceSettings {
@@ -940,6 +944,7 @@ impl Default for WorkspaceSettings {
             launch_at_login: false,
             keep_local_data: true,
             app_tracking: None,
+            restore_placements: BTreeMap::new(),
         }
     }
 }
@@ -1163,6 +1168,16 @@ impl WorkspaceDocument {
         ensure!(
             self.providers.len() <= MAX_PROVIDERS,
             "too many provider profiles"
+        );
+        ensure!(
+            self.settings.restore_placements.len() <= 128
+                && self.settings.restore_placements.iter().all(|(key, path)| {
+                    key.len() == 64
+                        && key.bytes().all(|b| b.is_ascii_hexdigit())
+                        && path.len() <= 32768
+                        && path.bytes().all(|b| b.is_ascii_hexdigit())
+                }),
+            "Invalid restore placement suggestions"
         );
         if let Some(policy) = &self.settings.app_tracking {
             policy.validate()?;

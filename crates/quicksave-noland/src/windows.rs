@@ -312,6 +312,9 @@ pub struct NativeEngine {
 }
 
 impl NativeEngine {
+    pub fn cache_placements(&self, hints: Option<&Value>) {
+        *self.inner.placement_cache.lock() = hints.cloned();
+    }
     pub fn open(data_dir: &Path, home: &Path) -> Result<Self> {
         ensure!(
             data_dir.is_absolute() && home.is_absolute(),
@@ -354,7 +357,7 @@ impl NativeEngine {
         let state_root = SafeRoot::open(&paths.state_root)?;
         state_root.create_dir("native-plans")?;
         let plans = SafeRoot::open(&paths.state_root.join("native-plans"))?;
-        let source = StateAgent::boot(AgentConfig {
+        let mut source = StateAgent::boot(AgentConfig {
             instance_id: instance,
             image_id: "quicksave-native-windows".into(),
             paths: paths.clone(),
@@ -365,6 +368,7 @@ impl NativeEngine {
             capture_exclusions: vec![data_dir.to_path_buf()],
         })
         .map_err(source_error)?;
+        source.restore_anchors = crate::restore_preview::session_anchors(home);
         // The native owner is already held. The shared native-host recovery
         // preserves repository claims and restore artifacts; it neither starts
         // observers/procfs discovery nor replays unsigned filesystem journals.

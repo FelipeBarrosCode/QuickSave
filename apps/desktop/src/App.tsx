@@ -596,6 +596,14 @@ function RestoreDialog({ preview, plan, bundle, model, onClose }: {
       <span>{restoreModes[plan.mode]}</span>
     </div>
     {plan.fileIds ? <p className="preview-metric muted">Only the files you selected will be restored.</p> : <BundleCoverageNote bundle={bundle} />}
+    {!!preview.rootChanges?.length && <details className="dependency-list" open>
+      <summary>Folders inside the selected destination</summary>
+      <ul>{preview.rootChanges.map(root => <li key={root.destinationRelative}>
+        <span className="restore-destination">{root.destinationRelative}</span>
+        <span className="muted">{root.action === 'create' ? 'Create on restore' : root.action}</span>
+      </li>)}</ul>
+    </details>}
+    {preview.fileDestination && <p className="restore-destination">Restore file as: {preview.fileDestination}</p>}
     {replacements > 0 && <p className="preview-metric">Items to replace: {number(replacements)}</p>}
     {settings > 0 && <p className="preview-metric">Items with changes to file or folder settings: {number(settings)}</p>}
     {!preview.conflicts.length && !!preview.conflictCount && <p className="preview-metric">
@@ -640,6 +648,8 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
   const [preview, setPreview] = useState<DeletePreview | null>(null)
   const [restoreMode, setRestoreMode] = useState<RestoreMode>('create_new')
   const [applyDeletionState, setApplyDeletionState] = useState(false)
+  const [restoreSubfolder, setRestoreSubfolder] = useState('')
+  const [restoreFilePath, setRestoreFilePath] = useState('')
   const [restore, setRestore] = useState<{ preview: RestorePreview; plan: RestorePlan; bundle: Bundle } | null>(null)
   const [round, setRound] = useState(0)
   const [historyApp, setHistoryApp] = useState<{ id: string; name: string } | null>(null)
@@ -677,6 +687,8 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
     if (!destination) return
     const plan: RestorePlan = {
       providerId: provider.id, bundleId: source.id, appId: source.appId, destination, mode,
+      ...(restoreSubfolder && { restoreSubfolder }),
+      ...(selectedFileIds?.length === 1 && restoreFilePath && { restoreFilePath }),
       ...(!selectedFileIds && mode === 'replace' && applyDeletionState ? { applyDeletionState: true as const } : {}),
       ...(selectedFileIds ? { fileIds: selectedFileIds } : {}),
     }
@@ -725,6 +737,7 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
         <button type="button" className={`bundle-choice ${selected?.id === bundle.id ? 'selected' : ''}`}
           aria-expanded={selected?.id === bundle.id} disabled={!!model.busy} onClick={() => {
             setSelected(selected?.id === bundle.id ? null : bundle); setBrowseFiles(false); setPreview(null); setRestore(null); setRestoreMode('create_new'); setApplyDeletionState(false)
+            setRestoreSubfolder(''); setRestoreFilePath('')
           }}>
           <Icon name="folder" size={21} />
           <span className="bundle-copy"><strong className="truncate" title={bundle.name}>{bundle.name}</strong>
@@ -752,6 +765,15 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
                 {Object.entries(restoreModes).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
               </select>
             </label>
+            <label className="field">Save or settings subfolder (optional)
+              <input value={restoreSubfolder} maxLength={2048} disabled={!!model.busy}
+                placeholder="Game/Saves" onChange={event => setRestoreSubfolder(event.target.value)} />
+            </label>
+            <p className="muted">For a single data folder, use / between names. Missing folders are created on restore. A successful restore remembers this choice for this destination.</p>
+            {browseFiles && <label className="field">New path within the restored folder (one file only)
+              <input value={restoreFilePath} maxLength={2048} disabled={!!model.busy}
+                placeholder="Profiles/slot-1.sav" onChange={event => setRestoreFilePath(event.target.value)} />
+            </label>}
             {restoreMode === 'replace' && <label className="acknowledgement">
               <input type="checkbox" checked={applyDeletionState} disabled={!canUse(model)}
                 onChange={(event) => setApplyDeletionState(event.target.checked)} />

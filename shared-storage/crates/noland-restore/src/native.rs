@@ -26,8 +26,8 @@ use std::sync::{
 };
 
 use noland_state_core::native_layout::{
-    logical_root_map, native_root_layout_mappings, native_root_layouts,
-    validate_native_restore_names, validate_native_root_mappings, NativeRootLayouts,
+    logical_root_map, native_root_layouts, placed_root_mappings, validate_native_restore_names,
+    validate_native_root_mappings, NativeRootLayouts,
 };
 use noland_state_core::{
     AppId, BundleManifest, LogicalRootMap, ManifestFile, RestoreMode, Result, StateError,
@@ -296,6 +296,12 @@ pub struct NativeRestorePreview {
     /// Empty only for legacy private plans created before layout frames existed.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub root_mappings: BTreeMap<String, PathBuf>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub placements: BTreeMap<String, String>,
+    /// Optional relative destination of a single selected regular file.
+    /// Source keys, selection and payload digests always keep the original name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_destination: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_layout: Option<NativeRootLayouts>,
     #[serde(default = "true_value", skip_serializing_if = "is_true")]
@@ -351,6 +357,83 @@ impl NativeRestorePreview {
         conflict_mode: NativeConflictMode,
         mode: RestoreMode,
     ) -> Result<Self> {
+        Self::prepare_bound(
+            job_id,
+            manifest,
+            roots,
+            destination,
+            destination_identity.into(),
+            conflict_mode,
+            mode,
+            BTreeMap::new(),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_reconciled(
+        job_id: Uuid,
+        manifest: &BundleManifest,
+        destination: &Path,
+        destination_identity: NativeObjectId,
+        conflict_mode: NativeConflictMode,
+        anchors: &noland_state_core::path_reconciliation::Anchors,
+        mut knowledge: noland_state_core::path_reconciliation::PathKnowledge,
+        choose: impl FnOnce(
+            &noland_state_core::native_layout::NativeRestoreLayout,
+            &mut noland_state_core::path_reconciliation::PathKnowledge,
+        ) -> Result<()>,
+        file_destination: Option<String>,
+    ) -> Result<Self> {
+        use noland_state_core::native_layout::{native_restore_layout, reconcile_native_layout};
+        let mut layout = native_restore_layout(manifest, destination)?;
+        choose(&layout, &mut knowledge)?;
+        if let Some(target) = &file_destination {
+            if manifest.files.len() != 1
+                || manifest.files[0].file_type != "file"
+                || !manifest.tombstones.is_empty()
+            {
+                return Err(StateError::Invalid(
+                    "choose one regular file to rename".into(),
+                ));
+            }
+            validate_relative(target)?;
+        }
+        let placements =
+            reconcile_native_layout(manifest, destination, &layout, anchors, knowledge)?;
+        if !placements.is_empty() {
+            for (token, relative) in &placements {
+                layout.roots.insert(
+                    token.clone(),
+                    noland_state_core::join_native_relative(destination, relative)?,
+                );
+            }
+        }
+        Self::prepare_bound(
+            job_id,
+            manifest,
+            &logical_root_map(&layout.roots)?,
+            destination,
+            destination_identity,
+            conflict_mode,
+            RestoreMode::CompleteApplication,
+            placements,
+            file_destination,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_bound(
+        job_id: Uuid,
+        manifest: &BundleManifest,
+        roots: &LogicalRootMap,
+        destination: &Path,
+        destination_identity: NativeObjectId,
+        conflict_mode: NativeConflictMode,
+        mode: RestoreMode,
+        placements: BTreeMap<String, String>,
+        file_destination: Option<String>,
+    ) -> Result<Self> {
         validate_native_restore_names(manifest)?;
         #[cfg(windows)]
         if manifest
@@ -377,7 +460,6 @@ impl NativeRestorePreview {
                 "native restore manifest environment must be an object".into(),
             ));
         }
-        let destination_identity = destination_identity.into();
         let root_layout = native_root_layouts(manifest)?;
         let mut tokens = manifest
             .files
@@ -410,7 +492,7 @@ impl NativeRestorePreview {
             .collect::<Result<BTreeMap<_, _>>>()?;
         validate_native_root_mappings(destination, &root_mappings)?;
         if let Some(layout) = &root_layout {
-            if native_root_layout_mappings(layout, destination)? != root_mappings {
+            if placed_root_mappings(layout, destination, &placements)? != root_mappings {
                 return Err(StateError::Conflict(
                     "native preview mappings differ from the authenticated root layout".into(),
                 ));
@@ -438,6 +520,8 @@ impl NativeRestorePreview {
             entries: Vec::new(),
             tombstones: Vec::new(),
             root_mappings,
+            placements,
+            file_destination,
             root_layout,
             entire_manifest: manifest.environment["quicksave_native_download"]["whole_bundle"]
                 .as_bool()
@@ -461,6 +545,10 @@ impl NativeRestorePreview {
                 continue;
             }
             let (logical_root, destination_path) = resolve_destination(roots, file)?;
+            let destination_path = match &preview.file_destination {
+                Some(target) => noland_state_core::join_native_relative(&logical_root, target)?,
+                None => destination_path,
+            };
             if !logical_root.starts_with(destination) || logical_root == destination {
                 return Err(StateError::UnsafePath(
                     "native logical root is outside the approved destination".into(),
@@ -716,6 +804,16 @@ impl NativeRestorePreview {
     }
 
     pub fn root_mapping_digest(&self) -> Result<String> {
+        if let Some(file) = &self.file_destination {
+            return bounded_digest(&(
+                &self.root_mappings,
+                &self.root_layout,
+                self.entire_manifest,
+                self.source_full_scope,
+                &self.root_entries,
+                file,
+            ));
+        }
         bounded_digest(&(
             &self.root_mappings,
             &self.root_layout,
@@ -800,9 +898,14 @@ impl NativeRestorePreview {
                 "native preview mapping/selection coverage changed".into(),
             ));
         }
+        if self.root_layout.is_none() && !self.placements.is_empty() {
+            return Err(StateError::Integrity(
+                "placement without native layout".into(),
+            ));
+        }
         if let Some(layout) = &self.root_layout {
             if layout.app_id != self.app_id.as_str()
-                || native_root_layout_mappings(layout, &self.destination)? != mappings
+                || placed_root_mappings(layout, &self.destination, &self.placements)? != mappings
             {
                 return Err(StateError::Integrity(
                     "native preview root-layout frame changed".into(),
@@ -810,6 +913,15 @@ impl NativeRestorePreview {
             }
         }
         let mut paths = BTreeSet::new();
+        if let Some(target) = &self.file_destination {
+            if self.entries.len() != 1
+                || self.entries[0].kind != NativeEntryKind::File
+                || !self.tombstones.is_empty()
+            {
+                return Err(StateError::Integrity("invalid single-file redirect".into()));
+            }
+            validate_relative(target)?;
+        }
         for entry in self.entries.iter().chain(&self.tombstones) {
             if let Some(expected) = &entry.expected {
                 expected.validate_platform()?;
@@ -826,7 +938,9 @@ impl NativeRestorePreview {
                 mappings.get(&entry.logical_root).ok_or_else(|| {
                     StateError::Integrity("native preview root mapping missing".into())
                 })?,
-                &entry.relative_path,
+                self.file_destination
+                    .as_deref()
+                    .unwrap_or(&entry.relative_path),
             )?;
             if relative_to(&self.destination, &expected)? != entry.destination_relative {
                 return Err(StateError::Integrity(
@@ -1305,7 +1419,13 @@ impl NativeRestoreControl {
             let destination = if entry.relative_path.is_empty() {
                 base
             } else {
-                noland_state_core::join_native_relative(&base, &entry.relative_path)?
+                noland_state_core::join_native_relative(
+                    &base,
+                    self.preview
+                        .file_destination
+                        .as_deref()
+                        .unwrap_or(&entry.relative_path),
+                )?
             };
             let current = root.observe_if_present(&entry.destination_relative)?;
             let expected = self.expected(entry)?;
@@ -1834,6 +1954,10 @@ impl NativeTransaction {
             Event::RolledBack => self.rolled_back = true,
         }
         Ok(())
+    }
+
+    pub(super) fn file_destination(&self) -> Option<&str> {
+        self.control.preview.file_destination.as_deref()
     }
 
     pub fn approved_action(

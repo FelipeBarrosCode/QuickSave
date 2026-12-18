@@ -107,6 +107,15 @@ pub fn engine_error(error: &anyhow::Error) -> &'static str {
         return WINDOWS_RCLONE_PACKAGE_UNAVAILABLE;
     }
     let prefix = prefix.0.to_ascii_lowercase();
+    if prefix.starts_with("restore placement could not be verified:") {
+        if prefix.contains("ambiguous application path") || prefix.contains("select a single save")
+        {
+            return "Choose files from one save or settings folder and enter its subfolder in Restore options.";
+        }
+        if prefix.contains("root leaf collision") {
+            return "Restore folders overlap. Select one folder at a time or choose another destination.";
+        }
+    }
     if prefix.contains("rclone is not installed") || prefix.contains("rclone executable is missing")
     {
         MISSING_RCLONE
@@ -328,6 +337,8 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
             "fileIds",
             "mode",
             "applyDeletionState",
+            "restoreSubfolder",
+            "restoreFilePath",
         ],
         "download" => &[
             "restorePreviewId",
@@ -517,6 +528,24 @@ pub fn validate_action(action: &str, input: &Value) -> Result<()> {
             if action == "preview_restore" {
                 absolute(text(input, "destination", 32_768)?)?;
                 file_ids(input)?;
+                for field in ["restoreSubfolder", "restoreFilePath"] {
+                    if input.get(field).is_some() {
+                        let relative = text(input, field, 2048)?;
+                        ensure!(
+                            !relative.contains([':', '\\'])
+                                && !relative.chars().any(char::is_control)
+                                && relative.split('/').all(|s| !matches!(s, "" | "." | "..")),
+                            "Use a relative restore path within the chosen folder"
+                        );
+                    }
+                }
+                ensure!(
+                    input.get("restoreFilePath").is_none()
+                        || input["fileIds"]
+                            .as_array()
+                            .is_some_and(|ids| ids.len() == 1),
+                    "Choose one file to rename"
+                );
                 if input.get("applyDeletionState").is_some() {
                     ensure!(
                         boolean(input, "applyDeletionState")?
