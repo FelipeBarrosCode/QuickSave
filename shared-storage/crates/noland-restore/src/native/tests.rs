@@ -435,6 +435,88 @@ fn native_preview_target_rules_do_not_treat_unix_drive_looking_names_as_windows_
 }
 
 #[test]
+fn reconciled_missing_folder_and_renamed_file_replay_only_the_frozen_target() {
+    use noland_state_core::{native_layout::native_logical_root, path_reconciliation::*};
+    let fixture = Fixture::new();
+    let mut save = file("old/slot.dat", b"from source");
+    let token = native_logical_root("steam:413150", "saves").as_token();
+    save.logical_root = token.clone();
+    let mut plan = fixture.plan(vec![save.clone()]);
+    plan.manifest.app.app_id = AppId("steam:413150".into());
+    plan.manifest.app.steam_app_id = Some(413150);
+    plan.manifest.environment = serde_json::json!({
+        "quicksave_native":{"platform":"windows","software_instance_id":"test","coverage":"selected_nodes"},
+        "quicksave_native_root_layouts":{"version":1,"platform":"windows","app_id":"steam:413150",
+            "software_instance_id":"test","roots":[{"root_id":"saves","logical_root":token,
+            "role":"save","source_kind":"directory","leaf_name":"Saves"}]},
+        "quicksave_native_download":{"whole_bundle":false}
+    });
+    let mut source = Anchors::default();
+    source.bind(Anchor::Roaming, fixture.root.join("old-user"));
+    source
+        .record(
+            &mut plan.manifest,
+            [(
+                token.as_str(),
+                fixture.root.join("old-user/StardewValley/Saves").as_path(),
+                "save",
+            )],
+        )
+        .unwrap();
+    assert!(!plan.manifest.environment[FRAME]
+        .to_string()
+        .contains("old-user"));
+    let mut local = Anchors::default();
+    local.bind(Anchor::Config, fixture.destination.join("redirected"));
+    let identity = filesystem::file_id(&fs::metadata(&fixture.destination).unwrap());
+    let prepare = |name: &str| {
+        NativeRestorePreview::prepare_reconciled(
+            Uuid::new_v4(),
+            &plan.manifest,
+            &fixture.destination,
+            identity,
+            NativeConflictMode::CreateOnly,
+            &local,
+            PathKnowledge::default(),
+            |_, _| Ok(()),
+            Some(name.into()),
+        )
+    };
+    assert!(prepare("../escape").is_err());
+    let preview = prepare("current/slot1.dat").unwrap();
+    let expected = "redirected/StardewValley/Saves/current/slot1.dat";
+    assert_eq!(preview.entries[0].relative_path, "old/slot.dat");
+    assert_eq!(preview.entries[0].destination_relative, expected);
+    assert!(!fixture.destination.join("redirected").exists());
+    let mut forged = preview.clone();
+    forged.placements.insert(token.clone(), "elsewhere".into());
+    assert!(forged.validate_shape().is_err());
+    let frozen = serde_json::from_slice(&serde_json::to_vec(&preview).unwrap()).unwrap();
+    let control = Arc::new(
+        NativeRestoreControl::approve(
+            frozen,
+            Arc::new(TestAuthority([73; 32])),
+            Arc::new(|| Ok(())),
+        )
+        .unwrap(),
+    );
+    let roots = control.logical_roots().unwrap();
+    fixture.seed(&plan, &[(&save, b"from source")]);
+    let mut transaction = RestoreTransaction::new_native(&plan, &roots, control).unwrap();
+    transaction.enable_chunk_eviction().unwrap();
+    transaction.publish_to(RestoreTarget::Complete).unwrap();
+    transaction.commit().unwrap();
+    assert_eq!(
+        fs::read(fixture.destination.join(expected)).unwrap(),
+        b"from source"
+    );
+    assert!(!fixture
+        .destination
+        .join("redirected/StardewValley/Saves/old")
+        .exists());
+}
+
+#[test]
 fn conflict_preview_requires_exact_overwrite_approval_and_preserves_foreign_siblings() {
     let fixture = Fixture::new();
     fs::create_dir_all(fixture.target("game")).unwrap();

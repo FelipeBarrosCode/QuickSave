@@ -16,6 +16,7 @@ pub mod native_retry;
 pub mod observer;
 mod operation_diagnostics;
 pub mod operation_manager;
+pub mod placements;
 pub mod reconcile;
 mod repository;
 pub mod restore;
@@ -112,6 +113,8 @@ pub struct StateAgent {
     pub observer: observer::ObserverSupervisor,
     pub operations: operation_manager::OperationManager,
     pub roots: Mutex<LogicalRootMap>,
+    pub restore_anchors: noland_state_core::path_reconciliation::Anchors,
+    pub placement_cache: Mutex<Option<serde_json::Value>>,
     pub steam: Mutex<Option<SteamDiscovery>>,
     pub master_key: Mutex<Option<noland_crypto::MasterKey>>,
     pub(crate) native_bindings: Mutex<native_host::NativeBindings>,
@@ -149,6 +152,8 @@ impl StateAgent {
             observer: observer::ObserverSupervisor::new(),
             operations: operation_manager::OperationManager::default(),
             roots: Mutex::new(roots),
+            restore_anchors: Default::default(),
+            placement_cache: Default::default(),
             steam: Mutex::new(None),
             master_key: Mutex::new(None),
             native_bindings: Mutex::new(native_host::NativeBindings::default()),

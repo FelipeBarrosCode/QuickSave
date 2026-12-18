@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Authenticated native root-layout contract. Call only after manifest AEAD
-//! authentication. Source path hints and host HOME never participate in mapping.
+//! authentication. Source path hints never participate in mapping.
 //! New code for the audited No Land e81238a7536aae201540956ce76981364fd36595 fork.
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,7 +24,7 @@ pub const MAX_NATIVE_LAYOUT_BYTES: usize = 512 * 1024;
 
 pub fn native_logical_root(app: &str, root: &str) -> LogicalRoot {
     LogicalRoot::NolandCustomRoot {
-        id: format!("quicksave-v1-{}-{}", hex::encode(app), hex::encode(root)),
+        id: crate::path_reconciliation::native_key(app, root),
     }
 }
 
@@ -514,6 +514,93 @@ pub fn native_root_layout_mappings(
                 "duplicate native root-layout frame token".into(),
             ));
         }
+    }
+    validate_native_root_mappings(destination, &roots)?;
+    Ok(roots)
+}
+
+/// The only redirectable roots are portable application data directories.
+/// A picker outside the matching local scope remains an explicit export.
+pub fn reconcile_native_layout(
+    manifest: &BundleManifest,
+    destination: &Path,
+    layout: &NativeRestoreLayout,
+    anchors: &crate::path_reconciliation::Anchors,
+    mut knowledge: crate::path_reconciliation::PathKnowledge,
+) -> Result<BTreeMap<String, String>> {
+    use crate::path_reconciliation::{portable_paths, steam_id, Evidence};
+    let mut placements = BTreeMap::new();
+    let Some(frame) = &layout.metadata else {
+        return Ok(placements);
+    };
+    let facts = portable_paths(manifest)?;
+    for root in &frame.roots {
+        if !root.portable_directory() {
+            continue;
+        }
+        let token = &root.logical_root;
+        if let Some(source) = facts.get(token) {
+            if source.suffix.rsplit('/').next() != Some(root.leaf_name.as_str()) {
+                return Err(StateError::Integrity(
+                    "portable root disagrees with captured name".into(),
+                ));
+            }
+            if let Some(path) = anchors.translate(steam_id(manifest), source) {
+                knowledge.observe(token, path, Evidence::Portable)?;
+            }
+        }
+        if let Some(target) = knowledge.resolve(token)? {
+            if let Ok(relative) = target.strip_prefix(destination) {
+                if relative.as_os_str().is_empty() {
+                    continue;
+                }
+                let components = relative
+                    .components()
+                    .map(|component| {
+                        component.as_os_str().to_str().ok_or_else(|| {
+                            StateError::UnsafePath("invalid restore component".into())
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                placements.insert(token.clone(), components.join("/"));
+            }
+        }
+    }
+    Ok(placements)
+}
+
+impl NativeRootLayout {
+    pub fn portable_directory(&self) -> bool {
+        self.source_kind == NativeLayoutSourceKind::Directory
+            && matches!(
+                self.role,
+                NativeLayoutRole::Save | NativeLayoutRole::Config | NativeLayoutRole::Data
+            )
+    }
+}
+
+/// Rebuild only from frozen device-authenticated choices, never from a fresh
+/// discovery snapshot during execution, journal replay or retry.
+pub fn placed_root_mappings(
+    frame: &NativeRootLayouts,
+    destination: &Path,
+    placements: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, PathBuf>> {
+    let mut roots = native_root_layout_mappings(frame, destination)?;
+    for (token, relative) in placements {
+        if !frame
+            .roots
+            .iter()
+            .any(|root| &root.logical_root == token && root.portable_directory())
+        {
+            return Err(StateError::Integrity(
+                "unapproved restore placement role".into(),
+            ));
+        }
+        roots.insert(
+            token.clone(),
+            crate::join_native_relative(destination, relative)?,
+        );
     }
     validate_native_root_mappings(destination, &roots)?;
     Ok(roots)

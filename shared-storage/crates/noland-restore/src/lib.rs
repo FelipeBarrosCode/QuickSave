@@ -939,8 +939,11 @@ impl<'a> RestoreTransaction<'a> {
             };
             // New GPL-3.0-only native integration for the audited e81238a fork:
             // preserve exact Unix filenames without changing legacy joins.
-            let destination = if self.native.is_some() {
-                join_native_relative(&root, &file.relative_path)?
+            let destination = if let Some(native) = &self.native {
+                join_native_relative(
+                    &root,
+                    native.file_destination().unwrap_or(&file.relative_path),
+                )?
             } else {
                 join_validated(&root, &file.relative_path)?
             };

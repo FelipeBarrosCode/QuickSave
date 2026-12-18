@@ -205,13 +205,22 @@ impl WorkspaceService {
     pub(super) async fn prepare_restore(&self, params: Value) -> Result<Value> {
         let _active = Active::acquire(&self.lifetime, false)?;
         let provider = dto::id(&params, "providerId")?;
-        dto::provider_record(&self.snapshot()?, provider)?;
+        let snapshot = self.snapshot()?;
+        dto::provider_record(&snapshot, provider)?;
         let access = self
             .access(provider, &uuid::Uuid::new_v4().to_string(), false)
             .await?;
+        let mut input = params.clone();
+        if let Some(hints) = snapshot["settings"].get("restorePlacements") {
+            input["_knownPlacements"] = hints.clone();
+        }
         let raw = self
-            .engine_call("preview_restore", Some(access), params.clone())
+            .engine_call("preview_restore", Some(access), input)
             .await?;
+        let mut params = params;
+        if params.get("restoreSubfolder").is_some() || params.get("restoreFilePath").is_some() {
+            params["_rememberPlacements"] = raw["_rememberPlacements"].clone();
+        }
         let id = dto::id(&raw, "previewId")?.to_owned();
         ensure!(
             raw["requiresOverwriteAcknowledgement"].is_boolean(),
@@ -222,6 +231,7 @@ impl WorkspaceService {
             &[
                 "previewId",
                 "fileCount",
+                "fileDestination",
                 "logicalBytes",
                 "conflictCount",
                 "sourceInstance",

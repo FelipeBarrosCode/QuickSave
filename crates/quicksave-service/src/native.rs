@@ -409,6 +409,17 @@ struct StoreAdapter {
 static FASTSTORE_CHANGE: Mutex<()> = Mutex::new(());
 
 impl ServiceStore for StoreAdapter {
+    fn remember_placement(&self, key: &str, relative: &str) -> Result<()> {
+        self.store.transaction(|document| {
+            let hints = &mut document.settings.restore_placements;
+            if hints.len() >= 128 && !hints.contains_key(key) {
+                hints.pop_first();
+            }
+            hints.insert(key.to_owned(), relative.to_owned());
+            Ok(())
+        })
+    }
+
     fn snapshot(&self) -> Result<Value> {
         Ok(serde_json::to_value(self.store.metadata_document()?)?)
     }
@@ -2158,6 +2169,10 @@ pub(super) fn authority_roots(record: &Value) -> Result<Value> {
 
 struct EngineAdapter(Arc<NativeEngine>);
 impl ServiceEngine for EngineAdapter {
+    #[cfg(any(unix, windows))]
+    fn cache_placements(&self, hints: Option<&Value>) {
+        self.0.cache_placements(hints)
+    }
     #[cfg(unix)]
     fn register_group_child(
         &self,

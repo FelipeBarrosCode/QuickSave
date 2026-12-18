@@ -1256,6 +1256,28 @@ async fn upload_exact<T: SharedStorageProvider>(
                         "roots_fingerprint":native_roots_fingerprint(app, roots)?},
                 },
             });
+            let portable = roots
+                .iter()
+                .filter(|root| {
+                    root.allowed_files.is_none()
+                        && (full_snapshot.is_some()
+                            || selected_roots.contains(root.logical.as_str()))
+                })
+                .map(|root| {
+                    (
+                        root.logical.as_str(),
+                        root.path.as_path(),
+                        root.role.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            inner
+                .restore_anchors
+                .record(&mut manifest, portable)
+                .map_err(source_error)?;
+            inner
+                .capture_placements(&mut manifest, master)
+                .map_err(source_error)?;
             if let Some(full) = full_snapshot {
                 full.revalidate_roots(roots)?;
                 let parent = match header.parent {

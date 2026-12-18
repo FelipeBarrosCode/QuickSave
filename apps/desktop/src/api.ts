@@ -142,9 +142,12 @@ export type RestoreMode = 'create_new' | 'merge' | 'replace'
 export type RestorePlan = {
   providerId: string; bundleId: string; appId: string; destination: string
   fileIds?: string[]; mode: RestoreMode; applyDeletionState?: true
+  restoreSubfolder?: string; restoreFilePath?: string
 }
 export type RestorePreview = {
   previewId: string; files: number; bytes: number
+  rootChanges?: { destinationRelative: string; action: string }[]
+  fileDestination?: string
   conflicts: { path: string; reason?: string }[]
   requiresOverwriteAcknowledgement: boolean
   removalCount?: number
@@ -747,6 +750,10 @@ export function normalizeRestorePreview(value: unknown, expected?: RestorePlan):
   }
   return {
     previewId: requiredText(item.previewId), files: requiredCount(item.files), bytes: requiredCount(item.bytes),
+    rootChanges: item.rootChanges == null ? undefined : list(item.rootChanges, 64, root => ({
+      destinationRelative: requiredText(root.destinationRelative), action: requiredText(root.action),
+    })),
+    fileDestination: text(item.fileDestination),
     conflicts,
     requiresOverwriteAcknowledgement: bool(item.requiresOverwriteAcknowledgement),
     conflictCount, blockingConflicts, removalCount,

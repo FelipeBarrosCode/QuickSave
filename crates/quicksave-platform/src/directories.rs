@@ -189,7 +189,7 @@ fn native_home() -> Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
+pub fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
     use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::SHGetKnownFolderPath};
     let mut raw = std::ptr::null_mut();
     // KF_FLAG_DONT_VERIFY avoids probing or creating application state. In

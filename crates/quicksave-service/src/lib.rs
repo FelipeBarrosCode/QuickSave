@@ -1756,6 +1756,8 @@ impl WorkspaceService {
                     "mode",
                     "overwriteAcknowledgement",
                     "applyDeletionState",
+                    "restoreSubfolder",
+                    "restoreFilePath",
                     "deletionAcknowledgement",
                 ],
             );
@@ -2936,6 +2938,8 @@ impl WorkspaceService {
         if plan.action == "upload" {
             let software_id = dto::id(&plan.params, "softwareId")?.to_owned();
             let snapshot = self.snapshot()?;
+            self.engine
+                .cache_placements(snapshot["settings"].get("restorePlacements"));
             let initial = dto::software_record(&snapshot, &software_id)?.clone();
             trace.stage("pin_source");
             *pin = Some(self.pin(initial).await?);
@@ -3529,6 +3533,24 @@ impl WorkspaceService {
                                 plan.scope == self.source_scope(&plan.params)?,
                                 "Source/provider authority changed during upload"
                             );
+                            if plan.action == "download" {
+                                if let Some(hints) = plan.params["_rememberPlacements"].as_object()
+                                {
+                                    for (key, value) in hints {
+                                        if let Some(relative) = value.as_str() {
+                                            // The transaction has committed. A preference write
+                                            // failure cannot turn it into a failed transfer.
+                                            if self.store.remember_placement(key, relative).is_err()
+                                            {
+                                                self.patch_operation(
+                                                    id,
+                                                    json!({"placementRemembered":false}),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if plan.action == "upload"
                                 && self.engine.native_capture_supported()
                                 && plan.params.get("_nativeBatchPlanId").is_none()
