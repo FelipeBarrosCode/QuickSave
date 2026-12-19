@@ -53,8 +53,10 @@ export function ConnectionTransfer({ model, onConnect, blocked }: { model: Quick
           <input type="password" name="token" required autoComplete="off" spellCheck={false} placeholder="Paste encrypted token" /></label>}
         <label className="field">{importing ? 'Transfer passphrase' : 'New transfer passphrase'}
           <input type="password" required name="passphrase" minLength={12} maxLength={256} autoComplete="new-password" placeholder="At least 12 characters" /></label>
-        <Button type="submit" disabled={disabled}>{importing ? 'Add connections' : 'Encrypt and copy'}</Button>
+      </div>
+      <div className="row-actions">
         <Button variant="ghost" disabled={disabled} onClick={() => { setMode(null); setMessage('') }}>Cancel</Button>
+        <Button type="submit" disabled={disabled}>{importing ? 'Add connections' : 'Encrypt and copy'}</Button>
       </div>
     </form>}
     {message && <div className="row-actions" role="status">{message}

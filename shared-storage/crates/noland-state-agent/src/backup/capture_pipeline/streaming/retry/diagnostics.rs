@@ -46,6 +46,7 @@ impl Default for Schedule {
 }
 #[derive(Default)]
 pub(super) struct Live {
+    pub pool: std::sync::OnceLock<std::sync::Weak<WorkQueue<codec::Task>>>,
     pub counters: Arc<Counters>,
     pub schedule: Mutex<Schedule>,
     pub replay: Mutex<rs::ReplayMetrics>,

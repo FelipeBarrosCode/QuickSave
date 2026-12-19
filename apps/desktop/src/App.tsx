@@ -494,15 +494,13 @@ function BackupPage({ model, destination, chosenId, onChoose, onConnect }: {
     if (path) await model.run('add_folder', { roots: [{ path }], ...(defaultProvider ? { providerId: defaultProvider } : {}) })
   }
   const selectionFull = selectedApps.length >= MAX_APP_SELECTION
-  const showTrackingFirst = !model.tracking?.enabled || scanning || !!inventoryBlock
-  const trackingPanel = <TrackingPanel key="tracking" model={model} destination={destination} />
   return <div className="page-stack">
     <UploadBatchControls model={model} selected={selectedApps} inventoryBlock={inventoryBlock} provider={destination}
       chosenId={chosenId} onChoose={onChoose} onConnect={onConnect}
       hasOtherDefaults={!!destination && visible.some((item) => canSelectSource(item) && item.providerId !== defaultProvider)}
       onClear={() => setSelected(new Map())} onUploaded={() => setSelected(new Map())} />
     {selectionFull && <p className="muted">You can select up to {number(MAX_APP_SELECTION)} apps at once.</p>}
-    {showTrackingFirst && trackingPanel}
+    <TrackingPanel model={model} destination={destination} />
     <SourceList model={model} sources={apps} destination={destination} selected={selected} selectionFull={selectionFull} onSelect={select} />
     <div className="section-heading backup-heading"><p className="muted">Back up other files and folders on this device.</p>
       <div className="row-actions">
@@ -513,7 +511,6 @@ function BackupPage({ model, destination, chosenId, onChoose, onConnect }: {
     {model.busy === 'add_folder' && <p className="muted" role="status">Tracking folder… Review the confirmation when it appears.</p>}
     {folders.length > 0 && <SourceList model={model} sources={folders} unassigned destination={destination}
       selected={selected} selectionFull={selectionFull} onSelect={select} />}
-    {!showTrackingFirst && trackingPanel}
   </div>
 }
 
@@ -562,7 +559,7 @@ function DeleteDialog({ preview, bundle, model, onClose, onDeleted }: {
     {preview.dependentBundles.length > 0 && <details className="dependency-list"><summary>Affected dependent backups ({preview.dependentBundleCount})</summary>
       <ul>{preview.dependentBundles.slice(page * pageSize, (page + 1) * pageSize).map((dependency) =>
         <li key={dependency.id}>{dependency.name && <><span>{dependency.name}</span> · </>}{dependency.id}</li>)}</ul>
-      {pages > 1 && <div className="row-actions">
+      {pages > 1 && <div className="pagination review-pagination">
         <Button variant="ghost" disabled={!page} onClick={() => setPage(page - 1)}>Previous</Button>
         <span aria-live="polite">{page + 1} / {pages}</span>
         <Button variant="ghost" disabled={page + 1 >= pages}

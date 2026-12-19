@@ -18,8 +18,8 @@ Deletion reviews render 50 dependencies per page from one frozen response,
 up to 1,024 dependencies (Windows: 1,024 total targets). Larger reviews fail
 closed. The desktop requires visiting every page before acknowledgement.
 Shared inventory and sizing timings are logged separately; the dialog shows
-an immediate waiting status. The 32-backup fixture measured 700 ms preview
-and 1,210 ms execution. Live provider timing, Windows runtime validation,
+an immediate waiting status. The 32-backup single-selection fixture measured
+692 ms preview and 1,190 ms execution. Live provider timing, Windows runtime validation,
 streamed progress and server-paged reviews beyond the bound remain open.
 
 ## Original review: Priority 1 — reuse one authenticated browse revision

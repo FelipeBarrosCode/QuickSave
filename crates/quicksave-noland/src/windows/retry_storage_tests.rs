@@ -572,7 +572,7 @@ async fn v5_native_waves_overlap_blocked_upload_and_bound_capture_admission() ->
     };
     files.truncate(1);
     let expected = files[0].clone();
-    let (send, mut receive) = mpsc::channel(3);
+    let (send, receive) = mpsc::channel(3);
     let context = Arc::new(Producer {
         plan,
         master: master.clone(),
@@ -589,9 +589,9 @@ async fn v5_native_waves_overlap_blocked_upload_and_bound_capture_admission() ->
     let mut index = BTreeMap::new();
     let mut packed_bytes = 0;
     let result = {
-        let consume = overlap::consume(
+        let consume = overlap::consume_fixture(
             &context,
-            &mut receive,
+            receive,
             &provider,
             &session,
             &mut index,
@@ -710,8 +710,6 @@ async fn v5_native_waves_overlap_blocked_upload_and_bound_capture_admission() ->
         .await
     };
     context.stop.store(true, Ordering::Release);
-    receive.close();
-    while receive.try_recv().is_ok() {}
     let ((files, packs), ()) = result.context("bounded retry overlap fixture timed out")??;
     assert_eq!(files.len(), 1);
     assert_eq!(packs, 4);
@@ -1344,26 +1342,37 @@ async fn recovered_uploads_overlap_within_frozen_credits_and_cancel_exactly() ->
             plans.iter().map(|plan| plan.id).collect::<Vec<_>>(),
             expected_ids
         );
-        provider.release.add_permits(4);
-        tokio::time::timeout(
-            Duration::from_secs(30),
-            overlap::drain_recovered(
-                plans,
-                &owner,
-                &authority,
-                &path,
-                &provider,
-                &session,
-                &check,
-                &mut index,
-                &mut bytes,
-                || Ok(()),
-            ),
-        )
-        .await
-        .context("retry after cancelling recovery timed out")??;
+        // One ordered acknowledgement must admit the fourth plan even
+        // while two sibling transfers stay gated in the parallel layout.
+        let mut drain = Box::pin(overlap::drain_recovered(
+            plans,
+            &owner,
+            &authority,
+            &path,
+            &provider,
+            &session,
+            &check,
+            &mut index,
+            &mut bytes,
+            || Ok(()),
+        ));
+        provider.release.add_permits(1);
+        tokio::select! {
+            result = &mut drain => bail!("recovery exited before refill: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(30), provider.started.acquire_many(concurrent+1)) => {
+                result.context("recovery failed to refill a finalized slot")??.forget();
+            }
+        }
+        assert_eq!(authority.uploaded.lock().map_err(poison)?.len(), 1);
+        provider.release.add_permits(3);
+        tokio::time::timeout(Duration::from_secs(30), drain)
+            .await
+            .context("retry after cancelling recovery timed out")??;
         assert_eq!(index.len(), 4);
-        assert_eq!(provider.started.available_permits(), 4);
+        assert_eq!(
+            provider.started.available_permits(),
+            4 - (concurrent as usize + 1)
+        );
         assert!(authority
             .inventory
             .lock()

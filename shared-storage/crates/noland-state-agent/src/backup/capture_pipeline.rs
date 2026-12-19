@@ -110,6 +110,8 @@ impl Identity {
 pub(super) struct State {
     #[serde(default)]
     streaming: bool,
+    #[serde(default)]
+    elastic: bool,
     /// Absent on old jobs: never reinterpret or upgrade their receipts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retry_storage: Option<streaming::RetryPolicy>,
@@ -191,6 +193,7 @@ impl State {
         }
         Ok(Self {
             streaming: false,
+            elastic: false,
             retry_storage: None,
             jobs,
             ranges,
@@ -204,6 +207,11 @@ impl State {
             self.budget.hashing.min(self.jobs.len()),
         ));
         self.validate()
+    }
+
+    pub fn automatic(mut self) -> Self {
+        self.elastic = preparation::Budget::automatic_limits();
+        self
     }
 
     pub fn new_streaming(

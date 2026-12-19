@@ -390,15 +390,37 @@ pub async fn execute_full_deletion_observed(
             ));
         }
     }
-    for target in &plan.targets {
-        crate::deletion::persist_bundle_deletion_receipt(
-            provider,
-            master,
-            &target.deletion,
-            plan.plan_id,
+    // Targets have distinct receipt keys. Drain every admitted publication
+    // before unpublishing any marker; retries reconcile the same frozen plan.
+    // Keep speculative manifest ciphertext within 32 MiB. Enforce the
+    // download limit even if a remote object grows after preflight.
+    const SMALL: u64 = 8 * 1024 * 1024;
+    let (small, large): (Vec<_>, Vec<_>) = plan.targets.iter().partition(|t| {
+        let prefix = bundle_dir(&t.deletion.app_id, t.deletion.bundle_id);
+        plan.metadata
+            .get(&format!("{prefix}/manifest.enc"))
+            .is_some_and(|&size| size <= SMALL)
+    });
+    for (targets, width, limit) in [
+        (small, concurrency, SMALL),
+        (large, 1, crate::metadata::MAX_METADATA_ENVELOPE_BYTES),
+    ] {
+        bounded(
+            targets,
+            width,
+            |target| {
+                crate::deletion::persist_bundle_deletion_receipt(
+                    provider,
+                    master,
+                    &target.deletion,
+                    plan.plan_id,
+                    &plan.target_hashes[&target.deletion.bundle_id].0,
+                    limit,
+                )
+            },
+            |()| reporter.emit(true),
         )
         .await?;
-        reporter.emit(true)?;
     }
     // Publish all tombstones, then remove only the frozen commit markers before
     // any other metadata/packs. Each metadata object is deleted exactly once.

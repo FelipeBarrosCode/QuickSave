@@ -738,9 +738,9 @@ pub(super) async fn capture<T: SharedStorageProvider>(
     provider: &CheckedProvider<T>,
     directory: &Arc<ReceiptDirectory>,
     path: &Path,
-    header: &Header,
+    header: Header,
 ) -> Result<(Vec<ManifestFile>, BTreeMap<String, PackIndexEntry>, u64)> {
-    let frozen = freeze(provider, &job.access.master, &job.plan, directory, header).await?;
+    let mut frozen = freeze(provider, &job.access.master, &job.plan, directory, &header).await?;
     publication_guard(
         provider,
         &job.access.master,
@@ -788,13 +788,15 @@ pub(super) async fn capture<T: SharedStorageProvider>(
         .lock()
         .map_err(poison)?
         .release_recovered_caches()?;
-    let parent = frozen
-        .parent_entries
-        .iter()
-        .map(|e| (e.chunk_hash.clone(), rs::ExactEntry::from(e.clone())))
+    // Both authenticated lists are now validated. Transfer their allocations
+    // to the immutable backing authority and mutable publication index.
+    let parent_count = frozen.parent_entries.len();
+    let parent = std::mem::take(&mut frozen.parent_entries)
+        .into_iter()
+        .map(|e| (e.chunk_hash.clone(), rs::ExactEntry::from(e)))
         .collect::<BTreeMap<_, _>>();
     ensure!(
-        parent.len() == frozen.parent_entries.len(),
+        parent.len() == parent_count,
         "ambiguous frozen retry parent index"
     );
     let authority = Arc::new(Authority {
@@ -822,8 +824,8 @@ pub(super) async fn capture<T: SharedStorageProvider>(
     let mut packed_bytes = 0;
     let mut index = header
         .inherited
-        .iter()
-        .map(|entry| (entry.chunk_hash.clone(), entry.clone()))
+        .into_iter()
+        .map(|entry| (entry.chunk_hash.clone(), entry))
         .collect::<BTreeMap<_, _>>();
     // Finish original immutable pack plans before any new capture allocation.
     overlap::drain_recovered(
@@ -1069,25 +1071,26 @@ fn pin_recovered(
 }
 
 fn complete_uploaded(
-    plan: &PackPlan,
+    plan: PackPlan,
     pins: Vec<File>,
     owner: &Arc<Mutex<Owner>>,
     authority: &Authority,
     path: &Path,
-) -> Result<()> {
+) -> Result<PackPlan> {
     let receipt = UploadReceipt {
         operation: plan.operation,
-        plan: plan.clone(),
-        plan_digest: digest(plan)?,
+        plan_digest: digest(&plan)?,
+        plan,
     };
     authority
         .inventory
         .lock()
         .map_err(poison)?
-        .write_receipt(&upload_name(plan.id), &receipt)?;
+        .write_receipt(&upload_name(receipt.plan.id), &receipt)?;
     let receipt_digest = authority.register_uploaded(&receipt)?;
     drop(pins);
-    accept_uploaded(plan, receipt_digest, owner, authority, path)
+    accept_uploaded(&receipt.plan, receipt_digest, owner, authority, path)?;
+    Ok(receipt.plan)
 }
 fn accept_uploaded(
     plan: &PackPlan,
@@ -1257,7 +1260,8 @@ impl Producer {
     }
     fn run(
         self: &Arc<Self>,
-        mut replay: rs::ReplayWorker,
+        replay: &mut rs::ReplayWorker,
+        handles: &BTreeMap<String, SafeRoot>,
         indices: impl Iterator<Item = usize>,
         sources: &dyn Fn(
             usize,
@@ -1273,15 +1277,6 @@ impl Producer {
         else {
             bail!("retry capture kind mismatch")
         };
-        let mut handles = BTreeMap::new();
-        for root in roots {
-            let handle = SafeRoot::open(&root.path)?;
-            ensure!(
-                handle.identity()? == root.identity,
-                "retry root identity changed"
-            );
-            handles.insert(root.logical.clone(), handle);
-        }
         let mut permit = Some(self.gate.acquire(&self.stop, &self.check)?);
         let mut pending = Vec::new();
         let mut pending_bytes = 0;

@@ -578,7 +578,7 @@ impl Owner {
                     .filter(|upload| upload.pack.path == self.root.path().join(&artifact.name))
                     .ok_or_else(|| bad("pack release lacks durable native upload receipt"))?;
                 if self.checkpoint.sealed.contains_key(&id)
-                    || upload.receipt != digest(&serde_json::to_vec(&(id, &upload.pack))?)
+                    || upload.receipt != json_digest(&(id, &upload.pack))?
                 {
                     return Err(bad("pack release differs from durable upload"));
                 }

@@ -29,6 +29,8 @@ struct CountingStorage {
     lists: AtomicUsize,
     metadata_delay_ms: AtomicUsize,
     drive_listing: Option<String>,
+    fail_receipt: AtomicBool,
+    receipt_peak: AtomicUsize,
 }
 
 impl CountingStorage {
@@ -48,6 +50,8 @@ impl CountingStorage {
             lists: AtomicUsize::new(0),
             metadata_delay_ms: AtomicUsize::new(0),
             drive_listing: None,
+            fail_receipt: AtomicBool::new(false),
+            receipt_peak: AtomicUsize::new(0),
         }
     }
 }
@@ -108,6 +112,15 @@ impl SharedStorageProvider for CountingStorage {
             .map(|_| crate::ProviderKind::GoogleDrive)
     }
     async fn put_small_versioned(&self, bytes: Bytes, key: &RemoteKey) -> Result<RemoteMeta> {
+        if key.as_str().starts_with("deletions/bundles/") {
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.receipt_peak.fetch_max(active, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            if self.fail_receipt.swap(false, Ordering::SeqCst) {
+                return Err(StateError::Storage("injected receipt failure".into()));
+            }
+        }
         self.inner.put_small_versioned(bytes, key).await
     }
     async fn remove_empty_bundle(&self, app: &AppId, id: Uuid) -> Result<()> {
@@ -435,6 +448,42 @@ async fn drive_pack_listing_replaces_only_matching_preflight_stats() {
         .filter(|event| event.starts_with("stat:packs/"))
         .collect();
     assert_eq!(pack_stats, [&format!("stat:{omitted_key}")]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn partial_receipt_window_drains_before_any_delete_and_resumes_exact_plan() {
+    let (root, local, master) = fixture();
+    let storage = CountingStorage::new(local);
+    let mut targets = Vec::new();
+    for i in 0..6 {
+        let name = format!("receipt-{i}");
+        let p = pack(&root, &master, name.as_bytes());
+        targets.push(target(&bundle(&storage, &master, &name, &[&p], None).await));
+    }
+    let plan = prepare_full_deletion(&storage, &master, &targets, Uuid::new_v4(), "fixture")
+        .await
+        .unwrap();
+    let guard = crate::RepositoryGuard::acquire(&storage, &master, plan.operation_id, "fixture")
+        .await
+        .unwrap();
+    storage.fail_receipt.store(true, Ordering::SeqCst);
+    let error = execute_full_deletion(&storage, &master, &plan)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("injected receipt failure"));
+    assert_eq!(storage.receipt_peak.load(Ordering::SeqCst), 4);
+    assert_eq!(storage.active.load(Ordering::SeqCst), 0);
+    assert!(storage.deletes.lock().unwrap().is_empty());
+    assert_eq!(
+        pending_deletions(&storage, &master).await.unwrap(),
+        vec![plan.clone()]
+    );
+    execute_full_deletion(&storage, &master, &plan)
+        .await
+        .unwrap();
+    assert!(completed(&storage, &master, plan.plan_id).await.unwrap());
+    guard.release().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -1534,6 +1534,36 @@ pub(super) struct NativeTransaction {
     dirty_parents: BTreeSet<String>,
 }
 
+/// Single-use, operation-local capability. The transaction retains the
+/// authenticated intent, rollback capture and dirty-directory ledger.
+pub(super) struct PublicationClaim {
+    root: Arc<NativeRoot>,
+    control: Arc<NativeRestoreControl>,
+    publication: Publication,
+}
+
+impl PublicationClaim {
+    pub fn execute(self) -> Result<()> {
+        let publication = self.publication;
+        self.control.check_gate()?;
+        self.root.validate_path(&publication.destination)?;
+        let partial = publication.partial.as_ref().ok_or_else(|| {
+            StateError::Integrity("native file publication lacks its owned partial".into())
+        })?;
+        let output = publication.output.as_ref().ok_or_else(|| {
+            StateError::Integrity("native file publication lacks its created-file ID".into())
+        })?;
+        if let (Some(backup), Some(original)) = (&publication.backup, &publication.original) {
+            self.root
+                .move_new(&publication.destination, backup, original)?;
+        }
+        // Never replace an unexpected leaf, even after a successful backup.
+        self.root
+            .move_new(partial, &publication.destination, output)?;
+        Ok(())
+    }
+}
+
 impl NativeTransaction {
     fn optional_scaffold(&self, entry: &NativeRestoreEntry) -> bool {
         entry.is_scaffold_root()
@@ -2323,9 +2353,11 @@ impl NativeTransaction {
     }
 
     pub fn execute_publication(&mut self, destination: &Path) -> Result<()> {
-        self.control.check_gate()?;
+        self.publication_claim(destination)?.execute()
+    }
+
+    pub fn publication_claim(&mut self, destination: &Path) -> Result<PublicationClaim> {
         let destination = relative_to(&self.control.preview.destination, destination)?;
-        self.validate_parents(&destination)?;
         let publication = self
             .publications
             .get(&destination)
@@ -2336,20 +2368,18 @@ impl NativeTransaction {
         let partial = publication.partial.as_ref().ok_or_else(|| {
             StateError::Integrity("native file publication lacks its owned partial".into())
         })?;
-        let output = publication.output.as_ref().ok_or_else(|| {
-            StateError::Integrity("native file publication lacks its created-file ID".into())
-        })?;
-        // All possible crash outcomes have authorized IDs before either rename.
-        if let (Some(backup), Some(original)) = (&publication.backup, &publication.original) {
-            self.root.move_new(&destination, backup, original)?;
+        // Reserve namespace barriers before dispatch. A failed batch never
+        // reaches the receipt phase, even if another shard already renamed.
+        if let Some(backup) = &publication.backup {
             self.dirty_parent(backup)?;
         }
-        // This is kernel create-new/no-replace even for approved overwrites.
-        // A leaf appearing after backup is retained, never clobbered.
-        self.root.move_new(partial, &destination, output)?;
         self.dirty_parent(partial)?;
         self.dirty_parent(&destination)?;
-        Ok(())
+        Ok(PublicationClaim {
+            root: Arc::clone(&self.root),
+            control: Arc::clone(&self.control),
+            publication,
+        })
     }
 
     pub fn publish_symlink(&mut self, file: &ManifestFile, destination: &Path) -> Result<()> {

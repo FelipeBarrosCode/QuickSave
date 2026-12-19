@@ -44,21 +44,40 @@ pub(super) async fn consume(
         .lock()
         .map_err(|_| bad("diagnostic schedule lock"))?
         .codec_limit;
-    // Declared after uploads: signal and join codecs before the consumer drops
-    // its remaining resources (including the runtime's native operation lock).
-    let mut codecs = codec::Codecs::new(codec_limit.min(limits.capacity));
-    // Drops/joins before codecs and uploads, retaining native ownership through
-    // the last durable transaction even when the whole consumer is cancelled.
-    let capture_worker = capture_work::Worker::new()?;
+    // The outer producer guard owns the shared pool through bridge shutdown.
+    // Recovery and synthetic streams without a producer own their workers here.
+    let shared = runtime.live.pool.get().and_then(std::sync::Weak::upgrade);
+    let mut codecs = codec::Codecs::new(limits.capacity);
+    let capture_worker = if let Some(pool) = &shared {
+        codecs.attach(pool.clone());
+        capture_work::Worker::shared(pool.clone())
+    } else {
+        capture_work::Worker::new()?
+    };
     let mut blocked: Option<Message> = None;
     let mut closed = false;
-    let mut workers_remaining = runtime
+    let readers = runtime
         .live
         .schedule
         .lock()
         .map_err(|_| bad("diagnostic schedule lock"))?
         .reader_limit;
+    let mut workers_remaining = if shared.is_some() { 1 } else { readers };
+    let width = readers + codec_limit;
+    let elastic = shared.is_some() && state.elastic && preparation::Budget::automatic_limits();
     let mut builder_started = [None::<Instant>; 2];
+    let mut governor = noland_state_core::transfer_clock::UploadClock::new(
+        readers,
+        limits.capacity,
+        if elastic {
+            width.min(limits.capacity)
+        } else {
+            codec_limit
+        },
+        slots,
+    )
+    .with_width(width);
+    let mut waiting = false;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -73,11 +92,35 @@ pub(super) async fn consume(
         while let Some(pack) = codecs.try_next()? {
             runtime.accept_seal(pack)?;
         }
+        let before = runtime.live.counters.admission.current();
+        if let Some(pool) = &shared {
+            governor.remaining_readers(pool.remaining_readers());
+        }
+        let [_, lookahead, seal_limit, transfer_limit] = governor.sample_work(
+            &runtime.live.counters.admission,
+            Instant::now(),
+            closed,
+            !receiver.is_empty(),
+            codecs.len(),
+            uploads.len(),
+            usize::from(waiting),
+            usize::from(runtime.pending_bytes != 0),
+        );
+        if before != runtime.live.counters.admission.current() {
+            if let Some(pool) = &shared {
+                pool.changed();
+            }
+            if elastic {
+                runtime.update_diagnostics(|s| s.codec_limit = seal_limit)?;
+            }
+        }
+        uploads.transfer_limit = transfer_limit;
         let inventory = uploads.enqueue(
             runtime,
             !closed || runtime.pending_bytes > 0 || codecs.len() > 0,
         )?;
         let upload_waiting = inventory.waiting;
+        waiting = upload_waiting;
         let first_pack = inventory.no_uploads && inventory.count == 0 && codecs.len() == 0;
         let capture_queued = blocked.is_some() || !receiver.is_empty();
         let targets = [
@@ -150,7 +193,8 @@ pub(super) async fn consume(
                 denied_disk = true;
                 continue;
             }
-            if reserved_count >= limits.capacity
+            if reserved_count >= lookahead
+                || codecs.len() >= seal_limit
                 || inventory.bytes + codecs.bytes() + bound > limits.bytes
                 || !codecs.has_slot()
             {
@@ -318,7 +362,7 @@ pub(super) async fn consume(
             message = receiver.recv(), if !closed && blocked.is_none() => {
                 blocked = Some(message.ok_or_else(|| bad("capture worker stopped without completion"))?);
             }
-            _ = tick.tick() => {},
+            _ = tokio::time::sleep_until(governor.deadline().into()) => {},
         }
     }
 }
@@ -380,8 +424,9 @@ pub(super) async fn drain(
         .map_err(|_| bad("diagnostic schedule lock"))?
         .codec_limit;
     let mut codecs = codec::Codecs::new(codec_limit.min(capacity));
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut governor =
+        noland_state_core::transfer_clock::UploadClock::new(0, capacity, codec_limit, slots);
+    let mut waiting = false;
     loop {
         if cancelled() {
             return Err(cancellation_error());
@@ -389,8 +434,19 @@ pub(super) async fn drain(
         while let Some(pack) = codecs.try_next()? {
             runtime.accept_seal(pack)?;
         }
+        let [_, lookahead, seal_limit, transfer_limit] = governor.sample(
+            &runtime.live.counters.admission,
+            Instant::now(),
+            true,
+            false,
+            codecs.len(),
+            uploads.len(),
+            usize::from(waiting),
+        );
+        uploads.transfer_limit = transfer_limit;
         let inventory =
             uploads.enqueue(runtime, runtime.pending_bytes != 0 || codecs.len() != 0)?;
+        waiting = inventory.waiting;
         if inventory.count == 0
             && codecs.len() == 0
             && runtime.pending_bytes == 0
@@ -414,7 +470,8 @@ pub(super) async fn drain(
         })?;
         if runtime.pending_bytes != 0
             && codecs.has_slot()
-            && inventory.count + codecs.len() < capacity
+            && codecs.len() < seal_limit
+            && inventory.count + codecs.len() < lookahead
         {
             let remaining = bytes
                 .saturating_sub(inventory.bytes + codecs.bytes())
@@ -442,7 +499,7 @@ pub(super) async fn drain(
                 if cancelled() { return Err(cancellation_error()); }
                 runtime.accept_seal(result?)?;
             }
-            _ = tick.tick() => {},
+            _ = tokio::time::sleep_until(governor.deadline().into()) => {},
         }
     }
     runtime
