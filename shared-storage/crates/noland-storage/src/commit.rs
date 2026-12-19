@@ -560,10 +560,13 @@ pub async fn upload_packs_for_operation(
     db: Option<&noland_state_db::StateDb>,
     operation_id: Option<Uuid>,
 ) -> Result<()> {
-    provider.ensure_root().await?;
-    PackUploadSession::new(provider, db, operation_id)
-        .upload(pack_files)
-        .await
+    let session = PackUploadSession::new(provider, db, operation_id);
+    // Metadata-only commits still need the root, even with no pack requests.
+    session
+        .root_ready
+        .get_or_try_init(|| provider.ensure_root())
+        .await?;
+    session.upload(pack_files).await
 }
 
 async fn upload_packs_in_session(
@@ -641,7 +644,6 @@ async fn upload_packs_in_session(
                 session
                     .known
                     .get_or_try_init(|| async {
-                        provider.ensure_root().await?;
                         crate::list_remote_known(*provider, &RemoteKey::new("packs")).await
                     })
                     .await?,

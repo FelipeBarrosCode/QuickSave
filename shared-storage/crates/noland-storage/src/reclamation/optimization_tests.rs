@@ -364,7 +364,7 @@ async fn a_115_pack_plan_uses_four_workers_and_deletes_each_exact_key_once() {
 }
 
 #[tokio::test]
-async fn source_preview_lists_packs_and_rejects_a_missing_pack() {
+async fn small_preview_stats_only_selected_packs_and_rejects_a_missing_pack() {
     let (root, local, master) = fixture();
     let storage = CountingStorage::new(local);
     let payload = pack(&root, &master, b"exact selected payload");
@@ -385,8 +385,8 @@ async fn source_preview_lists_packs_and_rejects_a_missing_pack() {
     assert_eq!(plan.packs.len(), 1);
     {
         let events = storage.events.lock().unwrap();
-        assert!(events.iter().any(|event| event == "list:packs"));
-        assert!(!events
+        assert!(!events.iter().any(|event| event == "list:packs"));
+        assert!(events
             .iter()
             .any(|event| event.starts_with("preview-stat:packs/")));
     }

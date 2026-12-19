@@ -351,6 +351,7 @@ pub struct NativeEngine {
     previews: Mutex<HashMap<Uuid, Preview>>,
     submission: tokio::sync::Mutex<()>,
     reads: Semaphore,
+    file_pages: crate::file_pages::FilePages,
     runtime: tokio::sync::OnceCell<SourceRuntime>,
     workspace: Option<quicksave_state::WorkspaceStore>,
     restore: Mutex<restore_control::EngineRestoreState>,
@@ -459,6 +460,7 @@ impl NativeEngine {
             previews: Mutex::new(HashMap::new()),
             submission: tokio::sync::Mutex::new(()),
             reads: Semaphore::new(2),
+            file_pages: Default::default(),
             runtime: tokio::sync::OnceCell::new(),
             workspace: None,
             restore: Mutex::new(restore_control::EngineRestoreState::default()),
@@ -881,31 +883,17 @@ impl NativeEngine {
             .try_acquire()
             .context("native metadata reader is at capacity")?;
         let private = self.private_access(access, None)?;
-        let mut manifest = self.manifest(&private, bundle).await?;
-        // Never allocate a million renderer DTOs to return one page. The
-        // immutable manifest supplies a deterministic metadata-only order.
-        manifest.files.sort_by(|left, right| {
-            left.logical_root
-                .cmp(&right.logical_root)
-                .then_with(|| left.relative_path.cmp(&right.relative_path))
-        });
-        let offset = file_page_offset(bundle, manifest.files.len())?;
-        let limit = file_page_limit(bundle)?;
-        let end = offset.saturating_add(limit).min(manifest.files.len());
-        let files = manifest.files[offset..end]
-            .iter()
-            .map(|file| {
-                file_item(
-                    &file.logical_root,
-                    &file.relative_path,
-                    file.file_type == "directory",
-                    file.size,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(
-            json!({"files":files,"nextCursor":(end < manifest.files.len()).then(|| end.to_string())}),
-        )
+        let identity =
+            noland_state_agent::bound_session_identity(&private.session, &private.master);
+        let digest = noland_state_agent::repository_cache_digest(&identity, &private.master)?;
+        self.file_pages
+            .page(
+                format!("{}:{digest}", access.provider_id),
+                bundle,
+                self.manifest(&private, bundle),
+                |root, path, kind, size| file_item(root, path, kind == "directory", size),
+            )
+            .await
     }
 
     pub async fn software_files(&self, params: &Value) -> Result<Value> {
@@ -1276,7 +1264,7 @@ impl NativeEngine {
             .as_ref()
             .context("Original deletion dependencies are unknown")?;
         ensure!(
-            dependencies.len() as u64 == dependency_count && dependencies.len() <= 256,
+            dependencies.len() as u64 == dependency_count && dependencies.len() <= 1024,
             "This deletion requires a larger exact-dependency review; no deletion was authorized"
         );
         let dependent_items = dependencies.iter().map(|dependency| json!({

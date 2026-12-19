@@ -89,7 +89,7 @@ fn access_key(engine: &NativeEngine, access: &ProviderAccess) -> Result<String> 
     )
 }
 
-fn private_key(inner: &Inner, access: &PrivateAccess) -> Result<String> {
+pub(super) fn private_key(inner: &Inner, access: &PrivateAccess) -> Result<String> {
     scope_key(
         inner.instance,
         &access.provider,

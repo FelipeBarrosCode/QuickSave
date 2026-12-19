@@ -8,7 +8,7 @@ use crate::catalog_control::{self, DeletionSelection, FrozenFullDeletionPlan};
 #[path = "deletion_tests.rs"]
 mod tests;
 
-const MAX_REVIEW_TARGETS: usize = 256;
+const MAX_REVIEW_TARGETS: usize = 1024;
 
 pub(super) fn storage_binding(access: &PrivateAccess) -> Result<String> {
     ensure!(
@@ -37,7 +37,7 @@ pub(super) fn projection(
         .context("original deletion dependency identities are unavailable")?;
     ensure!(
         frozen.targets.len() <= MAX_REVIEW_TARGETS && dependencies.len() <= MAX_REVIEW_TARGETS,
-        "deletion exceeds the 256-target exact native review bound; no deletion was authorized"
+        "deletion exceeds the 1024-target exact native review bound; no deletion was authorized"
     );
     Ok(frozen)
 }

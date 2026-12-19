@@ -286,7 +286,7 @@ async fn larger_source_plan_fails_exact_review_bound_instead_of_truncating_depen
     let mut large = preview.plan.clone();
     let mut requested = Vec::new();
     large.targets.clear();
-    for _ in 0..257 {
+    for _ in 0..=MAX_REVIEW_TARGETS {
         let mut target = preview.plan.targets[0].clone();
         target.deletion.bundle_id = Uuid::new_v4();
         target.deletion.commit_id = Uuid::new_v4();

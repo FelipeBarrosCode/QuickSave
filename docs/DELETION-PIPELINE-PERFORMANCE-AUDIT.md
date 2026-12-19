@@ -1,5 +1,29 @@
 # Deletion listing, review and execution audit
 
+## 2026-12-19 active fork
+
+The historical iterations below include changes that were superseded. The
+current No Land port admits up to four concurrent small encrypted pairs (eight
+requests, 32 MiB speculative budget), decodes one pair at a time and isolates
+large pairs. Receipt checks and post-authentication marker checks use the
+full read window. Small pack selections use exact stats or Drive shard
+listings; empty selections skip sizing. Receipt publication is serial, while
+empty directory removal uses the bounded window. Native uploads remain additive.
+
+Latest isolated run of the fixture below (15 ms injected latency):
+
+| Backups | Preview | Execution |
+| --- | ---: | ---: |
+| 1 | 126 ms | 572 ms |
+| 8 | 214 ms | 631 ms |
+| 32 | 700 ms | 1,210 ms |
+
+The 32-backup preview made 130 metadata reads and two listings plus an exact
+pack stat. Compared with the preceding 921/1,462 ms run, preview time fell
+24% and execution time fell 17%. The fixture injects latency into reads and
+listings, not stat, and excludes desktop and claim setup. This measures
+explicit deletion in a temporary local repository, not cloud upload performance.
+
 ## Scope
 
 Code review and isolated native-storage fixtures. No live account, credential

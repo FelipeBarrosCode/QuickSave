@@ -128,7 +128,7 @@ impl Reporter<'_> {
 /// A borrowed rolling window, not detached tasks or fixed waves. On failure stop
 /// admission and drain every admitted request before releasing repository access.
 /// Cancellation drops/reaps its child futures while the durable pending plan stays.
-async fn bounded<I, T, F, Fut, Done>(
+pub(crate) async fn bounded<I, T, F, Fut, Done>(
     items: I,
     concurrency: usize,
     work: F,
@@ -143,7 +143,9 @@ where
     Done: FnMut(T) -> Result<()> + Send,
 {
     let mut items = items.into_iter();
-    let mut window = RollingUploadWindow::new(concurrency.clamp(1, 4), 1);
+    // Read-only inventory can use eight slots. Destructive callers retain
+    // their independent four-worker admission limit below.
+    let mut window = RollingUploadWindow::new(concurrency.clamp(1, 8), 1);
     let mut exhausted = false;
     let mut error = None;
     loop {
@@ -258,8 +260,12 @@ pub async fn execute_full_deletion_observed(
             return Ok(());
         }
     }
-    let current = inventory(provider, master).await?;
-    provider.check_full_deletion_support().await?;
+    let (current, support) = tokio::join!(
+        inventory(provider, master),
+        provider.check_full_deletion_support(),
+    );
+    let current = current?;
+    support?;
     if existing.is_none() && crate::compact_json_hash(&current)? != plan.inventory_hash {
         return Err(StateError::Conflict(
             "cloud backups changed since confirmation; preview again".into(),
@@ -357,29 +363,32 @@ pub async fn execute_full_deletion_observed(
         .await?;
     reporter.phase("publishing_deletions")?;
     let mut retired_ids = retired_pack_ids(provider, master).await?;
+    let previous_count = retired_ids.len();
     retired_ids.extend(plan.packs.keys().cloned());
     if retired_ids.len() > LIMIT_PACKS {
         return Err(StateError::Storage(
             "pack retirement index exceeds bounds".into(),
         ));
     }
-    let retired = RetiredPacks {
-        plan_id: plan.plan_id,
-        packs: retired_ids.clone(),
-    };
-    provider
-        .put_small_versioned(
-            Bytes::from(
-                seal_metadata(&derive_keys(master).catalog, b"retired-packs-v1", &retired)?
-                    .envelope,
-            ),
-            &retired_key("INDEX"),
-        )
-        .await?;
-    if retired_pack_ids(provider, master).await? != retired_ids {
-        return Err(StateError::Integrity(
-            "pack retirement index was not durably published".into(),
-        ));
+    if retired_ids.len() != previous_count {
+        let retired = RetiredPacks {
+            plan_id: plan.plan_id,
+            packs: retired_ids.clone(),
+        };
+        provider
+            .put_small_versioned(
+                Bytes::from(
+                    seal_metadata(&derive_keys(master).catalog, b"retired-packs-v1", &retired)?
+                        .envelope,
+                ),
+                &retired_key("INDEX"),
+            )
+            .await?;
+        if retired_pack_ids(provider, master).await? != retired_ids {
+            return Err(StateError::Integrity(
+                "pack retirement index was not durably published".into(),
+            ));
+        }
     }
     for target in &plan.targets {
         crate::deletion::persist_bundle_deletion_receipt(
@@ -444,11 +453,17 @@ pub async fn execute_full_deletion_observed(
     )
     .await?;
     reporter.phase("finalizing")?;
-    for target in &plan.targets {
-        provider
-            .remove_empty_bundle(&target.deletion.app_id, target.deletion.bundle_id)
-            .await?;
-    }
+    bounded(
+        plan.targets.clone(),
+        concurrency,
+        |target| async move {
+            provider
+                .remove_empty_bundle(&target.deletion.app_id, target.deletion.bundle_id)
+                .await
+        },
+        |()| Ok(()),
+    )
+    .await?;
     provider
         .put_small_versioned(
             Bytes::from(

@@ -251,18 +251,17 @@ async fn bounded_inventory(
 }
 
 #[tokio::test]
-async fn source_inventory_keeps_one_document_pair_with_four_available_download_slots() {
+async fn small_bundles_share_four_slots_and_match_serial_inventory() {
     let (root, local, master) = fixture();
     for id in 0..6 {
         data_bundle(&root, &local, &master, &format!("parallel-{id}"), None).await;
     }
     let mut storage = InventoryProbe::new(local);
     storage.download_slots = 4;
-    // Source inventory retains only one bundle's manifest/index pair, even
-    // when the provider could admit more simultaneous document reads.
+    storage.pair = tokio::sync::Barrier::new(4);
     storage.pair_reads.store(true, Ordering::SeqCst);
     let parallel = bounded_inventory(&storage, &master).await.unwrap();
-    assert_eq!(storage.peak.load(Ordering::SeqCst), 2);
+    assert_eq!(storage.peak.load(Ordering::SeqCst), 4);
     assert_eq!(storage.active.load(Ordering::SeqCst), 0);
     assert_eq!(storage.finished.load(Ordering::SeqCst), 12);
     storage.assert_read_only();
@@ -371,14 +370,7 @@ async fn convergence_keeps_two_fresh_inventories_and_rejects_authenticated_repla
     for manifest in [&old, &replacement] {
         let prefix = bundle_dir(&manifest.app.app_id, manifest.bundle_id);
         assert_eq!(storage.count(&format!("{prefix}/index.enc")), 2);
-        assert_eq!(
-            storage.count(&format!("{prefix}/manifest.enc")),
-            if manifest.bundle_id == replacement.bundle_id {
-                3 // Replacement validation, then independently in both passes.
-            } else {
-                2
-            }
-        );
+        assert_eq!(storage.count(&format!("{prefix}/manifest.enc")), 2);
     }
     storage.assert_read_only();
     assert!(storage
