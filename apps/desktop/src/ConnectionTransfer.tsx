@@ -32,7 +32,7 @@ export function ConnectionTransfer({ model, onConnect, blocked }: { model: Quick
     setReview(importing && count > 0)
     setMessage(!importing ? 'Encrypted token copied. Send the passphrase separately.'
       : count === 0 ? 'These connections are already saved.'
-        : `Added ${count} read-only connection${count === 1 ? '' : 's'}. Check access before restoring.`)
+        : `Added ${count} read/write connection${count === 1 ? '' : 's'}. Check access before uploading or restoring.`)
   }
 
   return <section className="card connection-transfer" aria-label="Transfer connections">
@@ -46,7 +46,7 @@ export function ConnectionTransfer({ model, onConnect, blocked }: { model: Quick
     </div>
     {mode && <form autoComplete="off" onSubmit={(event) => { event.preventDefault(); void submit(event.currentTarget) }}>
       <p className="muted">{importing
-        ? 'Paste a trusted token. Each connection keeps its own key. Your main key and existing connections stay in place.'
+        ? 'Importing allows QuickSave to read and write backups on new connections. Each keeps its own key. Your main key and existing connections stay in place.'
         : 'Choose a new passphrase. Anyone with both the token and passphrase can access all included accounts and backups.'}</p>
       <div className="row-actions">
         {importing && <label className="field">Transfer token

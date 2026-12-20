@@ -103,7 +103,7 @@ New primary service operations:
 | `enable_app_tracking` | Approve/persist identity- and native-base-bound enrollment policy, then materialize actual source-backed bundles |
 | `refresh_app_tracking` | Reconcile actual native application/evidence/index generations |
 | `app_tracking` query | Real enrollment/scanning/index progress and bounded diagnostics |
-| `import_connection_token` | Import standalone profiles and keys read-only after native consent |
+| `import_connection_token` | Import new standalone profiles and keys with native read/write consent; preserve existing grants |
 | `use_faststore_key` | Verify an explicitly selected token profile's key against authenticated nonempty history before binding it read-only |
 | `upload_all` / selected-app upload | Freeze an exact native plan set and durable child IDs; never forward an unguarded raw `*` |
 | `preview_restore` | Freeze source/destination mappings, conflict inventory, mode and recovery authority |

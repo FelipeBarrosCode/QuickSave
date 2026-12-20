@@ -24,7 +24,7 @@ State is `state.json` containing references/settings only; secrets remain native
 - No Linux executable portability claim. Imported Linux bundles may be downloaded
   as files; native launchability remains separate.
 - Source/selected-file scope must not widen on retry, restart or an overflow.
-  Imported profiles default read-only until a separate native write grant.
+  Legacy read-only profiles require a separate native write grant.
 - One shared Cargo build target, jobs=1/debug=0; parent runs final builds. Agents
   must not compile in separate target directories.
 
@@ -81,9 +81,9 @@ Actions:
 - `copy_connection_token` `{passphrase}` and `import_connection_token` `{passphrase,token}`:
   Restore → Transfer connections. Native approval binds the exact provider set and
   workspace. Only `{count}` returns to the webview; the native clipboard receives
-  the encrypted JWT. Import adds new read-only profiles with independent vault
-  keys, skips existing source identities, and grants neither uploads nor Autosave.
-  Verify imported accounts in Connect providers before restoring.
+  the encrypted JWT. Import grants new profiles read/write access with independent
+  vault keys, skips existing source identities, and does not enable Autosave.
+  Verify imported accounts in Connect providers before uploading or restoring.
 - `track_software` `{appId?,name,roots:[{path,role?}],providerId?}`
 - `add_files` `{paths:string[],providerId?}` (native-picked individual files)
 - `add_folder` `{roots:[{path:string}],providerId?}` (exactly one native-picked folder; native confirmation pins and rechecks its directory identity)

@@ -505,7 +505,7 @@ describe('provider sheet and native privacy', () => {
     fireEvent.change(sheet.getByLabelText('Transfer passphrase'), { target: { value: 'synthetic passphrase' } })
     executeResult = { count: 1 }
     fireEvent.click(sheet.getByRole('button', { name: 'Add connections' }))
-    await sheet.findByText(/Added 1 read-only connection/)
+    await sheet.findByText(/Added 1 read\/write connection/)
     expect(preparations().map(call => call.args)).toEqual([{ action: 'import_connection_token', params: {
       token: 'fixture.token', passphrase: 'synthetic passphrase',
     } }])
@@ -1677,7 +1677,7 @@ describe('provider-based restore and frozen deletion', () => {
     fireEvent.change(screen.getByLabelText('Transfer token'), { target: { value: '  fixture.key.iv.content.tag  ' } })
     fireEvent.change(screen.getByLabelText('Transfer passphrase'), { target: { value: 'synthetic passphrase' } })
     fireEvent.click(screen.getByRole('button', { name: 'Add connections' }))
-    await screen.findByText(/Added 2 read-only connections/)
+    await screen.findByText(/Added 2 read\/write connections/)
     expect(preparations()).toHaveLength(1)
     expect(preparations()[0].args).toEqual({ action: 'import_connection_token', params: {
       token: 'fixture.key.iv.content.tag', passphrase: 'synthetic passphrase',

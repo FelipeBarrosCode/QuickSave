@@ -1054,7 +1054,9 @@ impl WorkspaceStore {
                     kind: import.kind.clone(),
                     status: "connecting".into(),
                     origin: "token".into(),
-                    read_only: true,
+                    // Native import approval grants local read/write access for
+                    // new profiles only. Provider verification is still pending.
+                    read_only: false,
                     bucket: import.bucket.clone(),
                     prefix: import.prefix.clone(),
                     public_scope: provider::public_scope(&import.fields)?,
@@ -1073,7 +1075,7 @@ impl WorkspaceStore {
                     kind: record.kind.clone(),
                     bucket: record.bucket.clone(),
                     prefix: record.prefix.clone(),
-                    read_only: true,
+                    read_only: record.read_only,
                     repository_key_ref: record.repository_key_ref.clone(),
                     credentials: std::mem::take(&mut import.credentials),
                     provider_fields: std::mem::take(&mut import.fields),

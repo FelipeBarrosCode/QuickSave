@@ -638,7 +638,7 @@ fn connection_tokens_preserve_local_and_foreign_keys_across_restarts() -> Result
     assert_eq!(doc.providers.len(), 3);
     for p in &doc.providers[1..] {
         let access = dest.provider_access(&p.id, "restore")?;
-        assert!(access.read_only && !dest.provider_writable(&p.id)?);
+        assert!(!access.read_only && !dest.provider_writable(&p.id)?);
         assert_eq!(access.repository_key, source_key);
         assert_eq!(p.status, "connecting");
     }
@@ -897,7 +897,7 @@ fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
         let original = &originals.providers[idx];
         let old = store.provider_access(&original.id, "source").unwrap();
         let new = other.provider_access(&imported.id, "import").unwrap();
-        assert!(new.read_only);
+        assert!(!new.read_only);
         assert_eq!(old.session["provider"], new.session["provider"]);
         assert_eq!(old.session["root"], new.session["root"]);
         assert_eq!(old.repository_key, new.repository_key);
@@ -1012,9 +1012,9 @@ fn token_import_uses_its_own_key_and_only_quicksave_vault() {
     let id = result["providers"][0]["id"].as_str().unwrap();
     assert_eq!(result["providers"][0]["origin"], "token");
     assert_eq!(result["providers"][0]["status"], "connecting");
-    assert_eq!(result["providers"][0]["readOnly"], true);
+    assert_eq!(result["providers"][0]["readOnly"], false);
     let access = store.provider_access(id, "read-imported").unwrap();
-    assert!(access.read_only);
+    assert!(!access.read_only);
     assert_eq!(access.repository_key, [0xcc; 32]);
     let log = vault.access_log().unwrap();
     for read in log["reads"].as_array().unwrap() {
@@ -1034,11 +1034,27 @@ fn token_import_uses_its_own_key_and_only_quicksave_vault() {
     }
 }
 
+fn simulate_legacy_token_import(store: &WorkspaceStore) {
+    store
+        .transaction_with_secrets(|document, vault| {
+            let p = &mut document.providers[0];
+            let mut secret = store.read_secret_with_access(vault, p)?;
+            secret.read_only = true;
+            store.write_secret(vault, &p.credential_ref, &secret)?;
+            p.read_only = true;
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[test]
-fn imported_write_authority_requires_separate_vault_grant_not_json_false() {
+fn legacy_import_requires_separate_vault_grant_not_reimport_or_json_false() {
     let (_temp, _vault, store) = fixture();
     assert_eq!(import_one(&store, b2_connection()), 1);
     let id = store.document().unwrap().providers[0].id.clone();
+    simulate_legacy_token_import(&store);
+    assert_eq!(import_one(&store, b2_connection()), 0);
+    assert!(store.provider_access(&id, "legacy").unwrap().read_only);
     store
         .transaction(|document| {
             document.providers[0].read_only = false;
@@ -2928,6 +2944,7 @@ fn oauth_refresh_token_profile_only_updates_quicksave_without_granting_writes() 
     ]);
     connection.repository_key_hex = "ca".repeat(32);
     assert_eq!(import_one(&store, connection), 1);
+    simulate_legacy_token_import(&store);
     let dashboard = store.sanitized().unwrap();
     let id = dashboard["providers"][0]["id"].as_str().unwrap();
     tracked(&store, id);
@@ -3332,7 +3349,7 @@ fn imported_custom_endpoint_is_publicly_bound_without_storage_or_app_secrets() {
             "endpoint":"https://imported-storage.example.invalid","region":"imported-region",
         })
     );
-    assert!(record.read_only);
+    assert!(!record.read_only);
     let state = fs::read_to_string(temp.path().join("workspace/state.json")).unwrap();
     assert!(state.contains("https://imported-storage.example.invalid"));
     assert!(!state.contains("PRIVATE-IMPORTED-SCOPE"));
@@ -3480,11 +3497,10 @@ fn public_scope_projection_excludes_secret_fields_and_bounds_destination_values(
 }
 
 #[test]
-fn disconnected_token_profile_reimports_as_fresh_readonly_identity_without_old_grants() {
+fn disconnected_token_profile_reimports_as_fresh_writable_identity_without_old_grants() {
     let (temp, vault, store) = fixture();
     assert_eq!(import_one(&store, b2_connection()), 1);
     let first_id = store.document().unwrap().providers[0].id.clone();
-    store.grant_provider_writes(&first_id).unwrap();
     store
         .record_provider_health(
             &first_id,
@@ -3543,9 +3559,9 @@ fn disconnected_token_profile_reimports_as_fresh_readonly_identity_without_old_g
         Some(connection_token::portable_id("source-profile"))
     );
     assert_eq!(fresh.status, "connecting");
-    assert!(fresh.read_only);
+    assert!(!fresh.read_only);
     assert!(
-        store
+        !store
             .provider_access(&fresh.id, "fresh-import-read")
             .unwrap()
             .read_only
@@ -3610,7 +3626,7 @@ fn disconnected_token_profile_reimports_as_fresh_readonly_identity_without_old_g
         .all(|provider| provider.status == "disconnected"));
     assert_ne!(third.providers[2].id, first_id);
     assert_ne!(third.providers[2].id, fresh.id);
-    assert!(third.providers[2].read_only);
+    assert!(!third.providers[2].read_only);
     assert_eq!(
         third.software[0].provider_id.as_deref(),
         Some(first_id.as_str())
@@ -3708,5 +3724,5 @@ fn imported_error_profile_health_retry_uses_only_retained_quicksave_credentials(
         .iter()
         .all(|entry| entry[0] == QUICKSAVE_VAULT_SERVICE));
     assert_eq!(store.document().unwrap().providers[0].id, id);
-    assert!(store.document().unwrap().providers[0].read_only);
+    assert!(store.provider_writable(&id).unwrap());
 }

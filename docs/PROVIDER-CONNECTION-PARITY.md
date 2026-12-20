@@ -37,7 +37,7 @@ Encrypted connection tokens are the only way to import keys. QuickSave does not 
 
 Use **Settings → Cloud Storage → Copy token** in No Land or **Connect providers → Copy token** in QuickSave. Choose a new passphrase and approve the native prompt. In QuickSave choose **Connect providers → Import token** and
 enter the passphrase separately. Anyone with both can recover account credentials
-and backup keys; read-only is a local QuickSave policy, not a provider restriction.
+and backup keys. The provider's own permission limits still apply.
 The token is reusable. Rotated or expired provider credentials may need sign-in again.
 
 `crates/quicksave-state/src/connection_token.rs` is the identical v1 wire contract
@@ -49,7 +49,7 @@ anchors, unrelated accounts, pending OAuth sessions or device permissions.
 Imported profile identities survive re-export. FastStore requires separate sign-in.
 A FastStore-only account cannot transfer its key with v1: a standalone profile must carry that same key.
 
-Imported profiles start read-only. **Check connection** verifies access for restore. **Enable uploads** requires separate native approval. Previously verified profiles marked `verifyOnUse` appear as connected on restart; an explicit check or actual use can report a new failure. Newly imported, unverified profiles do not count as connected.
+Native token import authorizes read/write access for new profiles. Use **Check connection** before uploading or restoring. Existing read-only profiles still need **Enable uploads**. Previously verified profiles marked `verifyOnUse` appear as connected on restart; an explicit check or actual use can report a new failure. Newly imported, unverified profiles do not count as connected.
 
 ## Connection vs. remote write permission
 
