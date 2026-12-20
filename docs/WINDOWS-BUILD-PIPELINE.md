@@ -6,9 +6,9 @@ Windows x64 and ARM64 are now included in
 [DESKTOP-BUILD-PIPELINE.md](DESKTOP-BUILD-PIPELINE.md) for the full native test and
 packaging matrix. The former Windows-only workflow was replaced, not duplicated.
 
-Each Windows job verifies the pinned upstream/fork, runs frontend, native Rust
-workspace and desktop unit tests, and builds an unsigned NSIS installer using
-Tauri and a matching native MSVC Rust target.
+For each Windows target, separate test and packaging jobs verify the pinned
+upstream/fork. Frontend, native Rust workspace and desktop unit tests run in
+parallel with the unsigned NSIS build using Tauri and the matching MSVC target.
 Artifacts are named `quicksave-windows-<arch>-unsigned-<commit>` and kept for 7
 days. Download it from the successful workflow run's **Artifacts** section.
 

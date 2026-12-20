@@ -18,10 +18,11 @@ concurrency:
   cancel-in-progress: false
 jobs:
   plan:
-    if: github.ref == 'refs/heads/main' && github.repository == 'FelipeBarrosCode/QuickSave'
+    if: &trusted github.ref == 'refs/heads/main' && github.repository == 'FelipeBarrosCode/QuickSave'
     runs-on: ubuntu-24.04
     outputs:
-      matrix: ${{ steps.plan.outputs.matrix }}
+      native: ${{ steps.plan.outputs.native }}
+      linux: ${{ steps.plan.outputs.linux }}
       tag: ${{ steps.plan.outputs.tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
@@ -30,18 +31,18 @@ jobs:
       - id: plan
         run: python3 scripts/release.py plan >> "$GITHUB_OUTPUT"
   validate:
-    needs: plan
+    if: *trusted
     uses: ./.github/workflows/ci.yml
   test-packages:
-    needs: plan
+    if: *trusted
     uses: ./.github/workflows/desktop-build.yml
   sign:
     needs: [plan, validate, test-packages]
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.native) }}
     runs-on: ${{ matrix.runner }}
-    environment: ${{ startsWith(matrix.name, 'macos-') && 'macos-signing' || startsWith(matrix.name, 'windows-') && 'windows-signing' || 'linux-signing' }}
+    environment: ${{ startsWith(matrix.name, 'macos-') && 'macos-signing' || 'windows-signing' }}
     timeout-minutes: 180
     defaults:
       run:
@@ -49,36 +50,18 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
     steps:
       - run: git config --global core.autocrlf false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+      - uses: ./.github/actions/desktop-setup
         with:
-          python-version: '3.13'
-          architecture: ${{ matrix.python_arch }}
-      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        with:
-          node-version: '22'
-          package-manager-cache: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
-        with:
-          targets: ${{ matrix.target }}
-      - name: Verify native host and source
-        env:
-          MODE: ${{ matrix.execution || 'native' }}
-        run: |
-          python scripts/check_ci_native_host.py "$TARGET" "$MODE"
-          python scripts/verify_repository.py
-      - if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libssl-dev libdbus-1-dev libelf-dev zlib1g-dev clang llvm libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf rpm gnupg
-      - run: npm ci
-        working-directory: apps/desktop
+          lane: sign
+          target: ${{ matrix.target }}
+          python-arch: ${{ matrix.python_arch }}
+          execution: ${{ matrix.execution || 'native' }}
       - run: python scripts/release.py stage
       - if: runner.os == 'Windows'
         shell: pwsh
@@ -130,8 +113,41 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
         run: bash scripts/sign-macos.sh package
       - run: python scripts/release.py collect
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with: &signed
+          name: signed-${{ matrix.name }}
+          path: out/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+  sign-linux:
+    # Detached signatures cover the original bytes. Never rebuild or fetch
+    # packages from a PR, another run or a mutable branch.
+    needs: [plan, validate, test-packages]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.linux) }}
+    runs-on: ${{ matrix.runner }}
+    environment: linux-signing
+    timeout-minutes: 15
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: quicksave-${{ matrix.name }}-unsigned-${{ github.sha }}
+          path: out
+          digest-mismatch: error
+      - name: Require the exact native DEB and RPM before loading the key
+        run: |
+          python3 scripts/check_ci_native_host.py "$TARGET" native
+          python3 scripts/verify_repository.py
+          python3 scripts/release.py verify-linux
       - name: Sign and verify Linux packages
-        if: runner.os == 'Linux'
+        shell: bash
         env:
           KEY: ${{ secrets.GPG_PRIVATE_KEY_BASE64 }}
           PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
@@ -147,19 +163,15 @@ jobs:
             gpg --batch --verify "$file.asc" "$file"
           done
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        with:
-          name: signed-${{ matrix.name }}
-          path: out/*
-          if-no-files-found: error
-          retention-days: 7
+        with: *signed
   verify-staging:
-    needs: sign
+    needs: [sign, sign-linux]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: signed-*
           path: out
@@ -183,7 +195,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           pattern: signed-*
           path: out

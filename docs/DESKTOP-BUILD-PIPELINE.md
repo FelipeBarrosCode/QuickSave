@@ -1,9 +1,12 @@
 <!-- SPDX-License-Identifier: GPL-3.0-only -->
 # Desktop builds and tests
 
-`.github/workflows/desktop-build.yml` runs on pushes and PRs to `dev` and `main`, manual
-dispatch, and as a required stage of the release workflow. `.github/desktop-targets.json` defines six native build/test jobs plus
-an explicitly labeled Windows x86/WOW64 job:
+On `main`, `.github/workflows/release.yml` starts planning, validation and the
+desktop matrix in parallel. It is the single push workflow for those checks.
+`ci.yml` and `desktop-build.yml` also run directly on `dev` pushes, PRs and
+manual dispatch. The same-repository `dev` → `main` PR supersedes an in-flight
+`dev` push. Each deployment has its own validation and matrix concurrency groups.
+`.github/desktop-targets.json` defines six native targets plus Windows x86/WOW64:
 
 | OS | Architecture | Runner | Packages |
 | --- | --- | --- | --- |
@@ -20,25 +23,28 @@ Runner labels are from the
 Standard-runner availability depends on GitHub and account policy; private
 repositories consume included minutes and can incur charges under account
 billing settings. This workflow does not provision larger or self-hosted runners.
-All seven targets can start in parallel after preparation, subject to runner
-availability. Cargo uses the runner's available parallelism for compilation;
-native tests still run single-threaded. Failures do not cancel other platforms.
+Each target gets separate test and unsigned packaging runners. All 14 jobs can
+start after preparation, subject to runner availability. Debug and release
+outputs no longer compete for disk space. Cargo uses available parallelism for
+compilation; native tests still run single-threaded. Failures do not cancel
+other platforms.
 
-Successful `dev` and `main` push jobs populate Rust caches for Clippy, storage,
-native workspace tests and each unsigned desktop target. PRs restore these
-caches without writing PR-specific Rust archives. Desktop jobs use the Tauri
-manifest and the root lockfile to key the shared target directory. Desktop unit
-tests use the workspace's unoptimized test settings so matching dependencies
-can be reused. Release packages retain their release profile, and protected
-signing jobs build independently of CI caches.
+Only `main` pushes populate the Rust build caches. Test jobs share unoptimized
+dependencies across the workspace and Tauri manifests. Release builds use a
+separate exact key for the target, compiler, desktop lockfile, manifest and
+Cargo configuration. The unsigned packaging job removes all local path crates
+before saving third-party release dependencies. Signing jobs only read this
+cache. No test outputs, helper, bundle, signing state or Cargo home are part of
+it. A miss results in normal locked compilation. RustSec caches its pinned
+tool separately and still checks all three lockfiles against current advisories.
 
 ## Test gates
 
-The existing `.github/workflows/ci.yml` remains a separate validation
-run: Python/provenance guards, workspace formatting, strict Clippy, native
+`.github/workflows/ci.yml` provides an independent validation gate:
+Python/provenance guards, workspace formatting, strict Clippy, native
 workspace tests and isolated CLI smoke tests. Its Linux jobs install the native
 libelf/DBus/OpenSSL headers too. An all-green desktop matrix alone does not mean
-this separate workflow passed.
+validation passed.
 
 The CLI's `localRepositorySupported` capability is separate from native
 filesystem durability and desktop Shared Storage support. On Windows the
@@ -47,17 +53,18 @@ refusal with no recovery-key creation or repository mutation, not a round-trip
 claim.
 
 The preparation job verifies upstream/fork provenance and runs Python tests,
-including matrix completeness and native-host guard tests. Every matrix job:
+including matrix completeness and native-host guard tests. For each target:
 
 1. Confirms Python's OS/architecture and the Rust host match the native target.
    The separate x86 job explicitly validates x64 Windows/WOW64 execution; it
    builds and executes real 32-bit test binaries, not just cross-checking them.
    Neither mode allows an x64 process to impersonate ARM64.
 2. Re-verifies provenance on the target filesystem.
-3. Installs locked frontend dependencies, runs frontend tests, typechecks/builds.
-4. Executes all Rust workspace targets/tests natively, with one test thread.
-5. Executes native desktop unit tests after frontend assets exist.
-6. Builds release packages with signing disabled and locked Cargo dependencies.
+3. The test job installs locked frontend dependencies, runs frontend tests,
+   typechecks/builds, executes all Rust workspace targets/tests with one test
+   thread, tests the Windows service protocol where applicable and runs desktop unit tests.
+4. In parallel the package job builds the frontend via Tauri's before-build
+   command and creates all unsigned release packages with locked dependencies.
 
 No `continue-on-error`, test filter, or `--ignored` is used. Existing explicitly
 ignored tests remain ignored and are visible in the logs; this is not a claim
@@ -69,8 +76,9 @@ success.
 
 Packages and test evidence appear under the workflow run's **Artifacts**.
 Frontend JUnit and Rust test logs are uploaded even when later steps fail.
-Packages are uploaded only after the tests and packaging succeed; missing
-packages fail the job. Artifacts expire after seven days.
+Unsigned packages can appear before tests finish. Treat them as candidates:
+missing packages fail the job, and both matrices must pass for the required
+desktop check. Artifacts expire after seven days.
 
 ## Scope and limitations
 
@@ -86,7 +94,7 @@ A seven-target green build is not whole Shared Storage acceptance.
 
 ## Hourly monitoring
 
-`.github/workflows/ci-health.yml` checks the latest main push build hourly
+`.github/workflows/ci-health.yml` checks the latest `release.yml` main push hourly
 (minute 17, UTC, subject to GitHub scheduling delays) or on manual dispatch.
 It reports every job and fails if the latest completed main build failed, was
 cancelled, or has no matching run. A running build is explicitly reported as
@@ -104,7 +112,7 @@ CI follows No Land’s `.github/workflows/_tests.yml` state-agent workspace patt
 
 ## Protected environments
 
-In [GitHub Environments](https://github.com/FelipeBarrosCode/QuickSave/settings/environments), restrict each environment to the **branch** `main` only, require owner approval and disallow admin bypass. Use environment secrets, never repository-wide credentials. Configure these values out of band:
+In [GitHub Environments](https://github.com/FelipeBarrosCode/QuickSave/settings/environments), restrict each environment to the **branch** `main` only and disallow admin bypass. Signing is automatic after validation and both desktop matrices pass. Require owner approval on `release` for publication. Use environment secrets, never repository-wide credentials. Configure these values out of band:
 
 | Environment | Secrets | Variables |
 | --- | --- | --- |
@@ -118,5 +126,5 @@ For example, from QuickSave use `gh secret set APPLE_ID --env macos-signing` for
 ## Deploy QuickSave desktop
 
 1. Align stable `major.minor.patch` versions in desktop `package.json`, `package-lock.json`, `src-tauri/Cargo.toml`, and `tauri.conf.json`; refresh Cargo locks. Review licensing, platform acceptance, dependency findings and the exact `main` SHA before release.
-2. A push to `main` automatically starts staging. For a manual rebuild dispatch `release.yml` on `main` with `publish` off. CI and unsigned packages run again. Approve the three signing environments only for the reviewed commit. Staging uses real signing services (possibly billable) and submits the macOS application and DMG to Apple. It uploads signed artifacts and a verified `release-checksums` inventory for seven days without publishing. Inspect and install-test on each OS. The helper is signed **before** compilation so its runtime hash includes the signature.
+2. A push to `main` automatically starts staging. For a manual rebuild dispatch `release.yml` on `main` with `publish` off. Windows and macOS sign the helper **before** compiling local code so its runtime hash includes the signature. Linux downloads the same run's unsigned artifact by target and SHA, verifies its digest and exact package inventory, and signs the DEB and RPM bytes directly. Staging uses real signing services (possibly billable) and submits the macOS application and DMG to Apple. It uploads signed artifacts and a verified `release-checksums` inventory for seven days without publishing. Inspect and install-test on each OS.
 3. To publish, dispatch with `publish` enabled. This rebuilds; inspect this run’s signed artifacts before approving `release`. The job checks nine packages, four detached Linux signatures and SHA-256 inventory, refuses stale main or an existing version tag, then creates the tag and GitHub Release. If upload fails after tagging, inspect the existing tag and draft before recovery; never move a published tag. No server or package registry deployment is involved.

@@ -3,7 +3,8 @@ name: QuickSave isolated validation
 on:
   workflow_call:
   push:
-    branches: [dev, main]
+    # release.yml calls this workflow for main.
+    branches: [dev]
   pull_request:
     types: [opened, synchronize, reopened, edited, ready_for_review]
   workflow_dispatch:
@@ -19,8 +20,10 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: quicksave-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A promotion PR supersedes its dev push, never the other way around.
+  # Reusable calls must not cancel another deployment's validation.
+  group: quicksave-ci-${{ github.ref == 'refs/heads/main' && github.run_id || github.base_ref == 'main' && github.head_ref == 'dev' && github.event.pull_request.head.repo.id == github.event.repository.id && 'refs/heads/dev' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   source:
@@ -48,11 +51,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
-      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: shared-storage -> ../target/storage
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update && sudo apt-get install -y libelf-dev zlib1g-dev libdbus-1-dev libssl-dev pkg-config clang llvm
       - name: Test the separate native storage fork (no remote agent)
         # /tmp is deliberately excluded from complete application captures.
@@ -86,10 +89,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
         with:
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install Linux native dependency headers
         run: |
           sudo apt-get update
@@ -118,10 +121,10 @@ jobs:
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1
-      - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           cache-bin: false
-          save-if: ${{ github.event_name == 'push' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Install Linux native dependency headers
         if: runner.os == 'Linux'
         run: |
