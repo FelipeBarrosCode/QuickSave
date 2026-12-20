@@ -96,6 +96,9 @@ struct Cursor {
 }
 
 struct Snapshot {
+    binding: String,
+    observed: std::time::Instant,
+    by_app: BTreeMap<String, Vec<usize>>,
     revision: String,
     catalog_commit_id: String,
     created_at: Value,
@@ -110,6 +113,7 @@ struct Snapshot {
 
 #[derive(Default)]
 struct CacheState {
+    generation: u64,
     providers: BTreeMap<String, Arc<Snapshot>>,
     bytes: usize,
 }
@@ -124,10 +128,53 @@ impl CatalogCache {
         Self::default()
     }
 
+    pub(crate) fn invalidate(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.providers.clear();
+        state.bytes = 0;
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    pub(crate) fn reusable(
+        &self,
+        id: &str,
+        binding: &str,
+        revision: Option<&str>,
+        requested: std::time::Instant,
+    ) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        state.providers.get(id).is_some_and(|snapshot| {
+            snapshot.binding == binding
+                && (snapshot.observed >= requested
+                    || (revision == Some(snapshot.revision.as_str())
+                        && snapshot.observed.elapsed().as_secs() < 30))
+        })
+    }
+
+    #[cfg(test)]
+    pub fn replace(&self, provider_id: &str, projection: Value) -> Result<String> {
+        self.replace_scoped(provider_id, projection, String::new(), self.generation())
+    }
+
     /// Accept only the native helper's rich, bounded projection, not the old
     /// flattened `{"bundles":[...]}` or incoming webview JSON. Checks content
     /// revision, not merely a supplied cursor/commit string.
-    pub fn replace(&self, provider_id: &str, mut projection: Value) -> Result<String> {
+    pub(crate) fn replace_scoped(
+        &self,
+        provider_id: &str,
+        mut projection: Value,
+        binding: String,
+        generation: u64,
+    ) -> Result<String> {
         identifier(provider_id, 128)?;
         let serialized_bytes = json_size(&projection, MAX_CATALOG_DOCUMENT_BYTES)?;
         let object = projection
@@ -167,19 +214,20 @@ impl CatalogCache {
         // This exactly matches the native helper's revision content. Freshness
         // timestamps can advance without causing false stale cursors; actual
         // history, pending plans and readiness changes always invalidate them.
-        let mut revision_source = projection.clone();
-        for field in ["revision", "freshness", "authoritativeForExecution"] {
-            revision_source.as_object_mut().unwrap().remove(field);
-        }
+        let document = projection.as_object_mut().unwrap();
+        document.remove("revision");
+        document.remove("authoritativeForExecution");
+        let freshness = document
+            .remove("freshness")
+            .context("Catalog freshness is missing")?;
         ensure!(
-            blake3::hash(&serde_json::to_vec(&revision_source)?)
+            blake3::hash(&serde_json::to_vec(&projection)?)
                 .to_hex()
                 .as_str()
                 == revision,
             "Native catalog revision does not match its actual document"
         );
-        drop(revision_source);
-        validate_freshness(&projection["freshness"])?;
+        validate_freshness(&freshness)?;
         let apps = take_array(&mut projection, "apps", 4096)?;
         let bundles = take_array(&mut projection, "bundles", 100_000)?;
         let instances = take_array(&mut projection, "instances", 4096)?;
@@ -396,11 +444,25 @@ impl CatalogCache {
         });
         instances.sort_by(|a, b| a["instanceId"].as_str().cmp(&b["instanceId"].as_str()));
         pending.sort_by(|a, b| a["planId"].as_str().cmp(&b["planId"].as_str()));
+        let mut by_app = BTreeMap::<String, Vec<usize>>::new();
+        for (offset, bundle) in bundles.iter().enumerate() {
+            let id = bundle["appId"]
+                .as_str()
+                .context("Catalog app identity missing")?;
+            if let Some(rows) = by_app.get_mut(id) {
+                rows.push(offset);
+            } else {
+                by_app.insert(id.to_owned(), vec![offset]);
+            }
+        }
         let snapshot = Arc::new(Snapshot {
+            binding,
+            observed: std::time::Instant::now(),
+            by_app,
             revision: revision.clone(),
             catalog_commit_id,
             created_at: projection["createdAt"].take(),
-            freshness: projection["freshness"].take(),
+            freshness,
             head_count,
             apps,
             bundles,
@@ -412,6 +474,10 @@ impl CatalogCache {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("Catalog cache lock failed"))?;
+        ensure!(
+            generation == state.generation,
+            "Catalog changed during refresh; reload backups"
+        );
         ensure!(
             state.providers.contains_key(provider_id)
                 || state.providers.len() < MAX_CATALOG_PROVIDERS,
@@ -435,7 +501,17 @@ impl CatalogCache {
         Ok(revision)
     }
 
+    #[cfg(test)]
     pub fn page(&self, provider_id: &str, query: CatalogQuery) -> Result<Value> {
+        self.page_scoped(provider_id, query, "")
+    }
+
+    pub(crate) fn page_scoped(
+        &self,
+        provider_id: &str,
+        query: CatalogQuery,
+        binding: &str,
+    ) -> Result<Value> {
         identifier(provider_id, 128)?;
         ensure!(
             query.limit > 0 && query.limit <= MAX_CATALOG_PAGE,
@@ -468,6 +544,7 @@ impl CatalogCache {
             state
                 .providers
                 .get(provider_id)
+                .filter(|entry| entry.binding == binding)
                 .cloned()
                 .context("Refresh the actual native catalog before browsing")?
         };
@@ -581,7 +658,51 @@ impl CatalogCache {
         let mut selected_bytes = 0usize;
         let mut next = false;
         let mut last_key = None;
-        for row in rows.iter().filter(matches) {
+        let offsets = query
+            .app_id
+            .as_ref()
+            .filter(|_| matches!(query.view, CatalogView::History | CatalogView::Bundles))
+            .map(|app| {
+                snapshot
+                    .by_app
+                    .get(app)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+            });
+        let row_at = |i: usize| &rows[offsets.map_or(i, |indices| indices[i])];
+        let length = offsets.map_or(rows.len(), |indices| indices.len());
+        let mut start = 0;
+        if let Some(cursor) = cursor
+            .as_ref()
+            .filter(|_| matches!(query.view, CatalogView::History | CatalogView::Bundles))
+        {
+            let (time, id) = cursor
+                .last_key
+                .rsplit_once('|')
+                .context("Invalid catalog history cursor")?;
+            // Same order as replace(): newest time first, then increasing UUID.
+            let mut end = length;
+            while start < end {
+                let mid = start + (end - start) / 2;
+                let row = row_at(mid);
+                let order = Some(time)
+                    .cmp(&row["createdAt"].as_str())
+                    .then_with(|| row["id"].as_str().cmp(&Some(id)));
+                if order.is_lt() {
+                    start = mid + 1;
+                } else {
+                    end = mid;
+                }
+            }
+            ensure!(
+                start < length && matches(&row_at(start)) && key(row_at(start))? == cursor.last_key,
+                "Catalog cursor key is absent in its bound revision"
+            );
+            start += 1;
+            after_cursor = true;
+            found_cursor = true;
+        }
+        for row in (start..length).map(row_at).filter(matches) {
             let row_key = key(row)?;
             if !after_cursor {
                 if cursor

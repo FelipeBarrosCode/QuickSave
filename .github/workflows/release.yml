@@ -1,5 +1,7 @@
 name: Deploy QuickSave desktop
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       publish:
@@ -10,7 +12,9 @@ permissions:
   contents: read
   pull-requests: read
 concurrency:
-  group: quicksave-release
+  # A previous candidate awaiting approval must not block a newer main build.
+  # Keep all publishing runs serialized.
+  group: ${{ inputs.publish && 'quicksave-release' || format('quicksave-stage-{0}', github.sha) }}
   cancel-in-progress: false
 jobs:
   plan:
@@ -88,8 +92,8 @@ jobs:
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
           TRUSTED_SIGNING_ACCOUNT_NAME: ${{ secrets.TRUSTED_SIGNING_ACCOUNT_NAME }}
-          TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ vars.TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
-          WINDOWS_PUBLISHER_SUBJECT: ${{ vars.WINDOWS_PUBLISHER_SUBJECT }}
+          TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME: ${{ secrets.TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME || vars.TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME }}
+          WINDOWS_PUBLISHER_SUBJECT: ${{ secrets.WINDOWS_PUBLISHER_SUBJECT || vars.WINDOWS_PUBLISHER_SUBJECT }}
         run: |
           foreach ($key in @('AZURE_TENANT_ID','AZURE_CLIENT_ID','AZURE_CLIENT_SECRET','TRUSTED_SIGNING_ENDPOINT','TRUSTED_SIGNING_ACCOUNT_NAME','TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME','WINDOWS_PUBLISHER_SUBJECT')) {
             if (![Environment]::GetEnvironmentVariable($key)) { throw "Missing $key" }
@@ -131,7 +135,7 @@ jobs:
         env:
           KEY: ${{ secrets.GPG_PRIVATE_KEY_BASE64 }}
           PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-          FINGERPRINT: ${{ vars.GPG_FINGERPRINT }}
+          FINGERPRINT: ${{ secrets.GPG_FINGERPRINT || vars.GPG_FINGERPRINT }}
         run: |
           : "${KEY:?}" "${PASSPHRASE:?}" "${FINGERPRINT:?}"
           export GNUPGHOME
@@ -148,9 +152,28 @@ jobs:
           path: out/*
           if-no-files-found: error
           retention-days: 7
+  verify-staging:
+    needs: sign
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131
+        with:
+          pattern: signed-*
+          path: out
+          merge-multiple: true
+      - run: python3 scripts/release.py checksums
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: release-checksums
+          path: out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
   publish:
-    needs: [plan, sign]
-    if: inputs.publish && github.ref == 'refs/heads/main'
+    needs: [plan, verify-staging]
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: release
     permissions:

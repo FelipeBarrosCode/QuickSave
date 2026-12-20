@@ -37,7 +37,7 @@ acceptance of the new workspace revision.
   Workspace-v2 explicit cloud deletion requires a fresh frozen preview, native
   confirmation and separate dependent-backup acknowledgement.
 - Import connections and backup keys only via encrypted connection tokens.
-  Imported profiles start read-only. Development/tests never use actual No Land
+  Native token import grants new profiles read/write access. Development/tests never use actual No Land
   state or live credential stores.
 - A file copy is **not** advertised as an application-consistent snapshot.
 

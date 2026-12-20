@@ -472,6 +472,17 @@ pub(crate) struct Sessions {
     pub(crate) budget: WatchBudget,
 }
 
+// Match ApprovedRoot::authority without serializing leaf sets on every poll.
+// Discovery can refresh signed provenance during re-enrollment without changing
+// what the kernel watches. Revoking that lease would fence out the new scan.
+fn same_watch_scope(a: &ApprovedRoot, b: &ApprovedRoot) -> bool {
+    a.id == b.id
+        && a.path == b.path
+        && a.identity == b.identity
+        && a.role == b.role
+        && a.allowed_files == b.allowed_files
+}
+
 impl Sessions {
     pub(crate) fn acquire(&self, root: &ApprovedRoot) -> Option<std::sync::Arc<Session>> {
         let mut entries = self.entries.lock().ok()?;
@@ -479,7 +490,7 @@ impl Sessions {
             .iter()
             .position(|entry| entry.root.path == root.path && entry.root.id == root.id)?;
         let entry = &entries[index];
-        if entry.root == *root && entry.covered() && entry.verify().is_ok() {
+        if same_watch_scope(&entry.root, root) && entry.covered() && entry.verify().is_ok() {
             return Some(entry.clone());
         }
         entries.remove(index).revoked.store(true, Ordering::Release);
@@ -503,7 +514,10 @@ impl Sessions {
         }
         // Concurrent scans of the same scope must not silently replace a lease
         // whose caller is still publishing. Keep the first healthy registration.
-        if entries.iter().any(|entry| entry.root == session.root) {
+        if entries
+            .iter()
+            .any(|entry| same_watch_scope(&entry.root, &session.root))
+        {
             return;
         }
         if entries.len() >= crate::model::MAX_ROOTS
@@ -523,9 +537,9 @@ impl Sessions {
 
     pub(crate) fn contains(&self, root: &ApprovedRoot) -> bool {
         self.entries.lock().is_ok_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry.root == *root && entry.covered() && entry.verify().is_ok())
+            entries.iter().any(|entry| {
+                same_watch_scope(&entry.root, root) && entry.covered() && entry.verify().is_ok()
+            })
         })
     }
 
@@ -541,13 +555,16 @@ impl Sessions {
         entries.retain(|entry| {
             // Unpublished cold scopes have no worker route yet. Their caller
             // owns the lease and defers rebuild/pruning until publication ends.
-            if !roots.clone().any(|root| root == &entry.root) {
+            let Some(current) = roots
+                .clone()
+                .find(|root| same_watch_scope(root, &entry.root))
+            else {
                 return true;
-            }
+            };
             let checkpoint = entry.checkpoint();
             if let Ok(Some(revision)) = checkpoint.as_ref() {
                 if entry.notified.swap(*revision, Ordering::AcqRel) != *revision {
-                    changed.push(entry.root.clone());
+                    changed.push(current.clone());
                 }
             }
             let keep = entry.covered() && checkpoint.is_ok();
@@ -563,7 +580,7 @@ impl Sessions {
     pub(crate) fn prune(&self, roots: &[ApprovedRoot]) {
         if let Ok(mut entries) = self.entries.lock() {
             entries.retain(|entry| {
-                let keep = roots.contains(&entry.root);
+                let keep = roots.iter().any(|root| same_watch_scope(root, &entry.root));
                 if !keep {
                     entry.revoked.store(true, Ordering::Release);
                 }
@@ -778,6 +795,30 @@ mod tests {
         assert!(content.content_captured);
         assert_eq!(counters.bytes_read.load(Ordering::Acquire), 6);
         assert_eq!(counters.watch_directories.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn refreshed_discovery_evidence_keeps_watch_and_routes_changes_to_current_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("source");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("file"), b"before").unwrap();
+        let mut approved = root(path.clone(), None);
+        let counters = IoCounters::default();
+        let (_, old) = capture_fixture(&approved, &counters).unwrap();
+        approved.source = Some(serde_json::json!({"policyHash":"expanded"}));
+        let (_, new) = capture_fixture(&approved, &counters).unwrap();
+        counters.sessions.prune(std::slice::from_ref(&approved));
+        assert!(counters.sessions.contains(&approved));
+        assert!(!counters.sessions.loss.load(Ordering::Acquire));
+        assert_eq!(counters.watch_directories.load(Ordering::Acquire), 1);
+        old.verify().unwrap();
+        new.verify().unwrap();
+        std::fs::write(path.join("file"), b"after!").unwrap();
+        assert!(old.verify().is_err() && new.verify().is_err());
+        let (changed, lost) = counters.sessions.poll(std::iter::once(&approved));
+        assert!(!lost);
+        assert_eq!(changed, vec![approved]);
     }
 
     #[test]

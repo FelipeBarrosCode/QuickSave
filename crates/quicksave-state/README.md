@@ -151,12 +151,12 @@ no local state-file or source-vault import. Existing `noland` records remain usa
 with their saved QuickSave secrets. Workspace migration and recovery-key export
 are separate operations.
 
-Import is read-only by default and does not perform provider health
+Native import authorizes read/write access for new profiles and does not perform provider health
 checks.
 A matching portable identity is skipped while **any** previous matching
 record is connecting, connected, or error. After every previous match has been
 explicitly disconnected, a fresh native-consented import creates a **new** UUID,
-read-only profile and new credential/key references. Disconnected records, keys
+read/write profile and new credential/key references. Disconnected records, keys
 and history remain additive. Software assignments and old grants are never
 reattached or re-enabled for the new provider; uploads/autosave need fresh,
 separate native authority. An error profile can retry health using its retained

@@ -421,6 +421,51 @@ async fn symlink_and_replaced_approved_root_fail_closed() -> Result<()> {
 }
 
 #[tokio::test]
+async fn backup_file_pages_reuse_only_the_authenticated_repository_and_commit() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let manifest = fixture.source_backup(None).await?;
+    let pages = crate::file_pages::FilePages::default();
+    let mut request =
+        json!({"appId":manifest.app.app_id.as_str(),"bundleId":manifest.bundle_id,"limit":1});
+    let item = |_: &str, path: &str, _: &str, _: u64| Ok(json!(path));
+    let first = pages
+        .page(
+            "fixture".into(),
+            &request,
+            async { Ok(manifest.clone()) },
+            item,
+        )
+        .await?;
+    request["cursor"] = first["nextCursor"].clone();
+    let second = pages
+        .page(
+            "fixture".into(),
+            &request,
+            async { panic!("page two reopened the manifest") },
+            item,
+        )
+        .await?;
+    assert_ne!(first["files"], second["files"]);
+    assert!(second["nextCursor"].is_null());
+    assert!(pages
+        .page(
+            "other".into(),
+            &request,
+            async { anyhow::bail!("scope changed") },
+            item
+        )
+        .await
+        .is_err());
+    let mut changed = manifest;
+    changed.commit_id = Uuid::new_v4();
+    assert!(pages
+        .page("fixture".into(), &request, async { Ok(changed) }, item)
+        .await
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn real_source_full_subset_additive_history_and_files_only_roundtrip() -> Result<()> {
     let fixture = Fixture::new().await?;
     let full = fixture.source_backup(None).await?;

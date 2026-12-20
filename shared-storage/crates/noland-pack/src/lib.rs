@@ -6,8 +6,8 @@ use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use noland_cas::{blake3_hex, compression_hint, ChunkSource, ChunkSourceReader, FileChunks};
-use noland_crypto::{encrypt, pack_key, Decryptor, MasterKey, NONCE_LEN};
+use noland_cas::{blake3_hex, should_compress, ChunkSource, ChunkSourceReader, FileChunks};
+use noland_crypto::{pack_key, Decryptor, Encryptor, MasterKey, NONCE_LEN};
 use noland_state_core::constants::{PACK_MAX, PACK_TARGET};
 use noland_state_core::{Result, StateError};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ const VERSION: u32 = 2;
 const PACK_HEADER_LEN: u64 = 4 + 4 + 16;
 const RECORD_HEADER_LEN: u64 = 4 + 4 + 4 + NONCE_LEN as u64;
 // XChaCha20-Poly1305 appends a 16-byte authentication tag to each v1 record.
-const AEAD_TAG_LEN: u64 = 16;
+const AEAD_TAG_LEN: u64 = noland_crypto::TAG_LEN as u64;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -28,7 +28,7 @@ pub enum PackCompression {
     Zstd,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackIndexEntry {
     pub chunk_hash: String,
     pub pack_id: String,
@@ -82,7 +82,7 @@ struct PackWriter {
     pack_id: String,
     path: PathBuf,
     file: Option<BufWriter<File>>,
-    key: [u8; 32],
+    cipher: Encryptor,
     bytes: u64,
     entries: Vec<PackIndexEntry>,
     committed: bool,
@@ -98,7 +98,7 @@ impl PackWriter {
     fn create(dest_dir: &Path, master: &MasterKey) -> Result<Self> {
         let directory = noland_cas::native::PrivateRoot::create(dest_dir)?;
         let pack_id = Uuid::new_v4().to_string();
-        let key = pack_key(master, &pack_id);
+        let cipher = Encryptor::new(&pack_key(master, &pack_id))?;
         let name = format!("{pack_id}.pack");
         let path = directory.path().join(&name);
         let write_budget = noland_state_core::disk::DiskWriteBudget::reserve(&path, 1024 * 1024)?;
@@ -117,7 +117,7 @@ impl PackWriter {
             pack_id,
             path,
             file: Some(file),
-            key,
+            cipher,
             bytes: PACK_HEADER_LEN,
             entries: Vec::new(),
             committed: false,
@@ -130,7 +130,7 @@ impl PackWriter {
         })
     }
 
-    fn write_chunk(&mut self, hash: String, plaintext: &[u8]) -> Result<()> {
+    fn write_chunk(&mut self, hash: String, plaintext: &mut [u8]) -> Result<()> {
         if plaintext.len() as u64 > noland_state_core::constants::FASTCDC_MAX {
             return Err(StateError::Integrity(
                 "chunk exceeds the native pack format bound".into(),
@@ -176,21 +176,27 @@ impl PackWriter {
             )?);
         }
         let (compression, stored) = self.compressor.compress(plaintext)?;
-        let blob = encrypt(&self.key, hash.as_bytes(), stored)?;
-        let ciphertext_len = u32::try_from(blob.ciphertext.len())
-            .map_err(|_| StateError::msg("chunk ciphertext length exceeds pack format"))?;
+        // Raw input and the compressor's scratch are both disposable here.
+        // Keep the tag separate in memory, contiguous after the body on disk.
+        let ciphertext_len = stored
+            .len()
+            .checked_add(noland_crypto::TAG_LEN)
+            .and_then(|len| u32::try_from(len).ok())
+            .ok_or_else(|| StateError::msg("chunk ciphertext length exceeds pack format"))?;
+        let (nonce, tag) = self.cipher.encrypt_in_place(hash.as_bytes(), stored)?;
         let offset = self.bytes;
         let file = self.file.as_mut().expect("unfinished pack writer");
-        file.write_all(b"NLCH")?;
-        file.write_all(&plaintext_len.to_le_bytes())?;
-        file.write_all(&ciphertext_len.to_le_bytes())?;
-        file.write_all(&blob.nonce)?;
-        file.write_all(&blob.ciphertext)?;
-        self.hasher.update(b"NLCH");
-        self.hasher.update(&plaintext_len.to_le_bytes());
-        self.hasher.update(&ciphertext_len.to_le_bytes());
-        self.hasher.update(&blob.nonce);
-        self.hasher.update(&blob.ciphertext);
+        let mut header = [0u8; RECORD_HEADER_LEN as usize];
+        header[..4].copy_from_slice(b"NLCH");
+        header[4..8].copy_from_slice(&plaintext_len.to_le_bytes());
+        header[8..12].copy_from_slice(&ciphertext_len.to_le_bytes());
+        header[12..].copy_from_slice(&nonce);
+        file.write_all(&header)?;
+        file.write_all(stored)?;
+        file.write_all(&tag)?;
+        self.hasher.update(&header);
+        self.hasher.update(stored);
+        self.hasher.update(&tag);
 
         self.bytes += RECORD_HEADER_LEN + u64::from(ciphertext_len);
         self.account_allocated()?;
@@ -201,7 +207,7 @@ impl PackWriter {
             ciphertext_len,
             plaintext_len,
             compression,
-            nonce: blob.nonce.to_vec(),
+            nonce: nonce.to_vec(),
         });
         Ok(())
     }
@@ -272,8 +278,11 @@ struct ChunkCompressor {
 }
 
 impl ChunkCompressor {
-    fn compress<'a>(&'a mut self, plaintext: &'a [u8]) -> Result<(PackCompression, &'a [u8])> {
-        if !compression_hint(plaintext).should_compress {
+    fn compress<'a>(
+        &'a mut self,
+        plaintext: &'a mut [u8],
+    ) -> Result<(PackCompression, &'a mut [u8])> {
+        if !should_compress(plaintext) {
             return Ok((PackCompression::None, plaintext));
         }
         if self.context.is_none() {
@@ -293,7 +302,7 @@ impl ChunkCompressor {
         if length >= plaintext.len() {
             Ok((PackCompression::None, plaintext))
         } else {
-            Ok((PackCompression::Zstd, &self.buffer[..length]))
+            Ok((PackCompression::Zstd, &mut self.buffer[..length]))
         }
     }
 }
@@ -353,17 +362,26 @@ impl PackBuilder {
     }
 
     pub fn flush(&mut self, dest_dir: &Path, master: &MasterKey) -> Result<Option<BuiltPack>> {
+        let pack = self.seal_current(dest_dir, master)?;
+        if let Some(pack) = &pack {
+            self.finished.push(pack.clone());
+        }
+        Ok(pack)
+    }
+
+    fn seal_current(&mut self, dest_dir: &Path, master: &MasterKey) -> Result<Option<BuiltPack>> {
         if self.current.is_empty() {
             return Ok(None);
         }
         let pack = seal_pack(dest_dir, master, std::mem::take(&mut self.current))?;
         self.current_size = 0;
-        self.finished.push(pack.clone());
         Ok(Some(pack))
     }
 
     pub fn finish(mut self, dest_dir: &Path, master: &MasterKey) -> Result<Vec<BuiltPack>> {
-        self.flush(dest_dir, master)?;
+        if let Some(pack) = self.seal_current(dest_dir, master)? {
+            self.finished.push(pack);
+        }
         Ok(self.finished)
     }
 }
@@ -429,7 +447,7 @@ pub fn pack_chunk_files_with_limits<S: Into<ChunkSource>>(
             Some(pack) => pack,
             None => current.insert(PackWriter::create(dest_dir, master)?),
         };
-        pack.write_chunk(hash, &payload)?;
+        pack.write_chunk(hash, &mut payload)?;
         debug_assert!(pack.bytes <= max);
     }
 
@@ -453,12 +471,12 @@ pub fn pack_chunks(
         }
         if builder.current_size + payload.len() as u64 > builder.max && !builder.current.is_empty()
         {
-            if let Some(pack) = builder.flush(dest_dir, master)? {
+            if let Some(pack) = builder.seal_current(dest_dir, master)? {
                 out.push(pack);
             }
         }
         if builder.current_size >= builder.target && !builder.current.is_empty() {
-            if let Some(pack) = builder.flush(dest_dir, master)? {
+            if let Some(pack) = builder.seal_current(dest_dir, master)? {
                 out.push(pack);
             }
         }
@@ -468,7 +486,7 @@ pub fn pack_chunks(
             plaintext: payload,
         });
     }
-    if let Some(pack) = builder.flush(dest_dir, master)? {
+    if let Some(pack) = builder.seal_current(dest_dir, master)? {
         out.push(pack);
     }
     Ok(out)
@@ -476,8 +494,8 @@ pub fn pack_chunks(
 
 fn seal_pack(dest_dir: &Path, master: &MasterKey, pending: Vec<Pending>) -> Result<BuiltPack> {
     let mut writer = PackWriter::create(dest_dir, master)?;
-    for item in pending {
-        writer.write_chunk(item.hash, &item.plaintext)?;
+    for mut item in pending {
+        writer.write_chunk(item.hash, &mut item.plaintext)?;
     }
     let pack = writer.finish()?;
     if pack.bytes > PACK_MAX {
@@ -645,8 +663,18 @@ impl PackStreamDecoder {
             // Bound allocations using the authenticated index before reading any network length.
             end = validate_entry(entry, pack_id, end)?;
         }
-        Ok(Self {
-            pack_id: pack_id.into(),
+        Ok(Self::fresh(pack_id.into(), entries))
+    }
+
+    /// Start at byte zero with only the immutable validated selection.
+    /// Discard all partial input, key context and authentication state.
+    pub fn restart(self) -> Self {
+        Self::fresh(self.pack_id, self.entries)
+    }
+
+    fn fresh(pack_id: String, entries: Vec<PackIndexEntry>) -> Self {
+        Self {
+            pack_id,
             entries,
             cursor: 0,
             header: Vec::new(),
@@ -655,7 +683,7 @@ impl PackStreamDecoder {
             record: Vec::new(),
             context: None,
             failed: false,
-        })
+        }
     }
 
     pub fn received_bytes(&self) -> u64 {
@@ -685,7 +713,7 @@ impl PackStreamDecoder {
 
     /// Moves verified plaintext directly to the consumer. Use
     /// `next_record_input_limit` for one-record backpressure. After any error,
-    /// restart with a new decoder; already accepted records may be replayed.
+    /// call `restart` before replaying input; accepted records may be replayed.
     pub fn push_owned(
         &mut self,
         bytes: &[u8],
@@ -941,7 +969,9 @@ mod tests {
         let root = temp_test_dir("write-budget");
         let master = MasterKey::generate();
         let mut writer = PackWriter::create(&root, &master).unwrap();
-        writer.write_chunk(blake3_hex(b"tiny"), b"tiny").unwrap();
+        writer
+            .write_chunk(blake3_hex(b"tiny"), &mut b"tiny".to_owned())
+            .unwrap();
         assert_eq!(
             writer
                 .file
@@ -960,7 +990,9 @@ mod tests {
         let mut payload = vec![3; 800 * 1024];
         payload[..2].copy_from_slice(b"\x1f\x8b"); // Deliberately bypass compression.
         for _ in 0..2 {
-            writer.write_chunk(blake3_hex(&payload), &payload).unwrap();
+            writer
+                .write_chunk(blake3_hex(&payload), &mut payload.clone())
+                .unwrap();
             let allocated = writer
                 .file
                 .as_ref()
@@ -1232,6 +1264,55 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "serial durable pack sealing profile: mixed raw, compressed and tiny records"]
+    fn durable_seal_profile() {
+        let root = std::env::temp_dir().join(format!("noland-seal-{}", Uuid::new_v4()));
+        let cas = noland_cas::LocalCas::new(root.join("cas")).unwrap();
+        let lease = cas.lease().unwrap();
+        let master = MasterKey::generate();
+        let mut inputs = Vec::new();
+        for i in 0..1032u32 {
+            let mut data = vec![7u8; if i < 8 { 1024 * 1024 } else { 128 }];
+            if i % 2 == 0 {
+                data[..2].copy_from_slice(b"\x1f\x8b");
+            }
+            data[2..6].copy_from_slice(&i.to_le_bytes());
+            let hash = blake3_hex(&data);
+            let stored = lease.capture_streaming_prehashed(&hash, &data).unwrap();
+            inputs.push((hash, stored.source));
+        }
+        lease.sync_all().unwrap();
+        for _ in 0..5 {
+            let chunks = inputs.clone();
+            let start = std::time::Instant::now();
+            let packs = pack_chunk_files_with_limits(
+                &root.join("packs"),
+                &master,
+                chunks,
+                |_| false,
+                16 << 20,
+                16 << 20,
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(packs.len(), 1);
+            let pack = &packs[0];
+            assert_eq!(pack.entries.len(), inputs.len());
+            assert_eq!(pack.checksum, noland_cas::blake3_file(&pack.path).unwrap());
+            assert_eq!(pack.entries[0].compression, PackCompression::None);
+            assert_eq!(pack.entries[1].compression, PackCompression::Zstd);
+            for i in [0, 1, 8, 1031] {
+                let bytes = extract_chunk(&pack.path, &pack.entries[i], &master).unwrap();
+                assert_eq!(blake3_hex(&bytes), inputs[i].0);
+            }
+            println!("durable_seal={elapsed:?} bytes={}", pack.bytes);
+            std::fs::remove_file(&pack.path).unwrap();
+        }
+        drop(lease);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn buffered_slice_packs_keep_v2_level_one_payloads_and_full_checksums() {
         let root = temp_test_dir("slice-pack");
         let cas = noland_cas::LocalCas::new(root.join("cas")).unwrap();
@@ -1273,7 +1354,8 @@ mod tests {
         }
         let mut compressor = ChunkCompressor::default();
         for bytes in payloads.iter().skip(1).cycle().take(6) {
-            let (compression, stored) = compressor.compress(bytes).unwrap();
+            let mut input = bytes.clone();
+            let (compression, stored) = compressor.compress(&mut input).unwrap();
             assert_eq!(compression, PackCompression::Zstd);
             assert_eq!(stored, zstd::bulk::compress(bytes, 1).unwrap());
         }

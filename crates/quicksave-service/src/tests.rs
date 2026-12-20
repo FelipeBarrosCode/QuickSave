@@ -1831,6 +1831,15 @@ async fn restore_browses_catalog_and_previews_removal_without_root_listing() {
         .unwrap();
     let backup = &page["bundles"][0];
     assert_eq!(backup["name"], "Original Game");
+    for query in ["history", "pending_deletions", "bundles"] {
+        let mut request = json!({"providerId":"provider-1","revision":page["revision"],"limit":1});
+        if query == "history" {
+            request["appId"] = backup["appId"].clone();
+        }
+        let cached = service.query(query, request).await.unwrap();
+        assert_eq!(cached["revision"], page["revision"]);
+    }
+    assert_eq!(fixture.engine.count("catalog"), 1);
     let scope = json!({"providerId":"provider-1","appId":backup["appId"],"bundleId":backup["id"]});
     service.query("bundle_files", scope.clone()).await.unwrap();
     service

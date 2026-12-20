@@ -852,7 +852,7 @@ impl<'a> RestoreTransaction<'a> {
 
             let journal = self.journal_snapshot(JournalState::Active)?;
             let mut first_error = None;
-            record_cleanup_error(self.persist_journal(JournalState::Active), &mut first_error);
+            record_cleanup_error(self.persist_snapshot(&journal), &mut first_error);
             record_cleanup_error(
                 rollback_from_journal(&self.plan.staging, &journal),
                 &mut first_error,
@@ -1283,9 +1283,16 @@ impl<'a> RestoreTransaction<'a> {
         }
         #[cfg(unix)]
         {
-            persist_transaction_journal(&self.plan.staging, &self.journal_snapshot(state)?)?;
-            journal::checkpoint(&self.plan.staging)
+            self.persist_snapshot(&self.journal_snapshot(state)?)
         }
+    }
+
+    #[cfg(unix)]
+    fn persist_snapshot(&self, journal: &RestoreTransactionJournal) -> Result<()> {
+        // Both abort and persist_journal exclude native authority before snapshotting.
+        debug_assert!(self.native.is_none());
+        persist_transaction_journal(&self.plan.staging, journal)?;
+        journal::checkpoint(&self.plan.staging)
     }
 
     fn create_directory_chain_journaled(&mut self, root: &Path, destination: &Path) -> Result<()> {

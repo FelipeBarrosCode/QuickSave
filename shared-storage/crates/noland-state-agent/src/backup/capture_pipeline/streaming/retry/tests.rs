@@ -185,11 +185,16 @@ async fn retry_unix_local_upload_durable_transition_restart_and_verified_remote_
     let mut runtime = Runtime::open(authority.clone(), header.clone(), BTreeMap::new()).unwrap();
     let bytes = b"synthetic original captured bytes";
     runtime.capture(0, 0, chunk(bytes), bytes).unwrap();
+    runtime.capture(1, 0, chunk(bytes), bytes).unwrap();
+    assert_eq!(runtime.aliases.len(), 1);
+    assert_eq!(runtime.aliases.values().next().unwrap().len(), 2);
     assert_eq!(
         replay(&runtime, &provider, &master, 0).await.unwrap(),
         bytes
     );
     runtime.flush_pack(&provider, &master).await.unwrap();
+    assert!(runtime.aliases.is_empty());
+    assert_eq!(runtime.sealed_bytes, 0);
     assert!(runtime.local_tokens().unwrap().is_empty());
     assert!(runtime
         .owner
@@ -579,6 +584,7 @@ async fn retry_unix_remote_prefix_reconstructs_fastcdc_and_reads_only_live_suffi
         rs::ReplayCache::new(&journal, master.clone()).unwrap()
     };
     let counters = Arc::new(Counters::default());
+    state.elastic = true;
     let state = Arc::new(state);
     let (worker, receiver) = producer(
         state.clone(),

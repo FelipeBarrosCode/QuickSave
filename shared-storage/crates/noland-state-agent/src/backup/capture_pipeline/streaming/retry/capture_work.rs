@@ -22,6 +22,7 @@ pub(super) struct Work {
 
 pub(super) struct Captured {
     pub local: Option<(rs::LocalSlice, rs::DiskLease)>,
+    pub alias: Option<(Uuid, Uuid, u64)>,
 }
 
 impl Work {
@@ -93,21 +94,33 @@ impl Work {
                 .ok_or_else(|| bad("capture offset overflow"))?,
             new_local: local.as_ref().map(|(slice, _)| slice.clone()),
         })?;
+        let alias = reference
+            .backing
+            .local()
+            .map(|local| (local.artifact, reference.file, reference.ordinal));
         self.journal
             .lock()
             .map_err(|_| bad("journal lock"))?
             .capture(reference, self.authority.as_ref(), &mut *io)?;
-        Ok(Captured { local })
+        Ok(Captured { local, alias })
     }
 }
 
 type Job = (Work, tokio::sync::oneshot::Sender<Result<Captured>>);
 
 pub(super) struct Worker {
+    pool: Option<Arc<WorkQueue<codec::Task>>>,
     send: Option<std::sync::mpsc::SyncSender<Job>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Worker {
+    pub fn shared(pool: Arc<WorkQueue<codec::Task>>) -> Self {
+        Self {
+            pool: Some(pool),
+            send: None,
+            thread: None,
+        }
+    }
     pub fn new() -> Result<Self> {
         let (send, receive) = std::sync::mpsc::sync_channel::<Job>(1);
         let thread = std::thread::Builder::new()
@@ -122,12 +135,24 @@ impl Worker {
                 }
             })?;
         Ok(Self {
+            pool: None,
             send: Some(send),
             thread: Some(thread),
         })
     }
     pub fn submit(&self, work: Work) -> Result<Pending<'_>> {
         let (send, receive) = tokio::sync::oneshot::channel();
+        if let Some(pool) = &self.pool {
+            pool.persist(Box::new(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.run()))
+                    .unwrap_or_else(|_| Err(bad("capture transaction panicked")));
+                let _ = send.send(result);
+            }))?;
+            return Ok(Pending {
+                _worker: self,
+                receive,
+            });
+        }
         self.send
             .as_ref()
             .ok_or_else(|| bad("capture worker stopped"))?

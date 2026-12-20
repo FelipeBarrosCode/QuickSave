@@ -285,6 +285,7 @@ struct Inner {
     sinks: Mutex<BTreeMap<String, NativePrivateCredentialSink>>,
     submission: tokio::sync::Mutex<()>,
     reads: Semaphore,
+    file_pages: crate::file_pages::FilePages,
     runtime: OnceCell<Arc<SourceRuntime>>,
     stopping: AtomicBool,
     finalization_failed: Arc<AtomicBool>,
@@ -396,6 +397,7 @@ impl NativeEngine {
             sinks: Mutex::new(BTreeMap::new()),
             submission: tokio::sync::Mutex::new(()),
             reads: Semaphore::new(2),
+            file_pages: Default::default(),
             runtime: OnceCell::new(),
             stopping: AtomicBool::new(false),
             finalization_failed: Arc::new(AtomicBool::new(false)),
@@ -865,26 +867,32 @@ impl NativeEngine {
             .try_acquire()
             .context("native metadata reader is at capacity")?;
         let private = self.private_access(access, None)?;
-        let session = self.session(&private, None, Arc::new(AtomicBool::new(false)), false)?;
-        let result = async {
-            let manifest = manifest(&session.provider, &private.master, selection).await?;
-            catalog::remember_manifest(&self.inner, &private, &manifest)?;
-            let files = manifest
-                .files
-                .iter()
-                .map(|file| {
-                    file_item(
-                        &file.logical_root,
-                        &file.relative_path,
-                        &file.file_type,
-                        file.size,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            page(files, selection)
-        }
-        .await;
-        session.finish(result)
+        let scope = catalog::private_key(&self.inner, &private)?;
+        self.inner
+            .file_pages
+            .page(
+                scope,
+                selection,
+                async {
+                    let session =
+                        self.session(&private, None, Arc::new(AtomicBool::new(false)), false)?;
+                    let result = manifest(&session.provider, &private.master, selection).await;
+                    let manifest = session.finish(result)?;
+                    // Preserve whole-manifest rejection of invalid entries
+                    // without constructing display DTOs for subsequent pages.
+                    for file in &manifest.files {
+                        validate_file_item(
+                            &file.logical_root,
+                            &file.relative_path,
+                            &file.file_type,
+                        )?;
+                    }
+                    catalog::remember_manifest(&self.inner, &private, &manifest)?;
+                    Ok(manifest)
+                },
+                file_item,
+            )
+            .await
     }
 
     pub async fn upload(&self, access: ProviderAccess, selection: Value) -> Result<Value> {

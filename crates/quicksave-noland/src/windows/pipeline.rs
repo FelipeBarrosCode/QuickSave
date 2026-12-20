@@ -405,37 +405,46 @@ impl<T> Drop for OwnedWorker<T> {
 
 type CodecTask = Box<dyn FnOnce() + Send>;
 
-/// Codec concurrency is independent of provider slots. Dropping the scheduler
-/// discards queued work and joins every codec before the operation can return.
+/// Fresh uploads borrow the same admitted lanes for capture and sealing.
+/// Frozen retries can use a codec-only pool with their saved memory limit.
 struct CodecPool {
-    send: Option<std::sync::mpsc::SyncSender<CodecTask>>,
+    queue: Arc<noland_state_core::transfer_clock::WorkQueue<CodecTask>>,
     workers: Vec<JoinHandle<()>>,
     closing: Arc<AtomicBool>,
 }
 impl CodecPool {
     fn new(workers: usize) -> Result<Self> {
-        let (send, receive) = std::sync::mpsc::sync_channel::<CodecTask>(workers);
-        let receive = Arc::new(Mutex::new(receive));
+        Self::start(
+            workers,
+            noland_state_core::transfer_clock::WorkQueue::new(0, 0, workers),
+            Arc::default(),
+            Arc::default(),
+        )
+    }
+
+    fn start(
+        workers: usize,
+        queue: Arc<noland_state_core::transfer_clock::WorkQueue<CodecTask>>,
+        io: Arc<CaptureIo>,
+        closing: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let mut pool = Self {
-            send: Some(send),
+            queue,
             workers: Vec::with_capacity(workers),
-            closing: Arc::new(AtomicBool::new(false)),
+            closing,
         };
         for _ in 0..workers {
-            let receive = Arc::clone(&receive);
-            let closing = Arc::clone(&pool.closing);
+            let queue = pool.queue.clone();
+            let io = io.clone();
+            let closing = pool.closing.clone();
             pool.workers.push(
                 std::thread::Builder::new()
-                    .name("quicksave-win-pack".into())
-                    .spawn(move || loop {
-                        let task = receive
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .recv();
-                        match task {
-                            Ok(task) if !closing.load(Ordering::Acquire) => task(),
-                            _ => break,
-                        }
+                    .name("quicksave-win-prepare".into())
+                    .spawn(move || {
+                        queue.run(&io.admission, &closing, |task| {
+                            task();
+                            true
+                        })
                     })?,
             );
         }
@@ -447,10 +456,8 @@ impl CodecPool {
         work: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<T>>> {
         let (send, receive) = tokio::sync::oneshot::channel();
-        self.send
-            .as_ref()
-            .context("native codec pool closed")?
-            .try_send(Box::new(move || {
+        self.queue
+            .submit(Box::new(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
                     .unwrap_or_else(|_| Err(anyhow::anyhow!("native codec panicked")));
                 let _ = send.send(result);
@@ -462,7 +469,7 @@ impl CodecPool {
 impl Drop for CodecPool {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
-        self.send.take();
+        self.queue.close();
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -488,6 +495,7 @@ struct Capture {
 // Attempt-local logical I/O, not physical device reads or a throughput benchmark.
 #[derive(Default)]
 struct CaptureIo {
+    admission: noland_state_core::transfer_clock::UploadAdmission,
     read_bytes: AtomicU64,
     retained_bytes: AtomicU64,
     inherited_chunk_bytes: AtomicU64,
@@ -680,8 +688,8 @@ async fn upload_exact<T: SharedStorageProvider>(
             let total = WorkerResources::detect()
                 .cpu_workers(TransferWorkload::Throughput, memory_per_worker)
                 .max(2);
-            let readers = total.div_ceil(2).min(noland_cas::held::MAX_READERS);
-            let codecs = total - total.div_ceil(2);
+            let readers = total.saturating_sub(1).min(noland_cas::held::MAX_READERS);
+            let codecs = total;
             let header: Header = match read_document::<Header>(
                 &directory,
                 "header.enc",
@@ -711,19 +719,22 @@ async fn upload_exact<T: SharedStorageProvider>(
                     header
                 }
             };
+            let parent_bundle = header.parent;
+            let capture_layout = header.capture_layout;
             let (mut files, index, packed_bytes) = if matches!(
-                header.capture_layout,
+                capture_layout,
                 CaptureLayout::RetryStorageV4 | CaptureLayout::RetryStorageV5
             ) {
-                retry_storage::capture(inner, job, provider, &directory, &path, &header).await?
+                retry_storage::capture(inner, job, provider, &directory, &path, header).await?
             } else {
+                let parent_count = header.inherited.len();
                 let mut inherited: BTreeMap<String, PackIndexEntry> = header
                     .inherited
-                    .iter()
-                    .map(|entry| (entry.chunk_hash.clone(), entry.clone()))
+                    .into_iter()
+                    .map(|entry| (entry.chunk_hash.clone(), entry))
                     .collect::<BTreeMap<_, _>>();
                 ensure!(
-                    inherited.len() == header.inherited.len(),
+                    inherited.len() == parent_count,
                     "ambiguous inherited native chunk index"
                 );
                 // Durable operation-local pack receipts are loaded before admitting
@@ -737,9 +748,7 @@ async fn upload_exact<T: SharedStorageProvider>(
                     inherited.insert(entry.chunk_hash.clone(), entry);
                 }
                 let inherited = Arc::new(inherited);
-                let ranges = header
-                    .capture_layout
-                    .ranges(files.iter().map(|file| file.size));
+                let ranges = capture_layout.ranges(files.iter().map(|file| file.size));
                 let tuning = provider.transfer_tuning().normalized();
                 let upload_slots = streaming_upload::upload_slots(&tuning);
                 // The provider window runs independently of CPU preparation. Keep
@@ -754,7 +763,7 @@ async fn upload_exact<T: SharedStorageProvider>(
                 log.capture_budget(ranges.len(), capture_workers, pack_workers, &limits);
                 let cas_path = inner.paths.cache.join("cas").join("chunks");
                 ensure_private_directory(&cas_path)?;
-                let cas = LocalCas::new(&cas_path).map_err(source_error)?;
+                let cas = LocalCas::for_parallel_capture(&cas_path).map_err(source_error)?;
                 let mut handles = BTreeMap::new();
                 for root in roots {
                     let handle = SafeRoot::open(&root.path)?;
@@ -805,88 +814,71 @@ async fn upload_exact<T: SharedStorageProvider>(
                 });
                 *phase = Some(UploadPhase::SourceCapture);
                 log.event(UploadPhase::SourceCapture, UploadReason::Started);
-                let producer = {
+                let width = total.min(capture_workers + pack_workers);
+                let queue = noland_state_core::transfer_clock::WorkQueue::new(
+                    ranges.len(),
+                    capture_workers,
+                    pack_workers,
+                );
+                // Start every lane before releasing source claims. A partial
+                // spawn failure cannot strand a reader on a full channel.
+                let codecs =
+                    CodecPool::start(width, queue.clone(), capture_io.clone(), failed.clone())?;
+                let mut receive = capture_events;
+                if capture_workers != 0 {
                     let capture = Arc::clone(&capture);
-                    let queue = CaptureQueue::new(
+                    let claims = CaptureQueue::new(
                         ranges
                             .iter()
                             .map(|&(start, end)| files[start..end].iter().map(|file| file.size)),
                         noland_cas::SMALL_FILE_THRESHOLD,
                     );
-                    OwnedWorker::start("quicksave-win-capture", move || {
-                        if capture_workers == 0 {
-                            return Ok(());
-                        }
-                        let source_producer = capture.source_pool(capture_workers)?;
-                        let source_queue = source_producer.queue();
-                        std::thread::scope(|scope| {
-                            let mut workers = Vec::new();
-                            for worker in 0..capture_workers {
-                                let capture = Arc::clone(&capture);
-                                let queue = &queue;
-                                let ranges = &ranges;
-                                let sources = source_queue.clone();
-                                workers.push(scope.spawn(move || {
-                                    loop {
-                                        if capture.stopped() {
-                                            break;
-                                        }
-                                        let Some(range) =
-                                            queue.claim(worker == 0 && capture_workers > 1)
-                                        else {
-                                            break;
-                                        };
-                                        let (start, end) = ranges[range];
-                                        if let Err(error) =
-                                            capture.batch_from(start, end, &|index| {
-                                                sources
-                                                    .take(index, &|| capture.stopped())
-                                                    .map_err(source_error)
-                                            })
-                                        {
-                                            sources.cancel();
-                                            capture.failed.store(true, Ordering::Release);
-                                            let _ = capture.send.try_send(Event::Failure(error));
-                                            return Err(anyhow::anyhow!(
-                                                "native capture worker failed"
-                                            ));
-                                        }
-                                    }
-                                    Ok::<_, anyhow::Error>(())
-                                }));
+                    // The last claim releases the held producer and its strong
+                    // event sender. Sealing can continue after capture EOF.
+                    let source_producer = Arc::new(capture.source_pool(capture_workers)?);
+                    queue.inventory(Arc::new(move |longest| {
+                        let _inventory = capture.io.admission.inventory();
+                        let range = claims.claim(longest).expect("frozen native range");
+                        let (start, end) = ranges[range];
+                        let capture = capture.clone();
+                        let source_producer = source_producer.clone();
+                        Some(Box::new(move || {
+                            let sources = source_producer.queue();
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    let _permit = capture.io.admission.enter();
+                                    capture.batch_from(start, end, &|index| {
+                                        sources
+                                            .take(index, &|| capture.stopped())
+                                            .map_err(source_error)
+                                    })
+                                }))
+                                .unwrap_or_else(|_| {
+                                    Err(anyhow::anyhow!("native capture worker panicked"))
+                                });
+                            if let Err(error) = result {
+                                capture.failed.store(true, Ordering::Release);
+                                sources.cancel();
+                                let _ = capture.send.blocking_send(Event::Failure(error));
                             }
-                            for worker in workers {
-                                match worker.join() {
-                                    Ok(Ok(())) => {}
-                                    Ok(Err(error)) => {
-                                        capture.failed.store(true, Ordering::Release);
-                                        return Err(error);
-                                    }
-                                    Err(_) => {
-                                        capture.failed.store(true, Ordering::Release);
-                                        return Err(anyhow::anyhow!(
-                                            "native capture scope panicked"
-                                        ));
-                                    }
-                                }
-                            }
-                            Ok(())
-                        })
-                    })?
-                    .stop_on_drop(Arc::clone(&failed))
-                };
-                // Only worker clones keep event senders alive. Retaining this Arc
-                // would make EOF depend on the consumer itself.
+                        }))
+                    }));
+                }
                 drop(capture);
-                // Drop the receiver before joining the producer on every early exit.
-                // This wakes any readers blocked on a full channel without polling.
-                let mut receive = capture_events;
-                let codecs = CodecPool::new(pack_workers)?;
+                drop(queue);
                 let session =
-                    PackUploadSession::new(provider, Some(&inner.db), Some(job.plan.operation));
+                    PackUploadSession::new(provider, Some(&inner.db), Some(job.plan.operation))
+                        .with_executor(codecs.queue.clone());
                 let group_limit = limits.group_limit(provider);
                 let mut preparing = RollingUploadWindow::new(pack_workers, byte_limit);
                 let mut uploads = RollingUploadWindow::new(limits.slots, byte_limit);
+                let mut governor = noland_state_core::transfer_clock::UploadClock::new(
+                    capture_workers,
+                    limits.capacity,
+                    pack_workers,
+                    limits.slots,
+                )
+                .with_width(width);
                 let mut handoff = PackHandoff::default();
                 let mut waiting = None::<(WaveBudget, Wave)>;
                 let mut prepared = None;
@@ -944,6 +936,36 @@ async fn upload_exact<T: SharedStorageProvider>(
                     if first_error.is_some() {
                         break;
                     }
+                    if failed.load(Ordering::Acquire) {
+                        // The reader's failure can be queued behind a wave
+                        // that cannot advance after worker cancellation.
+                        while let Some(event) = receive.recv().await {
+                            if let Event::Failure(error) = event {
+                                first_error = Some(error);
+                                break;
+                            }
+                        }
+                        first_error
+                            .get_or_insert_with(|| anyhow::anyhow!("native capture stopped"));
+                        break;
+                    }
+                    let before = capture_io.admission.current();
+                    if waiting.is_some() && !eof {
+                        governor.remaining_readers(codecs.queue.remaining_readers());
+                    }
+                    let [_, lookahead, seals, transfers] = governor.sample_work(
+                        &capture_io.admission,
+                        std::time::Instant::now(),
+                        eof,
+                        !receive.is_empty(),
+                        preparing.len(),
+                        uploads.len(),
+                        handoff.ready.len(),
+                        receive.len() + usize::from(waiting.is_some()),
+                    );
+                    if before != capture_io.admission.current() {
+                        codecs.queue.changed();
+                    }
                     {
                         for (file, wave) in completed_waves.drain(..) {
                             ensure!(
@@ -964,8 +986,10 @@ async fn upload_exact<T: SharedStorageProvider>(
                         if let Some((budget, _)) = &waiting {
                             let (objects, bytes) =
                                 streaming_upload::reservation_snapshot(&handoff.reserved, &uploads);
-                            if preparing.can_push(budget.bytes)
-                                && objects + budget.count <= limits.capacity
+                            if preparing.len() < seals
+                                && preparing.can_push(budget.bytes)
+                                && objects + budget.count
+                                    <= lookahead.max(budget.count).min(limits.capacity)
                                 && bytes + budget.bytes <= limits.bytes
                             {
                                 let (budget, wave) = waiting.take().unwrap();
@@ -1019,18 +1043,22 @@ async fn upload_exact<T: SharedStorageProvider>(
                         }
                         let prepare_more = !eof || waiting.is_some() || !preparing.is_empty();
                         *phase = Some(UploadPhase::UploadPacks);
-                        while streaming_upload::enqueue_ready_group(
-                            &mut handoff.ready,
-                            &mut handoff.reserved,
-                            &mut uploads,
-                            &limits,
-                            group_limit,
-                            prepare_more,
-                            &session,
-                        )
-                        .map_err(source_error)?
-                        .is_some()
-                        {
+                        while uploads.len() < transfers {
+                            let available = transfers - uploads.len();
+                            if streaming_upload::enqueue_ready_group(
+                                &mut handoff.ready,
+                                &mut handoff.reserved,
+                                &mut uploads,
+                                &limits,
+                                group_limit.min(available),
+                                prepare_more,
+                                &session,
+                            )
+                            .map_err(source_error)?
+                            .is_none()
+                            {
+                                break;
+                            }
                             if !upload_started {
                                 log.event(UploadPhase::UploadPacks, UploadReason::Started);
                                 upload_started = true;
@@ -1052,6 +1080,7 @@ async fn upload_exact<T: SharedStorageProvider>(
                         "native shared scheduler has no work able to release capacity"
                     );
                     tokio::select! {
+                        _ = tokio::time::sleep_until(governor.deadline().into()) => {},
                         event = receive.recv(), if !eof && waiting.is_none() => {
                             match event {
                                 None => eof = true,
@@ -1147,7 +1176,6 @@ async fn upload_exact<T: SharedStorageProvider>(
                 drop(uploads);
                 drop(preparing);
                 drop(codecs);
-                let producer_result = producer.finish().await;
                 record_progress_detail(
                     &inner.db,
                     job.plan.operation,
@@ -1159,7 +1187,6 @@ async fn upload_exact<T: SharedStorageProvider>(
                     return Err(error);
                 }
                 *phase = Some(UploadPhase::SourceCapture);
-                producer_result?;
                 ensure!(
                     handoff.reserved.is_empty()
                         && handoff.remaining.is_empty()
@@ -1214,7 +1241,7 @@ async fn upload_exact<T: SharedStorageProvider>(
             // approved-scope bundle. Selecting every visible row is not proof.
             manifest.bundle_id = *bundle;
             manifest.commit_id = *commit;
-            manifest.parent_bundle_id = header.parent;
+            manifest.parent_bundle_id = parent_bundle;
             manifest.consistency = ConsistencyKind::BestEffort;
             manifest.files = files;
             let selected_roots = manifest
@@ -1280,7 +1307,7 @@ async fn upload_exact<T: SharedStorageProvider>(
                 .map_err(source_error)?;
             if let Some(full) = full_snapshot {
                 full.revalidate_roots(roots)?;
-                let parent = match header.parent {
+                let parent = match parent_bundle {
                     Some(parent) => Some(
                         read_committed_manifest(provider, master, app, parent)
                             .await
@@ -1300,7 +1327,7 @@ async fn upload_exact<T: SharedStorageProvider>(
             };
             validate_prepared(&prepared, &job.plan)?;
             if matches!(
-                header.capture_layout,
+                capture_layout,
                 CaptureLayout::RetryStorageV4 | CaptureLayout::RetryStorageV5
             ) {
                 retry_storage::persist_prepared(&directory, &path, master, &job.plan, &prepared)?;

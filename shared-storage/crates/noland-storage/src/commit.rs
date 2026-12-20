@@ -172,12 +172,24 @@ impl ImmutableUploadObserver for JournalUploadObserver<'_> {
         completed: &[ImmutableUpload],
         completion: ImmutableUploadCompletion,
     ) -> Result<()> {
+        self.record_completed(completed.iter(), completion)
+            .map(|_| ())
+    }
+}
+
+impl JournalUploadObserver<'_> {
+    // Reuse the exact sizes committed to the journal for reservation release.
+    // Reused objects free bytes too, but do not count as network traffic.
+    fn record_completed<'a>(
+        &self,
+        completed: impl Iterator<Item = &'a ImmutableUpload>,
+        completion: ImmutableUploadCompletion,
+    ) -> Result<u64> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| StateError::Storage("upload progress lock was poisoned".into()))?;
         let entries = completed
-            .iter()
             .map(|upload| {
                 let size = std::fs::metadata(&upload.local)?.len();
                 Ok((
@@ -191,9 +203,17 @@ impl ImmutableUploadObserver for JournalUploadObserver<'_> {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
+        let ready = entries
+            .iter()
+            .try_fold(0u64, |sum, (_, size, _)| sum.checked_add(*size))
+            .ok_or_else(|| StateError::Integrity("upload receipt byte overflow".into()))?;
         self.db
             .complete_sync_journal_items(self.operation_id, &entries)?;
-        let bytes = entries.iter().map(|(_, _, bytes)| *bytes).sum::<u64>();
+        let bytes = if completion == ImmutableUploadCompletion::Uploaded {
+            ready
+        } else {
+            0
+        };
         *state
             .completed_in_transfer
             .entry(self.transfer_id)
@@ -202,7 +222,7 @@ impl ImmutableUploadObserver for JournalUploadObserver<'_> {
             *inflight = inflight.saturating_sub(bytes);
         }
         self.persist_progress(&mut state, false);
-        Ok(())
+        Ok(ready)
     }
 }
 
@@ -226,6 +246,7 @@ pub struct PackUploadSession<'a> {
     operation_id: Option<Uuid>,
     known: tokio::sync::OnceCell<RemoteKnownSet>,
     root_ready: tokio::sync::OnceCell<()>,
+    executor: Option<Arc<dyn noland_state_core::transfer_clock::PublicationExecutor>>,
     progress: Arc<Mutex<UploadProgressState>>,
 }
 
@@ -241,8 +262,19 @@ impl<'a> PackUploadSession<'a> {
             operation_id,
             known: tokio::sync::OnceCell::new(),
             root_ready: tokio::sync::OnceCell::new(),
+            executor: None,
             progress: Arc::default(),
         }
+    }
+
+    /// The transfer future keeps its original rolling reservation while an
+    /// idle capture/codec lane prepares the durable upload intents.
+    pub fn with_executor(
+        mut self,
+        executor: Arc<dyn noland_state_core::transfer_clock::PublicationExecutor>,
+    ) -> Self {
+        self.executor = Some(executor);
+        self
     }
 
     pub async fn upload(&self, pack_files: &[(String, std::path::PathBuf)]) -> Result<()> {
@@ -261,7 +293,8 @@ impl<'a> PackUploadSession<'a> {
 struct UploadObserver<'a> {
     journal: Option<JournalUploadObserver<'a>>,
     reservation: Option<crate::UploadReservation>,
-    completed: Mutex<std::collections::HashSet<RemoteKey>>,
+    // Providers may report a staging pathname. Only submitted paths are authoritative.
+    pending: Mutex<HashMap<&'a RemoteKey, Option<&'a ImmutableUpload>>>,
 }
 impl ImmutableUploadObserver for UploadObserver<'_> {
     fn transfer_started(&self) -> Result<()> {
@@ -284,29 +317,45 @@ impl ImmutableUploadObserver for UploadObserver<'_> {
         uploads: &[ImmutableUpload],
         completion: ImmutableUploadCompletion,
     ) -> Result<()> {
-        let mut seen = self.completed.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if uploads.iter().any(|item| !pending.contains_key(&item.key)) {
+            return Err(StateError::Integrity(
+                "upload notice outside submitted group".into(),
+            ));
+        }
+        // Taking the slot deduplicates both repeated callbacks and duplicates
+        // within a single callback. Restore it on failure for a real retry.
         let fresh = uploads
             .iter()
-            .filter(|upload| !seen.contains(&upload.key))
-            .cloned()
+            .filter_map(|item| pending.get_mut(&item.key)?.take())
             .collect::<Vec<_>>();
         if fresh.is_empty() {
             return Ok(());
         }
-        if let Some(journal) = &self.journal {
-            journal.completed(&fresh, completion)?;
+        let result = if let Some(journal) = &self.journal {
+            journal.record_completed(fresh.iter().copied(), completion)
+        } else if self.reservation.is_some() {
+            fresh.iter().try_fold(0u64, |sum, upload| {
+                sum.checked_add(std::fs::metadata(&upload.local)?.len())
+                    .ok_or_else(|| StateError::Integrity("upload receipt byte overflow".into()))
+            })
+        } else {
+            Ok(0)
+        };
+        match result {
+            Ok(bytes) => {
+                if let Some(reservation) = &self.reservation {
+                    reservation.completed(fresh.len(), bytes);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                for upload in fresh {
+                    pending.insert(&upload.key, Some(upload));
+                }
+                Err(error)
+            }
         }
-        if let Some(reservation) = &self.reservation {
-            let bytes = fresh
-                .iter()
-                .map(|upload| std::fs::metadata(&upload.local).map(|m| m.len()))
-                .collect::<std::io::Result<Vec<_>>>()?
-                .into_iter()
-                .sum();
-            reservation.completed(fresh.len(), bytes);
-        }
-        seen.extend(fresh.into_iter().map(|upload| upload.key));
-        Ok(())
     }
 }
 
@@ -560,32 +609,22 @@ pub async fn upload_packs_for_operation(
     db: Option<&noland_state_db::StateDb>,
     operation_id: Option<Uuid>,
 ) -> Result<()> {
-    provider.ensure_root().await?;
-    PackUploadSession::new(provider, db, operation_id)
-        .upload(pack_files)
-        .await
+    let session = PackUploadSession::new(provider, db, operation_id);
+    // Metadata-only commits still need the root, even with no pack requests.
+    session
+        .root_ready
+        .get_or_try_init(|| provider.ensure_root())
+        .await?;
+    session.upload(pack_files).await
 }
 
-async fn upload_packs_in_session(
-    session: &PackUploadSession<'_>,
-    pack_files: &[(String, std::path::PathBuf)],
-    reservation: Option<crate::UploadReservation>,
-) -> Result<()> {
-    let PackUploadSession {
-        provider,
-        db,
-        operation_id,
-        ..
-    } = session;
-    let (db, operation_id) = (*db, *operation_id);
-    let all_pack_uploads: Vec<_> = pack_files
-        .iter()
-        .map(|(pack_id, path)| {
-            ImmutableUpload::new(path.clone(), RemoteKey::new(pack_key(pack_id)))
-        })
-        .collect();
+fn prepare_uploads(
+    all_pack_uploads: Vec<ImmutableUpload>,
+    db: Option<&noland_state_db::StateDb>,
+    operation_id: Option<Uuid>,
+) -> Result<Vec<ImmutableUpload>> {
     let mut pack_uploads = Vec::new();
-    for upload in &all_pack_uploads {
+    for upload in all_pack_uploads {
         let completed = match (db, operation_id) {
             (Some(db), Some(operation_id)) => {
                 db.sync_journal_completed(operation_id, upload.key.as_str())?
@@ -606,8 +645,53 @@ async fn upload_packs_in_session(
                 Some(std::fs::metadata(&upload.local)?.len()),
             )?;
         }
-        pack_uploads.push(upload.clone());
+        pack_uploads.push(upload);
     }
+    Ok(pack_uploads)
+}
+
+async fn upload_packs_in_session(
+    session: &PackUploadSession<'_>,
+    pack_files: &[(String, std::path::PathBuf)],
+    reservation: Option<crate::UploadReservation>,
+) -> Result<()> {
+    let PackUploadSession {
+        provider,
+        db,
+        operation_id,
+        ..
+    } = session;
+    let (db, operation_id) = (*db, *operation_id);
+    let all_pack_uploads: Vec<_> = pack_files
+        .iter()
+        .map(|(pack_id, path)| {
+            ImmutableUpload::new(path.clone(), RemoteKey::new(pack_key(pack_id)))
+        })
+        .collect();
+    let pack_uploads = if let (Some(executor), Some(db), Some(operation)) =
+        (&session.executor, db, operation_id)
+    {
+        let db = db.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let task = Box::new(move || {
+            if send.is_closed() {
+                return;
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                prepare_uploads(all_pack_uploads, Some(&db), Some(operation))
+            }))
+            .unwrap_or_else(|_| Err(StateError::Storage("upload intent worker panicked".into())));
+            let _ = send.send(result);
+        });
+        if let Err(inline) = executor.try_publish(task) {
+            inline();
+        }
+        receive
+            .await
+            .map_err(|_| StateError::Storage("upload intent worker stopped".into()))??
+    } else {
+        prepare_uploads(all_pack_uploads, db, operation_id)?
+    };
     if pack_uploads.is_empty() {
         return Ok(()); // Completed receipts may legitimately have no local pack.
     }
@@ -627,7 +711,12 @@ async fn upload_packs_in_session(
     let observer = UploadObserver {
         journal: upload_observer,
         reservation,
-        completed: Mutex::default(),
+        pending: Mutex::new(
+            pack_uploads
+                .iter()
+                .map(|upload| (&upload.key, Some(upload)))
+                .collect(),
+        ),
     };
     let upload_result = async {
         session
@@ -641,7 +730,6 @@ async fn upload_packs_in_session(
                 session
                     .known
                     .get_or_try_init(|| async {
-                        provider.ensure_root().await?;
                         crate::list_remote_known(*provider, &RemoteKey::new("packs")).await
                     })
                     .await?,
@@ -659,9 +747,9 @@ async fn upload_packs_in_session(
                     .await?
             }
         };
-        let mut returned = HashMap::new();
+        let mut returned = HashMap::with_capacity(result.len());
         for meta in &result {
-            if returned.insert(meta.key.clone(), meta.size).is_some() {
+            if returned.insert(&meta.key, meta.size).is_some() {
                 return Err(StateError::Integrity(
                     "duplicate immutable upload result".into(),
                 ));
@@ -769,35 +857,33 @@ async fn commit_bundle_metadata(
         ));
     }
     let retired = retired?;
-    let references = match &pack_index {
-        Some(PackIndexInput::Entries(entries)) => entries
-            .iter()
-            .map(|e| e.pack_id.clone())
-            .collect::<Vec<_>>(),
+    let is_retired = |entry: &noland_pack::PackIndexEntry| retired.contains(&entry.pack_id);
+    let references_retired = match &pack_index {
+        Some(PackIndexInput::Entries(entries)) => {
+            !retired.is_empty() && entries.iter().any(is_retired)
+        }
+        // Always parse legacy JSON, even with an empty retirement set.
         Some(PackIndexInput::Json(bytes)) => {
             serde_json::from_slice::<Vec<noland_pack::PackIndexEntry>>(bytes)?
-                .into_iter()
-                .map(|e| e.pack_id)
-                .collect()
+                .iter()
+                .any(is_retired)
         }
-        None => Vec::new(),
+        None => false,
     };
-    if references.iter().any(|id| retired.contains(id)) {
+    if references_retired || pack_files.iter().any(|(id, _)| retired.contains(id)) {
         return Err(StateError::Conflict("captured backup references explicitly deleted data; its frozen revision cannot be republished".into()));
     }
     upload_packs_for_operation(provider, pack_files, db, operation_id).await?;
     let keys = derive_keys(master);
     let bundle_prefix = bundle_dir(&manifest.app.app_id, manifest.bundle_id);
     if let Some(db) = db {
-        for (pack_id, _) in pack_files {
-            db.journal_put(
-                &manifest.commit_id.to_string(),
-                &pack_key(pack_id),
-                "upload",
-                "ok",
-                None,
-            )?;
-        }
+        db.journal_put_batch(
+            &manifest.commit_id.to_string(),
+            pack_files.iter().map(|(id, _)| pack_key(id)),
+            "upload",
+            "ok",
+            None,
+        )?;
     }
 
     let mut metadata = Vec::new();
@@ -2150,6 +2236,8 @@ mod tests {
                 commit_id: commit,
             },
             Uuid::new_v4(),
+            &crate::compact_json_hash(&manifest).unwrap(),
+            MAX_METADATA_ENVELOPE_BYTES,
         )
         .await
         .unwrap();
@@ -2158,6 +2246,65 @@ mod tests {
             read().await,
             Err(StateError::NotFound(reason)) if reason == "backup was explicitly deleted"
         ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn group_notices_use_submitted_paths_and_release_each_member_once() {
+        let (root, db, operation) = fixture();
+        let (id, path) = pack(&root, b"1234");
+        let upload = ImmutableUpload::new(path.clone(), RemoteKey::new(pack_key(&id)));
+        prepare_uploads(vec![upload.clone()], Some(&db), Some(operation)).unwrap();
+        let mut window = crate::RollingUploadWindow::<()>::new(3, 12);
+        let mut credit = None;
+        window
+            .push_tracked(3, 12, |reservation| {
+                credit = Some(reservation);
+                std::future::pending()
+            })
+            .unwrap();
+        let observer = UploadObserver {
+            journal: Some(JournalUploadObserver {
+                db: &db,
+                operation_id: operation,
+                state: Arc::default(),
+                transfer_id: Uuid::new_v4(),
+                keys: vec![upload.key.as_str().to_owned()],
+            }),
+            reservation: credit,
+            pending: Mutex::new(HashMap::from([(&upload.key, Some(&upload))])),
+        };
+        let notice = ImmutableUpload::new(root.join("staging"), upload.key.clone());
+        let unknown = ImmutableUpload::new(&path, RemoteKey::new("packs/unknown"));
+        let reused = ImmutableUploadCompletion::ReusedRemote;
+        assert!(observer
+            .completed(&[notice.clone(), unknown], reused)
+            .is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(observer
+            .completed(std::slice::from_ref(&notice), reused)
+            .is_err());
+        assert_eq!(window.usage(), (3, 12));
+        std::fs::write(&path, b"1234").unwrap();
+        observer
+            .completed(&[notice.clone(), notice.clone()], reused)
+            .unwrap();
+        observer
+            .completed(&[notice], ImmutableUploadCompletion::Uploaded)
+            .unwrap();
+        assert_eq!(window.usage(), (2, 8));
+        let summary = db
+            .sync_journal_summary_for_kind(operation, ContentObjectKind::Pack)
+            .unwrap();
+        assert_eq!(
+            (
+                summary.completed_items,
+                summary.completed_bytes,
+                summary.bytes_transferred
+            ),
+            (1, 4, 0)
+        );
+        drop(observer);
         std::fs::remove_dir_all(root).unwrap();
     }
 

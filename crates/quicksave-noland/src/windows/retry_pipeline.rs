@@ -92,97 +92,98 @@ pub(super) fn host_memory(header: &rs::Header) -> u64 {
         + bridge::MEMORY_BYTES
 }
 
-pub(super) fn start(
+// Replay contexts are leases, not thread identities. Every frozen range
+// returns its context before the next worker claims it.
+fn start(
     context: Arc<Producer>,
     workers: Vec<rs::ReplayWorker>,
     send: mpsc::Sender<RetryEvent>,
-) -> Result<OwnedWorker<()>> {
-    let stop = Arc::clone(&context.stop);
-    OwnedWorker::start("quicksave-win-retry-capture", move || {
-        // Only the leader owns the strong sender, through all reader/source joins.
-        let _send = send;
-        let Work::Upload { files, .. } = &context.plan.work else {
-            bail!("retry capture kind changed")
-        };
-        let ranges = streaming_upload::capture_ranges(
-            files.iter().map(|file| file.size),
-            FILE_RECEIPT_BATCH,
-        );
-        let claims = CaptureQueue::new(
-            ranges
-                .iter()
-                .map(|&(start, end)| files[start..end].iter().map(|file| file.size)),
-            noland_cas::SMALL_FILE_THRESHOLD,
-        );
-        let count = workers.len();
-        let admission = noland_cas::held::Admission::new(
-            count,
-            noland_rclone_adapter::BACKUP_MEMORY_PER_WORKER,
-            count as u64
-                * (noland_rclone_adapter::BACKUP_MEMORY_PER_WORKER
-                    + noland_cas::held::MEMORY_OVERHEAD_PER_WORKER),
-            noland_cas::held::DESCRIPTOR_LIMIT,
-        )
-        .map_err(source_error)?;
-        let source_context = Arc::clone(&context);
-        let sources = noland_cas::held::HeldProducer::start(admission, move |index| {
-            source_context
-                .open_work(index)
-                .map_err(native_capture_error)
-        })
-        .map_err(source_error)?;
-        let source_queue = sources.queue();
-        std::thread::scope(|scope| {
-            let mut threads = Vec::new();
-            for (worker, replay) in workers.into_iter().enumerate() {
-                let context = Arc::clone(&context);
-                let source_queue = source_queue.clone();
-                let ranges = &ranges;
-                let claims = &claims;
-                threads.push(scope.spawn(move || {
-                    let indices = std::iter::from_fn(|| claims.claim(worker == 0 && count > 1))
-                        .flat_map(|range| ranges[range].0..ranges[range].1);
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        context.run(replay, indices, &|index| {
-                            source_queue
-                                .take(index, &|| context.stop.load(Ordering::Acquire))
-                                .map_err(source_error)
-                        })
-                    }))
-                    .unwrap_or_else(|_| Err(anyhow::anyhow!("retry capture reader panicked")));
-                    if result.is_err() {
-                        context.stop.store(true, Ordering::Release);
-                        source_queue.cancel();
-                        if let Some(send) = context.send.upgrade() {
-                            let _ = send.try_send(RetryEvent::Failure);
-                        }
-                    }
-                    result
-                }));
-            }
-            let mut failure = None;
-            for thread in threads {
-                match thread.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        failure.get_or_insert(error);
-                    }
-                    Err(_) => {
-                        context.stop.store(true, Ordering::Release);
-                        source_queue.cancel();
-                        failure.get_or_insert_with(|| {
-                            anyhow::anyhow!("retry capture reader panicked")
-                        });
-                    }
-                }
-            }
-            match failure {
-                Some(error) => Err(error),
-                None => Ok(()),
-            }
-        })
+) -> Result<CodecPool> {
+    let Work::Upload { files, roots, .. } = &context.plan.work else {
+        bail!("retry capture kind changed")
+    };
+    let ranges =
+        streaming_upload::capture_ranges(files.iter().map(|file| file.size), FILE_RECEIPT_BATCH);
+    let claims = CaptureQueue::new(
+        ranges
+            .iter()
+            .map(|&(start, end)| files[start..end].iter().map(|file| file.size)),
+        noland_cas::SMALL_FILE_THRESHOLD,
+    );
+    let count = workers.len();
+    let admission = noland_cas::held::Admission::new(
+        count,
+        noland_rclone_adapter::BACKUP_MEMORY_PER_WORKER,
+        count as u64
+            * (noland_rclone_adapter::BACKUP_MEMORY_PER_WORKER
+                + noland_cas::held::MEMORY_OVERHEAD_PER_WORKER),
+        noland_cas::held::DESCRIPTOR_LIMIT,
+    )
+    .map_err(source_error)?;
+    let source_context = Arc::clone(&context);
+    let sources = noland_cas::held::HeldProducer::start(admission, move |index| {
+        source_context
+            .open_work(index)
+            .map_err(native_capture_error)
     })
-    .map(|worker| worker.stop_on_drop(stop))
+    .map_err(source_error)?;
+    let mut handles = BTreeMap::new();
+    for root in roots {
+        let handle = SafeRoot::open(&root.path)?;
+        ensure!(
+            handle.identity()? == root.identity,
+            "retry root identity changed"
+        );
+        handles.insert(root.logical.clone(), handle);
+    }
+    let header = &context.authority.frozen.header;
+    let queue =
+        noland_state_core::transfer_clock::WorkQueue::new(ranges.len(), count, wave_slots(header));
+    let pool = CodecPool::start(
+        count + codec_slots(header),
+        queue.clone(),
+        context.io.clone(),
+        context.stop.clone(),
+    )?;
+    let slots = Arc::new(Mutex::new(workers));
+    let handles = Arc::new(handles);
+    let sources = Arc::new(sources);
+    queue.inventory(Arc::new(move |longest| {
+        let _inventory = context.io.admission.inventory();
+        let range = claims.claim(longest).expect("frozen native range");
+        let (start, end) = ranges[range];
+        let (context, handles, slots, sources, send) = (
+            context.clone(),
+            handles.clone(),
+            slots.clone(),
+            sources.clone(),
+            send.clone(),
+        );
+        Some(Box::new(move || {
+            let source_queue = sources.queue();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _permit = context.io.admission.enter();
+                let mut replay = slots
+                    .lock()
+                    .map_err(poison)?
+                    .pop()
+                    .context("missing native replay credit")?;
+                context.run(&mut replay, &handles, start..end, &|index| {
+                    source_queue
+                        .take(index, &|| context.stop.load(Ordering::Acquire))
+                        .map_err(source_error)
+                })?;
+                slots.lock().map_err(poison)?.push(replay);
+                Ok::<_, anyhow::Error>(())
+            }));
+            if !matches!(result, Ok(Ok(()))) {
+                context.stop.store(true, Ordering::Release);
+                source_queue.cancel();
+                let _ = send.try_send(RetryEvent::Failure);
+            }
+        }))
+    }));
+    Ok(pool)
 }
 
 // Cancellation must close replay replies and queued wave pins before joining
@@ -190,7 +191,9 @@ pub(super) fn start(
 struct Drive {
     decoder: Option<bridge::Decoder>,
     receive: mpsc::Receiver<RetryEvent>,
-    producer: Option<OwnedWorker<()>>,
+    pool: Option<CodecPool>,
+    active: BTreeMap<Uuid, ActivePlan>,
+    finishing: VecDeque<ActivePlan>,
     stop: Arc<AtomicBool>,
 }
 impl Drop for Drive {
@@ -200,7 +203,7 @@ impl Drop for Drive {
         while self.receive.try_recv().is_ok() {}
         // Cancels in-flight/queued core replies before any blocking reader join.
         drop(self.decoder.take());
-        drop(self.producer.take());
+        drop(self.pool.take());
     }
 }
 pub(super) async fn drive(
@@ -228,10 +231,12 @@ pub(super) async fn drive(
     let mut state = Drive {
         decoder: Some(decoder),
         receive,
-        producer: None,
+        pool: None,
+        active: Default::default(),
+        finishing: Default::default(),
         stop: Arc::clone(&context.stop),
     };
-    state.producer = Some(start(Arc::clone(&context), workers, send)?);
+    state.pool = Some(start(Arc::clone(&context), workers, send)?);
     let replay_provider = PersistentReplayProvider {
         provider,
         inventory: Arc::clone(&context.authority.inventory),
@@ -243,7 +248,7 @@ pub(super) async fn drive(
         tokio::pin!(serve);
         let consume = consume(
             &context,
-            &mut state.receive,
+            &mut state,
             provider,
             session,
             index,
@@ -265,17 +270,11 @@ pub(super) async fn drive(
         .take()
         .context("retry decoder missing")?
         .finish();
-    let joined = state
-        .producer
-        .take()
-        .context("retry producer missing")?
-        .finish()
-        .await;
+    drop(state.pool.take());
     let mut cache = decoded?;
     let metrics = cache.metrics();
     let cleanup = cache.release_cache().map_err(source_error);
     let (files, packs) = result?;
-    joined?;
     cleanup?;
     Ok((files, packs, metrics))
 }
@@ -320,14 +319,21 @@ pub(super) async fn drain_recovered(
     let capacity = wave_slots(header);
     let limits = upload_limits(provider, header);
     let group_limit = limits.group_limit(provider);
-    let mut plans = plans.into_iter().peekable();
+    let mut plans = plans.into_iter().enumerate().peekable();
     let finalizer = CodecPool::new(1)?;
     let mut last_progress = std::time::Instant::now();
-    while plans.peek().is_some() {
-        let mut pending = BTreeMap::new();
-        let mut ready = VecDeque::new();
-        let mut reserved = HashMap::new();
-        for (slot, plan) in plans.by_ref().take(capacity).enumerate() {
+    let mut pending = BTreeMap::new();
+    let mut ready = VecDeque::new();
+    let mut reserved = HashMap::new();
+    let mut finishing: Option<tokio::sync::oneshot::Receiver<Result<PackPlan>>> = None;
+    // Futures drop before pinned sources; the finalizer joins on every exit.
+    let mut uploads = RollingUploadWindow::new(limits.slots, limits.bytes);
+    while plans.peek().is_some() || !pending.is_empty() || finishing.is_some() {
+        check()?;
+        // Refill each durably finalized slot without crossing the ordered
+        // receipt barrier. A finalizer still holds its wave and native pins.
+        let free = capacity - pending.len() - usize::from(finishing.is_some());
+        for (slot, plan) in plans.by_ref().take(free) {
             check()?;
             let durable = authority
                 .uploaded
@@ -338,7 +344,14 @@ pub(super) async fn drain_recovered(
             let (pins, remaining) = if durable.is_none() {
                 let pins = pin_recovered(&plan, authority, path, check)?;
                 for (member, pack) in plan.packs.iter().enumerate() {
-                    let ordinal = slot * WAVE_PACK_SLOTS + member;
+                    ensure!(
+                        member < WAVE_PACK_SLOTS,
+                        "recovered wave exceeds pack limit"
+                    );
+                    let ordinal = slot
+                        .checked_mul(WAVE_PACK_SLOTS)
+                        .and_then(|first| first.checked_add(member))
+                        .context("recovery ordinal overflow")?;
                     ready.push_back(Ready::new(ordinal, pack.clone()));
                     reserved.insert(ordinal, pack.bytes);
                 }
@@ -356,86 +369,110 @@ pub(super) async fn drain_recovered(
                 },
             );
         }
-        let mut finishing: Option<tokio::sync::oneshot::Receiver<Result<PackPlan>>> = None;
-        // Upload futures drop before their ciphertext pins. The external codec
-        // pool joins any durable finalizer before returning from the drain.
-        let mut uploads = RollingUploadWindow::new(limits.slots, limits.bytes);
-        while !pending.is_empty() || finishing.is_some() {
-            check()?;
-            while streaming_upload::enqueue_ready_group(
-                &mut ready,
-                &mut reserved,
-                &mut uploads,
-                &limits,
-                group_limit,
-                false,
-                session,
-            )
-            .map_err(source_error)?
-            .is_some()
-            {}
-            if finishing.is_none()
-                && pending
-                    .first_key_value()
-                    .is_some_and(|(_, item)| item.remaining == 0)
-            {
-                let (_, item) = pending.pop_first().unwrap();
-                let (owner, authority, path, check) = (
-                    Arc::clone(owner),
-                    Arc::clone(authority),
-                    path.to_owned(),
-                    Arc::clone(check),
-                );
-                finishing = Some(finalizer.submit(move || {
-                    check()?;
-                    if let Some(durable) = item.durable {
-                        accept_uploaded(&item.plan, durable, &owner, &authority, &path)?;
-                    } else {
-                        let (root, pins) =
-                            item.pins.context("sealed retry upload lost native pins")?;
-                        root.check().map_err(source_error)?;
-                        complete_uploaded(&item.plan, pins, &owner, &authority, &path)?;
-                    }
-                    Ok(item.plan)
-                })?);
-            }
-            ensure!(
-                finishing.is_some() || !uploads.is_empty(),
-                "sealed retry drain lost upload work"
+        while streaming_upload::enqueue_ready_group(
+            &mut ready,
+            &mut reserved,
+            &mut uploads,
+            &limits,
+            group_limit,
+            false,
+            session,
+        )
+        .map_err(source_error)?
+        .is_some()
+        {}
+        if finishing.is_none()
+            && pending
+                .first_key_value()
+                .is_some_and(|(_, item)| item.remaining == 0)
+        {
+            let (_, item) = pending.pop_first().unwrap();
+            let (owner, authority, path, check) = (
+                Arc::clone(owner),
+                Arc::clone(authority),
+                path.to_owned(),
+                Arc::clone(check),
             );
-            tokio::select! {
-                result = async { finishing.as_mut().unwrap().await }, if finishing.is_some() => {
-                    let plan = result.context("sealed retry finalizer stopped")??;
-                    finishing = None;
-                    collect_index(&plan, index, packed_bytes)?;
+            finishing = Some(finalizer.submit(move || {
+                check()?;
+                if let Some(durable) = item.durable {
+                    accept_uploaded(&item.plan, durable, &owner, &authority, &path)?;
+                } else {
+                    let (root, pins) = item.pins.context("sealed retry upload lost native pins")?;
+                    root.check().map_err(source_error)?;
+                    return complete_uploaded(item.plan, pins, &owner, &authority, &path);
                 }
-                event = streaming_upload::upload_event(&mut uploads), if !uploads.is_empty() => {
-                    if let UploadEvent::Completed(result) = event {
-                        for (ordinal, _) in result.map_err(source_error)? {
-                            let item = pending.get_mut(&(ordinal / WAVE_PACK_SLOTS))
-                                .context("sealed retry upload lost original owner")?;
-                            item.remaining = item.remaining.checked_sub(1).context("duplicate sealed retry upload completion")?;
-                        }
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
-            }
-            if last_progress.elapsed() >= CAPTURE_PROGRESS_INTERVAL {
-                progress()?;
-                last_progress = std::time::Instant::now();
-            }
+                Ok(item.plan)
+            })?);
         }
         ensure!(
-            ready.is_empty() && reserved.is_empty() && uploads.is_empty(),
-            "sealed retry drain left admitted packs"
+            finishing.is_some() || !uploads.is_empty(),
+            "sealed retry drain lost upload work"
         );
+        tokio::select! {
+            result = async { finishing.as_mut().unwrap().await }, if finishing.is_some() => {
+                let plan = result.context("sealed retry finalizer stopped")??;
+                finishing = None;
+                collect_index(&plan, index, packed_bytes)?;
+            }
+            event = streaming_upload::upload_event(&mut uploads), if !uploads.is_empty() => {
+                if let UploadEvent::Completed(result) = event {
+                    for (ordinal, _) in result.map_err(source_error)? {
+                        let item = pending.get_mut(&(ordinal / WAVE_PACK_SLOTS))
+                            .context("sealed retry upload lost original owner")?;
+                        item.remaining = item.remaining.checked_sub(1).context("duplicate sealed retry upload completion")?;
+                    }
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        if last_progress.elapsed() >= CAPTURE_PROGRESS_INTERVAL {
+            progress()?;
+            last_progress = std::time::Instant::now();
+        }
     }
+    ensure!(
+        ready.is_empty() && reserved.is_empty() && uploads.is_empty(),
+        "sealed retry drain left admitted packs"
+    );
     progress()
 }
 
-pub(super) async fn consume(
+#[cfg(test)]
+pub(super) async fn consume_fixture(
     context: &Arc<Producer>,
-    receive: &mut mpsc::Receiver<RetryEvent>,
+    receive: mpsc::Receiver<RetryEvent>,
+    provider: &dyn SharedStorageProvider,
+    session: &PackUploadSession<'_>,
+    index: &mut BTreeMap<String, PackIndexEntry>,
+    packed_bytes: &mut u64,
+    progress: impl FnMut(usize) -> Result<()>,
+) -> Result<(Vec<ManifestFile>, usize)> {
+    let mut state = Drive {
+        decoder: None,
+        receive,
+        pool: Some(CodecPool::new(wave_slots(
+            &context.authority.frozen.header,
+        ))?),
+        active: Default::default(),
+        finishing: Default::default(),
+        stop: context.stop.clone(),
+    };
+    consume(
+        context,
+        &mut state,
+        provider,
+        session,
+        index,
+        packed_bytes,
+        progress,
+    )
+    .await
+}
+
+async fn consume(
+    context: &Arc<Producer>,
+    state: &mut Drive,
     provider: &dyn SharedStorageProvider,
     session: &PackUploadSession<'_>,
     index: &mut BTreeMap<String, PackIndexEntry>,
@@ -450,23 +487,34 @@ pub(super) async fn consume(
     };
     let limits = upload_limits(provider, &context.authority.frozen.header);
     let group_limit = limits.group_limit(provider);
-    let codecs_count = codec_slots(&context.authority.frozen.header);
-    let mut active = BTreeMap::<Uuid, ActivePlan>::new();
-    let mut finishing = VecDeque::<ActivePlan>::new();
-    let mut pending_files = BTreeMap::<usize, FileReceipt>::new();
+    let header = &context.authority.frozen.header;
+    let codecs = state.pool.as_ref().context("missing native pool")?;
+    let receive = &mut state.receive;
+    let active = &mut state.active;
+    let finishing = &mut state.finishing;
+    let capacity = wave_slots(header);
+    let readers = header.limits.workers as usize;
+    let mut governor = noland_state_core::transfer_clock::UploadClock::new(
+        readers,
+        limits.capacity,
+        capacity,
+        limits.slots,
+    )
+    .with_width(readers + codec_slots(header));
+    // Keep only the first unresolved dependency per file. A confirmed hash
+    // wakes its aliases; unrelated transfers never revisit this file.
+    let mut waiting_files = BTreeMap::<String, Vec<(FileReceipt, usize)>>::new();
+    let mut candidates = VecDeque::<(FileReceipt, usize)>::new();
     let mut completed = BTreeMap::<usize, ManifestFile>::new();
-    let mut seen_files = BTreeSet::new();
+    let mut seen_files = noland_state_core::transfer_clock::Completions::new(expected.len());
     let admitted = Arc::new(Mutex::new(BTreeSet::<String>::new()));
     let mut ready = VecDeque::<Ready>::new();
     let mut reservations = HashMap::new();
     let mut pack_owners = HashMap::<usize, Uuid>::new();
     let mut next_pack = 0usize;
     let mut pack_count = 0usize;
-    // Drop order matters on cancellation: reap upload futures, discard codec
-    // receivers and join codecs BEFORE dropping their remaining ciphertext pins.
-    let codecs = CodecPool::new(codecs_count)?;
-    let mut preparing =
-        RollingUploadWindow::new(codecs_count, MAX_WAVE_PACK_BYTES * codecs_count as u64);
+    // Drive retains every outstanding ciphertext pin until pool shutdown.
+    let mut preparing = RollingUploadWindow::new(capacity, MAX_WAVE_PACK_BYTES * capacity as u64);
     let mut uploads = RollingUploadWindow::new(limits.slots, limits.bytes);
     let _stop = StopOnExit(Arc::clone(&context.stop));
     let mut eof = false;
@@ -478,15 +526,30 @@ pub(super) async fn consume(
             progress(completed.len())?;
             last_progress = std::time::Instant::now();
         }
-        while preparing.can_push(0) && !finishing.is_empty() {
+        let before = context.io.admission.current();
+        governor.remaining_readers(codecs.queue.remaining_readers());
+        let [_, lookahead, seals, transfers] = governor.sample_work(
+            &context.io.admission,
+            std::time::Instant::now(),
+            eof,
+            !receive.is_empty(),
+            preparing.len(),
+            uploads.len(),
+            ready.len(),
+            finishing.len() + receive.len(),
+        );
+        if before != context.io.admission.current() {
+            codecs.queue.changed();
+        }
+        while preparing.len() < seals && preparing.can_push(0) && !finishing.is_empty() {
             let item = finishing.pop_front().unwrap();
             let context = Arc::clone(context);
             let receiver = codecs.submit(move || {
                 let ActivePlan {
                     plan, pins, permit, ..
                 } = item;
-                complete_uploaded(
-                    &plan,
+                let plan = complete_uploaded(
+                    plan,
                     pins,
                     &context.owner,
                     &context.authority,
@@ -507,28 +570,43 @@ pub(super) async fn consume(
                 .map_err(source_error)?;
         }
         let prepare_more = !eof || !preparing.is_empty();
-        while streaming_upload::enqueue_ready_group(
-            &mut ready,
-            &mut reservations,
-            &mut uploads,
-            &limits,
-            group_limit,
-            prepare_more,
-            session,
-        )
-        .map_err(source_error)?
-        .is_some()
-        {}
-        let ready_files = pending_files
-            .iter()
-            .filter_map(|(&index, receipt)| match context.completed_ready(receipt) {
-                Ok(true) => Some(Ok(index)),
-                Ok(false) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        for index in ready_files {
-            let receipt = pending_files.remove(&index).unwrap();
+        while uploads.len() < transfers {
+            let available = transfers - uploads.len();
+            if streaming_upload::enqueue_ready_group(
+                &mut ready,
+                &mut reservations,
+                &mut uploads,
+                &limits,
+                group_limit.min(available),
+                prepare_more,
+                session,
+            )
+            .map_err(source_error)?
+            .is_none()
+            {
+                break;
+            }
+        }
+        while let Some((receipt, mut cursor)) = candidates.pop_front() {
+            while cursor < receipt.file.chunks.len()
+                && index.contains_key(&receipt.file.chunks[cursor].hash)
+            {
+                cursor += 1;
+            }
+            if let Some(chunk) = receipt.file.chunks.get(cursor) {
+                waiting_files
+                    .entry(chunk.hash.clone())
+                    .or_default()
+                    .push((receipt, cursor));
+                continue;
+            }
+            // The index is only a readiness hint. Authenticate the exact
+            // ordinals and backing before persisting the native receipt.
+            if !context.completed_ready(&receipt)? {
+                candidates.push_front((receipt, cursor));
+                break;
+            }
+            let index = receipt.index;
             let mut inventory = context.authority.inventory.lock().map_err(poison)?;
             if let Some(saved) = read_document::<FileReceipt>(
                 &inventory.directory,
@@ -556,7 +634,8 @@ pub(super) async fn consume(
                 active.is_empty()
                     && reservations.is_empty()
                     && pack_owners.is_empty()
-                    && pending_files.is_empty()
+                    && waiting_files.is_empty()
+                    && candidates.is_empty()
                     && completed.len() == expected.len(),
                 "retry pipeline drained without durable backing for every frozen file"
             );
@@ -565,15 +644,18 @@ pub(super) async fn consume(
             return Ok((completed.into_values().collect(), pack_count));
         }
         tokio::select! {
-            event = receive.recv(), if !eof && finishing.is_empty() && preparing.can_push(MAX_WAVE_PACK_BYTES) => {
+            event = receive.recv(), if !eof && finishing.is_empty() && preparing.len() < seals
+                && active.len() < lookahead && preparing.can_push(MAX_WAVE_PACK_BYTES) => {
                 match event {
-                    None => eof = true,
+                    None => {
+                        seen_files.finish().map_err(source_error)?;
+                        eof = true;
+                    },
                     Some(RetryEvent::Failure) => bail!("native retry capture worker failed"),
                     Some(RetryEvent::File(receipt)) => {
-                        ensure!(receipt.index < expected.len() && seen_files.insert(receipt.index),
-                            "duplicate/foreign retry captured file");
+                        seen_files.accept(receipt.index).map_err(source_error)?;
                         verify_file_receipt(&receipt, &expected[receipt.index], receipt.index, &context.plan)?;
-                        pending_files.insert(receipt.index, receipt);
+                        candidates.push_back((receipt, 0));
                     }
                     Some(RetryEvent::Wave(wave)) => {
                         let context = Arc::clone(context);
@@ -619,7 +701,16 @@ pub(super) async fn consume(
                         }
                         ensure!(active.insert(id, item).is_none(), "duplicate retry pack plan admission");
                     }
-                    Stage::Acknowledged(plan) => collect_index(&plan, index, packed_bytes)?,
+                    Stage::Acknowledged(plan) => {
+                        collect_index(&plan, index, packed_bytes)?;
+                        let mut admitted = admitted.lock().map_err(poison)?;
+                        for entry in plan.packs.iter().flat_map(|pack| &pack.entries) {
+                            admitted.remove(&entry.chunk_hash);
+                            if let Some(files) = waiting_files.remove(&entry.chunk_hash) {
+                                candidates.extend(files);
+                            }
+                        }
+                    },
                 }
             }
             event = streaming_upload::upload_event(&mut uploads), if !uploads.is_empty() => {
@@ -632,7 +723,7 @@ pub(super) async fn consume(
                     }
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(100)) => context.check()?,
+            _ = tokio::time::sleep_until(governor.deadline().into()) => context.check()?,
         }
     }
 }

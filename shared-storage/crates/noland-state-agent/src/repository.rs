@@ -117,25 +117,43 @@ fn identity(agent: &StateAgent, master: &MasterKey) -> Result<Owner> {
                 .to_string(),
         });
     }
-    use std::io::Write;
+    use std::io::{Read, Write};
     let path = agent.config.paths.state_root.join("repository-owner-id");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(&path) {
-        Ok(mut file) => {
-            file.write_all(Uuid::new_v4().to_string().as_bytes())?;
-            file.sync_all()?;
+    let source = noland_snapshot::SourcePath::new(&path)?;
+    let file = match source.open_regular() {
+        Ok(file) => file,
+        Err(StateError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A preview and a transfer can both ask for the owner before
+            // admission. Publish a synced UUID without replacing the winner
+            // or exposing a zero-length identity after a crash.
+            let staged = path.with_extension(Uuid::new_v4().to_string());
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&staged)?;
+            let published = (|| -> std::io::Result<()> {
+                file.write_all(Uuid::new_v4().to_string().as_bytes())?;
+                file.sync_all()?;
+                match std::fs::hard_link(&staged, &path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    result => result,
+                }
+            })();
+            drop(file);
+            let removed = std::fs::remove_file(&staged);
+            published?;
+            removed?;
             std::fs::File::open(&agent.config.paths.state_root)?.sync_all()?;
+            source.open_regular()?
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    let identity = std::fs::read_to_string(path)?;
+        Err(error) => return Err(error),
+    };
+    let mut identity = String::new();
+    file.take(65).read_to_string(&mut identity)?;
     let instance_id = Uuid::parse_str(&identity)
         .map_err(|_| StateError::Integrity("repository owner identity is corrupt".into()))?;
     if instance_id.is_nil() {
@@ -205,8 +223,11 @@ pub(crate) async fn acquire_scoped<'a>(
             .join("repository-admission.lock"),
     )?
     .open_or_create_private()?;
-    local.try_lock().map_err(|_| {
-        StateError::Conflict("another local execution owns repository admission".into())
+    local.try_lock().map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => {
+            StateError::Conflict("another local execution owns repository admission".into())
+        }
+        std::fs::TryLockError::Error(error) => StateError::Io(error),
     })?;
     let owner = identity(agent, master)?;
     // Both inventories are read-only. Retain the original recovery order:

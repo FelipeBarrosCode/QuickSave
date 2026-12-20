@@ -178,13 +178,18 @@ fn seal(plan: SealPlan, master: &MasterKey, stop: &AtomicBool) -> Result<Sealed>
 }
 
 type Completion = (Uuid, Result<Sealed>);
+pub(super) type Task = Box<dyn FnOnce() + Send>;
 
 pub(super) struct Codecs {
     limit: usize,
     stop: Arc<AtomicBool>,
     send: mpsc::Sender<Completion>,
     receive: mpsc::Receiver<Completion>,
-    jobs: BTreeMap<Uuid, (u64, std::thread::JoinHandle<()>)>,
+    jobs: BTreeMap<Uuid, u64>,
+    queue: Arc<noland_state_core::transfer_clock::WorkQueue<Task>>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    shared: bool,
+    bytes: u64,
 }
 impl Codecs {
     pub fn new(limit: usize) -> Self {
@@ -195,13 +200,21 @@ impl Codecs {
             send,
             receive,
             jobs: BTreeMap::new(),
+            queue: noland_state_core::transfer_clock::WorkQueue::new(0, 0, limit),
+            workers: Vec::new(),
+            shared: false,
+            bytes: 0,
         }
+    }
+    pub fn attach(&mut self, queue: Arc<WorkQueue<Task>>) {
+        self.queue = queue;
+        self.shared = true;
     }
     pub fn len(&self) -> usize {
         self.jobs.len()
     }
     pub fn bytes(&self) -> u64 {
-        self.jobs.values().map(|(bytes, _)| *bytes).sum()
+        self.bytes
     }
     pub fn has_slot(&self) -> bool {
         self.len() < self.limit
@@ -219,22 +232,40 @@ impl Codecs {
         );
         #[cfg(test)]
         let hook = runtime.codec_hook.clone();
-        let thread = std::thread::Builder::new()
-            .name("retry-pack-codec".into())
-            .stack_size(STACK)
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _active = diagnostics::Active::new(&live.counters.active_codecs);
-                    #[cfg(test)]
-                    if let Some(hook) = hook {
-                        hook(id, &stop)?;
-                    }
-                    seal(plan, &key, &stop)
-                }))
-                .unwrap_or_else(|_| Err(bad("codec task panicked")));
-                let _ = send.blocking_send((id, result));
-            })?;
-        self.jobs.insert(id, (bytes, thread));
+        let total = self
+            .bytes
+            .checked_add(bytes)
+            .ok_or_else(|| bad("codec byte overflow"))?;
+        // Lazy growth: a retained, already sealed tail needs no codec thread.
+        if !self.shared && self.workers.len() <= self.jobs.len() {
+            let (queue, stop, counters) =
+                (self.queue.clone(), self.stop.clone(), live.counters.clone());
+            self.workers.push(
+                std::thread::Builder::new()
+                    .name("retry-pack-codec".into())
+                    .stack_size(STACK)
+                    .spawn(move || {
+                        queue.run(&counters.admission, &stop, |task| {
+                            task();
+                            true
+                        })
+                    })?,
+            );
+        }
+        self.queue.submit(Box::new(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _active = diagnostics::Active::new(&live.counters.active_codecs);
+                #[cfg(test)]
+                if let Some(hook) = hook {
+                    hook(id, &stop)?;
+                }
+                seal(plan, &key, &stop)
+            }))
+            .unwrap_or_else(|_| Err(bad("codec task panicked")));
+            let _ = send.blocking_send((id, result));
+        }))?;
+        self.jobs.insert(id, bytes);
+        self.bytes = total;
         Ok(())
     }
     pub async fn next(&mut self) -> Result<Sealed> {
@@ -253,11 +284,11 @@ impl Codecs {
         }
     }
     fn complete(&mut self, (id, result): Completion) -> Result<Sealed> {
-        let (_, thread) = self
+        let bytes = self
             .jobs
             .remove(&id)
             .ok_or_else(|| bad("unknown codec completion"))?;
-        thread.join().map_err(|_| bad("codec task panicked"))?;
+        self.bytes -= bytes;
         let sealed = result?;
         if sealed.plan.id != id {
             return Err(bad("codec result identity mismatch"));
@@ -269,7 +300,9 @@ impl Drop for Codecs {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.receive.close();
-        for (_, (_, thread)) in std::mem::take(&mut self.jobs) {
+        self.queue.close();
+
+        for thread in self.workers.drain(..) {
             let _ = thread.join();
         }
     }

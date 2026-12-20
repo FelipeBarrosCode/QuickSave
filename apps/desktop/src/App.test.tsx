@@ -505,7 +505,7 @@ describe('provider sheet and native privacy', () => {
     fireEvent.change(sheet.getByLabelText('Transfer passphrase'), { target: { value: 'synthetic passphrase' } })
     executeResult = { count: 1 }
     fireEvent.click(sheet.getByRole('button', { name: 'Add connections' }))
-    await sheet.findByText(/Added 1 read-only connection/)
+    await sheet.findByText(/Added 1 read\/write connection/)
     expect(preparations().map(call => call.args)).toEqual([{ action: 'import_connection_token', params: {
       token: 'fixture.token', passphrase: 'synthetic passphrase',
     } }])
@@ -1677,7 +1677,7 @@ describe('provider-based restore and frozen deletion', () => {
     fireEvent.change(screen.getByLabelText('Transfer token'), { target: { value: '  fixture.key.iv.content.tag  ' } })
     fireEvent.change(screen.getByLabelText('Transfer passphrase'), { target: { value: 'synthetic passphrase' } })
     fireEvent.click(screen.getByRole('button', { name: 'Add connections' }))
-    await screen.findByText(/Added 2 read-only connections/)
+    await screen.findByText(/Added 2 read\/write connections/)
     expect(preparations()).toHaveLength(1)
     expect(preparations()[0].args).toEqual({ action: 'import_connection_token', params: {
       token: 'fixture.key.iv.content.tag', passphrase: 'synthetic passphrase',
@@ -1912,6 +1912,29 @@ describe('provider-based restore and frozen deletion', () => {
     } })
     expect(calls.filter((call) => call.command === 'workspace_execute').map((call) => call.args))
       .toEqual([{ ticketId: 'ticket-preview_delete' }, { ticketId: 'ticket-delete_cloud' }])
+  })
+  it('pages a large frozen deletion review before enabling acknowledgement', async () => {
+    const original = vi.mocked(invoke).getMockImplementation()!
+    const dependentBundles = Array.from({ length: 257 }, (_, i) => ({ id: `dependency-${i}` }))
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const result = await original(command, args)
+      return command === 'workspace_execute' && action === 'preview_delete'
+        ? { ...preview, dependentBundleCount: dependentBundles.length, dependentBundles } : result
+    })
+    await restore()
+    fireEvent.click(screen.getByText('Manage backup'))
+    fireEvent.click(screen.getByRole('button', { name: 'Delete cloud backup' }))
+    const dialog = within(await screen.findByRole('dialog', { name: 'Delete cloud backup' }))
+    fireEvent.click(dialog.getByText(/Affected dependent backups/))
+    const ack = dialog.getByRole('checkbox', { name: /I acknowledge/ }) as HTMLInputElement
+    expect(dialog.queryByText('dependency-256')).toBeNull()
+    for (let i = 0; i < 5; i++) {
+      expect(ack.disabled).toBe(true)
+      fireEvent.click(dialog.getByRole('button', { name: 'Next' }))
+    }
+    expect(dialog.getByText('dependency-256')).toBeTruthy()
+    expect(ack.disabled).toBe(false)
+    expect(ack.checked).toBe(false)
   })
   it('previews all application history explicitly and confirms only its frozen plan', async () => {
     const original = vi.mocked(invoke).getMockImplementation()!

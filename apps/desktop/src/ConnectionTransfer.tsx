@@ -32,7 +32,7 @@ export function ConnectionTransfer({ model, onConnect, blocked }: { model: Quick
     setReview(importing && count > 0)
     setMessage(!importing ? 'Encrypted token copied. Send the passphrase separately.'
       : count === 0 ? 'These connections are already saved.'
-        : `Added ${count} read-only connection${count === 1 ? '' : 's'}. Check access before restoring.`)
+        : `Added ${count} read/write connection${count === 1 ? '' : 's'}. Check access before uploading or restoring.`)
   }
 
   return <section className="card connection-transfer" aria-label="Transfer connections">
@@ -46,15 +46,17 @@ export function ConnectionTransfer({ model, onConnect, blocked }: { model: Quick
     </div>
     {mode && <form autoComplete="off" onSubmit={(event) => { event.preventDefault(); void submit(event.currentTarget) }}>
       <p className="muted">{importing
-        ? 'Paste a trusted token. Each connection keeps its own key. Your main key and existing connections stay in place.'
+        ? 'Importing allows QuickSave to read and write backups on new connections. Each keeps its own key. Your main key and existing connections stay in place.'
         : 'Choose a new passphrase. Anyone with both the token and passphrase can access all included accounts and backups.'}</p>
       <div className="row-actions">
         {importing && <label className="field">Transfer token
           <input type="password" name="token" required autoComplete="off" spellCheck={false} placeholder="Paste encrypted token" /></label>}
         <label className="field">{importing ? 'Transfer passphrase' : 'New transfer passphrase'}
           <input type="password" required name="passphrase" minLength={12} maxLength={256} autoComplete="new-password" placeholder="At least 12 characters" /></label>
-        <Button type="submit" disabled={disabled}>{importing ? 'Add connections' : 'Encrypt and copy'}</Button>
+      </div>
+      <div className="row-actions">
         <Button variant="ghost" disabled={disabled} onClick={() => { setMode(null); setMessage('') }}>Cancel</Button>
+        <Button type="submit" disabled={disabled}>{importing ? 'Add connections' : 'Encrypt and copy'}</Button>
       </div>
     </form>}
     {message && <div className="row-actions" role="status">{message}

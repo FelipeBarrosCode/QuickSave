@@ -69,7 +69,7 @@ export function BundleIdentities({ bundle }: { bundle: Bundle }) {
   </dl>
 }
 
-export function PendingDeletions({ providerId }: { providerId: string }) {
+export function PendingDeletions({ providerId, revision }: { providerId: string; revision?: string }) {
   const [result, setResult] = useState<CatalogPage<PendingDeletion> | null>(null)
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined])
   const [error, setError] = useState<string | null>(null)
@@ -80,13 +80,13 @@ export function PendingDeletions({ providerId }: { providerId: string }) {
   useEffect(() => {
     let disposed = false
     setLoading(true); setError(null); setResult(null)
-    void api.pendingDeletions(providerId, cursor).then((page) => {
+    void api.pendingDeletions(providerId, cursor, round === 0 ? revision : undefined).then((page) => {
       if (!disposed) setResult(page)
     }).catch((reason) => {
       if (!disposed) setError(safeError(reason))
     }).finally(() => { if (!disposed) setLoading(false) })
     return () => { disposed = true }
-  }, [providerId, cursor, round])
+  }, [providerId, cursor, round, revision])
   return <section className="pending-deletions" aria-label="Pending deletions" aria-busy={loading}>
     <div className="section-heading"><h3>Pending deletion plans</h3>
       <Button variant="ghost" icon="refresh" disabled={loading} onClick={refresh}>Refresh pending plans</Button>
