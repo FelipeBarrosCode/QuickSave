@@ -20,7 +20,7 @@ jobs:
             const repo = context.repo;
             const branch = await github.rest.repos.getBranch({...repo, branch: "main"});
             const runs = await github.rest.actions.listWorkflowRuns({
-              ...repo, workflow_id: "desktop-build.yml", branch: "main",
+              ...repo, workflow_id: "release.yml", branch: "main",
               event: "push", per_page: 1
             });
             const run = runs.data.workflow_runs[0];
@@ -44,5 +44,5 @@ jobs:
             } else if (run.conclusion !== "success") {
               core.setFailed(`Latest main build is ${run.conclusion}: ${run.html_url}`);
             } else {
-              core.notice("The latest main desktop build and test matrix passed.");
+              core.notice("The latest main validation, desktop matrix and signed staging passed.");
             }

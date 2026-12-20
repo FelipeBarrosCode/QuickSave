@@ -29,9 +29,18 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - run: cargo install cargo-audit --version 0.22.2 --locked
+      - name: Cache the pinned audit tool, never the advisory database
+        id: audit
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ runner.temp }}/rustsec/bin/cargo-audit
+          key: cargo-audit-0.22.2-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.audit.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --version 0.22.2 --locked --root "$RUNNER_TEMP/rustsec"
       - name: Audit every active lockfile
         run: |
+          export PATH="$RUNNER_TEMP/rustsec/bin:$PATH"
+          cargo audit --version
           status=0
           for lock in Cargo.lock shared-storage/Cargo.lock apps/desktop/src-tauri/Cargo.lock; do
             echo "Auditing $lock"

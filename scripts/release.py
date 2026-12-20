@@ -38,25 +38,46 @@ def digest(path):
         return hashlib.file_digest(source, 'sha256').hexdigest()
 
 
-def inventory(directory, tag):
-    expected = {name for row in ROWS for name in assets(row, tag).values()}
-    expected.update({name + '.asc' for name in expected if name.endswith(('.deb', '.rpm'))})
+def verify_files(directory, expected):
     if {p.name for p in directory.iterdir()} != expected:
         raise ValueError('Missing or unexpected release assets')
-    lines = []
-    for name in sorted(expected):
+    for name in expected:
         path = directory / name
         if path.is_symlink() or not path.is_file() or not path.stat().st_size:
             raise ValueError(f'Invalid release asset: {name}')
-        lines.append(f'{digest(path)}  {name}\n')
-    return ''.join(lines)
+
+
+def inventory(directory, tag):
+    expected = {name for row in ROWS for name in assets(row, tag).values()}
+    expected.update({name + '.asc' for name in expected if name.endswith(('.deb', '.rpm'))})
+    verify_files(directory, expected)
+    return ''.join(f'{digest(directory / name)}  {name}\n' for name in sorted(expected))
+
+
+def clean_local(target):
+    # Include path dependencies outside Tauri's standalone workspace. Never
+    # carry an application crate (including the helper pin) into a signed build.
+    manifest = ['--locked', '--manifest-path', str(TAURI / 'Cargo.toml')]
+    metadata = json.loads(subprocess.check_output([
+        'cargo', 'metadata', *manifest, '--format-version', '1', '--filter-platform', target,
+    ], timeout=120))
+    local = [p['name'] for p in metadata['packages'] if p['source'] is None]
+    if not {'quicksave-desktop', 'quicksave-noland'}.issubset(local):
+        raise ValueError('Missing local desktop crates')
+    subprocess.run(['cargo', 'clean', *manifest, '--release', '--target', target,
+                    *(f'--package={name}' for name in local)], check=True, timeout=120)
 
 
 def main(mode):
     tag = 'v' + version()
     if mode == 'plan':
         print('tag=' + tag)
-        print('matrix=' + json.dumps({'include': ROWS}, separators=(',', ':')))
+        groups = {'native': [], 'linux': []}
+        for row in ROWS:
+            platform = TARGETS[row['target']][0]
+            groups['linux' if platform == 'linux' else 'native'].append(row)
+        for group, rows in groups.items():
+            print(group + '=' + json.dumps({'include': rows}, separators=(',', ':')))
         return
     if mode == 'checksums':
         (OUTPUT / 'SHA256SUMS').write_text(inventory(OUTPUT, tag))
@@ -64,6 +85,15 @@ def main(mode):
     target = os.environ['TARGET']
     row = next(r for r in ROWS if r['target'] == target)
     platform, arch, checksum = TARGETS[target]
+    if mode == 'clean-local':
+        clean_local(target)
+        return
+    if mode == 'verify-linux':
+        packages = assets(row, tag)
+        if platform != 'linux' or set(packages) != {'deb', 'rpm'}:
+            raise ValueError('Expected a Linux signing target')
+        verify_files(OUTPUT, set(packages.values()))
+        return
     windows = platform == 'windows'
     helper = TAURI / 'gen/release' / ('rclone.exe' if windows else 'rclone')
     if mode == 'stage':
