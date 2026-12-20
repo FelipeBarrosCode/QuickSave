@@ -1124,7 +1124,9 @@ fn additive_full_scope_deletion_can_capture_an_empty_root_without_physical_delet
         .as_str()
         .unwrap()
         .to_owned();
-    fs::remove_file(root.join("removed")).unwrap(); // User/fixture deletion, not Tracker.
+    // Deliver the fixture deletion before starting the next scan. A delayed
+    // FSEvents notification during the scan correctly invalidates its lease.
+    h.mutate_root(&id, || fs::remove_file(root.join("removed")).unwrap());
     let deletion = h
         .tracker
         .prepare_upload_scope(&id, "provider-a", None)
