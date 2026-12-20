@@ -8,7 +8,7 @@ if (-not $VerifyOnly) {
         -CodeSigningAccountName $env:TRUSTED_SIGNING_ACCOUNT_NAME `
         -CertificateProfileName $env:TRUSTED_SIGNING_CERTIFICATE_PROFILE_NAME `
         -Files $file -FileDigest SHA256 -TimestampDigest SHA256 `
-        -TimestampRfc3161 'http://timestamp.acs.microsoft.com' -ExcludeEnvironmentCredential $false
+        -TimestampRfc3161 'http://timestamp.acs.microsoft.com'
 }
 $sig = Get-AuthenticodeSignature -LiteralPath $file
 if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or
