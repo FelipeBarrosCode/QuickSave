@@ -142,7 +142,16 @@ jobs:
 
       - name: Build unsigned native packages
         working-directory: apps/desktop
-        run: npm run build:native -- --ci --no-sign --target "${{ matrix.target }}" --bundles "${{ matrix.bundles }}" -- --locked
+        env:
+          TARGET: ${{ matrix.target }}
+          BUNDLES: ${{ matrix.bundles }}
+        run: |
+          if [[ "$RUNNER_OS" == macOS && "$BUNDLES" == app,dmg ]]; then
+            npm run build:native -- --ci --no-sign --target "$TARGET" --bundles app -- --locked
+            bash ../../scripts/package-macos.sh "$CARGO_TARGET_DIR/$TARGET/release/bundle"
+          else
+            npm run build:native -- --ci --no-sign --target "$TARGET" --bundles "$BUNDLES" -- --locked
+          fi
 
       - name: Upload native packages
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
