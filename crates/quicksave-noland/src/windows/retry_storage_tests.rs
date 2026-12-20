@@ -138,7 +138,15 @@ async fn run(
 ) -> Result<(Vec<ManifestFile>, usize, Arc<CaptureIo>, rs::ReplayMetrics)> {
     owner.lock().map_err(poison)?.index_files(&plan)?;
     let session = PackUploadSession::new(provider, None, None);
-    let mut index = BTreeMap::new();
+    // Production seeds publication from the authenticated inherited index
+    // before replay. Parent-only chunks never emit an upload acknowledgement.
+    let mut index = authority
+        .frozen
+        .parent_entries
+        .iter()
+        .cloned()
+        .map(|entry| (entry.chunk_hash.clone(), entry))
+        .collect::<BTreeMap<_, _>>();
     let mut bytes = 0;
     let check: Check = Arc::new(|| Ok(()));
     overlap::drain_recovered(

@@ -8,9 +8,9 @@ pub use noland_state_core::compact_json;
 #[cfg(any(unix, windows))]
 pub mod capture_control;
 pub mod catalog_control;
+mod drive_folder;
 #[cfg(any(unix, windows))]
 mod file_pages;
-mod drive_folder;
 pub use drive_folder::ProviderRootCreationFailure;
 #[cfg(any(unix, windows))]
 mod index_admission_control;
