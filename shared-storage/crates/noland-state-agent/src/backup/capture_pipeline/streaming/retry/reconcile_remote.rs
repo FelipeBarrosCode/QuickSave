@@ -4,7 +4,7 @@
 //! `state-agent/crates/noland-state-agent/src/docker_upload.rs::verify_reused_packs`).
 //! Unlike that committed-pack check, this verifies every present pack's bytes.
 
-use super::{bad, cancellation_error, checksum, files, pack_key, rs, BuiltPack, Runtime};
+use super::{bad, cancellation_error, checksum, files, json_digest, pack_key, rs, Runtime};
 use noland_state_core::Result;
 use noland_storage::{DownloadStreamConsumer, RemoteEntry, RemoteKey, SharedStorageProvider};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +33,7 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const HASH_STEP: usize = 256 * 1024;
 
 struct ExpectedPack {
+    receipt: rs::Digest,
     plan: Uuid,
     confirmed: bool,
     present: bool,
@@ -104,18 +105,16 @@ pub(super) async fn reconcile_first_backup(
                 return Err(bad("invalid first-backup ciphertext checksum size"));
             }
             let hash = checksum(&pack.checksum)?;
-            if let Some(receipt) = receipt {
-                let mut hasher = blake3::Hasher::new();
-                serde_json::to_writer(&mut hasher, &(plan, pack))?;
-                if *hasher.finalize().as_bytes() != receipt {
-                    return Err(bad("first-backup upload receipt differs from its pack"));
-                }
+            let proof = json_digest(&(plan, pack))?;
+            if receipt.is_some_and(|stored| stored != proof) {
+                return Err(bad("first-backup upload receipt differs from its pack"));
             }
             if expected
                 .insert(
                     pack_key(&pack.pack_id),
                     ExpectedPack {
                         plan,
+                        receipt: proof,
                         confirmed: receipt.is_some(),
                         present: false,
                         bytes: pack.bytes,
@@ -167,16 +166,7 @@ pub(super) async fn reconcile_first_backup(
         .filter(|pack| pack.present && !pack.confirmed)
     {
         check_cancelled(&cancelled)?;
-        let sealed: BuiltPack = runtime
-            .owner
-            .lock()
-            .map_err(|_| bad("owner lock"))?
-            .checkpoint
-            .sealed
-            .get(&pack.plan)
-            .ok_or_else(|| bad("verified first-backup seal no longer exists"))?
-            .clone();
-        runtime.accept_upload(pack.plan, sealed)?;
+        runtime.accept_upload(pack.plan, pack.receipt)?;
     }
     Ok(())
 }
@@ -421,6 +411,7 @@ mod tests {
 
     fn expected(bytes: &[u8], confirmed: bool) -> ExpectedPack {
         ExpectedPack {
+            receipt: [0; 32],
             plan: Uuid::new_v4(),
             confirmed,
             present: false,

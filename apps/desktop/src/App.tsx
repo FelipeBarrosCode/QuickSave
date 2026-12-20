@@ -494,15 +494,13 @@ function BackupPage({ model, destination, chosenId, onChoose, onConnect }: {
     if (path) await model.run('add_folder', { roots: [{ path }], ...(defaultProvider ? { providerId: defaultProvider } : {}) })
   }
   const selectionFull = selectedApps.length >= MAX_APP_SELECTION
-  const showTrackingFirst = !model.tracking?.enabled || scanning || !!inventoryBlock
-  const trackingPanel = <TrackingPanel key="tracking" model={model} destination={destination} />
   return <div className="page-stack">
     <UploadBatchControls model={model} selected={selectedApps} inventoryBlock={inventoryBlock} provider={destination}
       chosenId={chosenId} onChoose={onChoose} onConnect={onConnect}
       hasOtherDefaults={!!destination && visible.some((item) => canSelectSource(item) && item.providerId !== defaultProvider)}
       onClear={() => setSelected(new Map())} onUploaded={() => setSelected(new Map())} />
     {selectionFull && <p className="muted">You can select up to {number(MAX_APP_SELECTION)} apps at once.</p>}
-    {showTrackingFirst && trackingPanel}
+    <TrackingPanel model={model} destination={destination} />
     <SourceList model={model} sources={apps} destination={destination} selected={selected} selectionFull={selectionFull} onSelect={select} />
     <div className="section-heading backup-heading"><p className="muted">Back up other files and folders on this device.</p>
       <div className="row-actions">
@@ -513,7 +511,6 @@ function BackupPage({ model, destination, chosenId, onChoose, onConnect }: {
     {model.busy === 'add_folder' && <p className="muted" role="status">Tracking folder… Review the confirmation when it appears.</p>}
     {folders.length > 0 && <SourceList model={model} sources={folders} unassigned destination={destination}
       selected={selected} selectionFull={selectionFull} onSelect={select} />}
-    {!showTrackingFirst && trackingPanel}
   </div>
 }
 
@@ -522,8 +519,13 @@ function DeleteDialog({ preview, bundle, model, onClose, onDeleted }: {
 }) {
   const [acknowledged, setAcknowledged] = useState(false)
   const [consumed, setConsumed] = useState(false)
+  const [page, setPage] = useState(0)
+  const [furthest, setFurthest] = useState(0)
+  const pageSize = 50
+  const pages = Math.ceil(preview.dependentBundleCount / pageSize)
+  const incomplete = furthest + 1 < pages
   async function confirmDelete() {
-    if (consumed || (preview.requiresDependencyAcknowledgement && !acknowledged)) return
+    if (consumed || incomplete || (preview.requiresDependencyAcknowledgement && !acknowledged)) return
     setConsumed(true)
     const result = await model.run('delete_cloud', {
       providerId: bundle.providerId, previewId: preview.previewId, acknowledgeDependencies: acknowledged,
@@ -555,11 +557,18 @@ function DeleteDialog({ preview, bundle, model, onClose, onDeleted }: {
       {preview.packCount !== undefined ? ` · ${number(preview.packCount)} packs` : ''}</p>}
     </details>
     {preview.dependentBundles.length > 0 && <details className="dependency-list"><summary>Affected dependent backups ({preview.dependentBundleCount})</summary>
-      <ul>{preview.dependentBundles.map((dependency) => <li className="truncate" title={dependency.name ?? dependency.id}
-        key={dependency.id}>{dependency.name ?? dependency.id}</li>)}</ul>
+      <ul>{preview.dependentBundles.slice(page * pageSize, (page + 1) * pageSize).map((dependency) =>
+        <li key={dependency.id}>{dependency.name && <><span>{dependency.name}</span> · </>}{dependency.id}</li>)}</ul>
+      {pages > 1 && <div className="pagination review-pagination">
+        <Button variant="ghost" disabled={!page} onClick={() => setPage(page - 1)}>Previous</Button>
+        <span aria-live="polite">{page + 1} / {pages}</span>
+        <Button variant="ghost" disabled={page + 1 >= pages}
+          onClick={() => { setPage(page + 1); setFurthest(Math.max(furthest, page + 1)) }}>Next</Button>
+      </div>}
     </details>}
+    {incomplete && <p>Review all pages of affected backups before acknowledging.</p>}
     {preview.requiresDependencyAcknowledgement && <label className="acknowledgement">
-      <input type="checkbox" checked={acknowledged} disabled={consumed || !!model.busy}
+      <input type="checkbox" checked={acknowledged} disabled={incomplete || consumed || !!model.busy}
         onChange={(event) => setAcknowledged(event.target.checked)} />
       <span>I acknowledge that {number(preview.dependentBundleCount)} dependent backups in this preview are affected.</span>
     </label>}
@@ -639,6 +648,8 @@ function RestoreDialog({ preview, plan, bundle, model, onClose }: {
 }
 
 function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSave }) {
+  const revision = useRef<string | undefined>(undefined)
+  const [reviewing, setReviewing] = useState(false)
   const [result, setResult] = useState<CatalogPage<Bundle> | null>(null)
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined])
   const [selected, setSelected] = useState<Bundle | null>(null)
@@ -659,19 +670,20 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
     && item.providerId === provider.id)
   const deletionState = deletion?.state
   const cursor = cursors[cursors.length - 1]
-  function refresh() { setCursors([undefined]); setRound((value) => value + 1) }
+  function refresh() { revision.current = undefined; setCursors([undefined]); setRound((value) => value + 1) }
   useEffect(() => {
     // Submission isn't completion. Refresh catalog/pending plans only when the
     // exact native operation reaches a terminal state, including partial failure.
     if (!deletionState || !terminal(deletionState)) return
-    setCursors([undefined]); setRound((value) => value + 1)
+    refresh()
   }, [deleting?.id, deletionState])
   useEffect(() => {
     let disposed = false
     setLoading(true); setError(null); setResult(null); setSelected(null); setBrowseFiles(false); setPreview(null); setRestore(null)
-    void (historyApp ? api.history(provider.id, historyApp.id, cursor) : api.bundles(provider.id, cursor)).then((next) => {
+    void (historyApp ? api.history(provider.id, historyApp.id, cursor, revision.current) : api.bundles(provider.id, cursor, revision.current)).then((next) => {
       if (disposed) return
       if (next.items.some((item) => item.providerId !== provider.id)) throw new Error('The native bundle provider does not match this connection.')
+      revision.current = next.revision
       setResult(next)
     }).catch((reason) => { if (!disposed) setError(safeError(reason)) })
       .finally(() => { if (!disposed) setLoading(false) })
@@ -702,11 +714,13 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
     const scope = entireApplication
       ? { providerId: provider.id, appId: selected.appId, entireApplication: true as const }
       : { providerId: provider.id, appId: selected.appId, bundleId: selected.id }
-    const value = await model.run('preview_delete', scope)
-    if (value === undefined) return
+    setReviewing(true)
     try {
+      const value = await model.run('preview_delete', scope)
+      if (value === undefined) return
       setPreview(normalizeDeletePreview(value, scope))
     } catch (reason) { model.reportError(reason) }
+    finally { setReviewing(false) }
   }
   return <section className="card bundle-browser" aria-label={`Backups on ${provider.name}`}>
     <div className="card-heading"><h2 className="truncate" title={provider.name}>Backups on {provider.name}</h2>
@@ -731,6 +745,7 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
       {model.pollIssue && <p className="error-text">{model.pollIssue}</p>}
     </section>}
     {loading && <p className="empty-line" role="status">Loading backups…</p>}
+    {reviewing && <p role="status">Checking backup references and shared files before deletion…</p>}
     {error && <InlineError message={error} onRetry={refresh} />}
     {result && (result.items.length ? <>
       <ul className="bundle-list">{result.items.map((bundle) => <li key={bundle.id}>
@@ -796,7 +811,7 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
           {browseFiles && <FileBrowser key={selected.id} label={`Files in ${selected.name}`} disabled={!canUse(model)}
             load={(next) => api.bundleFiles(provider.id, selected.id, selected.appId, next)}
             transferLabel="Download" onTransfer={download} />}
-          {preview && <DeleteDialog preview={preview} bundle={selected} model={model}
+          {preview && <DeleteDialog key={preview.previewId} preview={preview} bundle={selected} model={model}
             onClose={() => setPreview(null)} onDeleted={(id) => {
               setDeleting({ id, name: selected.name }); setPendingOpen(true)
             }} />}
@@ -819,7 +834,7 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
       <button type="button" className="text-button" aria-expanded={pendingOpen}
         onClick={() => setPendingOpen(!pendingOpen)}>{pendingOpen ? 'Hide pending deletions' : 'Show pending deletions'}</button>
     </div>
-    {pendingOpen && <PendingDeletions key={`${provider.id}:${round}`} providerId={provider.id} />}
+    {pendingOpen && result && <PendingDeletions key={`${provider.id}:${round}`} providerId={provider.id} revision={result.revision} />}
   </section>
 }
 

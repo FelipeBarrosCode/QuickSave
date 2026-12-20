@@ -185,11 +185,10 @@ function BatchActivityRow({ reference, model }: { reference: BatchReference; mod
           {status.shutdownBlocked && <p className="muted">Native work has not drained. Keep QuickSave open.</p>}
         </>}
         {issue && <InlineError message={issue} onRetry={refresh} />}
-        <div className="row-actions">
-          <Button variant="ghost" icon="refresh" onClick={refresh}>Check batch status</Button>
-          {status?.canCancel && !status.cancelRequested && <Button variant="secondary" disabled={!usable(model)}
-            onClick={() => { void control('cancel') }}>Cancel original app batch</Button>}
-        </div>
+        {status?.canCancel && !status.cancelRequested && <div className="row-actions">
+          <Button variant="secondary" disabled={!usable(model)}
+            onClick={() => { void control('cancel') }}>Cancel original app batch</Button>
+        </div>}
       </div>
     </details>
   </li>

@@ -15,7 +15,7 @@ an end-to-end native backup.
   connection belongs in an Overview dialog, not a separate capability page.
 - Workspace settings use non-secret `state.json` and native vault references.
   Import is explicitly native-consented and read-only at the No Land source;
-  imported profiles start read-only in QuickSave.
+  new token profiles receive read/write access in QuickSave.
 - The workspace bridge reuses `shared-storage/`, a provenance-tracked library
   fork of the pinned source. `upstream/no-land/` stays byte-for-byte unchanged.
 - The CLI now uses the same native workspace through a persistent JSON-lines

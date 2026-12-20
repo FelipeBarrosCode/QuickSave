@@ -774,9 +774,10 @@ impl WorkspaceService {
                 let bundle = dto::id(&params, "bundleId")?.to_owned();
                 let app = dto::id(&params, "appId")?.to_owned();
                 let limit = dto::limit(&params)?;
-                dto::provider_record(&self.snapshot()?, &provider)?;
+                let binding =
+                    provider_health_scope(dto::provider_record(&self.snapshot()?, &provider)?)?;
                 let scope = dto::fingerprint(
-                    &json!({"providerId":provider,"bundleId":bundle,"appId":app}),
+                    &json!({"providerId":provider,"binding":binding,"bundleId":bundle,"appId":app}),
                 )?;
                 let cursor = scoped_cursor(params.get("cursor"), &scope)?;
                 let _active = Active::acquire(&self.lifetime, false)?;
@@ -790,6 +791,11 @@ impl WorkspaceService {
                         json!({"bundleId":bundle,"appId":app,"cursor":cursor,"limit":limit}),
                     )
                     .await?;
+                ensure!(
+                    provider_health_scope(dto::provider_record(&self.snapshot()?, &provider)?)?
+                        == binding,
+                    "Provider changed while browsing files; refresh"
+                );
                 let mut files = dto::files(&raw, limit)?;
                 wrap_cursor(&mut files, &scope)?;
                 Ok(files)
@@ -977,20 +983,35 @@ impl WorkspaceService {
             .get("planId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let scope = dto::fingerprint(&json!({"provider":provider_health_scope(profile)?,
+        let binding = provider_health_scope(profile)?;
+        let scope = dto::fingerprint(&json!({"provider":binding,
             "view":view,"appId":app,"mode":mode,"planId":plan_id}))?;
         let cursor = scoped_cursor(params.get("cursor"), &scope)?;
         if cursor.is_none() {
             let _active = Active::acquire(&self.lifetime, false)?;
-            // No Land's ListCloudCatalog authenticates the catalog and loads pending
-            // deletions. A separate root listing can fail even when those reads work.
+            let requested = Instant::now();
+            let gate = self.provider_health_gate(&provider)?;
+            let _refresh = gate.lock().await;
+            let generation = self.catalog.generation();
+            // Recheck native access even when navigating an existing display
+            // revision. A cursorless request without a revision is a refresh.
             let access = self
                 .access(&provider, &Uuid::new_v4().to_string(), false)
                 .await?;
-            let raw = self.engine_call("catalog", Some(access), json!({})).await?;
-            self.catalog.replace(&provider, raw)?;
+            if !self
+                .catalog
+                .reusable(&provider, &binding, params["revision"].as_str(), requested)
+            {
+                let raw = self.engine_call("catalog", Some(access), json!({})).await?;
+                self.catalog
+                    .replace_scoped(&provider, raw, binding.clone(), generation)?;
+            }
         }
-        let mut page = self.catalog.page(
+        ensure!(
+            provider_health_scope(dto::provider_record(&self.snapshot()?, &provider)?)? == binding,
+            "Provider changed while browsing backups; refresh"
+        );
+        let mut page = self.catalog.page_scoped(
             &provider,
             catalog::CatalogQuery {
                 view,
@@ -1000,6 +1021,7 @@ impl WorkspaceService {
                 cursor,
                 limit: dto::limit(&params)?.min(100),
             },
+            &binding,
         )?;
         wrap_cursor(&mut page, &scope)?;
         Ok(page)
@@ -1984,6 +2006,7 @@ impl WorkspaceService {
         failed: bool,
         message: Option<&'static str>,
     ) {
+        self.catalog.invalidate();
         let retryable = self
             .operations
             .lock()
@@ -3611,7 +3634,7 @@ impl WorkspaceService {
             .or_else(|| raw["dependentBundleCount"].as_u64())
             .unwrap_or(dependencies.len() as u64);
         ensure!(
-            dependencies.len() <= 256 && dependencies.len() as u64 == dependency_count,
+            dependencies.len() <= 1024 && dependencies.len() as u64 == dependency_count,
             "The native deletion preview must identify every exact dependent backup"
         );
         let mut summaries = Vec::with_capacity(dependencies.len());

@@ -44,8 +44,8 @@ list cannot establish a confirmed uploaded baseline. A change during upload,
 overflow, failed capture, or unsupported local deletion remains pending.
 
 No Land import is an explicit, read-only source operation into QuickSave's own
-vault namespace. Imported connections start read-only; uploads require a separate
-native write grant. Disconnecting does not remove cloud history or recovery keys.
+vault namespace. Native token import grants new connections read/write access
+and preserves existing grants. Disconnecting does not remove cloud history or recovery keys.
 QuickSave does not automatically run No Land's post-upload generation retirement.
 Physical cloud deletion is a separate frozen-preview/dependency-acknowledgement
 protocol, not an autosave side effect.

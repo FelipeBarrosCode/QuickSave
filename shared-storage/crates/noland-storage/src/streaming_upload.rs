@@ -182,10 +182,24 @@ pub fn ready_group_len<T>(
     group_limit: usize,
     prepare_more: bool,
 ) -> usize {
+    ready_group_sizes(
+        ready.iter().take(group_limit).map(|item| item.pack.bytes),
+        uploads,
+        limits,
+        prepare_more,
+    )
+}
+
+pub fn ready_group_sizes<T>(
+    sizes: impl Iterator<Item = u64>,
+    uploads: &RollingUploadWindow<'_, T>,
+    limits: &Limits,
+    prepare_more: bool,
+) -> usize {
     let mut count = 0;
     let mut bytes = 0u64;
-    for item in ready.iter().take(group_limit) {
-        let total = bytes.saturating_add(item.pack.bytes);
+    for size in sizes {
+        let total = bytes.saturating_add(size);
         if (count > 0 && total > SMALL_GROUP_BYTES)
             || !limits.can_upload(uploads, count + 1, total, prepare_more)
         {
@@ -198,6 +212,33 @@ pub fn ready_group_len<T>(
         }
     }
     count
+}
+
+// No Land backup/capture_pipeline/streaming/scheduler.rs; shared by native callers.
+fn prioritize_ready<T>(
+    ready: &mut VecDeque<Ready>,
+    uploads: &RollingUploadWindow<'_, T>,
+    limits: &Limits,
+    prepare_more: bool,
+) {
+    if ready.len() < 2 || uploads.len() >= limits.slots {
+        return;
+    }
+    if !prepare_more && ready.len() > limits.slots - uploads.len() {
+        ready
+            .make_contiguous()
+            .sort_by_key(|item| std::cmp::Reverse(item.pack.bytes));
+    } else if ready[0].since.elapsed() >= std::time::Duration::from_secs(1) {
+        return;
+    }
+    if let Some(index) = ready
+        .iter()
+        .position(|item| limits.can_upload(uploads, 1, item.pack.bytes, prepare_more))
+    {
+        if index != 0 {
+            ready.make_contiguous()[..=index].rotate_right(1);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -219,6 +260,7 @@ pub fn enqueue_ready_group<'a>(
     prepare_more: bool,
     session: &'a PackUploadSession<'_>,
 ) -> Result<Option<AdmittedGroup>> {
+    prioritize_ready(ready, uploads, limits, prepare_more);
     let count = ready_group_len(ready, uploads, limits, group_limit, prepare_more);
     if count == 0 {
         return Ok(None);
@@ -264,13 +306,10 @@ pub fn reservation_snapshot<T>(
     local: &HashMap<usize, u64>,
     uploads: &RollingUploadWindow<'_, T>,
 ) -> (usize, u64) {
+    let (count, bytes) = uploads.usage();
     (
-        local.len() + uploads.len(),
-        local
-            .values()
-            .copied()
-            .sum::<u64>()
-            .saturating_add(uploads.bytes()),
+        local.len() + count,
+        local.values().copied().sum::<u64>().saturating_add(bytes),
     )
 }
 
@@ -283,7 +322,7 @@ pub enum UploadEvent<T> {
 /// reservation change to the scheduler in the same poll, without a timer or a
 /// detached task, while the window retains the child's last process slot.
 pub async fn upload_event<T>(uploads: &mut RollingUploadWindow<'_, T>) -> UploadEvent<T> {
-    let before = (uploads.len(), uploads.bytes());
+    let before = uploads.usage();
     poll_fn(|cx| {
         let result = {
             let mut next = std::pin::pin!(uploads.next());
@@ -294,7 +333,7 @@ pub async fn upload_event<T>(uploads: &mut RollingUploadWindow<'_, T>) -> Upload
             Poll::Ready(None) => Poll::Ready(UploadEvent::Completed(Err(StateError::Integrity(
                 "empty streaming upload window".into(),
             )))),
-            Poll::Pending if before != (uploads.len(), uploads.bytes()) => {
+            Poll::Pending if before != uploads.usage() => {
                 Poll::Ready(UploadEvent::CapacityReleased)
             }
             Poll::Pending => Poll::Pending,
@@ -315,6 +354,32 @@ mod tests {
     use uuid::Uuid;
 
     struct TestRoot(PathBuf);
+
+    #[test]
+    fn blocked_head_allows_a_fitting_pack_then_tail_prioritizes_large_packs() {
+        let limits = Limits::new(2, 100 << 20, 20 << 20);
+        let mut uploads = RollingUploadWindow::<()>::new(2, 100 << 20);
+        uploads.push(70 << 20, std::future::pending()).unwrap();
+        let mut ready = VecDeque::from([18_u64, 4, 8].map(|size| {
+            Ready::new(
+                size as usize,
+                BuiltPack {
+                    pack_id: size.to_string(),
+                    path: Default::default(),
+                    bytes: size << 20,
+                    entries: Vec::new(),
+                    checksum: String::new(),
+                },
+            )
+        }));
+        prioritize_ready(&mut ready, &uploads, &limits, true);
+        assert_eq!(ready[0].index, 4);
+        prioritize_ready(&mut ready, &uploads, &limits, false);
+        assert_eq!(
+            ready.iter().map(|r| r.index).collect::<Vec<_>>(),
+            [18, 8, 4]
+        );
+    }
 
     impl TestRoot {
         fn new() -> Self {

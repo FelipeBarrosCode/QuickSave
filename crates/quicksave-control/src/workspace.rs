@@ -152,7 +152,7 @@ impl Action {
             Self::ReauthorizeProvider => "Reauthorize this exact provider without changing its repository or root; disable existing autosave grants",
             Self::ExportRecoveryKey => "Write this repository's recovery key to one NEW external private file",
             Self::CopyConnectionToken => "Copy all saved cloud credentials and their backup encryption keys to the clipboard in an encrypted token? Anyone with both the token and passphrase can access those accounts and backups.",
-            Self::ImportConnectionToken => "Add connections and their backup encryption keys from this token? Only import tokens you trust. Connections start read-only. Existing connections and the main key will be kept.",
+            Self::ImportConnectionToken => "Import backup keys and allow QuickSave to read and write backups on each new connection? Only import tokens you trust. Existing connections and the main key will be kept. This does not enable Autosave.",
             Self::TrackSoftware => "Track only the listed local software folders",
             Self::EnableAppTracking => "Change automatic native application tracking and real bundle indexing",
             Self::RefreshAppTracking => "Reconcile real application identities, approved roots and bundle file indices",

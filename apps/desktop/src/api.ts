@@ -708,10 +708,11 @@ export function normalizeDeletePreview(value: unknown, expected?: ActionParams['
     throw new Error('The deletion preview belongs to a different backup scope.')
   }
   const dependentBundleCount = requiredCount(item.dependentBundleCount)
-  const dependentBundles = list(item.dependentBundles, 256, (dependency) => ({
+  const dependentBundles = list(item.dependentBundles, 1024, (dependency) => ({
     id: requiredText(dependency.id), name: text(dependency.name),
   }))
-  if (dependentBundles.length > dependentBundleCount) throw new Error('The native deletion dependency counts do not match.')
+  if (dependentBundles.length !== dependentBundleCount || new Set(dependentBundles.map(d => d.id)).size !== dependentBundleCount)
+    throw new Error('The native deletion dependency counts do not match.')
   return {
     previewId: requiredText(item.previewId), providerId, bundleId, appId, entireApplication,
     items: count(item.items) ?? count(item.fileCount) ?? null, bytes: count(item.logicalBytes) ?? null,
@@ -921,12 +922,12 @@ export const api = {
   appTracking: async () => normalizeAppTracking(await query('app_tracking')),
   softwareFiles: async (softwareId: string, cursor?: string) =>
     normalizeFiles(await query('software_files', { softwareId, cursor, limit: FILE_PAGE_SIZE })),
-  bundles: async (providerId: string, cursor?: string) =>
-    normalizeBundles(await query('bundles', { providerId, cursor, limit: FILE_PAGE_SIZE }), providerId),
-  history: async (providerId: string, appId: string, cursor?: string) =>
-    normalizeBundles(await query('history', { providerId, appId, cursor, limit: FILE_PAGE_SIZE }), providerId, appId),
-  pendingDeletions: async (providerId: string, cursor?: string) =>
-    normalizePendingDeletions(await query('pending_deletions', { providerId, cursor, limit: FILE_PAGE_SIZE }), providerId),
+  bundles: async (providerId: string, cursor?: string, revision?: string) =>
+    normalizeBundles(await query('bundles', { providerId, cursor, revision, limit: FILE_PAGE_SIZE }), providerId),
+  history: async (providerId: string, appId: string, cursor?: string, revision?: string) =>
+    normalizeBundles(await query('history', { providerId, appId, cursor, revision, limit: FILE_PAGE_SIZE }), providerId, appId),
+  pendingDeletions: async (providerId: string, cursor?: string, revision?: string) =>
+    normalizePendingDeletions(await query('pending_deletions', { providerId, cursor, revision, limit: FILE_PAGE_SIZE }), providerId),
   batchStatus: async (planSetId: string, operationId = planSetId) =>
     normalizeBatchStatus(await query('batch_status', { planSetId }), operationId, planSetId),
   bundleFiles: async (providerId: string, bundleId: string, appId: string, cursor?: string) =>

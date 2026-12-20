@@ -5,6 +5,7 @@
 use super::*;
 use noland_storage::retry_storage as rs;
 use std::io::Write;
+use std::sync::Mutex;
 mod bridge;
 mod codec;
 mod diagnostics;
@@ -31,6 +32,16 @@ fn bad(message: &str) -> StateError {
 }
 fn digest(bytes: &[u8]) -> rs::Digest {
     *blake3::hash(bytes).as_bytes()
+}
+// Same compact JSON bytes as the durable v4 receipts. Stream large entry
+// arrays instead of allocating a second serialized index under the owner lock.
+fn json_digest(value: &impl serde::Serialize) -> Result<rs::Digest> {
+    let mut hash = blake3::Hasher::new();
+    let mut writer = std::io::BufWriter::new(&mut hash);
+    serde_json::to_writer(&mut writer, value)?;
+    writer.flush()?;
+    drop(writer);
+    Ok(*hash.finalize().as_bytes())
 }
 fn file_id(operation: Uuid, index: usize) -> Uuid {
     let mut h = blake3::Hasher::new();
@@ -195,8 +206,8 @@ async fn parent_references(
     let parent = rs::ParentBinding {
         bundle,
         commit: manifest.commit_id,
-        manifest_digest: digest(&serde_json::to_vec(&manifest)?),
-        index_digest: digest(&serde_json::to_vec(&index)?),
+        manifest_digest: json_digest(&manifest)?,
+        index_digest: json_digest(&index)?,
     };
     let mut lengths = BTreeMap::new();
     let mut entries = BTreeMap::new();
@@ -232,6 +243,10 @@ async fn parent_references(
     Ok((Some(parent), entries))
 }
 
+// Coordinates only: retain no replay pins between transactions. Rebuild
+// alongside authenticated tail validation and retire with the local payload.
+type LocalAliases = BTreeMap<Uuid, Vec<(Uuid, u64)>>;
+
 struct Runtime {
     owner: SharedOwner,
     journal: Arc<Mutex<rs::Journal>>,
@@ -240,6 +255,7 @@ struct Runtime {
     budget: rs::DiskBudget,
     leases: BTreeMap<Uuid, rs::DiskLease>,
     local_by_hash: BTreeMap<String, rs::LocalSlice>,
+    aliases: LocalAliases,
     // Derived accelerator only. The append-only authenticated upload records
     // remain authoritative; rebuild this index from them on every reopen.
     uploaded_by_hash: HashMap<String, (usize, usize)>,
@@ -248,6 +264,7 @@ struct Runtime {
     small_pending_bytes: u64,
     small_pending: HashSet<String>,
     planned: HashSet<String>,
+    sealed_bytes: u64,
     peak_uploads: usize,
     chunks_during_upload: u64,
     pack_target_admitted: u64,
@@ -358,15 +375,19 @@ impl Runtime {
             io,
             leases,
             local_by_hash,
+            aliases,
         } = recovery::open(&owner, &backing, &budget, header, fresh)?;
-        let planned = owner
-            .lock()
-            .map_err(|_| bad("owner lock"))?
-            .checkpoint
-            .sealed
-            .values()
-            .flat_map(|pack| pack.entries.iter().map(|entry| entry.chunk_hash.clone()))
-            .collect::<HashSet<_>>();
+        let mut planned = HashSet::new();
+        let mut sealed_bytes = 0u64;
+        {
+            let o = owner.lock().map_err(|_| bad("owner lock"))?;
+            for pack in o.checkpoint.sealed.values() {
+                sealed_bytes = sealed_bytes
+                    .checked_add(pack.bytes)
+                    .ok_or_else(|| bad("sealed inventory overflow"))?;
+                planned.extend(pack.entries.iter().map(|entry| entry.chunk_hash.clone()));
+            }
+        }
         let pending_bytes = local_by_hash
             .iter()
             .filter(|(hash, _)| !planned.contains(*hash))
@@ -391,12 +412,14 @@ impl Runtime {
             budget,
             leases,
             local_by_hash,
+            aliases,
             uploaded_by_hash,
             live_verified_packs: BTreeSet::new(),
             pending_bytes,
             small_pending_bytes: 0,
             small_pending: HashSet::new(),
             planned,
+            sealed_bytes,
             peak_uploads: 0,
             chunks_during_upload: 0,
             pack_target_admitted: 0,
@@ -568,6 +591,12 @@ impl Runtime {
         }))
     }
     fn accept_capture(&mut self, hash: String, small_save: bool, captured: capture_work::Captured) {
+        if let Some((artifact, file, ordinal)) = captured.alias {
+            self.aliases
+                .entry(artifact)
+                .or_default()
+                .push((file, ordinal));
+        }
         if let Some((local, lease)) = captured.local {
             self.leases.insert(local.artifact, lease);
             self.pending_bytes += local.object_bytes;
@@ -692,7 +721,39 @@ impl Runtime {
     }
     fn transition_and_release(&mut self, completed_plan: Option<Uuid>) -> Result<()> {
         let mut eligible = BTreeSet::new();
-        for token in self.local_tokens()? {
+        let tokens = if let Some(plan) = completed_plan {
+            let owner = self.owner.lock().map_err(|_| bad("owner lock"))?;
+            let upload = owner
+                .checkpoint
+                .uploads
+                .last()
+                .filter(|u| u.plan == plan)
+                .ok_or_else(|| bad("missing just-confirmed upload"))?;
+            let journal = self.journal.lock().map_err(|_| bad("journal lock"))?;
+            let mut tokens = Vec::new();
+            for entry in &upload.pack.entries {
+                let Some(local) = self.local_by_hash.get(&entry.chunk_hash) else {
+                    continue;
+                };
+                for &(file, ordinal) in self
+                    .aliases
+                    .get(&local.artifact)
+                    .ok_or_else(|| bad("missing live aliases"))?
+                {
+                    let token = journal.replay_ref(file, ordinal)?;
+                    if token.reference().chunk_hash != entry.chunk_hash
+                        || token.reference().backing.local() != Some(local)
+                    {
+                        return Err(bad("retry alias differs from authenticated journal"));
+                    }
+                    tokens.push(token);
+                }
+            }
+            tokens
+        } else {
+            self.local_tokens()?
+        };
+        for token in tokens {
             if let Some(uploaded @ rs::Backing::UploadedPack { pack_plan, .. }) =
                 self.uploaded(&token.reference().chunk_hash)?
             {
@@ -781,6 +842,7 @@ impl Runtime {
                         .ok_or_else(|| bad("missing payload charge"))?
                         .release_owned(Some(&permit), || held.verify_released())?;
                     self.leases.remove(&id);
+                    self.aliases.remove(&id);
                     let hash = format!("blake3:{}", hex::encode(permit.local().seal));
                     if let Some(local) = self.local_by_hash.remove(&hash) {
                         if !self.planned.remove(&hash) {
@@ -815,6 +877,7 @@ impl Runtime {
                     )
                 })?;
             self.leases.remove(&id);
+            self.aliases.remove(&id);
             let hash = format!("blake3:{}", hex::encode(permit.local().seal));
             if let Some(local) = self.local_by_hash.remove(&hash) {
                 if !self.planned.remove(&hash) {
@@ -878,30 +941,36 @@ impl Runtime {
             .lock()
             .map_err(|_| bad("owner lock"))?
             .release_unused_payloads()?;
-        let mut pins = BTreeMap::new();
-        for token in self.local_tokens()? {
-            let hash = &token.reference().chunk_hash;
-            if !self.planned.contains(hash)
-                && !pins.contains_key(hash)
-                && lane.is_none_or(|small| self.small_pending.contains(hash) == small)
-            {
-                pins.insert(hash.clone(), token);
-            }
-        }
         let mut o = self.owner.lock().map_err(|_| bad("owner lock"))?;
         let mut inputs = BTreeMap::new();
         let mut actual = PACK_HEADER_BYTES;
         let mut plain = 0u64;
-        for (hash, token) in pins {
+        let journal = self.journal.lock().map_err(|_| bad("journal lock"))?;
+        for (hash, expected) in &self.local_by_hash {
             if actual == bytes {
                 break;
             }
+            if self.planned.contains(hash)
+                || lane.is_some_and(|small| self.small_pending.contains(hash) != small)
+            {
+                continue;
+            }
+            let &(file, ordinal) = self
+                .aliases
+                .get(&expected.artifact)
+                .and_then(|a| a.first())
+                .ok_or_else(|| bad("missing local pack input coordinate"))?;
+            let token = journal.replay_ref(file, ordinal)?;
             let r = token.reference();
-            let local = r.backing.local().unwrap();
+            let local = r
+                .backing
+                .local()
+                .ok_or_else(|| bad("pack input no longer local"))?;
             // Raw v4 chunks are whole owned files, not framed CAS slices.
             if local.offset != 0
                 || local.object_bytes != u64::from(r.plaintext_len)
-                || self.local_by_hash.get(&hash) != Some(local)
+                || r.chunk_hash != *hash
+                || expected != local
             {
                 return Err(bad("invalid frozen raw pack input"));
             }
@@ -914,8 +983,9 @@ impl Runtime {
                 .clone();
             actual += local.object_bytes + CHUNK_RECORD_BYTES;
             plain += local.object_bytes;
-            inputs.insert(hash, (token, artifact));
+            inputs.insert(hash.clone(), (token, artifact));
         }
+        drop(journal);
         if inputs.is_empty() || actual != bytes {
             return Err(bad("frozen inputs differ from builder reservation"));
         }
@@ -979,6 +1049,10 @@ impl Runtime {
         {
             return Err(bad("sealed result differs from native intent"));
         }
+        self.sealed_bytes = self
+            .sealed_bytes
+            .checked_add(pack.bytes)
+            .ok_or_else(|| bad("sealed inventory overflow"))?;
         o.checkpoint.inventory.insert(plan.id, artifact);
         o.checkpoint.sealed.insert(plan.id, pack);
         unpublished.handoff();
@@ -986,18 +1060,7 @@ impl Runtime {
         // This plan alone drops its pins after the sealed checkpoint is durable.
         Ok(())
     }
-    fn accept_upload(&mut self, id: Uuid, pack: BuiltPack) -> Result<()> {
-        files::remote_allocation(
-            &self
-                .owner
-                .lock()
-                .map_err(|_| bad("owner lock"))?
-                .checkpoint
-                .header
-                .limits,
-            pack.bytes,
-        )?;
-        let receipt = digest(&serde_json::to_vec(&(id, &pack))?);
+    fn accept_upload(&mut self, id: Uuid, receipt: rs::Digest) -> Result<()> {
         {
             let mut o = self.owner.lock().map_err(|_| bad("owner lock"))?;
             let expected = o
@@ -1005,15 +1068,25 @@ impl Runtime {
                 .sealed
                 .get(&id)
                 .ok_or_else(|| bad("upload not in frozen sealed plans"))?;
-            if digest(&serde_json::to_vec(&(id, expected))?) != receipt {
+            files::remote_allocation(&o.checkpoint.header.limits, expected.bytes)?;
+            if json_digest(&(id, expected))? != receipt {
                 return Err(bad("completed upload differs from frozen plan"));
             }
+            let bytes = expected.bytes;
+            self.sealed_bytes = self
+                .sealed_bytes
+                .checked_sub(bytes)
+                .ok_or_else(|| bad("sealed inventory underflow"))?;
+            let pack = o
+                .checkpoint
+                .sealed
+                .remove(&id)
+                .expect("checked under owner lock");
             o.checkpoint.uploads.push(Uploaded {
                 plan: id,
                 pack,
                 receipt,
             });
-            o.checkpoint.sealed.remove(&id);
             if o.checkpoint.restart_only {
                 // The following retirement transaction persists this receipt
                 // with all payload intents. No local bytes are removed first.
@@ -1039,13 +1112,14 @@ impl Runtime {
         self.release_uploaded_ciphertext(Some(id))
     }
     fn release_uploaded_ciphertext(&mut self, completed_plan: Option<Uuid>) -> Result<()> {
-        let ids = {
+        let ids = if let Some(id) = completed_plan {
+            vec![id]
+        } else {
             let o = self.owner.lock().map_err(|_| bad("owner lock"))?;
             o.checkpoint
                 .uploads
                 .iter()
                 .map(|u| u.plan)
-                .filter(|id| completed_plan.is_none_or(|plan| plan == *id))
                 .collect::<Vec<_>>()
         };
         for id in ids {
@@ -1090,6 +1164,7 @@ enum Message {
     Finished(Result<()>),
 }
 struct Producer {
+    queue: Arc<WorkQueue<codec::Task>>,
     threads: Vec<std::thread::JoinHandle<()>>,
     sources: Option<noland_cas::held::HeldProducer<(std::fs::File, CaptureMetadata)>>,
     stop: Arc<AtomicBool>,
@@ -1097,6 +1172,7 @@ struct Producer {
 impl Drop for Producer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.queue.close();
         // Wake the shared held queue before joining readers waiting for opens.
         drop(self.sources.take());
         for thread in self.threads.drain(..) {
@@ -1131,7 +1207,7 @@ fn producer(
     if readers == 0 || readers > noland_cas::held::MAX_READERS {
         return Err(bad("invalid retry reader admission"));
     }
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(readers);
+    let (sender, receiver) = tokio::sync::mpsc::channel(readers);
     let stop = Arc::new(AtomicBool::new(false));
     let (operation, tails, completed) = {
         let o = runtime.owner.lock().map_err(|_| bad("owner lock"))?;
@@ -1161,7 +1237,17 @@ fn producer(
         open_capture_source(&source_state, &source_counters, index)
     })?;
     let held = sources.queue();
+    let codecs = runtime
+        .live
+        .schedule
+        .lock()
+        .map_err(|_| bad("diagnostic schedule lock"))?
+        .codec_limit;
+    let width = readers + codecs;
+    let shared = WorkQueue::<codec::Task>::new(state.jobs.len(), readers, width);
+    shared.share_writer(width);
     let mut pool = Producer {
+        queue: shared.clone(),
         threads: Vec::new(),
         sources: Some(sources),
         stop: stop.clone(),
@@ -1180,139 +1266,169 @@ fn producer(
         s.reader_limit = readers;
         s.capture_queue_limit = readers;
     })?;
-    for (reader, mut replay) in workers.into_iter().enumerate() {
-        let (state, counters, stopped, journal, sender, held, queue, tails, completed, live) = (
+    // Start every lane before exposing a source claim, so partial spawn
+    // failure cannot leave a thread blocked on an acknowledgement.
+    for _ in 0..=width {
+        let (queue, counters, stop) = (shared.clone(), counters.clone(), stop.clone());
+        pool.threads.push(
+            std::thread::Builder::new()
+                .name("retry-shared".into())
+                .stack_size(2 << 20)
+                .spawn(move || {
+                    queue.run(&counters.admission, &stop, |task| {
+                        task();
+                        true
+                    })
+                })?,
+        );
+    }
+    runtime
+        .live
+        .pool
+        .set(Arc::downgrade(&shared))
+        .map_err(|_| bad("retry pool already registered"))?;
+    let slots = Arc::new(Mutex::new(
+        workers
+            .into_iter()
+            .map(|worker| (worker, ChunkFileReader::default()))
+            .collect::<Vec<_>>(),
+    ));
+    let remaining = Arc::new(AtomicUsize::new(state.jobs.len()));
+    let journal = runtime.journal.clone();
+    let live = runtime.live.clone();
+    if state.jobs.is_empty() {
+        sender
+            .try_send(Message::Finished(Ok(())))
+            .map_err(|_| bad("retry EOF unavailable"))?;
+    }
+    shared.inventory(Arc::new(move |longest| {
+        let _inventory = counters.admission.inventory();
+        let index = queue.claim(longest).expect("frozen native file count");
+        if completed.contains(&index) {
+            if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _ = sender.blocking_send(Message::Finished(Ok(())));
+            }
+            return None;
+        }
+        let (count, bytes) = tails.get(&index).copied().unwrap_or_default();
+        let (state, counters, stopped, journal, sender, held, live, slots, remaining) = (
             state.clone(),
             counters.clone(),
             stop.clone(),
-            runtime.journal.clone(),
+            journal.clone(),
             sender.clone(),
             held.clone(),
-            queue.clone(),
-            tails.clone(),
-            completed.clone(),
-            runtime.live.clone(),
+            live.clone(),
+            slots.clone(),
+            remaining.clone(),
         );
-        let thread = std::thread::Builder::new()
-            .name("retry-source".into())
-            .stack_size(2 << 20)
-            .spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut chunker = ChunkFileReader::default();
-                    while let Some(index) = queue.claim(reader == 0 && readers > 1) {
-                        let (job, identity) = &state.jobs[index];
-                        if completed.contains(&index) {
-                            continue;
-                        }
-                        if stopped.load(Ordering::Acquire) {
+        Some(Box::new(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _capture = counters.admission.enter();
+                let (job, identity) = &state.jobs[index];
+                if stopped.load(Ordering::Acquire) {
+                    return Err(cancellation_error());
+                }
+                if bytes > identity.size {
+                    return Err(bad("prefix exceeds frozen source"));
+                }
+                let _active = diagnostics::Active::new(&counters.active_readers);
+                live.peak_readers.fetch_max(
+                    counters.active_readers.load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                let (mut replay, mut chunker) = slots
+                    .lock()
+                    .map_err(|_| bad("replay slots"))?
+                    .pop()
+                    .ok_or_else(|| bad("missing replay slot"))?;
+                let (mut source, metadata) =
+                    held.take(index, &|| stopped.load(Ordering::Acquire))?;
+                source.seek(SeekFrom::Start(bytes))?;
+                let id = file_id(operation, index);
+                let prefix = replay.reader(
+                    id,
+                    count,
+                    bytes,
+                    (0..count).map(|ordinal| {
+                        journal
+                            .lock()
+                            .map_err(|_| bad("journal lock"))?
+                            .replay_ref(id, ordinal)
+                    }),
+                );
+                let input = prefix.chain(Counted {
+                    file: &mut source,
+                    counters: &counters,
+                    stop: &stopped,
+                });
+                let mut ordinal = 0u64;
+                let mut captured = 0u64;
+                let started = Instant::now();
+                let summary = chunker.chunk_reader(
+                    native_parity::frozen_input(input, identity.size)?,
+                    |chunk, payload| {
+                        captured = captured
+                            .checked_add(chunk.size)
+                            .ok_or_else(|| bad("capture length overflow"))?;
+                        if captured > identity.size || stopped.load(Ordering::Acquire) {
                             return Err(cancellation_error());
                         }
-                        let _active = diagnostics::Active::new(&counters.active_readers);
-                        live.peak_readers.fetch_max(
-                            counters.active_readers.load(Ordering::Relaxed),
-                            Ordering::Relaxed,
-                        );
-                        let (mut source, metadata) =
-                            held.take(index, &|| stopped.load(Ordering::Acquire))?;
-                        let (count, bytes) = tails.get(&index).copied().unwrap_or_default();
-                        if bytes > identity.size {
-                            return Err(bad("prefix exceeds frozen source"));
-                        }
-                        source.seek(SeekFrom::Start(bytes))?;
-                        let id = file_id(operation, index);
-                        let prefix = replay.reader(
-                            id,
-                            count,
-                            bytes,
-                            (0..count).map(|ordinal| {
-                                journal
-                                    .lock()
-                                    .map_err(|_| bad("journal lock"))?
-                                    .replay_ref(id, ordinal)
-                            }),
-                        );
-                        let input = prefix.chain(Counted {
-                            file: &mut source,
-                            counters: &counters,
-                            stop: &stopped,
-                        });
-                        let mut ordinal = 0u64;
-                        let mut captured = 0u64;
-                        let started = Instant::now();
-                        let summary = chunker.chunk_reader(
-                            native_parity::frozen_input(input, identity.size)?,
-                            |chunk, payload| {
-                                captured = captured
-                                    .checked_add(chunk.size)
-                                    .ok_or_else(|| bad("capture length overflow"))?;
-                                if captured > identity.size || stopped.load(Ordering::Acquire) {
-                                    return Err(cancellation_error());
-                                }
-                                let (reply, answer) = std::sync::mpsc::sync_channel(1);
-                                sender
-                                    .blocking_send(Message::Chunk {
-                                        index,
-                                        ordinal,
-                                        chunk: chunk.clone(),
-                                        payload: if ordinal < count {
-                                            Vec::new()
-                                        } else {
-                                            payload.to_vec()
-                                        },
-                                        reply,
-                                    })
-                                    .map_err(|_| cancellation_error())?;
-                                answer.recv().map_err(|_| cancellation_error())??;
-                                ordinal += 1;
-                                Ok(())
-                            },
-                        )?;
-                        if summary.size != identity.size
-                            || ordinal < count
-                            || !noland_snapshot::same_file_identity(
-                                &metadata,
-                                &capture_metadata(&source)?,
-                            )
-                            || !identity.matches_current(&Identity::read(job)?)
-                        {
-                            return Err(StateError::Conflict(
-                                "source changed during exact retry capture; new revision required"
-                                    .into(),
-                            ));
-                        }
-                        let result =
-                            file_result(job.clone(), &metadata, summary, elapsed_ms(started));
                         let (reply, answer) = std::sync::mpsc::sync_channel(1);
                         sender
-                            .blocking_send(Message::Complete {
+                            .blocking_send(Message::Chunk {
                                 index,
-                                result,
+                                ordinal,
+                                chunk: chunk.clone(),
+                                payload: if ordinal < count {
+                                    Vec::new()
+                                } else {
+                                    payload.to_vec()
+                                },
                                 reply,
                             })
                             .map_err(|_| cancellation_error())?;
                         answer.recv().map_err(|_| cancellation_error())??;
-                    }
-                    Ok(())
-                }))
-                .unwrap_or_else(|_| Err(bad("retry source worker panicked")));
-                if result.is_err() {
-                    stopped.store(true, Ordering::Release);
-                    held.cancel();
+                        ordinal += 1;
+                        Ok(())
+                    },
+                )?;
+                if summary.size != identity.size
+                    || ordinal < count
+                    || !noland_snapshot::same_file_identity(&metadata, &capture_metadata(&source)?)
+                    || !identity.matches_current(&Identity::read(job)?)
+                {
+                    return Err(StateError::Conflict(
+                        "source changed during exact retry capture; new revision required".into(),
+                    ));
                 }
+                let result = file_result(job.clone(), &metadata, summary, elapsed_ms(started));
+                let (reply, answer) = std::sync::mpsc::sync_channel(1);
+                sender
+                    .blocking_send(Message::Complete {
+                        index,
+                        result,
+                        reply,
+                    })
+                    .map_err(|_| cancellation_error())?;
+                answer.recv().map_err(|_| cancellation_error())??;
+
+                slots
+                    .lock()
+                    .map_err(|_| bad("replay slots"))?
+                    .push((replay, chunker));
+                Ok(())
+            }))
+            .unwrap_or_else(|_| Err(bad("retry source worker panicked")));
+            if result.is_err() {
+                held.cancel();
                 let _ = sender.blocking_send(Message::Finished(result));
-            });
-        match thread {
-            Ok(thread) => pool.threads.push(thread),
-            Err(error) => {
-                // Close both payload and acknowledgement paths before joins.
-                receiver.close();
-                drop(receiver);
-                drop(pool);
-                return Err(error.into());
+                stopped.store(true, Ordering::Release);
+            } else if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                let _ = sender.blocking_send(Message::Finished(Ok(())));
             }
-        }
-    }
-    drop(sender);
+        }))
+    }));
     Ok((pool, receiver))
 }
 
@@ -1470,7 +1586,12 @@ pub(super) async fn run_with_repository_claim(
     reporter.emit(agent, operation)?;
     // Drain retained prefix inputs before starting replay readers. Upload release
     // can then never race a reader pin on an old local prefix.
-    runtime.update_diagnostics(|s| s.codec_limit = codecs)?;
+    let drain_limit = if state.elastic && preparation::Budget::automatic_limits() {
+        (readers + codecs).min(slots * 2)
+    } else {
+        codecs
+    };
+    runtime.update_diagnostics(|s| s.codec_limit = drain_limit)?;
     reporter
         .during(
             agent,
@@ -1480,6 +1601,7 @@ pub(super) async fn run_with_repository_claim(
             }),
         )
         .await?;
+    runtime.update_diagnostics(|s| s.codec_limit = codecs)?;
     // Finished receipts are accepted under their original native owner; do not
     // reopen, restat or hash their sources on this path.
     {
@@ -1600,7 +1722,7 @@ pub(super) async fn run_with_repository_claim(
         .sync()?;
     prepared
         .live_verified_packs
-        .extend(runtime.live_verified_packs.iter().cloned());
+        .append(&mut runtime.live_verified_packs);
     {
         let mut o = runtime.owner.lock().map_err(|_| bad("owner lock"))?;
         if o.checkpoint.completed.len() != state.jobs.len() {
@@ -1608,6 +1730,9 @@ pub(super) async fn run_with_repository_claim(
         }
         // Final capture and verified uploads must be durable before publication.
         o.persist()?;
+        // All replay readers have joined. Durable receipts, not this runtime
+        // accelerator, are the authority for publication and crash recovery.
+        runtime.uploaded_by_hash = HashMap::new();
         for upload in &o.checkpoint.uploads {
             prepared.incremental += upload.pack.bytes;
             prepared

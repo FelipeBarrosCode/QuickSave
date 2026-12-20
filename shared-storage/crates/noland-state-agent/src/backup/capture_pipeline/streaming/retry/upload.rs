@@ -2,7 +2,7 @@
 //! Bounded additive transfers. The backend can acknowledge individual members;
 //! only the journal owner consumes those notices and releases native credits.
 use super::*;
-use noland_storage::streaming_upload::ready_group_len;
+use noland_storage::streaming_upload::ready_group_sizes;
 use noland_storage::{
     ImmutableUpload, ImmutableUploadCompletion, ImmutableUploadObserver, RemoteKey, RemoteMeta,
     RollingUploadWindow, UploadReservation,
@@ -11,14 +11,16 @@ use tokio::sync::{mpsc, OnceCell};
 
 struct Member {
     plan: Uuid,
-    pack: BuiltPack,
+    receipt: Option<rs::Digest>,
+    checksum: rs::Digest,
+    bytes: u64,
     source: Held,
     transfer: ImmutableUpload,
-    noticed: bool,
 }
 struct Notice {
     plan: Uuid,
-    pack: BuiltPack,
+    receipt: rs::Digest,
+    bytes: u64,
     credit: UploadReservation,
 }
 struct Observer {
@@ -28,25 +30,26 @@ struct Observer {
 }
 impl Observer {
     fn acknowledge(&self, member: &mut Member, snapshot: bool) -> Result<()> {
-        if member.noticed {
+        let Some(receipt) = member.receipt else {
             return Ok(());
-        }
+        };
         let hash = if snapshot {
             member.source.transfer_hash()?
         } else {
             member.source.hash()?
         };
-        if member.source.len()? != member.pack.bytes || hash != checksum(&member.pack.checksum)? {
+        if member.source.len()? != member.bytes || hash != member.checksum {
             return Err(bad("immutable upload source changed"));
         }
         self.send
             .try_send(Notice {
                 plan: member.plan,
-                pack: member.pack.clone(),
+                receipt,
+                bytes: member.bytes,
                 credit: self.credit.clone(),
             })
             .map_err(|_| bad("immutable member notice exceeds transfer window"))?;
-        member.noticed = true;
+        member.receipt = None;
         Ok(())
     }
 
@@ -64,7 +67,7 @@ impl Observer {
         if sizes.len() != members.len()
             || members
                 .iter()
-                .any(|m| sizes.get(&m.transfer.key) != Some(&m.pack.bytes))
+                .any(|m| sizes.get(&m.transfer.key) != Some(&m.bytes))
         {
             return Err(bad("immutable upload result differs from sealed plan"));
         }
@@ -114,6 +117,7 @@ pub(super) struct Finished {
 async fn transfer(
     provider: &dyn SharedStorageProvider,
     root_ready: Arc<OnceCell<()>>,
+    pool: Option<Arc<WorkQueue<codec::Task>>>,
     observer: Observer,
     copies: Vec<Uuid>,
     uploads: Vec<ImmutableUpload>,
@@ -130,7 +134,26 @@ async fn transfer(
                 .upload_immutable_bulk_observed(&uploads, Some(&observer))
                 .await?
         };
-        observer.finish(returned, !copies.is_empty())
+        let snapshot = !copies.is_empty();
+        if let Some(pool) = pool {
+            use noland_state_core::transfer_clock::PublicationExecutor;
+            let (reply, receive) = tokio::sync::oneshot::channel();
+            let check = Box::new(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    observer.finish(returned, snapshot)
+                }))
+                .unwrap_or_else(|_| Err(bad("upload verification panicked")));
+                let _ = reply.send(result);
+            });
+            if let Err(inline) = pool.try_publish(check) {
+                inline();
+            }
+            receive
+                .await
+                .map_err(|_| bad("upload verification stopped"))?
+        } else {
+            observer.finish(returned, snapshot)
+        }
     }
     .await;
     Ok(Finished { copies, result })
@@ -139,6 +162,7 @@ async fn transfer(
 pub(super) struct Uploads<'a> {
     provider: &'a dyn SharedStorageProvider,
     pub limits: Limits,
+    pub transfer_limit: usize,
     window: RollingUploadWindow<'a, Finished>,
     root_ready: Arc<OnceCell<()>>,
     send: mpsc::Sender<Notice>,
@@ -220,6 +244,7 @@ impl<'a> Uploads<'a> {
         Ok(Self {
             provider,
             limits,
+            transfer_limit: slots,
             window: RollingUploadWindow::new(slots, bytes),
             root_ready: Arc::new(OnceCell::new()),
             send,
@@ -241,59 +266,53 @@ impl<'a> Uploads<'a> {
 
     pub fn enqueue(&mut self, runtime: &mut Runtime, prepare_more: bool) -> Result<Inventory> {
         loop {
-            let (mut ready, candidates, contents, copy_room) = {
+            let available = self.transfer_limit.saturating_sub(self.len());
+            let (mut candidates, contents, copy_room) = {
                 let o = runtime.owner.lock().map_err(|_| bad("owner lock"))?;
                 let sealed = &o.checkpoint.sealed;
                 let candidates = sealed
                     .iter()
                     .filter(|(id, _)| !self.queued.contains(*id))
-                    .take(self.group_limit)
-                    .map(|(&id, pack)| (id, pack.clone()))
+                    .take(self.group_limit.min(available))
+                    .map(|(&id, pack)| (id, pack.bytes))
                     .collect::<Vec<_>>();
-                let ready = candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, p))| Ready::new(i, p.clone()))
-                    .collect::<VecDeque<_>>();
                 (
-                    ready,
                     candidates,
                     Inventory {
-                        waiting: false,
+                        waiting: available == 0 && sealed.len() > self.queued.len(),
                         count: sealed.len() - self.queued.len() + self.len(),
-                        bytes: sealed.values().map(|p| p.bytes).sum(),
+                        bytes: runtime.sealed_bytes,
                         no_uploads: o.checkpoint.uploads.is_empty(),
                     },
                     o.transfer_available()?,
                 )
             };
-            if ready.is_empty() {
+            if candidates.is_empty() {
                 return Ok(contents);
             }
-            if ready[0].pack.bytes > self.limits.bytes {
+            if candidates[0].1 > self.limits.bytes {
                 return Err(bad("frozen sealed pack exceeds current transfer admission"));
             }
             if self.snapshot {
                 let mut remaining = copy_room;
                 let mut fit = 0;
-                for r in &ready {
-                    let amount = files::transfer_allocation(r.pack.bytes)?;
+                for &(_, bytes) in &candidates {
+                    let amount = files::transfer_allocation(bytes)?;
                     if amount > remaining {
                         break;
                     }
                     remaining -= amount;
                     fit += 1;
                 }
-                ready.truncate(fit);
+                candidates.truncate(fit);
                 if fit == 0 && self.is_empty() {
                     return Err(bad("frozen sealed pack exceeds transfer snapshot headroom"));
                 }
             }
-            let count = ready_group_len(
-                &ready,
+            let count = ready_group_sizes(
+                candidates.iter().map(|&(_, bytes)| bytes),
                 &self.window,
                 &self.limits,
-                self.group_limit,
                 prepare_more,
             );
             if count == 0 {
@@ -306,28 +325,48 @@ impl<'a> Uploads<'a> {
             let mut members = Vec::with_capacity(count);
             let mut uploads = Vec::with_capacity(count);
             let mut bytes = 0;
-            for (plan, pack) in candidates.into_iter().take(count) {
-                let mut source = runtime.open_sealed(plan, &pack)?;
+            for (plan, size) in candidates.into_iter().take(count) {
+                // The checkpoint alone owns the potentially large index until
+                // durable promotion. Give the provider only its exact witness.
+                let (mut source, path, key, hash, receipt) = {
+                    let o = runtime.owner.lock().map_err(|_| bad("owner lock"))?;
+                    let pack = o
+                        .checkpoint
+                        .sealed
+                        .get(&plan)
+                        .ok_or_else(|| bad("sealed plan missing"))?;
+                    if size != pack.bytes {
+                        return Err(bad("sealed plan size changed"));
+                    }
+                    (
+                        Runtime::open_sealed(&o, plan, pack)?,
+                        pack.path.clone(),
+                        RemoteKey::new(pack_key(&pack.pack_id)),
+                        checksum(&pack.checksum)?,
+                        json_digest(&(plan, pack))?,
+                    )
+                };
                 let (path, source) = if self.snapshot {
-                    let (id, path, source) = runtime.stage_transfer(&pack, source)?;
+                    let (id, path, source) = runtime.stage_transfer(size, hash, source)?;
                     copies.push(id);
                     (path, source)
                 } else {
-                    if source.hash()? != checksum(&pack.checksum)? {
+                    if source.hash()? != hash {
                         return Err(bad("upload ciphertext changed"));
                     }
-                    (pack.path.clone(), source)
+                    (path, source)
                 };
-                let transfer = ImmutableUpload::new(path, RemoteKey::new(pack_key(&pack.pack_id)));
+                let transfer = ImmutableUpload::new(path, key);
                 uploads.push(transfer.clone());
-                bytes += pack.bytes;
+                bytes += size;
                 self.queued.insert(plan);
                 members.push(Member {
                     plan,
-                    pack,
+                    bytes: size,
+                    receipt: Some(receipt),
+                    checksum: hash,
                     source,
                     transfer,
-                    noticed: false,
                 });
             }
             let send = self.send.clone();
@@ -340,10 +379,12 @@ impl<'a> Uploads<'a> {
                 .persist()?;
             let provider = self.provider;
             let root_ready = self.root_ready.clone();
+            let pool = runtime.live.pool.get().and_then(std::sync::Weak::upgrade);
             self.window.push_tracked(count, bytes, move |credit| {
                 transfer(
                     provider,
                     root_ready,
+                    pool,
                     Observer {
                         members: Mutex::new(members),
                         send,
@@ -358,12 +399,16 @@ impl<'a> Uploads<'a> {
     }
 
     fn accept(&mut self, runtime: &mut Runtime, notice: Notice) -> Result<()> {
-        let Notice { plan, pack, credit } = notice;
+        let Notice {
+            plan,
+            receipt,
+            bytes,
+            credit,
+        } = notice;
         if !self.queued.remove(&plan) {
             return Err(bad("immutable completion is not queued"));
         }
-        let bytes = pack.bytes;
-        runtime.accept_upload(plan, pack)?;
+        runtime.accept_upload(plan, receipt)?;
         credit.completed(1, bytes);
         Ok(())
     }
@@ -393,8 +438,7 @@ impl<'a> Uploads<'a> {
 }
 
 impl Runtime {
-    fn open_sealed(&self, id: Uuid, pack: &BuiltPack) -> Result<Held> {
-        let o = self.owner.lock().map_err(|_| bad("owner lock"))?;
+    fn open_sealed(o: &files::Owner, id: Uuid, pack: &BuiltPack) -> Result<Held> {
         o.check()?;
         let artifact = o
             .checkpoint
@@ -413,11 +457,12 @@ impl Runtime {
     }
     fn stage_transfer(
         &mut self,
-        pack: &BuiltPack,
+        bytes: u64,
+        hash: rs::Digest,
         mut source: Held,
     ) -> Result<(Uuid, PathBuf, Held)> {
         let id = Uuid::new_v4();
-        let allocation = files::transfer_allocation(pack.bytes)?;
+        let allocation = files::transfer_allocation(bytes)?;
         let mut charge = self
             .budget
             .reserve(id, rs::DiskKind::SealedPack, allocation)?;
@@ -425,19 +470,19 @@ impl Runtime {
         let copied = if cloned {
             Ok(held.len()?)
         } else {
-            std::io::copy(&mut Read::by_ref(&mut source).take(pack.bytes), &mut held)
+            std::io::copy(&mut Read::by_ref(&mut source).take(bytes), &mut held)
         };
         let allocated = held.allocated()?;
         charge.reconcile(allocated)?;
-        if copied? != pack.bytes || source.len()? != pack.bytes {
+        if copied? != bytes || source.len()? != bytes {
             return Err(bad("upload snapshot length differs from sealed ciphertext"));
         }
-        if allocated > files::transfer_copy_allocation(pack.bytes)? {
+        if allocated > files::transfer_copy_allocation(bytes)? {
             return Err(bad(
                 "upload snapshot exceeded its filesystem allocation reservation",
             ));
         }
-        if held.hash()? != checksum(&pack.checksum)? {
+        if held.hash()? != hash {
             return Err(bad(
                 "upload snapshot checksum differs from sealed ciphertext",
             ));
@@ -447,7 +492,7 @@ impl Runtime {
         let path = {
             let mut o = self.owner.lock().map_err(|_| bad("owner lock"))?;
             let artifact = o.checkpoint.inventory.get_mut(&id).unwrap();
-            artifact.sealed_proof = Some(checksum(&pack.checksum)?);
+            artifact.sealed_proof = Some(hash);
             let name = artifact.name.clone();
             o.save_progress(256)?;
             o.root.path().join(name)

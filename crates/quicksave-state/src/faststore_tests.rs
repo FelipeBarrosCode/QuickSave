@@ -201,6 +201,7 @@ fn recovery_rejects_bad_evidence_stale_authority_and_occupied_key() -> Result<()
 fn recovery_requires_exact_saved_import_and_rechecks_it() -> Result<()> {
     let (_temp, vault, store) = fixture();
     assert_eq!(import_one(&store, b2_connection()), 1);
+    simulate_legacy_token_import(&store);
     store.transaction(|document| {
         let saved = &mut document.providers[0];
         saved.origin = "noland".into();

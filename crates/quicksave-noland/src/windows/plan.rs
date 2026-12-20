@@ -807,7 +807,7 @@ pub(super) fn validate_relative(path: &str) -> Result<()> {
         .map_err(|_| anyhow::anyhow!("invalid Windows relative path"))
 }
 
-pub(super) fn file_item(root: &str, relative: &str, kind: &str, size: u64) -> Result<Value> {
+pub(super) fn validate_file_item(root: &str, relative: &str, kind: &str) -> Result<()> {
     ensure!(
         LogicalRoot::parse(root).is_some(),
         "unknown authenticated logical root"
@@ -817,35 +817,15 @@ pub(super) fn file_item(root: &str, relative: &str, kind: &str, size: u64) -> Re
         matches!(kind, "file" | "directory" | "symlink"),
         "unknown native file type"
     );
+    Ok(())
+}
+
+pub(super) fn file_item(root: &str, relative: &str, kind: &str, size: u64) -> Result<Value> {
+    validate_file_item(root, relative, kind)?;
     Ok(json!({
         "id":file_id(root, relative), "name":relative.rsplit('/').next().unwrap(),
         "path":relative,"directory":kind == "directory","size":size,
         "rootId":root,"fileType":kind,
-    }))
-}
-
-pub(super) fn page(mut files: Vec<Value>, params: &Value) -> Result<Value> {
-    files.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
-    let offset = match params.get("cursor") {
-        None | Some(Value::Null) => 0,
-        Some(Value::String(text)) if text.len() <= 16 => text.parse::<usize>()?,
-        _ => bail!("invalid file cursor"),
-    };
-    ensure!(
-        offset <= files.len(),
-        "file cursor is outside the current inventory"
-    );
-    let limit = params
-        .get("limit")
-        .map(|v| v.as_u64().context("invalid page limit"))
-        .transpose()?
-        .unwrap_or(200)
-        .min(1000) as usize;
-    ensure!(limit > 0, "file page limit must be positive");
-    let end = offset.saturating_add(limit).min(files.len());
-    Ok(json!({
-        "files":files.drain(offset..end).collect::<Vec<_>>(),
-        "nextCursor":(end < files.len()).then(|| end.to_string()),
     }))
 }
 

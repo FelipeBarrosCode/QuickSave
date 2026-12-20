@@ -9,6 +9,7 @@ pub(super) struct Opened {
     pub io: JournalFile,
     pub leases: BTreeMap<Uuid, rs::DiskLease>,
     pub local_by_hash: BTreeMap<String, rs::LocalSlice>,
+    pub aliases: LocalAliases,
 }
 
 struct NativeInventory {
@@ -139,10 +140,15 @@ fn check_tails(
     o: &Owner,
     journal: &rs::Journal,
     candidate: Option<&FrameIntent>,
-) -> Result<(BTreeMap<String, rs::LocalSlice>, BTreeSet<Uuid>)> {
+) -> Result<(
+    BTreeMap<String, rs::LocalSlice>,
+    BTreeSet<Uuid>,
+    LocalAliases,
+)> {
     let cp = &o.checkpoint;
     let mut count_seen = 0usize;
     let mut locals = BTreeMap::new();
+    let mut aliases = LocalAliases::new();
     let mut active = BTreeSet::new();
     let extra = candidate.and_then(|frame| match frame.mutation {
         FrameMutation::Capture {
@@ -191,6 +197,10 @@ fn check_tails(
                     ));
                 }
                 active.insert(local.artifact);
+                aliases
+                    .entry(local.artifact)
+                    .or_default()
+                    .push((r.file, r.ordinal));
                 locals.insert(r.chunk_hash.clone(), local.clone());
             }
         }
@@ -201,7 +211,7 @@ fn check_tails(
     if count_seen != journal.reference_count() {
         return Err(bad("native tails differ from authoritative journal"));
     }
-    Ok((locals, active))
+    Ok((locals, active, aliases))
 }
 
 fn validate_candidate(
@@ -463,7 +473,7 @@ pub(super) fn open(
         None
     };
     let expected_tip = candidate.map(|c| c.tip).or(old_tip);
-    let (mut journal, local_by_hash, active) = if let Some(tip) = expected_tip {
+    let (mut journal, local_by_hash, active, aliases) = if let Some(tip) = expected_tip {
         io.held.seek(SeekFrom::Start(0))?;
         let journal =
             rs::Journal::recover_from_reader(header.clone(), key, charge, &mut io.held, tip)?;
@@ -471,8 +481,8 @@ pub(super) fn open(
             return Err(bad("journal changed during whole-chain recovery"));
         }
         let o = owner.lock().map_err(|_| bad("owner lock"))?;
-        let (locals, active) = check_tails(&o, &journal, candidate)?;
-        (journal, locals, active)
+        let (locals, active, aliases) = check_tails(&o, &journal, candidate)?;
+        (journal, locals, active, aliases)
     } else {
         if len != 0 {
             return Err(bad("unanchored journal data cannot be adopted"));
@@ -493,6 +503,7 @@ pub(super) fn open(
             io,
             leases: inventory.leases,
             local_by_hash: BTreeMap::new(),
+            aliases: LocalAliases::new(),
         });
     };
     if let Some(intent) = candidate {
@@ -561,5 +572,6 @@ pub(super) fn open(
         io,
         leases: inventory.leases,
         local_by_hash,
+        aliases,
     })
 }
