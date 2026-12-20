@@ -160,13 +160,14 @@ impl CatalogCache {
         })
     }
 
-    /// Accept only the native helper's rich, bounded projection, not the old
-    /// flattened `{"bundles":[...]}` or incoming webview JSON. Checks content
-    /// revision, not merely a supplied cursor/commit string.
+    #[cfg(test)]
     pub fn replace(&self, provider_id: &str, projection: Value) -> Result<String> {
         self.replace_scoped(provider_id, projection, String::new(), self.generation())
     }
 
+    /// Accept only the native helper's rich, bounded projection, not the old
+    /// flattened `{"bundles":[...]}` or incoming webview JSON. Checks content
+    /// revision, not merely a supplied cursor/commit string.
     pub(crate) fn replace_scoped(
         &self,
         provider_id: &str,
@@ -500,6 +501,7 @@ impl CatalogCache {
         Ok(revision)
     }
 
+    #[cfg(test)]
     pub fn page(&self, provider_id: &str, query: CatalogQuery) -> Result<Value> {
         self.page_scoped(provider_id, query, "")
     }
