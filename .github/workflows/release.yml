@@ -99,9 +99,20 @@ jobs:
         run: |
           python scripts/release.py bundle
           if ($LASTEXITCODE) { throw 'Windows bundling failed' }
-          ./scripts/sign-windows.ps1 "target/$env:TARGET/release/quicksave-desktop.exe" -VerifyOnly
-          Get-ChildItem "target/$env:TARGET/release/bundle/nsis/*.exe" | ForEach-Object {
-            ./scripts/sign-windows.ps1 $_.FullName -VerifyOnly
+          $installers = @(Get-ChildItem "target/$env:TARGET/release/bundle/nsis/*.exe" -File)
+          if ($installers.Count -ne 1) { throw 'Expected exactly one NSIS installer' }
+          $installer = $installers[0].FullName
+          ./scripts/sign-windows.ps1 $installer -VerifyOnly
+          # Tauri restores the unsigned build after bundling. Verify the shipped executable instead.
+          $dir = [System.IO.Directory]::CreateTempSubdirectory()
+          try {
+            7z x -r -y "-o$($dir.FullName)" $installer quicksave-desktop.exe
+            if ($LASTEXITCODE) { throw 'NSIS extraction failed' }
+            $apps = @(Get-ChildItem -LiteralPath $dir.FullName -Recurse -File -Filter quicksave-desktop.exe)
+            if ($apps.Count -ne 1) { throw 'Expected exactly one packaged QuickSave executable' }
+            ./scripts/sign-windows.ps1 $apps[0].FullName -VerifyOnly
+          } finally {
+            Remove-Item -LiteralPath $dir.FullName -Recurse -Force
           }
       - name: Sign, notarize and staple application and DMG
         if: runner.os == 'macOS'
