@@ -7,7 +7,7 @@ import {
 import { bytes, number } from './format'
 import { Icon } from './Icon'
 import { Button, Dialog, InlineError } from './ui'
-import { MAX_POLL_REQUESTS, POLL_INTERVAL_MS, type QuickSave } from './useQuickSave'
+import { POLL_INTERVAL_MS, type QuickSave } from './useQuickSave'
 
 type SelectedApp = { id: string; name: string }
 const inventoryBlockNotes = {
@@ -62,7 +62,7 @@ export function UploadBatchControls({ model, selected, inventoryBlock, provider,
     preview: UploadBatchPreview; providerName: string; selected: SelectedApp[] | null
   } | null>(null)
   async function previewUpload(all: boolean) {
-    if (!usable(model) || !provider || provider.readOnly || (all ? allBlocked : selectedBlocked || !selected.length)) return
+    if (!usable(model) || !provider || provider.kind === 'faststore' || provider.readOnly || (all ? allBlocked : selectedBlocked || !selected.length)) return
     const requested = all ? null : selected.map((item) => ({ ...item }))
     const plan: UploadBatchPlan = {
       providerId: provider.id, ...(requested ? { softwareIds: requested.map((item) => item.id) } : {}),
@@ -78,7 +78,7 @@ export function UploadBatchControls({ model, selected, inventoryBlock, provider,
       setReview({ preview, providerName, selected: requested })
     } catch (reason) { model.reportError(reason) }
   }
-  const disabled = !usable(model) || !provider || provider.readOnly
+  const disabled = !usable(model) || !provider || provider.kind === 'faststore' || provider.readOnly
   return <section className="card batch-controls" aria-label="Batch upload">
     <div className="section-heading">
       <label className="batch-provider"><Icon name="cloud" size={22} /><span>Upload to</span>
@@ -99,8 +99,12 @@ export function UploadBatchControls({ model, selected, inventoryBlock, provider,
       </div>
     </div>
     <p className="muted">{!writable.length ? providers.length
-      ? 'Your storage is read-only. Open Connect providers and choose Enable uploads.' : 'Connect cloud storage to start uploading.'
+      ? providers.every(item => item.kind === 'faststore')
+        ? 'FastStore uploads are unavailable. Connect another provider to upload.'
+        : 'Your storage is read-only. Open Connect providers and choose Enable uploads.'
+      : 'Connect cloud storage to start uploading.'
       : !provider ? 'Choose where you want to save your backups.'
+      : provider.kind === 'faststore' ? 'Use Upload on an individual app or folder. Batch uploads and Autosave are unavailable.'
       : inventoryBlock ? inventoryBlockNotes[inventoryBlock]
       : 'The preview includes all eligible apps and folders assigned here, even outside your search.'}</p>
     {hasOtherDefaults && <p className="muted">Open an app to change its default for group uploads and Autosave.</p>}
@@ -122,16 +126,10 @@ export function useBatchStatus(reference: BatchReference) {
   const pending = useRef<{ key: string; request: Promise<BatchStatus> } | null>(null)
   useEffect(() => {
     let disposed = false
-    let requests = 0
     let errors = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     async function poll() {
       if (disposed) return
-      if (requests >= MAX_POLL_REQUESTS) {
-        setIssue('Batch checks paused after 600 requests. Resume status checks; no native work was cancelled.')
-        return
-      }
-      requests += 1
       try {
         const key = `${reference.planSetId}/${reference.operationId}`
         if (!pending.current || pending.current.key !== key) {

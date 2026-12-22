@@ -8,6 +8,7 @@
     "core:default",
     "dialog:allow-open",
     "dialog:allow-save",
+    "allow-managed-key-setup",
     "allow-workspace-query",
     "allow-workspace-prepare",
     "allow-workspace-execute"

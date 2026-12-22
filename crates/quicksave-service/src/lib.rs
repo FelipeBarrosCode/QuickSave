@@ -184,6 +184,7 @@ struct Operation {
 #[derive(Clone)]
 struct Preview {
     provider_id: String,
+    provider_scope: String,
     summary: Value,
     created: Instant,
 }
@@ -318,7 +319,7 @@ pub struct WorkspaceService {
     retry_authorities: retry_authority::Registry,
     #[cfg(any(unix, windows))]
     ordinary_retry: std::sync::OnceLock<Arc<ordinary_retry::Store>>,
-    previews: Mutex<BTreeMap<String, Preview>>,
+    deletion_preview: Mutex<Option<Preview>>,
     restore_previews: Mutex<BTreeMap<String, RestorePreview>>,
     app_tracking: Mutex<Value>,
     tracking_authorization_issues: Mutex<Vec<Value>>,
@@ -457,7 +458,7 @@ impl WorkspaceService {
             retry_authorities: retry_authority::Registry::default(),
             #[cfg(any(unix, windows))]
             ordinary_retry: std::sync::OnceLock::new(),
-            previews: Mutex::new(BTreeMap::new()),
+            deletion_preview: Mutex::new(None),
             restore_previews: Mutex::new(BTreeMap::new()),
             tracking_authorization_issues: Mutex::new(Vec::new()),
             history_initialization_failed: AtomicBool::new(false),
@@ -656,11 +657,20 @@ impl WorkspaceService {
         operation_id: &str,
         write: bool,
     ) -> Result<quicksave_state::ProviderAccess> {
+        let managed_write = write && provider_id.starts_with("faststore-");
+        if managed_write {
+            ensure!(
+                Uuid::parse_str(operation_id).is_ok_and(|id| !id.is_nil())
+                    && faststore_available() && self.store.allows_live_provider_connections()
+                    && self.store.provider_writable(provider_id)?,
+                quicksave_noland::ProviderProbeFailure::FastStoreTransferUnavailable
+            );
+        }
         let store = self.store.clone();
         let id = provider_id.to_owned();
         let op = operation_id.to_owned();
         let access = tokio::task::spawn_blocking(move || {
-            if write {
+            if write && !managed_write {
                 store.provider_access(&id, &op)
             } else {
                 store.provider_read_access(&id, &op)
@@ -678,6 +688,11 @@ impl WorkspaceService {
             "Native provider access scope mismatch"
         );
         ensure!(!write || !access.read_only, "This imported provider is read-only; explicitly enable uploads with native consent first");
+        if managed_write {
+            ensure!(access.managed.as_ref().is_some_and(|managed|
+                managed.binding().conditional_execution(provider_id) && managed.binding().capabilities.cleanup),
+                quicksave_noland::ProviderProbeFailure::FastStoreTransferUnavailable);
+        }
         Ok(access)
     }
 
@@ -871,6 +886,15 @@ impl WorkspaceService {
                     });
                 let verified = checked.is_some_and(|entry| entry.issue.is_none());
                 let mut dto = dto::provider(provider, verified)?;
+                #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+                if provider["kind"] == "faststore"
+                    && verified
+                    && provider["status"] == "connected"
+                    && self.store.allows_live_provider_connections()
+                    && quicksave_faststore::execution_available(dto::id(provider, "id")?)
+                {
+                    dto["managedExecution"] = json!(true);
+                }
                 if provider["kind"] == "faststore"
                     && provider["status"] != "disconnected"
                     && !(faststore_available() && self.store.allows_live_provider_connections())
@@ -878,6 +902,15 @@ impl WorkspaceService {
                     dto["status"] = json!("error");
                     dto["error"] = json!("FastStore requires the staging desktop build.");
                     return Ok(dto);
+                }
+                #[cfg(all(target_os = "macos", feature = "faststore-staging", debug_assertions))]
+                if provider["kind"] == "faststore"
+                    && provider["readOnly"] == true
+                    && provider["status"] != "disconnected"
+                    && provider["repositoryKeyRef"]
+                        == format!("repository.managed.{}", dto::id(provider, "id")?)
+                {
+                    dto["managedKeySetup"] = json!(!verified);
                 }
                 // A previously verified connection may be selected before this
                 // process has probed it. Actual use still checks native access.
@@ -1506,20 +1539,25 @@ impl WorkspaceService {
                 Ok(result)
             }
             "delete_cloud" => {
-                let mut previews = self
-                    .previews
+                let provider = dto::id(&params, "providerId")?;
+                let scope = self.deletion_provider_scope(provider)?;
+                let mut pending = self
+                    .deletion_preview
                     .lock()
                     .map_err(|_| anyhow!("Deletion preview lock failed"))?;
-                let id = dto::id(&params, "previewId")?;
-                let preview =
-                    Self::checked_preview(&previews, dto::id(&params, "providerId")?, id)?;
+                let preview = Self::checked_preview(
+                    pending.as_ref(),
+                    provider,
+                    dto::id(&params, "previewId")?,
+                    &scope,
+                )?;
                 ensure!(
                     dto::boolean(&params, "acknowledgeDependencies")?
                         || preview.summary["dependentBundleCount"].as_u64() == Some(0),
                     "Dependent backups require a separate explicit acknowledgement"
                 );
-                previews.remove(id);
-                drop(previews);
+                pending.take();
+                drop(pending);
                 self.start_operation("delete", "delete", params, None, None, None)
             }
             "preview_delete" => self.prepare_delete(params).await,
@@ -1740,6 +1778,10 @@ impl WorkspaceService {
                 .map_err(|_| anyhow!("The native write-authority worker failed"))?
                 .map_err(|_| anyhow!("Native provider write authority could not be sealed"))?;
                 drop(flight);
+                let id = dto::id(&params, "providerId")?;
+                if id.starts_with("faststore-") {
+                    self.ensure_provider_health(id).await?;
+                }
                 self.dashboard().await
             }
             _ => bail!("This workspace action is not supported"),
@@ -2077,7 +2119,8 @@ impl WorkspaceService {
                 return;
             }
         };
-        {
+        let faststore = oauth && input["kind"] == "faststore";
+        if !faststore {
             trace.event("preflight", "started", "none");
             self.patch_operation(id,json!({"state":"running","phase":"checking_native_prerequisites","canCancel":false}));
             match self.engine_call("preflight", None, json!({})).await {
@@ -2115,7 +2158,6 @@ impl WorkspaceService {
                 Ok(_) => trace.event("preflight", "ok", "none"),
             }
         }
-        let faststore = oauth && input["kind"] == "faststore";
         if faststore {
             self.patch_operation(
                 id,
@@ -2967,7 +3009,39 @@ impl WorkspaceService {
             trace.stage("pin_source");
             *pin = Some(self.pin(initial).await?);
             trace.stage("verify_provider");
-            let write_access = self.access(&provider, access_id, true).await?;
+            let write_access = if provider.starts_with("faststore-") {
+                ensure!(
+                    cfg!(all(
+                        target_os = "macos",
+                        debug_assertions,
+                        feature = "faststore-staging"
+                    )) && faststore_available()
+                        && self.store.allows_live_provider_connections()
+                        && self.engine.native_capture_supported()
+                        && !is_restart
+                        && retry_native.is_none()
+                        && work.is_none()
+                        && plan.captured.is_none()
+                        && plan.params["_manualUploadScope"].as_str() == Some(plan.scope.as_str())
+                        && plan.params.get("_nativeBatchPlanId").is_none()
+                        && dto::provider_record(&snapshot, &provider)?["kind"] == "faststore"
+                        && self.store.provider_writable(&provider)?,
+                    quicksave_noland::ProviderProbeFailure::FastStoreTransferUnavailable
+                );
+                self.ensure_provider_health(&provider).await?;
+                let read = self.access(&provider, access_id, false).await?;
+                ensure!(
+                    !read.read_only
+                        && read
+                            .managed
+                            .as_ref()
+                            .is_some_and(|a| a.binding().conditional_execution(&provider)),
+                    quicksave_noland::ProviderProbeFailure::FastStoreTransferUnavailable
+                );
+                read
+            } else {
+                self.access(&provider, access_id, true).await?
+            };
             #[cfg(unix)]
             if let Some(locator) = &restart_locator {
                 trace.stage("retry_verify_provider_binding");
@@ -3054,6 +3128,13 @@ impl WorkspaceService {
             }
             let captured = work.as_ref().unwrap();
             dto::bounded(captured, dto::MAX_WORK_BYTES)?;
+            if provider.starts_with("faststore-") {
+                ensure!(
+                    captured["automatic"] == false
+                        && captured["captureSource"]["stage"] == "awaiting_native_capture_receipt",
+                    quicksave_noland::ProviderProbeFailure::FastStoreTransferUnavailable
+                );
+            }
             ensure!(
                 captured["softwareId"] == software_id && captured["providerId"] == provider,
                 "Captured upload scope mismatch"
@@ -3615,53 +3696,24 @@ impl WorkspaceService {
     }
 
     async fn prepare_delete(&self, params: Value) -> Result<Value> {
-        let _active = Active::acquire(&self.lifetime, false)?;
+        // Both native engines hold one plan. Invalidate before awaiting its
+        // replacement, including when the new review fails or is cancelled.
+        let _active = Active::acquire(&self.lifetime, true)?;
+        self.deletion_preview
+            .lock()
+            .map_err(|_| anyhow!("Deletion preview lock failed"))?
+            .take();
         let provider = dto::id(&params, "providerId")?.to_owned();
+        let provider_scope = self.deletion_provider_scope(&provider)?;
+        let created = Instant::now();
         let access = self
             .access(&provider, &Uuid::new_v4().to_string(), true)
             .await?;
         let raw = self
             .engine_call("preview_delete", Some(access), params.clone())
             .await?;
-        let preview_id = dto::id(&raw, "previewId")?.to_owned();
-        let dependencies = raw
-            .get("dependentBundles")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let dependency_count = raw["dependentBundles"]
-            .as_u64()
-            .or_else(|| raw["dependentBundleCount"].as_u64())
-            .unwrap_or(dependencies.len() as u64);
-        ensure!(
-            dependencies.len() <= 1024 && dependencies.len() as u64 == dependency_count,
-            "The native deletion preview must identify every exact dependent backup"
-        );
-        let mut summaries = Vec::with_capacity(dependencies.len());
-        for dependency in dependencies {
-            let item = if dependency.is_string() {
-                let id = dependency.as_str().unwrap();
-                ensure!(
-                    id.len() <= 512 && !id.chars().any(char::is_control),
-                    "Invalid dependent bundle identity"
-                );
-                json!({"id":id})
-            } else {
-                dto::copy_fields(
-                    &dependency,
-                    &[
-                        "id",
-                        "appId",
-                        "commitId",
-                        "name",
-                        "fileCount",
-                        "logicalBytes",
-                    ],
-                )
-            };
-            dto::bounded(&item, 16 * 1024)?;
-            summaries.push(item);
-        }
+        let summaries = dto::deletion_dependencies(&raw, &params)?;
+        let dependency_count = summaries.len();
         let mut summary = dto::copy_fields(
             &raw,
             &[
@@ -3681,15 +3733,9 @@ impl WorkspaceService {
         summary["appId"] = params["appId"].clone();
         summary["dependentBundles"] = json!(summaries);
         summary["dependentBundleCount"] = json!(dependency_count);
-        summary["affectedBundles"] = raw.get("affectedBundles").cloned().unwrap_or(Value::Null);
-        summary["planDigest"] = raw.get("planDigest").cloned().unwrap_or(Value::Null);
+        summary["affectedBundles"] = raw["affectedBundles"].clone();
+        summary["planDigest"] = raw["planDigest"].clone();
         summary["frozenPlanFingerprint"] = json!(dto::fingerprint(&raw)?);
-        let number = |field: &str| {
-            raw[field]
-                .as_u64()
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "unknown".into())
-        };
         let selected = if params["entireApplication"] == true {
             "all cloud backups".to_owned()
         } else {
@@ -3698,47 +3744,57 @@ impl WorkspaceService {
         summary["summary"] = json!(format!(
             "Delete {} for application {}; {} item(s), {} logical bytes, {} physical bytes, {} dependent backup(s). Local originals are kept.",
             selected,dto::id(&params,"appId")?,
-            raw["items"].as_u64().or_else(||raw["fileCount"].as_u64()).map(|v|v.to_string()).unwrap_or_else(||"unknown".into()),
-            number("logicalBytes"),number("physicalBytes"),dependency_count,
+            raw["items"], raw["logicalBytes"], raw["physicalBytes"], dependency_count,
         ));
-        let mut previews = self
-            .previews
-            .lock()
-            .map_err(|_| anyhow!("Deletion preview lock failed"))?;
-        previews.retain(|_, preview| preview.created.elapsed() < PREVIEW_LIFETIME);
+        dto::bounded(&summary, dto::MAX_OUTPUT_BYTES)?;
         ensure!(
-            previews.len() < PREVIEW_LIMIT,
-            "The bounded deletion preview cache is full; wait for older previews to expire"
+            provider_scope == self.deletion_provider_scope(&provider)?
+                && created.elapsed() < PREVIEW_LIFETIME,
+            "Deletion preview scope changed or expired"
         );
-        previews.insert(
-            preview_id,
-            Preview {
-                provider_id: provider,
-                summary: summary.clone(),
-                created: Instant::now(),
-            },
-        );
+        *self
+            .deletion_preview
+            .lock()
+            .map_err(|_| anyhow!("Deletion preview lock failed"))? = Some(Preview {
+            provider_id: provider,
+            provider_scope,
+            summary: summary.clone(),
+            created,
+        });
         Ok(summary)
     }
 
+    fn deletion_provider_scope(&self, provider: &str) -> Result<String> {
+        let profile = self.store.provider_profile(provider)?;
+        dto::fingerprint(&json!([
+            provider_health_scope(&profile)?,
+            profile["readOnly"],
+            profile["origin"]
+        ]))
+    }
+
     fn preview(&self, provider: &str, id: &str) -> Result<Preview> {
-        let previews = self
-            .previews
+        let scope = self.deletion_provider_scope(provider)?;
+        let pending = self
+            .deletion_preview
             .lock()
             .map_err(|_| anyhow!("Deletion preview lock failed"))?;
-        Self::checked_preview(&previews, provider, id).cloned()
+        Self::checked_preview(pending.as_ref(), provider, id, &scope).cloned()
     }
 
     fn checked_preview<'a>(
-        previews: &'a BTreeMap<String, Preview>,
+        pending: Option<&'a Preview>,
         provider: &str,
         id: &str,
+        scope: &str,
     ) -> Result<&'a Preview> {
-        let preview = previews.get(id).ok_or_else(|| {
-            anyhow!("Create a fresh deletion preview before requesting native confirmation")
-        })?;
+        let preview = pending
+            .context("Create a fresh deletion preview before requesting native confirmation")?;
         ensure!(
-            preview.provider_id == provider && preview.created.elapsed() < PREVIEW_LIFETIME,
+            preview.summary["previewId"] == id
+                && preview.provider_id == provider
+                && preview.provider_scope == scope
+                && preview.created.elapsed() < PREVIEW_LIFETIME,
             "Deletion preview scope changed or expired; create a new preview"
         );
         Ok(preview)
@@ -4199,6 +4255,12 @@ fn capture_summary(work: &Value, params: &Value) -> Result<Value> {
 }
 
 fn retain_retry(plan: &RetryPlan) -> Option<RetryPlan> {
+    if plan.params["providerId"]
+        .as_str()
+        .is_some_and(|id| id.starts_with("faststore-"))
+    {
+        return None;
+    }
     // A new tracker work token cannot silently replace the original source
     // receipt's work identity. Durable receipt-backed retry must reattach that
     // exact work first; do not advertise the legacy recapture retry as equivalent.

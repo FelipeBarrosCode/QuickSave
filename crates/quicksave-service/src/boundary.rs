@@ -260,6 +260,80 @@ pub(crate) fn canonical_operation_uuid(value: &str) -> Result<uuid::Uuid> {
     Ok(id)
 }
 
+pub(crate) fn deletion_dependencies(raw: &Value, selection: &Value) -> Result<Vec<Value>> {
+    canonical_operation_uuid(id(raw, "previewId")?)?;
+    let digest = text(raw, "planDigest", 64)?;
+    let targets = raw["affectedBundles"]
+        .as_array()
+        .context("Missing deletion targets")?;
+    let dependencies = raw["dependentBundles"]
+        .as_array()
+        .context("Missing deletion dependencies")?;
+    ensure!(
+        raw["fullDeletion"] == true
+            && raw["providerId"] == selection["providerId"]
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            && !targets.is_empty()
+            && targets.len() <= quicksave_noland::catalog_control::MAX_DELETION_TARGETS
+            && raw["items"].as_u64() == Some(targets.len() as u64)
+            && raw
+                .get("targetCount")
+                .is_none_or(|count| count == &raw["items"])
+            && dependencies.len() <= 1024
+            && raw["dependentBundleCount"].as_u64() == Some(dependencies.len() as u64)
+            && raw["retainsSharedPacks"].is_boolean()
+            && ["logicalBytes", "physicalBytes", "packCount"]
+                .iter()
+                .all(|key| raw[*key].is_u64()),
+        "Incomplete or inconsistent native deletion preview"
+    );
+    let app = id(selection, "appId")?;
+    let entire = selection["entireApplication"] == true;
+    let mut ids = BTreeSet::new();
+    let mut expected = BTreeSet::new();
+    for target in targets {
+        let bundle = id(target, "bundleId")?;
+        let owner = id(target, "appId")?;
+        let commit = id(target, "commitId")?;
+        canonical_operation_uuid(bundle)?;
+        canonical_operation_uuid(commit)?;
+        ensure!(
+            target.as_object().is_some_and(|obj| obj.len() == 3) && ids.insert(bundle),
+            "Invalid or duplicate deletion target"
+        );
+        if entire {
+            ensure!(
+                owner == app,
+                "Application deletion includes another application"
+            );
+        } else if bundle == selection["bundleId"] {
+            ensure!(
+                owner == app,
+                "Selected backup belongs to another application"
+            );
+        } else {
+            expected.insert((bundle, owner, commit));
+        }
+    }
+    ensure!(
+        entire || expected.len() + 1 == targets.len(),
+        "Selected backup missing from deletion preview"
+    );
+    let mut summaries = Vec::with_capacity(dependencies.len());
+    for dep in dependencies {
+        ensure!(
+            expected.remove(&(id(dep, "id")?, id(dep, "appId")?, id(dep, "commitId")?)),
+            "Unexpected or duplicate deletion dependency"
+        );
+        summaries.push(copy_fields(dep, &["id", "appId", "commitId"]));
+    }
+    ensure!(expected.is_empty(), "Missing exact deletion dependencies");
+    Ok(summaries)
+}
+
 pub fn boolean(value: &Value, field: &str) -> Result<bool> {
     value
         .get(field)

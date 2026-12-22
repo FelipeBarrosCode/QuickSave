@@ -200,9 +200,16 @@ async fn upload_pool_releases_oauth_before_manifest_checkpoint() {
     let (config, guard) = write_guarded_ephemeral_session(&fixture.root, &fixture.session).unwrap();
     let storage = RcloneStorage::try_from_session(&fixture.session, &config).unwrap();
     let lease = storage.begin_native_attempt().await.unwrap();
-    let reader =
-        pack_reader::PackReader::running_with_attempt(fixture.root.join("inventory.sock"), lease);
-    *storage.upload_reader.lock().unwrap() = Some(Arc::new(reader));
+    let storage = storage.with_upload_session();
+    let child = Command::new("sleep")
+        .arg("30")
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    storage.persistent.as_ref().unwrap().fixture(DaemonProcess {
+        child: ReapedChild(child, storage.credential_handoff.clone()),
+        _attempt: lease,
+    });
     fixture.rotate(&config, "INVENTORY");
     assert!(registration.checkpoint().is_err());
     storage.finish_upload_inventory();

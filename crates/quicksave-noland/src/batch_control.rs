@@ -891,6 +891,7 @@ impl NativeEngine {
         controller: Arc<dyn crate::capture_control::NativeCaptureController>,
         ordinary_completion_only: bool,
     ) -> Result<Value> {
+        crate::provider_lifecycle::reject_managed(&access)?;
         self.batch_source_verification_supported()?;
         bounded(&signed_frozen_work, MAX_SOURCE_DOCUMENT)?;
         let binding = &signed_frozen_work["binding"];
@@ -3052,6 +3053,7 @@ mod tests {
         // Injected PRIVATE test session only. Production never constructs local
         // auth JSON or selects this fixture as a default provider.
         let access = ProviderAccess {
+            managed: None,
             provider_id: "fixture-provider".into(),
             session: serde_json::to_value(session).unwrap(),
             repository_key: [21; 32],
@@ -3484,6 +3486,7 @@ mod tests {
             json!("other.bin");
         assert!(authenticate_record(&expected, &changed, &fixture.private).is_err());
         let mut wrong_repository = PrivateAccess::from_access(&ProviderAccess {
+            managed: None,
             provider_id: fixture.private.provider_id.clone(),
             session: serde_json::to_value(&fixture.private.session).unwrap(),
             repository_key: fixture.private.master.0,
@@ -3667,6 +3670,7 @@ mod tests {
         let tracking = current_tracking_scope(&software).unwrap();
         fixture.private = Arc::new(
             PrivateAccess::from_access(&ProviderAccess {
+                managed: None,
                 provider_id: provider.clone(),
                 session: serde_json::to_value(&fixture.private.session).unwrap(),
                 repository_key: fixture.private.master.0,

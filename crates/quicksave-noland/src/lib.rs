@@ -14,6 +14,8 @@ mod file_pages;
 pub use drive_folder::ProviderRootCreationFailure;
 #[cfg(any(unix, windows))]
 mod index_admission_control;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+mod managed_r2;
 #[cfg(unix)]
 mod native;
 pub mod operation_control;

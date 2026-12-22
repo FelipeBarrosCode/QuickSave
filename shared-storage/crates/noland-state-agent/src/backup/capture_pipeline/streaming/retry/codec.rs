@@ -15,9 +15,9 @@ pub(super) struct SealPlan {
     pub root: noland_cas::native::PrivateRoot,
     pub bytes: u64,
     pub allocation: u64,
-    // Sorted by hash, as in earlier v4. One journal pin per unique local object
+    // Ordered by authenticated file and offset. One pin per unique local object
     // stays alive until this specific result is durably accepted or abandoned.
-    pub inputs: BTreeMap<String, (rs::ReplayRef, files::Artifact)>,
+    pub inputs: Vec<(String, (rs::ReplayRef, files::Artifact))>,
 }
 
 pub(super) struct Sealed {
@@ -91,7 +91,12 @@ fn check_stop(stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn seal(plan: SealPlan, master: &MasterKey, stop: &AtomicBool) -> Result<Sealed> {
+fn seal(
+    plan: SealPlan,
+    master: &MasterKey,
+    stop: &AtomicBool,
+    counters: &Counters,
+) -> Result<Sealed> {
     let sources = plan
         .inputs
         .iter()
@@ -106,14 +111,25 @@ fn seal(plan: SealPlan, master: &MasterKey, stop: &AtomicBool) -> Result<Sealed>
         .collect::<Result<Vec<_>>>()?;
     // The existing codec authenticates each payload as it reads it. Its stop
     // predicate can produce a partial pack; never accept such a result.
-    let mut packs = pack_chunk_files_with_limits(
+    let mut stats = noland_pack::CodecStats::default();
+    let mut packs = noland_pack::pack_sources(
         plan.root.path(),
         master,
         sources,
         |_| stop.load(Ordering::Acquire),
         plan.bytes,
         plan.bytes,
+        &mut stats,
     )?;
+    counters
+        .compression_us
+        .fetch_add(stats.compression.as_micros() as u64, Ordering::Relaxed);
+    counters
+        .saved_bytes
+        .fetch_add(stats.saved, Ordering::Relaxed);
+    counters
+        .verified_bytes
+        .fetch_add(stats.verified_bytes, Ordering::Relaxed);
     let mut unpublished = packs
         .iter()
         .map(|pack| UnacceptedPack::new(&plan, pack))
@@ -259,7 +275,7 @@ impl Codecs {
                 if let Some(hook) = hook {
                     hook(id, &stop)?;
                 }
-                seal(plan, &key, &stop)
+                seal(plan, &key, &stop, &live.counters)
             }))
             .unwrap_or_else(|_| Err(bad("codec task panicked")));
             let _ = send.blocking_send((id, result));

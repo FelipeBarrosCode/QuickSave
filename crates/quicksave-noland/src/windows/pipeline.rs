@@ -953,6 +953,11 @@ async fn upload_exact<T: SharedStorageProvider>(
                     if waiting.is_some() && !eof {
                         governor.remaining_readers(codecs.queue.remaining_readers());
                     }
+                    if std::time::Instant::now() >= governor.deadline() {
+                        governor.provider_capacity(
+                            provider.upload_feedback().map_or(limits.slots, |p| p.slots),
+                        );
+                    }
                     let [_, lookahead, seals, transfers] = governor.sample_work(
                         &capture_io.admission,
                         std::time::Instant::now(),

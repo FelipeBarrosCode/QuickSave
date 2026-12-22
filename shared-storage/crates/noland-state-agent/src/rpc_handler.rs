@@ -38,6 +38,81 @@ const MAX_DIAGNOSTIC_OPERATION_LIMIT: usize = 1_000;
 
 pub struct AgentRpc(pub Arc<StateAgent>);
 
+/// Not serializable or constructible by the RPC caller. Only a queued native
+/// worker may lend its live operation, repository and publication checks.
+pub struct NativeExecution {
+    agent: Arc<StateAgent>,
+    operation: Uuid,
+    backup: bool,
+    profile: String,
+    instance: Uuid,
+    owner: String,
+}
+impl NativeExecution {
+    pub fn scope(&self) -> (Uuid, bool, &str, Uuid, &str) {
+        (
+            self.operation,
+            self.backup,
+            &self.profile,
+            self.instance,
+            &self.owner,
+        )
+    }
+    pub fn matches_key(&self, key: &[u8; 32]) -> bool {
+        blake3::keyed_hash(key, self.instance.to_string().as_bytes())
+            .to_hex()
+            .as_str()
+            == self.owner
+    }
+    pub fn check(&self, visibility: bool) -> Result<()> {
+        let id = self.operation;
+        if !self.agent.operations.is_running(id) || self.agent.operations.cancel_requested(id) {
+            return Err(StateError::Conflict(
+                "native transfer is no longer active".into(),
+            ));
+        }
+        if self.backup {
+            if !self.agent.native_has_publication_guard(id)
+                || !crate::native_capture::is_installed(&self.agent, id)
+            {
+                return Err(StateError::Conflict(
+                    "native backup approval missing".into(),
+                ));
+            }
+            if visibility {
+                self.agent.native_check_publication_guard(id)?;
+            }
+        } else {
+            self.agent.native_restore_control(id)?.check_gate()?;
+        }
+        Ok(())
+    }
+}
+struct NativeTransfer<P> {
+    session: EphemeralRcloneSession,
+    master: MasterKey,
+    open: Box<dyn FnOnce(NativeExecution) -> Result<P> + Send + Sync>,
+}
+impl<P: SharedStorageProvider> NativeTransfer<P> {
+    fn provider(self, agent: &Arc<StateAgent>, operation: Uuid, backup: bool) -> Result<P> {
+        let (instance, owner) = crate::repository::execution_owner(agent, &self.master)?;
+        let proof = NativeExecution {
+            agent: agent.clone(),
+            operation,
+            backup,
+            profile: self.session.root.clone(),
+            instance,
+            owner,
+        };
+        proof.check(false)?;
+        let provider = (self.open)(proof)?;
+        if provider.server_admission().is_none() {
+            return Err(StateError::Invalid("server admission required".into()));
+        }
+        Ok(provider)
+    }
+}
+
 #[async_trait]
 impl RpcHandler for AgentRpc {
     async fn handle(&self, request: &RpcRequest) -> Result<serde_json::Value> {
@@ -54,6 +129,89 @@ impl AgentRpc {
     /// Inner dispatch already owns its execution budget. In particular, a retry
     /// must not acquire another standard-lane permit for its nested submission.
     async fn dispatch(&self, request: &RpcRequest) -> Result<serde_json::Value> {
+        self.dispatch_inner::<RcloneStorage>(request, None).await
+    }
+
+    /// In-process only; no credentials, provider selector or factory on the wire.
+    #[cfg(all(target_os = "macos", debug_assertions, feature = "native-host"))]
+    pub async fn submit_native<P: SharedStorageProvider + 'static>(
+        &self,
+        request: RpcRequest,
+        profile: String,
+        master: MasterKey,
+        open: impl FnOnce(NativeExecution) -> Result<P> + Send + Sync + 'static,
+    ) -> Result<serde_json::Value> {
+        let agent = self.0.clone();
+        let params = &request.params;
+        let id = Uuid::parse_str(&req_str(params, "client_operation_id")?)
+            .map_err(|_| StateError::Invalid("native operation required".into()))?;
+        let app = req_str(params, "app_id")?;
+        let invalid = || StateError::Invalid("invalid managed native submission".into());
+        if !agent.config.native_host
+            || id.is_nil()
+            || matches!(app.as_str(), "" | "*" | "_all")
+            || !profile.strip_prefix("faststore-").is_some_and(|s| {
+                s.len() == 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            })
+            || params.get("session").is_some()
+            || params.get("master_key_hex").is_some()
+            || params.get("_retry_operation_id").is_some()
+        {
+            return Err(invalid());
+        }
+        let selection = crate::native_host::NativeSelection::parse(&params["native_selection"])?;
+        match request.method.as_str() {
+            "StartBackup"
+                if selection.capture_scope.is_some()
+                    && crate::native_capture::is_installed(&agent, id)
+                    && agent.native_has_publication_guard(id) =>
+            {
+                ()
+            }
+            "StartRestore" if params["mode"] == "complete_application" => {
+                let control = agent.native_restore_control(id)?;
+                control.check_gate()?;
+                let preview = control.preview();
+                if preview.app_id.as_str() != app
+                    || params["bundle_id"] != preview.bundle_id.to_string()
+                    || preview.conflict_mode != noland_restore::NativeConflictMode::CreateOnly
+                    || selection.destination.as_ref() != Some(&preview.destination)
+                {
+                    return Err(invalid());
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        // Identity and tuning only. Invalid as rclone input, never serialized.
+        let session = EphemeralRcloneSession {
+            operation_id: id.to_string(),
+            provider: "cloudflare_r2".into(),
+            backend_type: "native-managed".into(),
+            remote_name: "managed".into(),
+            root: profile,
+            config_ini: String::new(),
+            expires_at_unix: 0,
+            upload_concurrency: None,
+        };
+        let transfer = NativeTransfer {
+            session,
+            master,
+            open: Box::new(open),
+        };
+        let owned = request.clone();
+        execution::execute(&request, move || async move {
+            AgentRpc(agent).dispatch_inner(&owned, Some(transfer)).await
+        })
+        .await
+    }
+
+    async fn dispatch_inner<P: SharedStorageProvider + 'static>(
+        &self,
+        request: &RpcRequest,
+        native: Option<NativeTransfer<P>>,
+    ) -> Result<serde_json::Value> {
         let agent = &self.0;
         match request.method.as_str() {
             "PrepareDeletion" => deletion::prepare(agent, &request.params).await,
@@ -237,8 +395,13 @@ impl AgentRpc {
                 } else {
                     BackupPerformanceMode::Automatic
                 };
-                let session = parse_session(&request.params)?;
-                let master = master_from_params(&request.params, agent)?;
+                let (session, master) = match &native {
+                    Some(t) => (t.session.clone(), t.master.clone()),
+                    None => (
+                        parse_session(&request.params)?,
+                        master_from_params(&request.params, agent)?,
+                    ),
+                };
                 let app_id = if app_id_raw == "*" || app_id_raw == "_all" {
                     None
                 } else {
@@ -277,7 +440,9 @@ impl AgentRpc {
                     backup_details(detail, op_id, binding, agent.operations.parent_of(op_id)),
                     retry_operation_id.is_some(),
                 )?;
-                remember_retry_request(agent, op_id, "StartBackup", &request.params)?;
+                if native.is_none() {
+                    remember_retry_request(agent, op_id, "StartBackup", &request.params)?;
+                }
 
                 let all_apps = app_id.is_none();
                 let task_agent = Arc::clone(agent);
@@ -292,7 +457,26 @@ impl AgentRpc {
                         // The library selects/validates authenticated prepared
                         // revisions before fresh discovery and observer preflight.
                         // A later live registration/gap cannot veto frozen work.
-                        let result = if all_apps {
+                        let result = if let Some(transfer) = native {
+                            async {
+                                let provider = transfer.provider(&task_agent, op_id, true)?;
+                                let manifest = crate::backup::run_native_backup_with_provider(
+                                    &task_agent,
+                                    app_id.as_ref().expect("validated single app"),
+                                    mode,
+                                    performance,
+                                    &session,
+                                    &master,
+                                    op_id,
+                                    &provider,
+                                )
+                                .await?;
+                                drop(provider);
+                                task_agent.native_complete_backup_after_session(op_id)?;
+                                Ok((1, vec![manifest.bundle_id]))
+                            }
+                            .await
+                        } else if all_apps {
                             crate::backup::run_backup_all_with_session_performance(
                                 &task_agent,
                                 mode,
@@ -584,8 +768,13 @@ impl AgentRpc {
                     "custom" => RestoreMode::Custom,
                     _ => RestoreMode::PersonalState,
                 };
-                let session = parse_session(&request.params)?;
-                let master = master_from_params(&request.params, agent)?;
+                let (session, master) = match &native {
+                    Some(t) => (t.session.clone(), t.master.clone()),
+                    None => (
+                        parse_session(&request.params)?,
+                        master_from_params(&request.params, agent)?,
+                    ),
+                };
                 let retry_operation_id = internal_retry_operation_id(&request.params)?;
                 let mut detail = json!({
                     "app_id": app_id.0.clone(),
@@ -626,7 +815,9 @@ impl AgentRpc {
                     submission::bind_details(detail, operation_id, binding),
                     retry_operation_id.is_some(),
                 )?;
-                remember_retry_request(agent, operation_id, "StartRestore", &request.params)?;
+                if native.is_none() {
+                    remember_retry_request(agent, operation_id, "StartRestore", &request.params)?;
+                }
 
                 let task_agent = Arc::clone(agent);
                 let cancelled_agent = Arc::clone(agent);
@@ -637,17 +828,37 @@ impl AgentRpc {
                     operation_id,
                     OperationLane::Transfer,
                     async move {
-                        if let Err(error) = crate::restore::run_restore_with_session(
-                            &task_agent,
-                            &app_id,
-                            bundle_id,
-                            mode,
-                            &session,
-                            &master,
-                            operation_id,
-                        )
-                        .await
-                        {
+                        let result = if let Some(transfer) = native {
+                            async {
+                                let provider =
+                                    transfer.provider(&task_agent, operation_id, false)?;
+                                crate::restore::run_native_restore_with_provider(
+                                    &task_agent,
+                                    &app_id,
+                                    bundle_id,
+                                    &session,
+                                    &master,
+                                    operation_id,
+                                    &provider,
+                                )
+                                .await?;
+                                drop(provider);
+                                task_agent.native_complete_restore_after_session(operation_id)
+                            }
+                            .await
+                        } else {
+                            crate::restore::run_restore_with_session(
+                                &task_agent,
+                                &app_id,
+                                bundle_id,
+                                mode,
+                                &session,
+                                &master,
+                                operation_id,
+                            )
+                            .await
+                        };
+                        if let Err(error) = result {
                             mark_operation_failed(
                                 &task_agent,
                                 operation_id,

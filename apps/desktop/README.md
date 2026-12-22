@@ -60,10 +60,17 @@ for filesystem identities, confinement, provider verification and all safety.
   Credential fields are private, transient, cleared when submitting, and never
   stored by the frontend. OAuth is a native action; tokens/keys never return to JS.
 - **Import token** uses `import_connection_token {token,passphrase}` to add
-  read-only profiles. FastStore sign-in is separate. Binding a FastStore key
+  read-only profiles. FastStore sign-in is separate. Binding an imported FastStore key
   requires its own approval for `use_faststore_key {providerId,sourceProviderId}`.
   Only a non-disconnected, non-FastStore token profile can supply the key.
   Legacy No Land profiles remain visible but are not key sources.
+- On macOS debug staging, `managed_key_setup` accepts only the provider ID and
+  enrollment/recovery mode. Sign in again for recent primary authentication.
+  Confirm the exact account and newly provisioned empty location with no other
+  writers before first setup. Save the QS2 code offline and re-enter it in
+  AppKit, never in the webview. After an uncertain result keep the code and
+  try recovery, not another creation. Recovery requires the original code;
+  neither path enables uploads. Signed device Keychain access is required.
 - Previously verified connections marked `verifyOnUse` count as connected until
   native health reports otherwise. New imports need **Check connection** before
   restore, then a separate **Enable uploads** (`authorize_provider_writes`)
@@ -151,16 +158,16 @@ for filesystem identities, confinement, provider verification and all safety.
   an original `operationId`, and controls require actual `canRecover`/`canRetry`
   flags. Historical bundle IDs and optional `sourceBundleId`/`sourceAppId` are
   preserved, not collapsed into a latest-only row.
-- Activity uses actual native metrics only. Two-second polls are serial and stop
-  after 600 requests or three consecutive failures, with explicit resumption.
-  App-tracking polls are similarly bounded, serial, and stop on native completion.
+- Activity and batch uploads use serial two-second status checks with no request
+  cap while work is active. Three consecutive failures pause checks until resumed.
+  App-tracking checks slow down during long scans and stop on native completion.
   Pausing UI checks never claims that native work stopped.
 - Batch status uses `batch_status {planSetId}` after a native accepted
   `operationId`, or a native Activity `planSetId` for restart reattachment. Its
   actual response is an Activity envelope with `operationId`, `planSetId`,
   capability flags and nullable `batch` containing `softwareCount`, `jobCount`,
   per-state counts, phase/unit `progress`, and `closeBlocked`. Initial null totals
-  are unknown, not zero. Checks are finite/serial, stop only after native drain,
+  are unknown, not zero. Checks continue until native workers drain
   and never query remote catalogs or rebuild selections. Cancel/retry require
   explicit clicks and send the original native-returned `operationId`.
   Local `recover_restore` rollback reports are not converted into completed

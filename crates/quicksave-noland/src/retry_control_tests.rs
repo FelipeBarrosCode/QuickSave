@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[test]
 fn drive_oauth_refresh_changes_legacy_retry_identity_without_changing_key() -> Result<()> {
     let access = |token: &str, expiry: i64| quicksave_state::ProviderAccess {
+        managed: None,
         provider_id: "synthetic-drive".into(),
         repository_key: [7; 32],
         read_only: false,
@@ -79,6 +80,18 @@ impl NativeRetryLease for Lease {
     }
 }
 struct Approval(Arc<Lease>);
+
+pub(crate) fn rclone_fixture_engine(engine: NativeEngine, data: &std::path::Path) -> Result<NativeEngine> {
+    let store = WorkspaceStore::open_with_vault(data, Arc::new(MemoryVault::default()))?;
+    store.operation_mac(b"isolated rclone fixture")?;
+    engine.with_workspace(store)?.with_retry_storage_authority(Arc::new(Approval(Arc::new(Lease {
+        restart_only: false,
+        allowed: AtomicBool::new(true),
+        revision: 1,
+        pack_target: noland_state_core::constants::PACK_TARGET,
+    }))))
+}
+
 impl NativeRetryApproval for Approval {
     fn approve(&self, scope: &RetryScope) -> Result<Arc<dyn NativeRetryLease>> {
         ensure!(
@@ -721,6 +734,7 @@ async fn retry_authority_native_engine_installs_device_owner_only_with_explicit_
         software_instance_id: Some("synthetic-instance".into()),
     };
     let private = PrivateAccess::from_access(&quicksave_state::ProviderAccess {
+        managed: None,
         provider_id: "synthetic-local".into(),
         repository_key: [0x71; 32],
         read_only: false,

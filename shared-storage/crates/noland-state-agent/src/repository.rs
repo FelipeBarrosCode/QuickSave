@@ -170,6 +170,11 @@ fn identity(agent: &StateAgent, master: &MasterKey) -> Result<Owner> {
     })
 }
 
+pub(crate) fn execution_owner(agent: &StateAgent, master: &MasterKey) -> Result<(Uuid, String)> {
+    let owner = identity(agent, master)?;
+    Ok((owner.instance_id, owner.hash))
+}
+
 pub(crate) fn owner(agent: &StateAgent, master: &MasterKey) -> Result<String> {
     Ok(identity(agent, master)?.hash)
 }
@@ -233,7 +238,13 @@ pub(crate) async fn acquire_scoped<'a>(
     // Both inventories are read-only. Retain the original recovery order:
     // no candidate is published until all owned stale claims are cleared.
     let (activities, candidate) = tokio::join!(
-        noland_storage::repository_activities(provider, master),
+        async {
+            if provider.server_admission().is_some() {
+                Ok(Vec::new())
+            } else {
+                noland_storage::repository_activities(provider, master).await
+            }
+        },
         RepositoryGuard::prepare_for_instance(
             provider,
             master,
@@ -307,7 +318,7 @@ pub(crate) async fn acquire_scoped<'a>(
             // Admission can reject us after publishing and then removing its
             // candidate claim. Confirm absence rather than falsely reporting a
             // clean rejection when that one cleanup delete was uncertain.
-            if noland_storage::repository_activities(provider, master)
+            if provider.server_admission().is_none() && noland_storage::repository_activities(provider, master)
                 .await
                 .is_ok_and(|activities| {
                     !activities.iter().any(|activity| {

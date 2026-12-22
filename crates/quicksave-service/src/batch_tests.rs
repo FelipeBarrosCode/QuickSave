@@ -39,6 +39,7 @@ impl ServiceStore for FixtureStore {
         );
         self.provider_accesses.fetch_add(1, Ordering::SeqCst);
         Ok(ProviderAccess {
+            managed: None,
             provider_id: id.into(),
             session: json!({"fixture":true}),
             repository_key: [19; 32],

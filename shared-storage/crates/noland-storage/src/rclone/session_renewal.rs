@@ -55,7 +55,7 @@ pub fn native_r2_same_scope(
     first: &EphemeralRcloneSession,
     second: &EphemeralRcloneSession,
 ) -> Result<bool> {
-    if first.provider != "cloudflare_r2"
+    if !matches!(first.provider.as_str(), "cloudflare_r2" | "faststore")
         || second.provider != first.provider
         || first.backend_type != "s3"
         || second.backend_type != first.backend_type
@@ -178,7 +178,8 @@ fn registry() -> &'static Mutex<HashMap<String, Arc<Binding>>> {
 }
 
 pub(crate) fn for_session(session: &EphemeralRcloneSession) -> Result<Option<Arc<Binding>>> {
-    if ProviderKind::parse(&session.provider) != Some(ProviderKind::CloudflareR2) {
+    let kind = ProviderKind::parse(&session.provider);
+    if !matches!(kind, Some(ProviderKind::CloudflareR2 | ProviderKind::FastStore)) {
         return Ok(None);
     }
     let binding = registry()
@@ -194,7 +195,7 @@ pub(crate) fn for_session(session: &EphemeralRcloneSession) -> Result<Option<Arc
         {
             Ok(Some(binding))
         }
-        None if session.expires_at_unix == 0 => Ok(None),
+        None if kind == Some(ProviderKind::CloudflareR2) && session.expires_at_unix == 0 => Ok(None),
         _ => Err(rejected()),
     }
 }
@@ -242,15 +243,14 @@ fn register_native_r2_renewal_at(
     now: i64,
 ) -> Result<NativeR2RenewalRegistration> {
     validate_session_document(session)?;
-    if session.provider != "cloudflare_r2"
+    let kind = ProviderKind::parse(&session.provider).ok_or_else(rejected)?;
+    if !matches!(session.provider.as_str(), "cloudflare_r2" | "faststore")
         || session.backend_type != "s3"
         || session.expires_at_unix <= now
         || session.expires_at_unix > now + MAX_LIFETIME
         || session.root.is_empty()
         || session.upload_concurrency.is_some_and(|n| {
-            n == 0
-                || n > ProviderCapabilities::for_provider(ProviderKind::CloudflareR2)
-                    .max_upload_concurrency
+            n == 0 || n > ProviderCapabilities::for_provider(kind).max_upload_concurrency
         })
     {
         return Err(rejected());
@@ -297,6 +297,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn faststore_requires_registration_and_preserves_provider_on_rotation() {
+        let mut initial = session();
+        initial.provider = "faststore".into();
+        let mut next = renewed(&initial);
+        validate_renewal(&initial, &next).unwrap();
+        next.provider = "cloudflare_r2".into();
+        assert!(validate_renewal(&initial, &next).is_err());
+        initial.expires_at_unix = 0;
+        assert!(for_session(&initial).is_err());
+    }
+
     fn renewed(original: &EphemeralRcloneSession) -> EphemeralRcloneSession {
         let mut next = original.clone();
         next.expires_at_unix += 120;
@@ -319,7 +331,7 @@ mod tests {
         let (config, guard) = write_guarded_ephemeral_session(&root.join("run"), session).unwrap();
         let storage = RcloneStorage::try_from_session(session, &config)
             .unwrap()
-            .with_reused_upload_reads()
+            .with_upload_session()
             .with_reused_pack_reads(&config);
         (config, storage, guard)
     }
@@ -401,8 +413,15 @@ mod tests {
 
     #[tokio::test]
     async fn renewal_updates_live_executions_without_recreating_released_sessions() {
+        for provider in ["cloudflare_r2", "faststore"] {
+            check_live_renewal(provider).await;
+        }
+    }
+
+    async fn check_live_renewal(provider: &str) {
         let root = tempfile::tempdir().unwrap();
-        let original = session();
+        let mut original = session();
+        original.provider = provider.into();
         let next = renewed(&original);
         let calls = Arc::new(AtomicU64::new(0));
         let seen = calls.clone();
@@ -418,7 +437,7 @@ mod tests {
         let (first, a, first_guard) = execution(root.path(), &original);
         let (second, b, second_guard) = execution(root.path(), &original);
         #[cfg(unix)]
-        assert!(a.pack_reader.is_none() && a.upload_reader.lock().unwrap().is_none());
+        assert!(a.pack_reader.is_none() && a.persistent.is_some());
         let prior = a.begin_native_attempt().await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         due(&registration);

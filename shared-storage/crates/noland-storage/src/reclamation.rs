@@ -65,6 +65,7 @@ impl FullDeletionPlan {
         if self.targets.is_empty()
             || self.targets.len() > LIMIT_BUNDLES
             || self.packs.len() > LIMIT_PACKS
+            || self.requested_count == 0
             || self.requested_count > self.targets.len()
         {
             return Err(StateError::Integrity(
@@ -247,6 +248,41 @@ async fn inventory_for(
             }
         }
     }
+    // A partial upload or interrupted unlink can legitimately lack a marker.
+    // Check only orphaned document paths: a hidden live marker would otherwise
+    // conceal an uncatalogued owner on both preview and retry.
+    let mut orphaned = BTreeSet::new();
+    for key in sizes.keys() {
+        let Some((prefix, "manifest.enc" | "index.enc")) = key.rsplit_once('/') else {
+            continue;
+        };
+        let marker = format!("{prefix}/COMMITTED");
+        if !sizes.contains_key(&marker) {
+            crate::deletion::validate_deletable_key(&RemoteKey::new(&marker))?;
+            orphaned.insert(marker);
+            if orphaned.len() > LIMIT_BUNDLES {
+                return Err(StateError::Integrity("too many orphan bundle paths".into()));
+            }
+        }
+    }
+    let parallel = provider
+        .transfer_tuning()
+        .max_parallel_downloads
+        .clamp(1, 8);
+    execution::bounded(
+        orphaned,
+        parallel,
+        |marker| async move {
+            if provider.stat(&RemoteKey::new(marker)).await?.is_some() {
+                return Err(StateError::Integrity(
+                    "commit marker omitted from listing".into(),
+                ));
+            }
+            Ok(())
+        },
+        |()| Ok(()),
+    )
+    .await?;
     let mut output = Vec::new();
     let mut total_references = 0usize;
     let mut candidates = Vec::new();
@@ -266,15 +302,16 @@ async fn inventory_for(
                 "noncanonical committed bundle key".into(),
             ));
         }
+        if !sizes.contains_key(&format!("{prefix}/manifest.enc")) {
+            return Err(StateError::Integrity(
+                "committed manifest missing from listing".into(),
+            ));
+        }
         candidates.push((id, prefix, entry.key));
     }
     // Give single-request receipt and marker phases the full read window.
     // Paired document reads use half as many workers. Keep at most 32 MiB
     // speculative ciphertext and decode one pair at a time.
-    let parallel = provider
-        .transfer_tuning()
-        .max_parallel_downloads
-        .clamp(1, 8);
     let small_limit = (32 * 1024 * 1024 / (2 * parallel as u64)).min(4 * 1024 * 1024);
     let sizes = &sizes;
     tracing::debug!(
@@ -328,6 +365,13 @@ async fn inventory_for(
                 let read_manifest = download_metadata(provider, &manifest_key, limit);
                 let read_index = async {
                     if !sizes.contains_key(index_key.as_str()) {
+                        // Legacy empty bundles may lack an index. An omitted live index
+                        // can hide shared references even when the manifest is empty.
+                        if provider.stat(&index_key).await?.is_some() {
+                            return Err(StateError::Integrity(
+                                "pack index omitted from listing".into(),
+                            ));
+                        }
                         return Ok(None);
                     }
                     download_metadata(provider, &index_key, limit)

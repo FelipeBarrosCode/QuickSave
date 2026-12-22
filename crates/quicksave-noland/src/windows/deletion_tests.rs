@@ -244,6 +244,7 @@ async fn unguarded_or_revoked_deletion_cannot_consume_preview_discover_helper_or
     });
     let selection = json!({"previewId":id,"acknowledgeDependencies":true});
     let public_access = || ProviderAccess {
+        managed: None,
         provider_id: native.provider.clone(),
         read_only: false,
         repository_key: native.master.0,

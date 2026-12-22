@@ -35,6 +35,7 @@ beforeEach(() => {
   vi.mocked(invoke).mockImplementation(async (command, args) => {
     calls.push({ command, args: structuredClone(args ?? {}) as Record<string, unknown> })
     if (command === 'workspace_prepare') { action = String(record(args)?.action); return { ticketId: `ticket-${action}` } }
+    if (command === 'managed_key_setup') return executeResult ?? nativeDashboard
     if (command === 'workspace_execute') {
       if (action === 'preview_delete') return preview
       if (action === 'preview_restore') return nativeRestorePreview
@@ -192,6 +193,28 @@ describe('provider sheet and native privacy', () => {
       ? [...providerTypes, schema] : original(command, args))
   }
 
+  it.each([
+    ['Recover with saved code', 'recover_faststore'],
+    ['Set up new empty repository', 'enroll_faststore'],
+  ])('delegates %s to native without webview code entry', async (label, mode) => {
+    withFastStore()
+    nativeDashboard.providers = [{ ...provider, ...fastStore, status: 'error', readOnly: true,
+      faststoreKeyBound: false, managedKeySetup: true }]
+    const sheet = within(await providers())
+    const chooser = sheet.getByText('Choose a FastStore backup key')
+    fireEvent.click(chooser)
+    expect(chooser.parentElement?.querySelector('input,textarea')).toBeNull()
+    expect(sheet.queryByRole('button', { name: 'Enable uploads' })).toBeNull()
+    executeResult = { ...nativeDashboard, providers: [{ ...provider, ...fastStore, status: 'connected',
+      readOnly: true, faststoreKeyBound: false, managedKeySetup: false }] }
+    await act(async () => { fireEvent.click(sheet.getByRole('button', { name: label })) })
+    expect(sheet.queryByText('Choose a FastStore backup key')).toBeNull()
+    expect(sheet.queryByRole('button', { name: 'Enable uploads' })).toBeNull()
+    expect(calls.filter(call => call.command === 'managed_key_setup').map(call => call.args))
+      .toEqual([{ providerId: provider.id, mode }])
+    expect(preparations()).toHaveLength(0)
+  })
+
   it.each(['error', 'connecting'] as const)('offers key selection for unbound %s FastStore without a recovery flag', async status => {
     withFastStore()
     nativeDashboard.providers = [{ ...provider, ...fastStore, status, faststoreKeyBound: false,
@@ -212,7 +235,7 @@ describe('provider sheet and native privacy', () => {
     const sheet = within(await providers())
     expect(sheet.queryByText('Choose a FastStore backup key')).toBeNull()
   })
-  it('binds only the selected token profile after approval and requires a separate upload grant', async () => {
+  it('binds only the selected token profile after approval without offering unsupported uploads', async () => {
     withFastStore()
     const source = { ...provider, id: 'saved', name: 'Imported', origin: 'token' as const, readOnly: true }
     nativeDashboard.providers = [{ ...provider, ...fastStore, status: 'error', repositoryRecoveryRequired: true },
@@ -228,8 +251,7 @@ describe('provider sheet and native privacy', () => {
     expect(sheet.queryByText('Choose a FastStore backup key')).toBeNull()
     expect(preparations().map(call => call.args)).toEqual([{ action: 'use_faststore_key', params: { providerId: provider.id, sourceProviderId: 'saved' } }])
     expect(calls.filter(call => call.command === 'workspace_execute').map(call => call.args)).toEqual([{ ticketId: 'ticket-use_faststore_key' }])
-    fireEvent.click(within(sheet.getByTitle(fastStore.name).closest('li')!).getByRole('button', { name: 'Enable uploads' }))
-    await waitFor(() => expect(preparations()[1]?.args).toEqual({ action: 'authorize_provider_writes', params: { providerId: provider.id } }))
+    expect(within(sheet.getByTitle(fastStore.name).closest('li')!).queryByRole('button', { name: 'Enable uploads' })).toBeNull()
   })
   it('does not infer FastStore sign-in from a saved connection without the native capability', async () => {
     nativeDashboard.providers = [{ ...provider, ...fastStore }]
@@ -251,7 +273,32 @@ describe('provider sheet and native privacy', () => {
       expect(sheet.getByLabelText<HTMLInputElement>('Secret key').type).toBe('password')
       expect(preparations()).toHaveLength(0)
     })
-  it('signs in through native Activity with no fields and makes connected FastStore available for restore', async () => {
+  it('offers FastStore restore and deletion review with native execution and write consent', async () => {
+    nativeDashboard.providers = [{ ...provider, kind: 'faststore', readOnly: false, faststoreKeyBound: true, managedExecution: true }]
+    await restore()
+    expect(screen.queryByLabelText('Restore mode')).toBeNull()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Delete cloud backup' }).disabled).toBe(false)
+    vi.mocked(open).mockResolvedValueOnce(paths.destination)
+    fireEvent.click(screen.getByRole('button', { name: 'Choose restore folder' }))
+    const review = within(await screen.findByRole('dialog', { name: 'Review restore' }))
+    expect(review.getByRole('button', { name: 'Restore files' })).toBeTruthy()
+    expect(preparations().map(call => call.args.action)).toEqual(['preview_restore'])
+    expect(preparations()[0].args.params).toMatchObject({ mode: 'create_new' })
+  })
+  it('keeps FastStore create-only and preview-only even with saved write consent', async () => {
+    nativeDashboard.providers = [{ ...provider, kind: 'faststore', readOnly: false }]
+    await restore()
+    expect(screen.queryByLabelText('Restore mode')).toBeNull()
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Delete cloud backup' }).disabled).toBe(true)
+    vi.mocked(open).mockResolvedValueOnce(paths.destination)
+    fireEvent.click(screen.getByRole('button', { name: 'Choose folder for preview' }))
+    const review = within(await screen.findByRole('dialog', { name: 'Review restore' }))
+    expect(review.getByText(/FastStore preview only/)).toBeTruthy()
+    expect(review.queryByRole('button', { name: 'Restore files' })).toBeNull()
+    expect(preparations().map(call => call.args.action)).toEqual(['preview_restore'])
+    expect(preparations()[0].args.params).toMatchObject({ mode: 'create_new' })
+  })
+  it('signs in through native Activity with no fields and makes connected FastStore available for browsing', async () => {
     nativeDashboard.providers = []
     nativeDashboard.summary.connectedProviders = 0
     withFastStore()

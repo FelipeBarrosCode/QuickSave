@@ -1,14 +1,30 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::Arc;
 use quicksave_control::runtime::AppState;
+use std::sync::Arc;
 use tauri::Manager;
 
 mod workspace;
+use workspace::managed_key_setup;
 use workspace::{workspace_execute, workspace_prepare, workspace_query, WorkspaceHost};
 
-fn main() {
+fn main() -> anyhow::Result<()> {
+    if let Some(value) = std::env::var_os("QUICKSAVE_DEV_MAC_FASTSTORE_STAGING") {
+        anyhow::ensure!(
+            value == "1" || value == "persistent",
+            "Expected QUICKSAVE_DEV_MAC_FASTSTORE_STAGING=1 or persistent"
+        );
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+        quicksave_state::MacStagingProfile::install()?;
+        #[cfg(not(all(target_os = "macos", debug_assertions, feature = "faststore-staging")))]
+        anyhow::bail!("Requires a macOS debug build with faststore-staging");
+    }
+    run();
+    Ok(())
+}
+
+fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Arc::new(AppState::new()))
@@ -28,7 +44,11 @@ fn main() {
                     window.set_title(title)?;
                 }
             }
-            if quicksave_state::fresh_mac_workspace() {
+            if quicksave_state::mac_staging_profile().is_some() {
+                app.get_webview_window("main")
+                    .ok_or("Missing staging window")?
+                    .set_title("QuickSave — FastStore staging")?;
+            } else if quicksave_state::fresh_mac_workspace() {
                 if let Some(window) = app.get_webview_window("main") {
                     window.set_title("QuickSave — Local workspace")?;
                 }
@@ -36,6 +56,7 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            managed_key_setup,
             workspace_query,
             workspace_prepare,
             workspace_execute

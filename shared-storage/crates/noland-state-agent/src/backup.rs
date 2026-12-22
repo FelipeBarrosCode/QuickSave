@@ -2469,14 +2469,7 @@ async fn run_backup_inner(
     let mut small_chunks = Vec::new();
     let mut regular_chunks = Vec::new();
     let mut ordered_files = manifest.files.iter().collect::<Vec<_>>();
-    ordered_files.sort_by(|left, right| {
-        noland_restore::restore_priority(left)
-            .cmp(&noland_restore::restore_priority(right))
-            .then_with(|| {
-                (&left.logical_root, &left.relative_path)
-                    .cmp(&(&right.logical_root, &right.relative_path))
-            })
-    });
+    ordered_files.sort_unstable_by(|left, right| packing::file_order(left, right));
     for file in ordered_files {
         for chunk in &file.chunks {
             if let Some(path) = new_chunk_paths.remove(&chunk.hash) {
@@ -4334,13 +4327,23 @@ pub(crate) fn remember_remote_pack_index(
     // Compare the current DB contents, so a fresh/reset/partially evicted cache
     // is seeded even when an authenticated parent file is still on disk.
     let mut digest = None;
-    let mut entries = Vec::with_capacity(512);
+    // A cold repository has no receipts to authenticate. Keep read windows
+    // small, but amortize transaction barriers over several windows.
+    let populated = agent
+        .db
+        .has_remote_content(&storage_id, ContentObjectKind::Chunk)?;
+    const WRITE_BATCH: usize = 2048;
+    let mut entries = Vec::with_capacity(index.len().min(WRITE_BATCH));
     for batch in index.chunks(512) {
-        let hashes = batch
-            .iter()
-            .map(|entry| entry.chunk_hash.as_str())
-            .collect::<Vec<_>>();
-        let existing = scoped_index::read_entries(&agent.db, &storage_id, master, now, &hashes)?;
+        let existing = if populated {
+            let hashes = batch
+                .iter()
+                .map(|entry| entry.chunk_hash.as_str())
+                .collect::<Vec<_>>();
+            scoped_index::read_entries(&agent.db, &storage_id, master, now, &hashes)?
+        } else {
+            HashMap::new()
+        };
         for entry in batch {
             if existing.get(&entry.chunk_hash).is_some_and(|cached| {
                 cached.pack_id == entry.pack_id
@@ -4371,7 +4374,7 @@ pub(crate) fn remember_remote_pack_index(
                 observed_at: now,
                 expires_at: None,
             });
-            if entries.len() == 512 {
+            if entries.len() == WRITE_BATCH {
                 agent.db.ingest_remote_content_entries(&entries)?;
                 entries.clear();
             }
@@ -4887,12 +4890,7 @@ fn upload_storage(
 ) -> Result<RcloneStorage> {
     let storage =
         RcloneStorage::try_from_session(session, config_path)?.with_transfer_tuning(tuning);
-    Ok(match storage.provider_kind() {
-        ProviderKind::GoogleDrive | ProviderKind::CloudflareR2 => {
-            storage.with_reused_upload_reads()
-        }
-        _ => storage,
-    })
+    Ok(storage.with_upload_session())
 }
 
 pub async fn run_backup_all_with_session(

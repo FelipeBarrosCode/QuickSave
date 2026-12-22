@@ -281,6 +281,9 @@ fn catalog_commit_id(key: &RemoteKey) -> Option<Uuid> {
 
 #[async_trait]
 impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
+    fn server_admission(&self) -> Option<&dyn noland_storage::ServerAdmission> {
+        self.inner.server_admission()
+    }
     fn finish_upload_inventory(&self) {
         self.inner.finish_upload_inventory();
     }
@@ -390,6 +393,15 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
             self.inner.put_small_versioned(bytes, key).await,
         )
     }
+    async fn prepare_upload(&self, bytes: u64) -> Option<noland_storage::link::Profile> {
+        self.inner.prepare_upload(bytes).await
+    }
+    fn upload_feedback(&self) -> Option<noland_storage::link::Profile> {
+        self.inner.upload_feedback()
+    }
+    async fn prepare_download(&self, bytes: u64) -> Option<noland_storage::link::Profile> {
+        self.inner.prepare_download(bytes).await
+    }
     fn supports_streaming_downloads(&self) -> bool {
         self.inner.supports_streaming_downloads()
     }
@@ -479,6 +491,12 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
             .entries()
             .first()
             .map_or(UploadIo::WriteMetadata, |entry| UploadIo::write(&entry.key));
+        if self.agent.config.native_host && self.inner.server_admission().is_some() {
+            // Managed publication validates the entire ordered batch and checks
+            // this same native guard again at the actual visibility POST.
+            self.native_upload_publication_guard()?;
+            return self.report_upload_io(step, self.inner.put_metadata_batch(batch).await);
+        }
         if self.agent.config.native_host && batch.committed().is_some() {
             // Recheck after ordinary metadata I/O, immediately before the
             // visibility marker. A slow metadata upload must not retain stale
@@ -505,6 +523,7 @@ impl<P: SharedStorageProvider> SharedStorageProvider for SessionStorage<'_, P> {
     fn capabilities(&self) -> Option<&ProviderCapabilities> {
         self.inner.capabilities()
     }
+    fn append_only_repository(&self) -> bool { self.inner.append_only_repository() }
     fn storage_identity(&self) -> Option<ProviderRootIdentity> {
         Some(self.identity.clone())
     }

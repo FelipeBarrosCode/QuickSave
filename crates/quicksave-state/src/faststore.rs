@@ -2,7 +2,86 @@
 //! Native FastStore profile persistence, adapted from No Land (see PROVENANCE.md).
 
 use super::*;
-use quicksave_faststore::{Binding, Grant};
+use quicksave_faststore::{Binding, Grant, Operation};
+
+pub struct ManagedAccess {
+    binding: Binding,
+    grant: std::sync::Arc<Grant>,
+}
+impl ManagedAccess {
+    /// The native enrollment worker supplies a session-bound read grant only.
+    pub fn enrollment_probe(
+        binding: &Binding,
+        grant: Grant,
+        key: &[u8; 32],
+        revision: u64,
+        operation: &str,
+    ) -> Result<ProviderAccess> {
+        validate_id(operation)?;
+        for op in [Operation::Get, Operation::List, Operation::Head] {
+            grant.with_credentials(binding, op, |_| ())?;
+        }
+        Ok(ProviderAccess {
+            provider_id: binding.profile_id(),
+            session: metadata(operation, revision, true),
+            managed: Some(Self {
+                binding: binding.clone(),
+                grant: std::sync::Arc::new(grant),
+            }),
+            repository_key: *key,
+            read_only: true,
+        })
+    }
+
+    pub fn read_lease(&self, id: &str) -> Result<std::sync::Arc<Grant>> {
+        ensure!(
+            self.binding.profile_id() == id,
+            "Managed repository changed"
+        );
+        self.with_credentials(Operation::Get, |_| ())?;
+        Ok(std::sync::Arc::clone(&self.grant))
+    }
+
+    pub fn binding(&self) -> &Binding {
+        &self.binding
+    }
+    pub fn with_credentials<T>(
+        &self,
+        operation: Operation,
+        sign: impl FnOnce(quicksave_faststore::SignerInput<'_>) -> T,
+    ) -> Result<T> {
+        self.grant.with_credentials(&self.binding, operation, sign)
+    }
+}
+
+pub(super) struct Authorization {
+    pub(super) key: Zeroizing<[u8; 32]>,
+    pub(super) access: Option<ManagedAccess>,
+}
+
+pub(super) fn authorize(
+    binding: &Binding,
+    read: bool,
+    expected: Option<&[u8; 32]>,
+) -> Result<Authorization> {
+    use Operation::*;
+    // Neither backup nor cleanup grants authorize execution-scoped claim release.
+    // Reject even previously approved profiles before touching the native session.
+    ensure!(read, "Managed repository admission is unavailable");
+    let operations = &[Get, Head, List];
+    let (grant, key) = quicksave_faststore::grant(binding, operations, expected)?;
+    Ok(Authorization {
+        key,
+        access: Some(ManagedAccess {
+            binding: binding.clone(),
+            grant: std::sync::Arc::new(grant),
+        }),
+    })
+}
+
+pub(super) fn metadata(operation: &str, revision: u64, read: bool) -> Value {
+    json!({"operation_id":operation,"native_authority_revision":revision,"native_faststore_read_only":read})
+}
 
 /// Native-only, single-use probe authority. Never send this or the access to IPC.
 pub struct FastStoreKeyCandidate {
@@ -31,6 +110,72 @@ fn exact_profile<'a>(
 }
 
 impl WorkspaceStore {
+    /// Recheck protected authority on both sides of read-grant renewal, never
+    /// holding a workspace lock while the account worker performs network I/O.
+    pub fn validate_faststore_read(
+        &self,
+        binding: &Binding,
+        revision: u64,
+        read_only: bool,
+        key: &[u8; 32],
+    ) -> Result<()> {
+        let snapshot = self.read_snapshot()?;
+        let id = binding.profile_id();
+        let target = snapshot
+            .document
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .context("Managed provider missing")?;
+        ensure!(
+            target.kind == "faststore"
+                && target.status != "disconnected"
+                && target.authority_revision == revision
+                && target.read_only == read_only,
+            "Managed read authority changed"
+        );
+        snapshot.with_secret_access(|vault| {
+            let secret = self.read_secret_with_access(vault, target)?;
+            ensure!(
+                secret.faststore.as_ref() == Some(binding),
+                "Managed binding changed"
+            );
+            if target.repository_key_ref == format!("repository.import.{id}") {
+                let encoded = vault
+                    .read(QUICKSAVE_VAULT_SERVICE, &target.repository_key_ref)?
+                    .context("Managed recovery key missing")?;
+                ensure!(
+                    &*decode_key(&encoded)? == key,
+                    "Managed recovery key changed"
+                );
+            } else {
+                ensure!(
+                    target.repository_key_ref == format!("repository.managed.{id}"),
+                    "Managed key slot changed"
+                );
+            }
+            Ok(())
+        })
+    }
+
+    /// Resolve only the approved managed slot, never a token-imported or default key.
+    pub fn faststore_enrollment_binding(&self, profile: &Value) -> Result<Binding> {
+        self.transaction_with_secrets(|document, vault| {
+            let target = exact_profile(document, profile)?;
+            ensure!(
+                target.kind == "faststore"
+                    && target.read_only
+                    && target.origin == "quicksave"
+                    && target.repository_key_ref == format!("repository.managed.{}", target.id),
+                "Expected managed read-only profile"
+            );
+            self.read_secret_with_access(vault, target)?
+                .faststore
+                .take()
+                .context("Missing FastStore binding")
+        })
+    }
+
     /// Probe with an exact saved connection-token profile after native consent.
     pub fn prepare_faststore_key(
         &self,
@@ -38,7 +183,7 @@ impl WorkspaceStore {
         source: &Value,
         operation_id: &str,
     ) -> Result<(ProviderAccess, FastStoreKeyCandidate)> {
-        self.prepare_faststore_key_inner(profile, source, operation_id, quicksave_faststore::grant)
+        self.prepare_faststore_key_inner(profile, source, operation_id, authorize)
     }
 
     fn token_repository_key(
@@ -65,13 +210,14 @@ impl WorkspaceStore {
         profile: &Value,
         source: &Value,
         operation_id: &str,
-        grant: impl FnOnce(&Binding, bool) -> Result<Grant>,
+        grant: impl FnOnce(&Binding, bool, Option<&[u8; 32]>) -> Result<Authorization>,
     ) -> Result<(ProviderAccess, FastStoreKeyCandidate)> {
         validate_id(operation_id)?;
         let candidate = self.transaction_with_secrets(|document, vault| {
             let target = exact_profile(document, profile)?;
             ensure!(
-                target.kind == "faststore" && target.repository_key_ref == REPOSITORY_KEY_ACCOUNT,
+                target.kind == "faststore"
+                    && target.repository_key_ref == format!("repository.managed.{}", target.id),
                 "FastStore requires an unbound recovery slot"
             );
             let mut secret = self.read_secret_with_access(vault, target)?;
@@ -89,12 +235,17 @@ impl WorkspaceStore {
                 key,
             })
         })?;
-        let authorization = grant(&candidate.binding, true)?;
+        let authorization = grant(&candidate.binding, true, Some(&candidate.key))?;
+        ensure!(
+            *authorization.key == *candidate.key,
+            "Managed recovery key mismatch"
+        );
         let access = self.transaction_with_secrets(|document, vault| {
             let secret = self.check_faststore_candidate(document, vault, &candidate)?;
             Ok(ProviderAccess {
                 provider_id: candidate.target.id.clone(),
-                session: secret.faststore_session(operation_id, authorization, true)?,
+                session: metadata(operation_id, secret.authority_revision, true),
+                managed: authorization.access,
                 repository_key: *candidate.key,
                 read_only: true,
             })
@@ -199,8 +350,8 @@ impl WorkspaceStore {
                 "Disconnect the current FastStore account before switching accounts"
             );
             let position = document.providers.iter().position(|p| p.id == id);
-            let mut repository_key_ref = REPOSITORY_KEY_ACCOUNT.to_owned();
-            let mut read_only = false;
+            let mut repository_key_ref = format!("repository.managed.{id}");
+            let read_only = true;
             let revision = if let Some(index) = position {
                 let previous = &document.providers[index];
                 ensure!(
@@ -216,17 +367,15 @@ impl WorkspaceStore {
                     // Explicit sign-in may register a new device, not redirect an
                     // existing account to a different repository.
                     ensure!(
-                        saved.account_id == binding.account_id
-                            && saved.endpoint == binding.endpoint
-                            && saved.bucket == binding.bucket
-                            && saved.prefix == binding.prefix,
+                        saved
+                            == &Binding {
+                                device_id: saved.device_id.clone(),
+                                ..binding.clone()
+                            },
                         "FastStore repository changed; disconnect before reconnecting"
                     );
                 }
                 repository_key_ref.clone_from(&previous.repository_key_ref);
-                read_only = previous.read_only
-                    || (previous.status == "disconnected"
-                        && repository_key_ref != REPOSITORY_KEY_ACCOUNT);
                 previous
                     .authority_revision
                     .checked_add(1)
@@ -270,9 +419,7 @@ impl WorkspaceStore {
                 verified_drive: None,
                 faststore: Some(binding.clone()),
             };
-            if record.repository_key_ref == REPOSITORY_KEY_ACCOUNT {
-                self.ensure_repository_key(document, vault)?;
-            } else {
+            if record.repository_key_ref == format!("repository.import.{id}") {
                 let key = vault
                     .read(QUICKSAVE_VAULT_SERVICE, &record.repository_key_ref)?
                     .context("FastStore recovery key missing")?;

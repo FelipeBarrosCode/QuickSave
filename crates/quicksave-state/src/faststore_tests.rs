@@ -2,28 +2,31 @@
 //! Isolated workspace and MemoryVault only; all FastStore grants are synthetic.
 
 use super::*;
-use noland_rclone_adapter::TransferProfile;
-use quicksave_faststore::{Binding, Grant};
+use crate::faststore::Authorization;
+use quicksave_faststore::{Binding, Capabilities};
 
 fn binding(account: &str) -> Binding {
     Binding {
         account_id: account.into(),
         device_id: "synthetic-device".into(),
-        bucket: "faststore-staging-transfers".into(),
-        prefix: format!(
-            "repositories/{}/v1",
-            hex::encode(Sha256::digest(account.as_bytes()))
-        ),
+        bucket: "managed-bucket".into(),
+        bucket_id: "opaque-id".into(),
+        generation: 2,
+        configuration_version: 3,
+        capabilities: Capabilities {
+            multipart: true,
+            range_get: true,
+            cleanup: false,
+            conditional_writes: false,
+        },
         endpoint: format!("https://{}.r2.cloudflarestorage.com", "a".repeat(32)),
     }
 }
 
-fn grant() -> Grant {
-    Grant {
-        access_key_id: "temporary-access".into(),
-        secret_access_key: "temporary-secret".into(),
-        session_token: "temporary-session".into(),
-        expires_at: chrono::Utc::now().timestamp() + 600,
+fn grant() -> Authorization {
+    Authorization {
+        key: Zeroizing::new([0xbc; 32]),
+        access: None,
     }
 }
 
@@ -57,9 +60,12 @@ fn prepare(
     profile: &Value,
     source: &Value,
 ) -> Result<(ProviderAccess, FastStoreKeyCandidate)> {
-    store.prepare_faststore_key_inner(profile, source, "probe", |_, read| {
+    store.prepare_faststore_key_inner(profile, source, "probe", |_, read, expected| {
         assert!(read && store.inner.operation.try_lock().is_ok());
-        Ok(grant())
+        Ok(Authorization {
+            key: Zeroizing::new(*expected.unwrap()),
+            access: None,
+        })
     })
 }
 
@@ -71,27 +77,24 @@ fn recovery_binds_read_only_revokes_autosave_and_round_trips() -> Result<()> {
     let health = probe(&id);
     store.record_provider_health(&id, &health)?;
     tracked(&store, &id);
-    store.set_autosave("software-1", &id, true)?;
+    assert!(store.set_autosave("software-1", &id, true).is_err());
     let profile = store.provider_record(&id)?;
-    let default = vault
+    assert!(vault
         .read(QUICKSAVE_VAULT_SERVICE, REPOSITORY_KEY_ACCOUNT)?
-        .unwrap();
+        .is_none());
     let source = token_source(&store)?;
     let (access, candidate) = prepare(&store, &profile, &source)?;
     assert!(access.read_only && access.repository_key == [0xbc; 32]);
     assert_eq!(access.session["native_faststore_read_only"], true);
     assert_eq!(store.provider_record(&id)?, profile);
-    assert!(store.verify_autosave_grant("software-1", &id)?);
+    assert!(!store.verify_autosave_grant("software-1", &id)?);
     store.commit_faststore_key(candidate, &health)?;
     assert!(!store.verify_autosave_grant("software-1", &id)?);
     assert!(!store.document()?.software[0].autosave);
     assert_eq!(store.provider_record(&id)?["authorityRevision"], 1);
-    assert!(
-        vault
-            .read(QUICKSAVE_VAULT_SERVICE, REPOSITORY_KEY_ACCOUNT)?
-            .unwrap()
-            == default
-    );
+    assert!(vault
+        .read(QUICKSAVE_VAULT_SERVICE, REPOSITORY_KEY_ACCOUNT)?
+        .is_none());
     assert!(prepare(&store, &store.provider_record(&id)?, &source).is_err());
     let stale = store.provider_record(&id)?;
     store.migrate_to_encrypted_state()?;
@@ -103,7 +106,7 @@ fn recovery_binds_read_only_revokes_autosave_and_round_trips() -> Result<()> {
     store.record_provider_health(&id, &health)?;
     assert!(!store.provider_writable(&id)?);
     for read in [false, true] {
-        let access = store.provider_access_inner(&id, "renew", None, read, |_, intent| {
+        let access = store.provider_access_inner(&id, "renew", None, read, |_, intent, _| {
             assert!(intent);
             Ok(grant())
         })?;
@@ -119,7 +122,7 @@ fn recovery_binds_read_only_revokes_autosave_and_round_trips() -> Result<()> {
         .grant_provider_write_for_profile(&id, &store.provider_record(&id)?)
         .is_err());
     assert!(store.provider_writable(&id)?);
-    store.provider_access_inner(&id, "write", None, false, |_, read| {
+    store.provider_access_inner(&id, "write", None, false, |_, read, _| {
         assert!(!read);
         Ok(grant())
     })?;
@@ -225,7 +228,7 @@ fn recovery_requires_exact_saved_import_and_rechecks_it() -> Result<()> {
     forged["origin"] = json!("token");
     let reject = |invalid: &Value| {
         assert!(store
-            .prepare_faststore_key_inner(&profile, invalid, "probe", |_, _| {
+            .prepare_faststore_key_inner(&profile, invalid, "probe", |_, _, _| {
                 panic!("invalid source reached authorization")
             })
             .is_err());
@@ -242,7 +245,7 @@ fn recovery_requires_exact_saved_import_and_rechecks_it() -> Result<()> {
     }
     let slot = format!("repository.import.{}", required_str(&source, "id")?);
     assert!(store
-        .prepare_faststore_key_inner(&profile, &source, "probe", |_, _| {
+        .prepare_faststore_key_inner(&profile, &source, "probe", |_, _, _| {
             vault.seed(QUICKSAVE_VAULT_SERVICE, &slot, &"cd".repeat(32))?;
             Ok(grant())
         })
@@ -268,7 +271,7 @@ fn recovery_copies_token_key_without_aliasing_import() -> Result<()> {
     store.commit_faststore_key(candidate, &probe(&id))?;
     assert_eq!(store.provider_record(&imported.id)?, source);
     vault.delete(QUICKSAVE_VAULT_SERVICE, &imported.repository_key_ref)?;
-    let fresh = store.provider_access_inner(&id, "renew", None, false, |_, read| {
+    let fresh = store.provider_access_inner(&id, "renew", None, false, |_, read, _| {
         assert!(read);
         Ok(grant())
     })?;
@@ -341,7 +344,7 @@ fn native_only_binding_survives_restart_without_setup_or_export() -> Result<()> 
     assert!(!store.provider_writable(&id)?);
     assert!(ProviderSetup::from_saved_profile(&profile)?.is_none());
     assert!(store
-        .provider_access_inner(&id, "setup", Some(&profile), false, |_, _| panic!(
+        .provider_access_inner(&id, "setup", Some(&profile), false, |_, _, _| panic!(
             "requested setup grant"
         ))
         .is_err());
@@ -365,7 +368,7 @@ fn native_only_binding_survives_restart_without_setup_or_export() -> Result<()> 
         &expected.device_id,
         &expected.endpoint,
         &expected.bucket,
-        &expected.prefix,
+        &expected.bucket_id,
     ] {
         assert!(!state.contains(private.as_str()));
         assert!(!store.sanitized()?.to_string().contains(private.as_str()));
@@ -378,119 +381,61 @@ fn native_only_binding_survives_restart_without_setup_or_export() -> Result<()> 
     store.migrate_to_encrypted_state()?;
     let restarted =
         WorkspaceStore::open_with_vault(&temp.path().join("workspace"), Arc::new(vault))?;
-    let access = restarted.provider_access_inner(&id, "restart", None, true, |saved, read| {
-        assert_eq!(saved, &expected);
-        assert!(read);
-        Ok(grant())
-    })?;
-    assert!(local.repository_key == access.repository_key);
+    let access =
+        restarted.provider_access_inner(&id, "restart", None, true, |saved, read, _| {
+            assert_eq!(saved, &expected);
+            assert!(read);
+            Ok(grant())
+        })?;
+    assert_eq!(access.repository_key, [0xbc; 32]);
+    assert_ne!(local.repository_key, access.repository_key);
     restarted.disconnect_provider_with_result(&id)?;
     assert!(restarted.read_secret(&record).is_err());
     assert_eq!(restarted.connect_faststore(&expected)?, id);
     assert_eq!(restarted.document()?.providers[1].authority_revision, 1);
     assert!(
         restarted
-            .provider_access_inner(&id, "again", None, false, |_, _| Ok(grant()))?
+            .provider_access_inner(&id, "again", None, false, |_, _, _| Ok(grant()))?
             .repository_key
-            == local.repository_key
+            == [0xbc; 32]
     );
     Ok(())
 }
 
 #[test]
-fn fresh_grants_preserve_r2_layout_tuning_and_profile_authority() -> Result<()> {
+fn unbound_signin_never_authorizes_backup_or_serializes_a_session() -> Result<()> {
     let (temp, vault, store) = fixture();
     let expected = binding("synthetic-user");
     let id = store.connect_faststore(&expected)?;
     let state = temp.path().join("workspace/state.json");
     let before = fs::read(&state)?;
-    let credential = format!("provider.{id}");
-    let saved = vault.read(QUICKSAVE_VAULT_SERVICE, &credential)?.unwrap();
-    for (index, read_only) in [true, false, true].into_iter().enumerate() {
-        let mut fresh = grant();
-        fresh.session_token = format!("temporary-session-{index}");
-        let expiry = fresh.expires_at;
-        let access =
-            store.provider_access_inner(&id, "operation", None, read_only, |actual, read| {
+    for requested in [true, false] {
+        let access = store.provider_access_inner(
+            &id,
+            "operation",
+            None,
+            requested,
+            |actual, read, key| {
                 assert!(store.inner.operation.try_lock().is_ok());
                 assert_eq!(actual, &expected);
-                assert_eq!(read, read_only);
-                Ok(fresh)
-            })?;
-        assert!(!access.read_only);
-        assert_eq!(access.session["native_faststore_read_only"], read_only);
-        assert_eq!(access.session["native_authority_revision"], 0);
-        let session: EphemeralRcloneSession = serde_json::from_value(access.session.clone())?;
-        assert_eq!(session.operation_id, "operation");
-        assert_eq!(session.expires_at_unix, expiry);
-        assert_eq!(session.provider, "cloudflare_r2");
-        assert_eq!(session.backend_type, "s3");
+                assert!(read && key.is_none());
+                Ok(grant())
+            },
+        )?;
+        assert!(access.read_only);
         assert_eq!(
-            session.root,
-            format!("{}/{}", expected.bucket, expected.prefix)
+            access.session,
+            json!({"native_faststore_read_only":true,"native_authority_revision":0,"operation_id":"operation"})
         );
-        for line in [
-            format!("endpoint = {}", expected.endpoint),
-            "access_key_id = temporary-access".into(),
-            "secret_access_key = temporary-secret".into(),
-            format!("session_token = temporary-session-{index}"),
-            "no_check_bucket = true".into(),
-        ] {
-            assert_eq!(session.config_ini.lines().filter(|s| *s == line).count(), 1);
-        }
-        assert!(!ProviderSetup {
-            kind: session.provider.clone(),
-            bucket: Some(expected.bucket.clone()),
-            prefix: expected.prefix.clone()
-        }
-        .matches_access(&access));
-        let kind = ProviderKind::parse(&session.provider).unwrap();
-        // The shared adapter owns multipart sizes, not the sign-in layer.
-        let tuning = TransferProfile::for_provider(kind, &session.backend_type).unwrap();
-        assert_eq!(
-            tuning,
-            TransferProfile::for_provider(ProviderKind::CloudflareR2, "s3").unwrap()
-        );
-        assert!(session.upload_concurrency.is_none());
-        assert!(access
-            .transfer_policy()
-            .as_object()
-            .unwrap()
-            .values()
-            .all(Value::is_null));
-        let option = |name: &str| {
-            tuning
-                .rclone_backend_args
-                .windows(2)
-                .find(|pair| pair[0] == name)
-                .unwrap()[1]
-                .as_str()
-        };
-        let part_mib: usize = option("--s3-chunk-size")
-            .strip_suffix('M')
-            .unwrap()
-            .parse()?;
-        let concurrency: usize = option("--s3-upload-concurrency").parse()?;
-        assert_eq!(part_mib * concurrency, 64);
+        assert!(serde_json::from_value::<EphemeralRcloneSession>(access.session.clone()).is_err());
     }
+    assert!(store
+        .provider_access_inner(&id, "failed", None, true, |_, _, _| bail!("denied"))
+        .is_err());
     assert_eq!(fs::read(state)?, before);
-    assert!(
-        vault
-            .read(QUICKSAVE_VAULT_SERVICE, &credential)?
-            .unwrap()
-            .as_str()
-            == saved.as_str()
-    );
-    assert!(store
-        .provider_access_inner(&id, "failed", None, true, |_, _| bail!("denied"))
-        .is_err());
-    assert!(store
-        .provider_access_inner(&id, "expired", None, false, |_, _| {
-            let mut expired = grant();
-            expired.expires_at = 1;
-            Ok(expired)
-        })
-        .is_err());
+    assert!(vault
+        .read(QUICKSAVE_VAULT_SERVICE, REPOSITORY_KEY_ACCOUNT)?
+        .is_none());
     Ok(())
 }
 
@@ -500,9 +445,12 @@ fn reconnect_reuses_identity_but_revokes_previous_authority() -> Result<()> {
     let mut first = binding("first-user");
     let second = binding("second-user");
     let id = store.connect_faststore(&first)?;
-    let other = connected(&store);
-    let health = json!({"canList":true,"repositoryAccessible":true,"repositoryEmpty":false,"canRead":true,"keyVerified":true});
-    store.record_provider_health(&id, &health)?;
+    let source = token_source(&store)?;
+    let other = required_str(&source, "id")?.to_string();
+    let health = probe(&id);
+    let (_, candidate) = prepare(&store, &store.provider_record(&id)?, &source)?;
+    store.commit_faststore_key(candidate, &health)?;
+    store.grant_provider_write_for_profile(&id, &store.provider_record(&id)?)?;
     assert!(store.provider_writable(&id)?);
     tracked(&store, &id);
     store.set_autosave("software-1", &id, true)?;
@@ -521,25 +469,26 @@ fn reconnect_reuses_identity_but_revokes_previous_authority() -> Result<()> {
     assert_eq!(doc.providers[0].id, id);
     assert_eq!(doc.providers[1].id, other);
     assert_eq!(doc.providers[0].status, "connecting");
-    assert_eq!(doc.providers[0].authority_revision, 1);
+    assert_eq!(doc.providers[0].authority_revision, 2);
+    assert!(doc.providers[0].read_only);
     assert_eq!(doc.software[0].provider_id.as_deref(), Some(id.as_str()));
     assert!(!doc.software[0].autosave && doc.software[0].autosave_grant.is_none());
     assert!(!store.verify_grant("native_upload", &scope, &old_grant)?);
     assert!(store
         .record_provider_health_for_profile(&id, &before, &health)
         .is_err());
-    let access = store.provider_access_inner(&id, "new", None, false, |saved, _| {
+    let access = store.provider_access_inner(&id, "new", None, false, |saved, _, _| {
         assert_eq!(saved, &first);
         Ok(grant())
     })?;
-    assert_eq!(access.session["native_authority_revision"], 1);
+    assert_eq!(access.session["native_authority_revision"], 2);
     store.disconnect_provider_with_result(&id)?;
     assert!(vault
         .read(QUICKSAVE_VAULT_SERVICE, &format!("provider.{id}"))?
         .is_none());
     assert!(vault
         .read(QUICKSAVE_VAULT_SERVICE, REPOSITORY_KEY_ACCOUNT)?
-        .is_some());
+        .is_none());
     let next = store.connect_faststore(&second)?;
     assert_ne!(next, id);
     assert_eq!(store.provider_record(&id)?["status"], "disconnected");
@@ -554,7 +503,7 @@ fn reconnect_reuses_identity_but_revokes_previous_authority() -> Result<()> {
 fn invalid_or_substituted_bindings_cannot_authorize() -> Result<()> {
     let (_temp, vault, store) = fixture();
     let mut invalid = binding("synthetic-user");
-    invalid.prefix.push_str("/other");
+    invalid.bucket_id.push_str("/other");
     assert!(store.connect_faststore(&invalid).is_err());
     assert!(store.document()?.providers.is_empty());
     assert!(vault
@@ -571,7 +520,7 @@ fn invalid_or_substituted_bindings_cannot_authorize() -> Result<()> {
             &serde_json::to_string(&secret)?,
         )?;
         assert!(store
-            .provider_access_inner(&id, "invalid", None, true, |_, _| panic!(
+            .provider_access_inner(&id, "invalid", None, true, |_, _, _| panic!(
                 "requested a grant for an unbound profile"
             ))
             .is_err());
@@ -580,40 +529,40 @@ fn invalid_or_substituted_bindings_cannot_authorize() -> Result<()> {
 }
 
 #[test]
-fn missing_shared_key_is_never_regenerated() -> Result<()> {
+fn enrollment_mismatch_and_missing_import_never_fall_back() -> Result<()> {
     let (_temp, vault, store) = fixture();
-    let expected = binding("synthetic-user");
-    let id = store.connect_faststore(&expected)?;
-    store.record_provider_health(
-        &id,
-        &json!({"canList":true,"canRead":true,"repositoryAccessible":true,"keyVerified":true}),
-    )?;
-    assert!(store.provider_writable(&id)?);
-    vault.delete(QUICKSAVE_VAULT_SERVICE, REPOSITORY_KEY_ACCOUNT)?;
+    let account = binding("synthetic-user");
+    let id = store.connect_faststore(&account)?;
+    let profile = store.provider_record(&id)?;
+    let source = token_source(&store)?;
+    assert!(store
+        .prepare_faststore_key_inner(&profile, &source, "probe", |_, _, _| Ok(Authorization {
+            key: Zeroizing::new([0x11; 32]),
+            access: None
+        }))
+        .is_err());
+    let (_, candidate) = prepare(&store, &profile, &source)?;
+    store.commit_faststore_key(candidate, &probe(&id))?;
+    store.grant_provider_write_for_profile(&id, &store.provider_record(&id)?)?;
+    vault.delete(QUICKSAVE_VAULT_SERVICE, &format!("repository.import.{id}"))?;
     assert!(!store.provider_writable(&id)?);
     assert!(store
-        .provider_access_inner(&id, "missing", None, false, |_, _| panic!(
-            "requested grant without key"
-        ))
+        .provider_access_inner(&id, "missing", None, false, |_, _, _| panic!())
         .is_err());
-    assert!(store.connect_faststore(&expected).is_err());
-    store.disconnect_provider(&id)?;
-    assert!(store.connect_faststore(&expected).is_err());
-    assert!(store.connect_provider_id(&b2_input("other")).is_err());
-    assert!(vault
-        .read(QUICKSAVE_VAULT_SERVICE, REPOSITORY_KEY_ACCOUNT)?
-        .is_none());
+    assert!(store.connect_faststore(&account).is_err());
     Ok(())
 }
-
 #[test]
 fn in_flight_grants_cannot_cross_authority_changes() -> Result<()> {
     for change in ["disconnect", "reconnect", "device", "key"] {
         let (_temp, vault, store) = fixture();
         let expected = binding("synthetic-user");
         let id = store.connect_faststore(&expected)?;
+        let source = token_source(&store)?;
+        let (_, candidate) = prepare(&store, &store.provider_record(&id)?, &source)?;
+        store.commit_faststore_key(candidate, &probe(&id))?;
         let mut called = false;
-        let result = store.provider_access_inner(&id, "racing", None, true, |_, _| {
+        let result = store.provider_access_inner(&id, "racing", None, true, |_, _, _| {
             assert!(store.inner.operation.try_lock().is_ok());
             called = true;
             match change {
@@ -631,7 +580,7 @@ fn in_flight_grants_cannot_cross_authority_changes() -> Result<()> {
                 }
                 "key" => vault.seed(
                     QUICKSAVE_VAULT_SERVICE,
-                    REPOSITORY_KEY_ACCOUNT,
+                    &format!("repository.import.{id}"),
                     &"12".repeat(32),
                 )?,
                 _ => unreachable!(),
@@ -640,5 +589,75 @@ fn in_flight_grants_cannot_cross_authority_changes() -> Result<()> {
         });
         assert!(called && result.is_err(), "accepted {change} during grant");
     }
+    Ok(())
+}
+
+#[test]
+fn backup_cannot_substitute_cleanup_or_conditionals_for_claim_authority() {
+    let mut account = binding("no-admission");
+    for conditional in [false, true] {
+        account.capabilities.conditional_writes = conditional;
+        account.capabilities.cleanup = true;
+        let error = faststore::authorize(&account, false, Some(&[0xbc; 32]))
+            .err()
+            .unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Managed repository admission is unavailable"
+        );
+    }
+}
+
+#[test]
+fn enrollment_binding_requires_current_read_only_managed_profile() -> Result<()> {
+    let (_temp, _vault, store) = fixture();
+    let binding = binding("enrollment");
+    let id = store.connect_faststore(&binding)?;
+    let profile = store.provider_record(&id)?;
+    assert_eq!(store.faststore_enrollment_binding(&profile)?, binding);
+    store.connect_faststore(&binding)?;
+    assert!(store.faststore_enrollment_binding(&profile).is_err());
+    let current = store.provider_record(&id)?;
+    let source = token_source(&store)?;
+    let (_, candidate) = prepare(&store, &current, &source)?;
+    store.commit_faststore_key(candidate, &probe(&id))?;
+    assert!(store
+        .faststore_enrollment_binding(&store.provider_record(&id)?)
+        .is_err());
+    Ok(())
+}
+
+#[test]
+fn renewal_requires_unchanged_protected_profile_and_import() -> Result<()> {
+    let (_tmp, _vault, store) = fixture();
+    let binding = binding("read-renewal");
+    let id = store.connect_faststore(&binding)?;
+    let key = [0xbc; 32];
+    store.validate_faststore_read(&binding, 0, true, &key)?;
+    let mut changed = binding.clone();
+    changed.device_id.push('x');
+    assert!(store
+        .validate_faststore_read(&changed, 0, true, &key)
+        .is_err());
+    changed = binding.clone();
+    changed.capabilities.range_get = false;
+    assert!(store
+        .validate_faststore_read(&changed, 0, true, &key)
+        .is_err());
+    let source = token_source(&store)?;
+    let (_, candidate) = prepare(&store, &store.provider_record(&id)?, &source)?;
+    store.commit_faststore_key(candidate, &probe(&id))?;
+    assert!(store
+        .validate_faststore_read(&binding, 0, true, &key)
+        .is_err());
+    assert!(store
+        .validate_faststore_read(&binding, 1, false, &key)
+        .is_err());
+    assert!(store
+        .validate_faststore_read(&binding, 1, true, &[0; 32])
+        .is_err());
+    store.validate_faststore_read(&binding, 1, true, &key)?;
+    store.migrate_to_encrypted_state()?;
+    store.validate_faststore_read(&binding, 1, true, &key)?;
     Ok(())
 }

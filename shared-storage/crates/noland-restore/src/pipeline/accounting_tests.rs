@@ -194,6 +194,9 @@ fn precreated_native_partials_enter_unfinished_accounting_only_on_first_placemen
 // Pure counter fixtures: these placeholder paths are never opened.
 fn pending(remaining: usize, opened: bool) -> PendingFile {
     PendingFile {
+        tree_size: 0,
+        tree: None,
+        gaps: None,
         planned: PlannedDestination {
             manifest_index: 0,
             root: PathBuf::new(),

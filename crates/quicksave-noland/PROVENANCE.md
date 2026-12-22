@@ -6,6 +6,10 @@ in `shared-storage/`, derived from No Land commit
 `e81238a7536aae201540956ce76981364fd36595`. The immutable reference remains
 `upstream/no-land/`; it is not a runtime dependency or deployment directory.
 
+`src/managed_r2.rs` and `src/managed_curl.c` are QuickSave's macOS staging transport for the audited `SharedStorageProvider` trait. The C bridge uses system libcurl's AWS SigV4 implementation. Catalog response projection follows `noland-state-agent/src/cloud_catalog.rs`; authentication, manifests, packs and restore remain No Land library operations. `src/managed_r2_tests.rs` adapts the synthetic pack fixture from `quicksave-managed-api/native/quicksave-client/interop/noland-fixture/src/tests/pipeline.rs` (reference `1731edb0a6b998cc89ea1f0ec4ec908d287b1ce0`). It tests the library pipeline only, not an exemption from desktop repository admission.
+
+The bounded ciphertext bridge implements `DownloadStreamConsumer` delivery from the audited `shared-storage/crates/noland-storage/src/lib.rs` for `noland-restore/src/pipeline.rs`. `src/managed_publication.rs` adapts the bulk observer loop from `upstream/no-land/state-agent/crates/noland-storage/src/lib.rs` (e81238a7536aae201540956ce76981364fd36595). Conditional requests and creation-version ownership are QuickSave managed-provider integration. Fixtures use the audited `noland-storage/src/maintenance.rs` and `commit.rs` on an isolated conditional transport, with LocalStorage for foreign-claim evidence. The managed API (`apps/api/src/storage/state.ts`, `grants.ts`) separates read, backup and cleanup and advertises no conditional writes. Neither exact execution-scoped activity creation/release nor immutable pack/commit creation and fenced `catalog/LATEST` updates are authorized. No cleanup, pilot transfer or rclone session substitutes for those capabilities.
+
 The desktop additive upload path adapts No Land's `backup.rs`, `commit.rs`
 and operation progress projection (reference `cc405b1b8cb5b40e6bc18337f446015ba2d02624`).
 Fresh complete additive captures reuse the authenticated published catalog
@@ -294,3 +298,15 @@ the new trait method; tracking, state, DB core/schema and upstream remain untouc
 Acceptance is recorded separately in
 `docs/SHARED-STORAGE-INTEGRATION-STATUS.md`. Formatting, host tests and cross-target
 compilation are not live-provider, native Windows/Linux or packaging acceptance.
+
+## Adaptive transport — December 2026
+
+`windows/provider.rs` forwards the No Land working-tree `SharedStorageProvider`
+and `DownloadStreamConsumer` range contracts through the existing Windows
+authorization gate. The macOS staging-only managed R2 reader uses the same
+No Land planner and limiter with signed libcurl range GETs and lease validation.
+Reference: `../../no_land/state-agent` relative to the workspace's QuickSave
+shared-storage directory, base `d76a625144861aebe2ab79cfe156be7c177f48ed`
+plus the local changes described in `shared-storage/SOURCE.json`.
+
+The macOS debug staging adapter in src/managed_conditional.rs targets the user-specified JSON execution/publication endpoints, not an observed deployment. The audited fork adds optional ServerAdmission in noland-storage (lib.rs, maintenance.rs), forwarded by noland-state-agent session_storage.rs. Its repository.rs skips object recovery and object-based absence inference only for server admission. No Land retains its OS lock, durable owner identity, pending-deletion checks and guard. D1 must exclusively arbitrate this generation and fence every conditional publication; old object-claim writers must not coexist. The fork's rpc_handler.rs accepts an in-process provider factory only for approved native macOS debug work. It reuses No Land's queue and provider runners without serializing credentials or retaining a managed retry request. The desktop bridge in native.rs and restore_control.rs binds explicit capture or frozen create-only restore to the worker. Live server acceptance remains unverified.

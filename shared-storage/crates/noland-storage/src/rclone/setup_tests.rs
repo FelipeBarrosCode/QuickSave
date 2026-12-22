@@ -453,7 +453,7 @@ exit 3
         let fixture = Fixture::new();
         let session = crate::EphemeralRcloneSession {
             operation_id: uuid::Uuid::new_v4().to_string(),
-            provider: "cloudflare_r2".into(),
+            provider: "faststore".into(),
             backend_type: "s3".into(),
             remote_name: "fixture".into(),
             root: "bucket/virtual/prefix".into(),
@@ -469,6 +469,8 @@ exit 3
         let (config, guard) =
             crate::write_guarded_ephemeral_session(&fixture.0.join("run"), &session).unwrap();
         let mut storage = RcloneStorage::try_from_session(&session, &config).unwrap();
+        assert!(storage.append_only_repository());
+        assert_eq!(storage.transfer_profile().upload_concurrency, 16);
         storage.native_scratch = Some(config.parent().unwrap().to_path_buf());
         storage.control_executable = Some(fixture.0.join("fake-rclone"));
         for mode in ["virtual_absent", "denied", "exists"] {

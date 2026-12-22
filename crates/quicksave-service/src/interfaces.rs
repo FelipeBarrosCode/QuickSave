@@ -30,6 +30,9 @@ pub trait ServiceStore: Send + Sync + 'static {
         true
     }
     fn connect_provider(&self, input: &Value) -> Result<Value>;
+    fn managed_key_binding(&self, _profile: &Value) -> Result<quicksave_faststore::Binding> {
+        anyhow::bail!("Managed key setup unavailable")
+    }
     fn connect_faststore(&self, _approved_profile: &Value) -> Result<Value> {
         anyhow::bail!("Native FastStore sign-in is unavailable")
     }

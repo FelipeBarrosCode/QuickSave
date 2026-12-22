@@ -43,7 +43,7 @@ pub mod retry_control;
 const MAX_SESSION: usize = 2 * 1024 * 1024;
 const MAX_PRIVATE_ACCESS: usize = 64;
 const MAX_PAGE: usize = 1000;
-const MAX_MANIFEST_FILES: usize = 1_000_000;
+pub(crate) const MAX_MANIFEST_FILES: usize = 1_000_000;
 
 /// No Debug implementation: sessions/configuration and master material are
 /// native-private. Only the preflight's sanitized version is returned to UI.
@@ -267,6 +267,8 @@ struct SoftwareBinding {
 }
 
 struct PrivateAccess {
+    #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+    _renewal: Option<Arc<noland_storage::NativeR2RenewalRegistration>>,
     provider_id: String,
     session: EphemeralRcloneSession,
     master: MasterKey,
@@ -284,6 +286,7 @@ impl PrivateAccess {
         access: &ProviderAccess,
         lifecycle: Option<Arc<crate::provider_lifecycle::NativeProviderLifecycle>>,
     ) -> Result<Self> {
+        crate::provider_lifecycle::reject_managed(access)?;
         ensure!(
             !access.provider_id.is_empty() && access.provider_id.len() <= 128,
             "invalid provider identity"
@@ -311,6 +314,8 @@ impl PrivateAccess {
             "provider session is outside its native bounds"
         );
         Ok(Self {
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+            _renewal: None,
             provider_id: access.provider_id.clone(),
             session,
             master: MasterKey::from_bytes(access.repository_key),
@@ -337,6 +342,20 @@ impl PrivateAccess {
     }
 }
 
+enum TransferAccess {
+    Private(Arc<PrivateAccess>),
+    #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+    Managed(String, crate::managed_r2::Reader),
+}
+impl TransferAccess {
+    fn lifecycle(&self) -> Option<Arc<crate::provider_lifecycle::NativeProviderLifecycle>> {
+        match self {
+            Self::Private(p) => p.lifecycle.clone(),
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+            Self::Managed(..) => None,
+        }
+    }
+}
 struct Preview {
     provider_id: String,
     dependency_count: u64,
@@ -515,6 +534,90 @@ impl NativeEngine {
         Ok(private)
     }
 
+    fn transfer_access(
+        &self,
+        access: &ProviderAccess,
+        _service: Uuid,
+        job: Uuid,
+    ) -> Result<TransferAccess> {
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+        if let Some(managed) = &access.managed {
+            ensure!(
+                noland_state_agent::rpc_handler::AGENT_API_VERSION == 22
+                    && quicksave_faststore::mac_staging_profile().is_some()
+                    && !job.is_nil()
+                    && !_service.is_nil()
+                    && access.session["operation_id"] == _service.to_string()
+                    && managed.binding().conditional_execution(&access.provider_id),
+                crate::ProviderProbeFailure::FastStoreTransferUnavailable
+            );
+            return Ok(TransferAccess::Managed(
+                access.provider_id.clone(),
+                crate::managed_r2::Reader::open(access, self.workspace.as_ref())?,
+            ));
+        }
+        crate::provider_lifecycle::reject_managed(access)?;
+        Ok(TransferAccess::Private(Arc::new(
+            self.private_access(access, Some(job))?,
+        )))
+    }
+    async fn open_transfer(
+        &self,
+        transfer: TransferAccess,
+        _job: Uuid,
+        _write: bool,
+        _guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<Arc<PrivateAccess>> {
+        match transfer {
+            TransferAccess::Private(private) => Ok(private),
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+            TransferAccess::Managed(profile, reader) => {
+                _guard()?;
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let (session, registration) = reader.transfer_session(_job, _write, _guard)
+                        .map_err(public_source_error)?;
+                    Ok(Arc::new(PrivateAccess {
+                        provider_id: profile, session, master: reader.master, read_only: !_write,
+                        lifecycle: None, _renewal: Some(Arc::new(registration)),
+                    }))
+                }).await?
+            }
+        }
+    }
+
+    async fn submit_transfer(
+        &self,
+        transfer: TransferAccess,
+        job: Uuid,
+        method: &str,
+        params: Value,
+        guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<Value> {
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+        if matches!(&transfer, TransferAccess::Managed(..)) {
+            ensure!(matches!(method,"StartBackup"|"StartRestore") && params["client_operation_id"]==job.to_string(),"Invalid managed transfer");
+        }
+        let private = self.open_transfer(transfer, job, method == "StartBackup", guard).await?;
+        self.reserve_private(job, private.clone())?;
+        self.rpc_private(method, &private, params).await
+    }
+
+    async fn deletion_access(
+        &self,
+        access: &ProviderAccess,
+        plan: Option<Uuid>,
+        guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<Arc<PrivateAccess>> {
+        if access.managed.is_none() {
+            return Ok(Arc::new(self.private_access(access, plan)?));
+        }
+        let service = parse_uuid(&access.session, "operation_id")?;
+        let job = plan.unwrap_or(service);
+        let transfer = self.transfer_access(access, service, job)?;
+        // Preparing the frozen plan also acquires and releases the repository writer claim.
+        self.open_transfer(transfer, job, true, guard).await
+    }
+
     pub async fn preflight(&self) -> Result<Value> {
         let runtime = self
             .runtime
@@ -565,6 +668,16 @@ impl NativeEngine {
 
     pub fn group_store(&self) -> crate::NativeGroupStore {
         crate::NativeGroupStore::new(self.agent.db.clone())
+    }
+
+    #[cfg(all(
+        test,
+        target_os = "macos",
+        debug_assertions,
+        feature = "faststore-staging"
+    ))]
+    pub(crate) fn fixture_agent(&self) -> Arc<StateAgent> {
+        self.agent.clone()
     }
 
     pub fn operation_manager(&self) -> crate::OperationManager {
@@ -752,6 +865,16 @@ impl NativeEngine {
     }
 
     pub async fn catalog(&self, access: &ProviderAccess) -> Result<Value> {
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+        if access.managed.is_some() {
+            let _slot = self
+                .reads
+                .try_acquire()
+                .context("Managed reader at capacity")?;
+            let reader = crate::managed_r2::Reader::open(access, self.workspace.as_ref())?;
+            return reader.catalog(&access.provider_id).await;
+        }
+        crate::provider_lifecycle::reject_managed(access)?;
         self.preflight().await?;
         let _slot = self
             .reads
@@ -773,6 +896,16 @@ impl NativeEngine {
     pub async fn probe(&self, access: &ProviderAccess) -> Result<Value> {
         use ProviderProbeFailure as Failure;
 
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+        if access.managed.is_some() {
+            let _slot = self
+                .reads
+                .try_acquire()
+                .map_err(|_| Failure::TransportSetup)?;
+            let reader = crate::managed_r2::Reader::open(access, self.workspace.as_ref())?;
+            return Ok(probe_repository(&reader, &reader.master, &access.provider_id).await?);
+        }
+        crate::provider_lifecycle::reject_managed(access)?;
         self.preflight().await?;
         let _slot = self
             .reads
@@ -877,6 +1010,27 @@ impl NativeEngine {
     }
 
     pub async fn files(&self, access: &ProviderAccess, bundle: &Value) -> Result<Value> {
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+        if access.managed.is_some() {
+            let _slot = self
+                .reads
+                .try_acquire()
+                .context("Managed reader at capacity")?;
+            let reader = crate::managed_r2::Reader::open(access, self.workspace.as_ref())?;
+            let app = AppId(identifier(bundle, "appId")?);
+            let version = parse_uuid(bundle, "bundleId")?;
+            // Never serve a resident page across a change of key or publication.
+            let manifest = reader.manifest(&app, version).await?;
+            return crate::file_pages::FilePages::default()
+                .page(
+                    format!("{}:{}", access.provider_id, manifest.commit_id),
+                    bundle,
+                    async { Ok(manifest) },
+                    |root, path, kind, size| file_item(root, path, kind == "directory", size),
+                )
+                .await;
+        }
+        crate::provider_lifecycle::reject_managed(access)?;
         self.preflight().await?;
         let _slot = self
             .reads
@@ -916,6 +1070,7 @@ impl NativeEngine {
         guard().map_err(|_| {
             anyhow::anyhow!("native upload authorization changed before submission")
         })?;
+        crate::provider_lifecycle::reject_managed(&access)?;
         self.preflight().await?;
         ensure!(
             !access.read_only,
@@ -1023,6 +1178,15 @@ impl NativeEngine {
             );
             previous = now;
         };
+        if access.managed.is_some() {
+            ensure!(
+                selection["automatic"] == false
+                    && selection["_useCurrentDatabaseSelection"] == true,
+                "Managed backup requires explicit manual capture"
+            );
+        } else {
+            crate::provider_lifecycle::reject_managed(&access)?;
+        }
         self.preflight().await?;
         timing("preflight");
         ensure!(
@@ -1035,7 +1199,7 @@ impl NativeEngine {
         );
         let _submission = self.submission.lock().await;
         timing("submission_lock");
-        let private = Arc::new(self.private_access(&access, Some(id))?);
+        let transfer = self.transfer_access(&access, id, id)?;
         let app = self.software_app(&selection)?;
         let metadata = &selection["captureSource"]["metadataSelection"];
         ensure!(
@@ -1099,7 +1263,8 @@ impl NativeEngine {
         };
         guard()?;
         timing("publication_guard");
-        let lifecycle = private.lifecycle.clone();
+        let lifecycle = transfer.lifecycle();
+        let admission = guard.clone();
         self.agent
             .native_set_publication_guard(
                 id,
@@ -1125,16 +1290,15 @@ impl NativeEngine {
                 }),
             )
             .map_err(public_source_error)?;
-        self.reserve_private(id, private.clone())?;
-        timing("reserve_credentials");
-        let result = self.rpc_private("StartBackup", &private, json!({
+        let result=self.submit_transfer(transfer,id,"StartBackup",json!({
             "app_id":app.as_str(),"client_operation_id":id,"native_selection":native,"mode":mode,
-        })).await;
+        }),admission).await;
         timing("start_backup_rpc");
         submission_result(result, id)
     }
 
     pub async fn download(&self, access: ProviderAccess, selection: Value) -> Result<Value> {
+        crate::provider_lifecycle::reject_managed(&access)?;
         self.preflight().await?;
         let _guard = self.submission.lock().await;
         let private = Arc::new(self.private_access(&access, None)?);
@@ -1202,6 +1366,9 @@ impl NativeEngine {
     }
 
     pub async fn preview_delete(&self, access: &ProviderAccess, selection: Value) -> Result<Value> {
+        if access.managed.is_none() {
+            crate::provider_lifecycle::reject_managed(access)?;
+        }
         self.preflight().await?;
         ensure!(
             !access.read_only,
@@ -1222,7 +1389,7 @@ impl NativeEngine {
             Some(bundle) => format!("/catalog/{app}/{bundle}"),
             None => format!("/catalog/{app}"),
         };
-        let private = self.private_access(access, None)?;
+        let private = self.deletion_access(access, None, Arc::new(|| Ok(()))).await?;
         let preview = self
             .rpc_private(
                 "PrepareDeletion",
@@ -1309,6 +1476,9 @@ impl NativeEngine {
         selection: Value,
         guard: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     ) -> Result<Value> {
+        if access.managed.is_none() {
+            crate::provider_lifecycle::reject_managed(&access)?;
+        }
         self.preflight().await?;
         ensure!(
             !access.read_only,
@@ -1351,7 +1521,7 @@ impl NativeEngine {
             );
             require_dependency_ack(preview.dependency_count, &selection)?;
         }
-        let private = Arc::new(self.private_access(&access, Some(id))?);
+        let private = self.deletion_access(&access, Some(id), guard.clone()).await?;
         let lifecycle = private.lifecycle.clone();
         guard()?;
         self.agent
@@ -1582,6 +1752,7 @@ impl NativeEngine {
     }
 
     pub async fn reattach(&self, access: ProviderAccess, id: &str) -> Result<()> {
+        crate::provider_lifecycle::reject_managed(&access)?;
         self.preflight().await?;
         let operation = Uuid::parse_str(id).context("invalid operation ID")?;
         let mut bound_access = self.private_access(&access, Some(operation))?;
@@ -1606,7 +1777,7 @@ impl NativeEngine {
                 parse_uuid(&preview, "planId")? == operation,
                 "source deletion reattachment changed its frozen plan"
             );
-            ensure!(preview["dependentBundles"].as_u64().unwrap_or(0) == 0
+            ensure!(preview["dependentBundles"].as_u64().context("Missing frozen deletion dependency count")? == 0
                 || record.detail_json["native_dependency_ack"].as_bool() == Some(true),
                 "interrupted deletion lacks the original dependency acknowledgement; preview and confirm again");
             return self.reserve_private(operation, private);

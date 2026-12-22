@@ -619,7 +619,7 @@ mod tests {
             let storage = Arc::new(if run == "direct-repeat" {
                 storage
             } else {
-                storage.with_reused_upload_reads()
+                storage.with_upload_session()
             });
             let before = storage.operation_metrics();
             let start = Instant::now();

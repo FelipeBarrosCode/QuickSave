@@ -243,7 +243,7 @@ function TrackingPanel({ model, destination }: { model: QuickSave; destination?:
   const failed = trackingFailed(tracking)
   const partial = trackingPartiallyReady(tracking)
   const emptyScan = !!model.dashboard && model.trackedSoftware.length === 0 && tracking?.enabled && !tracking.scanning
-  const defaultProviderId = destination?.id
+  const defaultProviderId = destination?.kind === 'faststore' ? undefined : destination?.id
   const phase = tracking?.phase ? trackingPhaseLabels[tracking.phase] : null
   const refreshRecommended = tracking?.refreshRecommended || model.trackedSoftware.some((app) => app.refreshRecommended)
   return <section className="card tracking-panel" aria-label="App tracking">
@@ -331,9 +331,9 @@ function SourceRow({ software, model, destination, expanded, onExpand, selected,
   const manualUploadLocked = disabled || checkingUpload || preparingUpload
   const explicitUploadDisabled = manualUploadLocked || !destination
   const wholeSourceUploadDisabled = explicitUploadDisabled || fullScopeBlocked
-  const batchSelectionDisabled = mutationDisabled || !matchesDestination || !canSelectSource(software) || (selectionFull && !selected)
-  const autosaveDisabled = mutationDisabled || !assigned || (!software.autosave && (!matchesDestination || fullScopeBlocked))
-  const bindingHint = !matchesDestination && destination ? `Set ${destination.name} as the default for group uploads and Autosave.` : undefined
+  const batchSelectionDisabled = destination?.kind === 'faststore' || mutationDisabled || !matchesDestination || !canSelectSource(software) || (selectionFull && !selected)
+  const autosaveDisabled = mutationDisabled || !assigned || (!software.autosave && (assigned.kind === 'faststore' || !matchesDestination || fullScopeBlocked))
+  const bindingHint = destination?.kind === 'faststore' ? 'Manual uploads only.' : !matchesDestination && destination ? `Set ${destination.name} as the default for group uploads and Autosave.` : undefined
   async function upload(fileIds?: string[]) {
     if (!destination || explicitUploadDisabled || (fileIds === undefined ? fullScopeBlocked : !fileIds.length)) return
     setPreparingUpload(true)
@@ -382,7 +382,7 @@ function SourceRow({ software, model, destination, expanded, onExpand, selected,
     {software.error && <p className="software-error error-text">{software.error}</p>}
     {expanded && canBrowse && <>
       <section className="local-inventory" aria-label={`Local inventory for ${software.name}`}>
-        {destination && !matchesDestination && !fullScopeBlocked && <div className="default-action">
+        {destination && destination.kind !== 'faststore' && !matchesDestination && !fullScopeBlocked && <div className="default-action">
           <p className="muted">For group uploads and Autosave{assigned ? `, this ${kind} uses ${assigned.name}` : ', choose a default'}.
             {software.autosave && ' Changing it turns off Autosave.'}</p>
           <Button variant="secondary" disabled={mutationDisabled} onClick={() => { void model.run('set_provider', {
@@ -463,7 +463,7 @@ function BackupPage({ model, destination, chosenId, onChoose, onConnect }: {
     : trackingPartiallyReady(model.tracking) ? 'partial'
       : inventoryNeedsReconciliation(model.tracking) ? 'reconciliation'
         : sources.some(sourceActionsLocked) ? 'unverified' : null
-  const defaultProvider = destination?.id
+  const defaultProvider = destination?.kind === 'faststore' ? undefined : destination?.id
   const scanning = !!model.tracking?.scanning
   const visible = useMemo(() => diagnosticsOnly ? [] : sources.filter((item) => canShowSource(item, scanning)), [sources, scanning, diagnosticsOnly])
   const apps = visible.filter((item) => item.attribution !== 'unassigned')
@@ -579,7 +579,8 @@ function DeleteDialog({ preview, bundle, model, onClose, onDeleted }: {
   </Dialog>
 }
 
-function RestoreDialog({ preview, plan, bundle, model, onClose }: {
+function RestoreDialog({ preview, plan, bundle, model, onClose, previewOnly }: {
+  previewOnly: boolean
   preview: RestorePreview; plan: RestorePlan; bundle: Bundle; model: QuickSave; onClose: () => void
 }) {
   const [acknowledged, setAcknowledged] = useState(false)
@@ -589,7 +590,7 @@ function RestoreDialog({ preview, plan, bundle, model, onClose }: {
   const replacements = preview.replacementCount ?? 0
   const settings = preview.metadataChangeCount ?? 0
   async function confirmRestore() {
-    if (consumed || (preview.requiresOverwriteAcknowledgement && !acknowledged) || (removals && !removeAcknowledged)) return
+    if (previewOnly || consumed || (preview.requiresOverwriteAcknowledgement && !acknowledged) || (removals && !removeAcknowledged)) return
     setConsumed(true)
     const result = await model.run('download', {
       restorePreviewId: preview.previewId, overwriteAcknowledgement: acknowledged,
@@ -604,7 +605,8 @@ function RestoreDialog({ preview, plan, bundle, model, onClose }: {
       <span className="restore-destination" title={plan.destination}><Icon name="folder" size={17} />{plan.destination}</span>
       <span>{restoreModes[plan.mode]}</span>
     </div>
-    {plan.fileIds ? <p className="preview-metric muted">Only the files you selected will be restored.</p> : <BundleCoverageNote bundle={bundle} />}
+    {previewOnly ? <p>FastStore preview only. Restore execution is unavailable. No files will be restored.</p>
+      : plan.fileIds ? <p className="preview-metric muted">Only the files you selected will be restored.</p> : <BundleCoverageNote bundle={bundle} />}
     {!!preview.rootChanges?.length && <details className="dependency-list" open>
       <summary>Folders inside the selected destination</summary>
       <ul>{preview.rootChanges.map(root => <li key={root.destinationRelative}>
@@ -641,13 +643,15 @@ function RestoreDialog({ preview, plan, bundle, model, onClose }: {
     {consumed && !model.busy && <p className="error-text">This restore preview has been submitted. Close and request a fresh preview before trying again.</p>}
     <div className="modal-actions">
       <Button variant="secondary" disabled={!!model.busy} onClick={onClose}>Cancel</Button>
-      <Button icon="download" disabled={!canUse(model) || consumed || (preview.blockingConflicts ?? 0) > 0 || (preview.requiresOverwriteAcknowledgement && !acknowledged) || (removals > 0 && !removeAcknowledged)}
-         onClick={() => { void confirmRestore() }}>Restore files</Button>
+      {!previewOnly && <Button icon="download" disabled={!canUse(model) || consumed || (preview.blockingConflicts ?? 0) > 0 || (preview.requiresOverwriteAcknowledgement && !acknowledged) || (removals > 0 && !removeAcknowledged)}
+         onClick={() => { void confirmRestore() }}>Restore files</Button>}
     </div>
   </Dialog>
 }
 
 function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSave }) {
+  const managed = provider.kind === 'faststore'
+  const previewOnly = managed && !provider.managedExecution
   const revision = useRef<string | undefined>(undefined)
   const [reviewing, setReviewing] = useState(false)
   const [result, setResult] = useState<CatalogPage<Bundle> | null>(null)
@@ -693,7 +697,7 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
     if (!selected) return
     // Capture source, subset and mode before awaiting a native picker/consent.
     const source = selected
-    const mode = restoreMode
+    const mode = managed ? 'create_new' : restoreMode
     const selectedFileIds = fileIds ? [...fileIds] : undefined
     const destination = await model.pick(() => chooseFolder('Choose a restore destination'))
     if (!destination) return
@@ -710,7 +714,7 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
     catch (reason) { model.reportError(reason) }
   }
   async function previewDelete(entireApplication = false) {
-    if (!selected || provider.readOnly) return
+    if (!selected || previewOnly || provider.readOnly) return
     const scope = entireApplication
       ? { providerId: provider.id, appId: selected.appId, entireApplication: true as const }
       : { providerId: provider.id, appId: selected.appId, bundleId: selected.id }
@@ -726,6 +730,7 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
     <div className="card-heading"><h2 className="truncate" title={provider.name}>Backups on {provider.name}</h2>
       <Button icon="refresh" variant="ghost" disabled={loading || !canUse(model)}
         onClick={refresh}>Refresh</Button></div>
+    {previewOnly && <p className="muted">FastStore supports browsing and create-only previews. Restore execution, uploads and deletion are unavailable.</p>}
     <div className="catalog-toolbar">
       {historyApp && <div className="section-heading"><h3 className="truncate" title={historyApp.name}>App history: {historyApp.name}</h3>
         <Button variant="ghost" onClick={() => { setHistoryApp(null); setCursors([undefined]) }}>All backups</Button></div>}
@@ -763,7 +768,7 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
           <div className="section-heading">
             <div className="min-width-zero"><h3>{backupScope(selected)}</h3>
               <p className="muted">{restoreModeHints[restoreMode]}</p></div>
-            <Button icon="download" disabled={!canUse(model)} onClick={() => { void download() }}>Choose restore folder</Button>
+            <Button icon="download" disabled={!canUse(model)} onClick={() => { void download() }}>{previewOnly ? 'Choose folder for preview' : 'Choose restore folder'}</Button>
           </div>
           <BundleCoverageNote bundle={selected} />
           <div className="row-actions restore-links">
@@ -775,11 +780,11 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
           </div>
           <details className="dependency-list">
             <summary>Restore options</summary>
-            <label className="field">Restore mode
+            {!managed && <label className="field">Restore mode
               <select value={restoreMode} disabled={!canUse(model)} onChange={(event) => { setRestoreMode(event.target.value as RestoreMode); setApplyDeletionState(false) }}>
                 {Object.entries(restoreModes).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
               </select>
-            </label>
+            </label>}
             <label className="field">Save or settings subfolder (optional)
               <input value={restoreSubfolder} maxLength={2048} disabled={!!model.busy}
                 placeholder="Game/Saves" onChange={event => setRestoreSubfolder(event.target.value)} />
@@ -798,9 +803,9 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
           <details className="dependency-list">
             <summary>Manage backup</summary>
             <div className="row-actions delete-actions">
-              <Button icon="trash" variant="ghost" disabled={!canUse(model) || provider.readOnly}
+              <Button icon="trash" variant="ghost" disabled={!canUse(model) || previewOnly || provider.readOnly}
                 onClick={() => { void previewDelete() }}>Delete cloud backup</Button>
-              <Button variant="ghost" disabled={!canUse(model) || provider.readOnly}
+              <Button variant="ghost" disabled={!canUse(model) || previewOnly || provider.readOnly}
                 onClick={() => { void previewDelete(true) }}>Delete all app backups</Button>
             </div>
             <details className="dependency-list"><summary>Technical details</summary>
@@ -810,12 +815,12 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
           </details>
           {browseFiles && <FileBrowser key={selected.id} label={`Files in ${selected.name}`} disabled={!canUse(model)}
             load={(next) => api.bundleFiles(provider.id, selected.id, selected.appId, next)}
-            transferLabel="Download" onTransfer={download} />}
+            transferLabel={previewOnly ? 'Preview' : 'Download'} onTransfer={download} />}
           {preview && <DeleteDialog key={preview.previewId} preview={preview} bundle={selected} model={model}
             onClose={() => setPreview(null)} onDeleted={(id) => {
               setDeleting({ id, name: selected.name }); setPendingOpen(true)
             }} />}
-          {restore && <RestoreDialog key={restore.preview.previewId} preview={restore.preview} plan={restore.plan} bundle={restore.bundle}
+          {restore && <RestoreDialog previewOnly={previewOnly} key={restore.preview.previewId} preview={restore.preview} plan={restore.plan} bundle={restore.bundle}
             model={model} onClose={() => setRestore(null)} />}
         </div>}
       </li>)}</ul>
@@ -831,8 +836,8 @@ function BundleBrowser({ provider, model }: { provider: Provider; model: QuickSa
     </> : <p className="empty-line">No backups here yet.</p>)}
     <div className="catalog-footer">
       {result && <CatalogFreshnessNote page={result} />}
-      <button type="button" className="text-button" aria-expanded={pendingOpen}
-        onClick={() => setPendingOpen(!pendingOpen)}>{pendingOpen ? 'Hide pending deletions' : 'Show pending deletions'}</button>
+      {!managed && <button type="button" className="text-button" aria-expanded={pendingOpen}
+        onClick={() => setPendingOpen(!pendingOpen)}>{pendingOpen ? 'Hide pending deletions' : 'Show pending deletions'}</button>}
     </div>
     {pendingOpen && result && <PendingDeletions key={`${provider.id}:${round}`} providerId={provider.id} revision={result.revision} />}
   </section>

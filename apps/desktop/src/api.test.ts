@@ -137,6 +137,13 @@ describe('workspace gateway and native consent', () => {
     await expect(pending).rejects.toThrow('cancelled')
     expect(vi.mocked(invoke).mock.calls).toHaveLength(1)
   })
+  it.each(['enroll_faststore', 'recover_faststore'] as const)('keeps %s codes out of IPC and errors', async mode => {
+    await expect(api.action(mode, { providerId: 'fs', code: 'private' } as never)).rejects.toThrow('only')
+    expect(calls).toHaveLength(0)
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('sensitive backend detail'))
+    await expect(api.action(mode, { providerId: 'fs' })).rejects.not.toThrow('sensitive')
+    expect(invoke).toHaveBeenLastCalledWith('managed_key_setup', { providerId: 'fs', mode })
+  })
   it('rejects ambiguous or injected FastStore key sources before IPC and hides native errors', async () => {
     for (const extra of [{}, { sourceProviderId: 'fs' }, { keyFile: '/file' }, { sourceProviderId: 'saved', keyFile: '/file' },
       { sourceProviderId: '' }, { sourceProviderId: 'saved', extra: undefined }, { sourceProviderId: 'saved', key: 'private' }]) {

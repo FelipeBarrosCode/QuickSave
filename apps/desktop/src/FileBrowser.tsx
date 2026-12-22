@@ -10,7 +10,7 @@ const isSelectable = (file: FileItem) => !isDirectory(file) && file.kind !== 'sy
 
 export function FileBrowser({ load, label, transferLabel, onTransfer, disabled, roots }: {
   load: (cursor?: string) => Promise<PageResult<FileItem>>
-  label: string; transferLabel: 'Upload' | 'Download'; disabled: boolean
+  label: string; transferLabel: 'Upload' | 'Download' | 'Preview'; disabled: boolean
   onTransfer: (fileIds: string[]) => Promise<void>
   roots?: SoftwareRoot[]
 }) {

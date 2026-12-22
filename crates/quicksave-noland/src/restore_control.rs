@@ -504,14 +504,16 @@ impl super::NativeEngine {
 
     pub async fn preview_restore(&self, access: ProviderAccess, selection: Value) -> Result<Value> {
         let controller = self.restore_controller()?;
-        self.preflight().await?;
+        if access.managed.is_none() {
+            crate::provider_lifecycle::reject_managed(&access)?;
+            self.preflight().await?;
+        }
         let _submission = self.submission.lock().await;
         let _slot = self
             .reads
             .try_acquire()
             .context("native metadata reader is at capacity")?;
         let job_id = Uuid::new_v4();
-        let private = self.private_access(&access, Some(job_id))?;
         let destination = PathBuf::from(
             selection["destination"]
                 .as_str()
@@ -540,7 +542,32 @@ impl super::NativeEngine {
         let mode = NativeRestoreController::conflict_mode(
             selection["mode"].as_str().unwrap_or("create_new"),
         )?;
-        let mut manifest = self.manifest(&private, &selection).await?;
+        let (mut manifest, master, storage_fingerprint) = if access.managed.is_some() {
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+            {
+                ensure!(
+                    mode == NativeConflictMode::CreateOnly
+                        && !crate::restore_preview::apply_omissions(&selection)?,
+                    "Managed previews require create-only restore"
+                );
+                let reader = crate::managed_r2::Reader::open(&access, self.workspace.as_ref())?;
+                let app = noland_state_core::AppId(super::identifier(&selection, "appId")?);
+                let bundle = super::parse_uuid(&selection, "bundleId")?;
+                let manifest = reader.manifest(&app, bundle).await?;
+                let fingerprint = managed_fingerprint(&access)?;
+                (manifest, reader.master, fingerprint)
+            }
+            #[cfg(not(all(target_os = "macos", debug_assertions, feature = "faststore-staging")))]
+            anyhow::bail!(crate::ProviderProbeFailure::FastStoreTransferUnavailable)
+        } else {
+            let private = self.private_access(&access, Some(job_id))?;
+            let fingerprint = provider_fingerprint(&private)?;
+            (
+                self.manifest(&private, &selection).await?,
+                private.master,
+                fingerprint,
+            )
+        };
         let keys = selected_manifest_keys(&manifest, &selection)?;
         noland_state_agent::restore::select_native_payload(
             &mut manifest,
@@ -583,11 +610,8 @@ impl super::NativeEngine {
             &self.agent.restore_anchors,
             knowledge,
             &selection,
-            &private.master,
+            &master,
         )?;
-        // The provider identity is frozen too; credentials themselves are not
-        // retained in previews or written to the durable recovery plan.
-        let storage_fingerprint = provider_fingerprint(&private)?;
         let scope = controller.freeze_preview(&access.provider_id, preview)?;
         {
             let mut state = self
@@ -828,6 +852,9 @@ impl super::NativeEngine {
         gate: RestoreConsentGate,
     ) -> Result<Value> {
         gate().context("native restore approval changed before submission")?;
+        if access.managed.is_none() {
+            crate::provider_lifecycle::reject_managed(&access)?;
+        }
         let controller = self.restore_controller()?;
         self.preflight().await?;
         let _submission = self.submission.lock().await;
@@ -862,29 +889,45 @@ impl super::NativeEngine {
             );
             binding.storage_fingerprint.clone()
         };
-        let mut private = self.private_access(&access, Some(approved.job_id))?;
+        let service = if access.managed.is_some() {
+            super::parse_uuid(&selection, "operationId")?
+        } else {
+            approved.job_id
+        };
+        let transfer = self.transfer_access(&access, service, approved.job_id)?;
+        let current = match &transfer {
+            super::TransferAccess::Private(private) => provider_fingerprint(private)?,
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+            super::TransferAccess::Managed(..) => {
+                ensure!(
+                    approved.control.preview().conflict_mode == NativeConflictMode::CreateOnly
+                        && selection["deletionAcknowledgement"] != true,
+                    "Managed restore requires create-only approval"
+                );
+                managed_fingerprint(&access)?
+            }
+        };
         ensure!(
-            provider_fingerprint(&private)? == storage_fingerprint,
+            current == storage_fingerprint,
             "native restore storage root/backend changed after preview"
         );
-        private.session.operation_id = approved.job_id.to_string();
-        let private = Arc::new(private);
         gate().context("native restore approval changed before durable admission")?;
         self.persist_restore_plan(&controller, &approved, &storage_fingerprint)?;
         controller.install(&self.agent, Arc::clone(&approved.control))?;
-        self.reserve_private(approved.job_id, Arc::clone(&private))?;
         // No incoming mapping/file list can widen this selection. The only
         // authority is the retained exact preview and its in-process control.
         let native = selection_from_control_with_keys(&approved.control, approved.file_keys)?;
         let result = self
-            .rpc_private(
+            .submit_transfer(
+                transfer,
+                approved.job_id,
                 "StartRestore",
-                &private,
                 json!({
                     "app_id":approved.app_id,"bundle_id":approved.bundle_id,
                     "mode":"complete_application","client_operation_id":approved.job_id,
                     "native_selection":native,
                 }),
+                gate,
             )
             .await;
         super::submission_result(result, approved.job_id)
@@ -957,6 +1000,7 @@ impl super::NativeEngine {
             .context("native restore recovery requires its original operationId")?;
         let job_id = Uuid::parse_str(id).context("invalid native restore operation ID")?;
         gate().context("native restore recovery authorization changed")?;
+        crate::provider_lifecycle::reject_managed(&access)?;
         let controller = self.restore_controller()?;
         self.preflight().await?;
         let _submission = self.submission.lock().await;
@@ -1092,7 +1136,7 @@ fn selected_manifest_keys(
     Ok(Some(keys))
 }
 
-fn selection_from_control(
+pub(crate) fn selection_from_control(
     control: &NativeRestoreControl,
 ) -> Result<noland_state_agent::native_host::NativeSelection> {
     let preview = control.preview();
@@ -1136,6 +1180,24 @@ fn selection_from_control_with_keys(
         coverage: noland_state_agent::native_host::NativeCoverage::LegacyExactSelection,
         software_instance_id: None,
     })
+}
+
+#[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+fn managed_fingerprint(access: &ProviderAccess) -> Result<String> {
+    let binding = access
+        .managed
+        .as_ref()
+        .context("Missing managed binding")?
+        .binding();
+    let revision = access.session["native_authority_revision"]
+        .as_u64()
+        .context("Missing managed authority revision")?;
+    Ok(blake3::keyed_hash(
+        &access.repository_key,
+        &serde_json::to_vec(&("managed-restore-v1", binding, revision, access.read_only))?,
+    )
+    .to_hex()
+    .to_string())
 }
 
 fn provider_fingerprint(private: &super::PrivateAccess) -> Result<String> {

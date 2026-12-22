@@ -173,6 +173,53 @@ async fn replay(
 }
 
 #[tokio::test]
+async fn sealed_retry_pack_keeps_offsets_in_order_across_interleaved_files() {
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("retry-order-{}", Uuid::new_v4()));
+    let operation = Uuid::new_v4();
+    let master = MasterKey::generate();
+    let provider = LocalStorage::new(root.join("remote"));
+    let authority = TestAuthority::new(&root.join("native"), operation);
+    let mut runtime = Runtime::open(
+        authority,
+        header(operation, &master, &provider),
+        BTreeMap::new(),
+    )
+    .unwrap();
+    let mut hashes = [Vec::new(), Vec::new()];
+    for ordinal in 0..6 {
+        for (index, row) in hashes.iter_mut().enumerate() {
+            let bytes = [index as u8, ordinal as u8];
+            let reference = chunk(&bytes);
+            row.push(reference.hash.clone());
+            runtime.capture(index, ordinal, reference, &bytes).unwrap();
+        }
+    }
+    runtime.seal_pack(&master).await.unwrap();
+    let actual = runtime
+        .owner
+        .lock()
+        .unwrap()
+        .checkpoint
+        .sealed
+        .values()
+        .next()
+        .unwrap()
+        .entries
+        .iter()
+        .map(|entry| entry.chunk_hash.clone())
+        .collect::<Vec<_>>();
+    if actual[0] != hashes[0][0] {
+        hashes.reverse();
+    }
+    assert_eq!(actual, hashes.concat());
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn retry_unix_local_upload_durable_transition_restart_and_verified_remote_replay() {
     let root = std::fs::canonicalize(std::env::temp_dir())
         .unwrap()

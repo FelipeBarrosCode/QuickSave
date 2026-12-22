@@ -1626,7 +1626,10 @@ impl Producer {
         let id = Uuid::new_v4();
         let name = format!("retry-packs-{id}");
         let pack_path = self.path.join(&name);
-        let mut sources = BTreeMap::new();
+        // Wave references already follow the frozen reader's file and offset
+        // order. A set handles repeated chunks without sorting the payloads.
+        let mut sources = Vec::with_capacity(references.len());
+        let mut emitted = BTreeSet::new();
         {
             let mut inventory = self.authority.inventory.lock().map_err(poison)?;
             for token in &references {
@@ -1636,10 +1639,12 @@ impl Producer {
                     .local()
                     .context("retry pending reference changed before pack")?;
                 let (_file, _) = inventory.verify_local(local)?;
-                sources.insert(
-                    reference.chunk_hash.clone(),
-                    ChunkSource::File(self.path.join(&inventory.object(local.artifact)?.name)),
-                );
+                if emitted.insert(reference.chunk_hash.as_str()) {
+                    sources.push((
+                        reference.chunk_hash.clone(),
+                        ChunkSource::File(self.path.join(&inventory.object(local.artifact)?.name)),
+                    ));
+                }
             }
             inventory.reserve(
                 id,

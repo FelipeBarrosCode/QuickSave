@@ -131,11 +131,9 @@ isolated temporary workspace (PID 21736; process confirmed running).
 
 ## Current un-packaged changes
 
-- Removed QuickSave's competing transfer daemon and its direct HTTP dependency.
-  Unix Drive/R2 uploads reuse a private rclone backend for listings and stats
-  during preparation, using the source pack-reader lifetime. The only client
-  calls are `operations/list` and `operations/stat`; publication, payloads and
-  exact-key metadata reads use source command/staging paths.
+- Replaced the inventory-only client with No Land's shared Unix backup
+  transport. See [Persistent rclone transport](PERSISTENT-RCLONE-TRANSPORT.md)
+  for job supervision, credential rotation and publication boundaries.
 - Connected No Land's `rclone/pack_reader.rs` pool to restore. The reference file
   and `rclone.rs` were clean at the recorded source commit. Native adaptations
   retain the pinned executable and credential-attempt lifetime, and use relative

@@ -145,6 +145,49 @@ Source: `detail_json.pipeline.io`:
 - `file_sync_syscall_us`, `file_sync_max_us`, `directory_sync_us`
 - `publication_batches`
 - `readback_bytes`, `readback_out_of_order_bytes`, `readback_hash_eviction_bytes`, `readback_missing_hash_bytes`
+- `inline_verified_bytes`, `reorder_budget_bytes`, `reorder_peak_bytes`, `reorder_peak_chunks`, `reorder_recovered_bytes`, `reorder_budget_exhaustions`, `reorder_gap_us`
+- `first_byte_us`, `last_byte_us`, `delivery_span_us`, `stream_active_us`, `stream_worker_us`, `delivered_bytes`, `stream_restarts`
+- `initial_download_limit`, `adaptive_download_limit`, `download_limit_reductions`, `download_limit_increases`
+- `packs_started`, `packs_decoded`, `packs_assembled`, `max_stream_us`, `max_assembly_tail_us`, `stream_idle_us`, `post_delivery_us`
+- `sequential_bytes`, `gap_closures`, `reorder_current_bytes`, `reorder_file_limit_hits`, `reorder_pool_limit_hits`
+- `scheduling_peak_active_files`, `scheduling_peak_blocked_files`, `scheduling_redirects`, `scheduling_speculative`, `scheduling_gap_dispatches`, `scheduling_pressure_events`
+- `scheduling_build_us`, `scheduling_decision_us`, `scheduling_feedback_us`
+- `assembly_input_wait_us`, `assembly_write_wait_us`, `assembly_deferrals`, `assembly_bypasses`, `overlapped_publications`
+- `pipeline_setup_us`, `pipeline_transfer_us`, `pipeline_finalize_us`, `commit_database_us`
+- `write_us`, `inline_hash_us`, `pack_decode_us`, `publication_capacity_wait_us`, `publication_drain_wait_us`, `publication_join_us`
+
+On completion the three `pipeline_*_us` intervals separate planning, rolling
+transfer with concurrent local work, and the remaining drain through commit.
+They exclude agent discovery and metadata fetch before pipeline admission.
+`commit_database_us` comes from `io.commit.database_us`; it includes the
+destination identity recheck inside the publication transaction. Worker and
+queue totals can overlap and are not additional wall time. Deferrals borrow
+idle placement credits. A bypass means independent work used a credit while
+another file was busy.
+
+Streaming capture also projects `records_during_plan_sync`, `first_upload_ms`,
+`capture_wait_us`, `capture_durability_us`, `plan_persist_duration_ms`,
+`ready_wait_us`, `codec_admission_backpressure_us`, `upload_backpressure_us`
+and `upload_slot_starvation_ms` when emitted. First upload is admission,
+not a provider acknowledgement.
+
+The active and blocked peaks describe the multi-pack file planner, not all
+destination handles. Blocked means the planner prefers a different file.
+`packs_assembled` measures drained placement work, not durable publication.
+`stream_idle_us` excludes the final tail; `post_delivery_us` is time since
+the last byte and only describes the full tail on the final sample.
+Streaming capture may also report `pack_file_switches` and
+`dedicated_file_records` for newly packed data. Older or native retry
+reports that omit these counters leave them absent.
+
+Retained chunks have already been written. When an earlier gap closes, the
+engine hashes them in file order. Memory charges include spare capacity and
+metadata. Budget exhaustion falls back to verified readback. Gap time sums
+file intervals. Stream timestamps start at the first stream creation, include
+consumer backpressure and measure provider delivery rather than pure network
+time. Active time counts overlapping streams once; worker time sums them.
+Delivered bytes include retries. The adaptive limit only affects new requests
+and cannot exceed the original admission ceiling.
 
 Pool widths are not current active workers. Queue and syscall times are cumulative native measurements (microseconds), may overlap, and are not wall time or transfer rates. A final report may arrive only when the producer persists it. Status polling cannot create absent live samples.
 

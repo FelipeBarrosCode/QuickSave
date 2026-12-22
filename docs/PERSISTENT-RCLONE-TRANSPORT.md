@@ -1,53 +1,48 @@
 # Operation-scoped rclone transport
 
-**Historical implementation, removed during the No Land replacement.**
-The active transport uses No Land's command/staging upload and metadata paths,
-and its read-only pack pool for restores. This document records the superseded
-design, not current behavior. See `NOLAND-REPLACEMENT.md`.
+No Land and QuickSave share `noland-storage/src/rclone/persistent.rs` and
+`upload_attempt.rs`. This restores the persistent data phase previously
+removed during consolidation. Unix backup entry points select
+`with_upload_session()` on a guarded `RcloneStorage`. Windows retains the
+existing pinned command transport.
 
-QuickSave's Unix native transport starts an authenticated `rclone rcd` process
-on a private Unix socket. Upload groups use `sync/copy`; listings and stats use
-`operations/list` and `operations/stat`. Bounded metadata reads use
-`operations/getfile` with the same configured backend and an exact object key.
-If that read cannot complete, the existing bounded subprocess read uses the
-same saved connection and repository key; catalog authentication is unchanged.
-These APIs reuse rclone's filesystem/backend cache. `core/command` is not used:
-it would start another process.
+## Data phase
 
-The process belongs to one `RcloneStorage` execution, not a global provider
-connection. Concurrent sealed-pack groups retain the existing byte/slot
-admission limits. A successful job, not its byte count, acknowledges a group.
-Cancellation or an ambiguous upload response kills and reaps the process before
-the retained capture can be replayed. A dead transport does not silently restart
-an upload with another process.
+One authenticated `rclone rcd` serves a private Unix socket for the current
+config generation. Rust sends requests directly. A job uses `sync/copy`
+against a staged tree, with its own transfers, checkers, immutable policy
+and statistics group. Backend option strings carry the admitted part width
+without mutating another job's options. The existing supervisor controls
+admission, progress, watchdogs, retry and completion.
 
-## Publication boundary
+`operations/list` and `operations/stat` share the daemon. Exact metadata
+reads use authenticated `--rc-serve` GETs with a byte limit and an oversize
+probe. The restore pack reader has an independent read-only lifetime.
 
-The existing native OAuth publication contract requires all refresh-capable
-helpers to drain before access-token-only `COMMITTED` and `catalog/LATEST`
-writes. The credential handoff therefore retires the daemon at this boundary;
-final publication and subsequent cleanup retain their short-lived helpers.
-This is **one persistent data-phase process**, not a claim that the entire
-backup, including publication, launches exactly one process.
+Job status and `core/transferred` distinguish successful copies from reuse.
+Byte counts alone never acknowledge an upload. The supervisor stops a
+timed-out job and checks termination before retry. An ambiguous submission
+or cancellation that drops the future retires the process; other outstanding
+jobs on that generation can consequently require retry.
 
-Explicit destination creation and restore pack downloads retain their existing
-transport. The daemon is enabled for native Unix executions with checked
-credential handoffs, not the synthetic helper-script runtime or Windows.
+## Credentials and publication
 
-## Verification
+New requests check the config identity. Replacement rotates the daemon
+while already admitted jobs retain their original generation. QuickSave
+checks temporary R2 authorization before dispatch and retains a native
+credential attempt for the lifetime of the process. Its publication barrier
+retires the pool before checkpointing OAuth changes. Setup, publication,
+cleanup and deletion can still launch independent commands.
 
-The ignored `persistent_daemon_*` tests use an explicitly supplied packaged
-rclone on `PATH`, an empty or synthetic local-only config, and temporary files.
-They exercise process reuse, HTTP metadata reads, immutable conflicts,
-cancellation/reaping, and native publication-barrier draining. Ordinary rclone
-tests continue to cover the subprocess publication path.
+## Local verification
 
-No production account, credential vault, or No Land state is used by these tests.
-Live Drive performance and Windows support are not established by them.
+With the packaged rclone directory on `PATH`, run from `shared-storage`:
 
-## Provenance
+```sh
+cargo test --locked --offline -p noland-storage --lib persistent -- --include-ignored
+```
 
-No Land's local checkout and `origin/dev` at `380547e` use `PackUploadSession`
-for operation-wide inventory and upload scheduling, with subprocesses beneath
-it. This RC transport is a new QuickSave implementation, not a copied No Land
-daemon. The No Land checkout and upstream snapshot were not modified.
+The real-rclone tests use temporary local files. They exercise concurrent
+copies, unchanged objects, conflicts, binary metadata, listing, stat,
+credential-file replacement, process counts and cancellation. Live provider
+throughput requires a separate benchmark.

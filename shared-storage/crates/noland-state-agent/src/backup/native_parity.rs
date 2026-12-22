@@ -113,21 +113,9 @@ pub(super) async fn verify_reused_packs_with_receipts(
                 .or_insert(end);
         }
     }
-    if required.is_empty() {
-        return Ok(());
-    }
-    let inventory =
-        noland_storage::list_remote_known(provider, &noland_storage::RemoteKey::new("packs"))
-            .await?;
-    for (id, end) in required {
-        if inventory
-            .size(&noland_storage::RemoteKey::new(pack_key(id)))
-            .is_none_or(|size| size < end)
-        {
-            return Err(StateError::Integrity(
-                "native incremental upload cannot reuse a missing or truncated pack".into(),
-            ));
-        }
-    }
-    Ok(())
+    // Native retries require fresh publication-time evidence, never a
+    // listing retained from a previous attempt.
+    noland_storage::PackUploadSession::new(provider, None, None)
+        .verify_extents(&required)
+        .await
 }

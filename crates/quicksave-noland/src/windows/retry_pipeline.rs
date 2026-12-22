@@ -102,12 +102,37 @@ fn start(
     let Work::Upload { files, roots, .. } = &context.plan.work else {
         bail!("retry capture kind changed")
     };
-    let ranges =
-        streaming_upload::capture_ranges(files.iter().map(|file| file.size), FILE_RECEIPT_BATCH);
+    // Windows receipts are bound to the frozen ordinal. Reorder reader claims
+    // only, feeding the original indices to the pinned source and replay APIs.
+    let tiers = roots
+        .iter()
+        .map(|root| {
+            let (class, role) = root.role.classification();
+            (
+                root.logical.as_str(),
+                noland_restore::priority_for(role, class),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut order = (0..files.len()).collect::<Vec<_>>();
+    order.sort_unstable_by_key(|&index| {
+        let f = &files[index];
+        (
+            tiers.get(f.root.as_str()).copied(),
+            f.root.as_str(),
+            noland_restore::pack_locality(f.size, &f.relative),
+            index,
+        )
+    });
+    let order = Arc::new(order);
+    let ranges = streaming_upload::capture_ranges(
+        order.iter().map(|&index| files[index].size),
+        FILE_RECEIPT_BATCH,
+    );
     let claims = CaptureQueue::new(
         ranges
             .iter()
-            .map(|&(start, end)| files[start..end].iter().map(|file| file.size)),
+            .map(|&(start, end)| order[start..end].iter().map(|&index| files[index].size)),
         noland_cas::SMALL_FILE_THRESHOLD,
     );
     let count = workers.len();
@@ -152,6 +177,7 @@ fn start(
         let _inventory = context.io.admission.inventory();
         let range = claims.claim(longest).expect("frozen native range");
         let (start, end) = ranges[range];
+        let order = Arc::clone(&order);
         let (context, handles, slots, sources, send) = (
             context.clone(),
             handles.clone(),
@@ -168,11 +194,16 @@ fn start(
                     .map_err(poison)?
                     .pop()
                     .context("missing native replay credit")?;
-                context.run(&mut replay, &handles, start..end, &|index| {
-                    source_queue
-                        .take(index, &|| context.stop.load(Ordering::Acquire))
-                        .map_err(source_error)
-                })?;
+                context.run(
+                    &mut replay,
+                    &handles,
+                    order[start..end].iter().copied(),
+                    &|index| {
+                        source_queue
+                            .take(index, &|| context.stop.load(Ordering::Acquire))
+                            .map_err(source_error)
+                    },
+                )?;
                 slots.lock().map_err(poison)?.push(replay);
                 Ok::<_, anyhow::Error>(())
             }));
@@ -519,6 +550,9 @@ async fn consume(
     let _stop = StopOnExit(Arc::clone(&context.stop));
     let mut eof = false;
     let mut last_progress = std::time::Instant::now();
+    let mut preparing_remote = Box::pin(session.prepare());
+    let mut started_remote = false;
+    let mut ready_remote = false;
     progress(0)?;
     loop {
         context.check()?;
@@ -528,6 +562,10 @@ async fn consume(
         }
         let before = context.io.admission.current();
         governor.remaining_readers(codecs.queue.remaining_readers());
+        if std::time::Instant::now() >= governor.deadline() {
+            governor
+                .provider_capacity(provider.upload_feedback().map_or(limits.slots, |p| p.slots));
+        }
         let [_, lookahead, seals, transfers] = governor.sample_work(
             &context.io.admission,
             std::time::Instant::now(),
@@ -643,7 +681,12 @@ async fn consume(
             progress(completed.len())?;
             return Ok((completed.into_values().collect(), pack_count));
         }
+        started_remote |= !preparing.is_empty();
         tokio::select! {
+            result = &mut preparing_remote, if started_remote && !ready_remote => {
+                result.map_err(source_error)?;
+                ready_remote = true;
+            }
             event = receive.recv(), if !eof && finishing.is_empty() && preparing.len() < seals
                 && active.len() < lookahead && preparing.can_push(MAX_WAVE_PACK_BYTES) => {
                 match event {

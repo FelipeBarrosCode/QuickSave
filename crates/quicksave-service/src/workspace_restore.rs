@@ -206,10 +206,23 @@ impl WorkspaceService {
         let _active = Active::acquire(&self.lifetime, false)?;
         let provider = dto::id(&params, "providerId")?;
         let snapshot = self.snapshot()?;
-        dto::provider_record(&snapshot, provider)?;
+        let managed = dto::provider_record(&snapshot, provider)?["kind"] == "faststore";
+        if managed {
+            ensure!(
+                params["mode"] == "create_new" && params.get("applyDeletionState").is_none(),
+                "Managed previews require create-only restore"
+            );
+        }
         let access = self
             .access(provider, &uuid::Uuid::new_v4().to_string(), false)
             .await?;
+        let executable = quicksave_faststore::mac_staging_profile().is_some() && super::faststore_available()
+            && self.store.allows_live_provider_connections()
+            && access
+                .managed
+                .as_ref()
+                .is_some_and(|a| a.binding().conditional_execution(provider))
+            && dto::provider_record(&snapshot, provider)?["status"] == "connected";
         let mut input = params.clone();
         if let Some(hints) = snapshot["settings"].get("restorePlacements") {
             input["_knownPlacements"] = hints.clone();
@@ -369,6 +382,11 @@ impl WorkspaceService {
                 .as_array_mut()
                 .unwrap()
                 .extend(root_conflicts);
+        }
+        if managed && !executable {
+            summary["summary"] = json!("FastStore preview only. Restore execution is unavailable.");
+            dto::bounded(&summary, dto::MAX_OUTPUT_BYTES)?;
+            return Ok(summary);
         }
         dto::bounded(&summary, dto::MAX_OUTPUT_BYTES)?;
         let mut previews = self

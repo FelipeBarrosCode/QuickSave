@@ -9,7 +9,7 @@ mod connection_token;
 mod connection_transfer;
 mod encrypted_vault;
 mod faststore;
-pub use faststore::FastStoreKeyCandidate;
+pub use faststore::{FastStoreKeyCandidate, ManagedAccess};
 mod grant;
 mod import;
 mod lifecycle;
@@ -44,6 +44,7 @@ pub use model::{
     WorkspaceSettings,
 };
 pub use provider::ProviderSetup;
+pub use quicksave_faststore::{mac_staging_profile, MacStagingProfile};
 pub use tracking_reconcile::{TrackingReconcileBuilder, TrackingReconcileSigner};
 pub use vault::{
     fresh_mac_workspace, CredentialVault, MemoryVault, NativeVault, DEVICE_KEY_ACCOUNT,
@@ -69,6 +70,7 @@ use zeroize::{Zeroize, Zeroizing};
 /// Native bridge input ONLY. Deliberately not Debug, Clone, or Serialize.
 /// Its public fields satisfy the native Rust contract, not an IPC DTO.
 pub struct ProviderAccess {
+    pub managed: Option<ManagedAccess>,
     pub provider_id: String,
     pub session: Value,
     pub repository_key: [u8; 32],
@@ -1110,13 +1112,13 @@ impl WorkspaceStore {
 
     /// Native bridge only. Includes guarded No Land session JSON, never a UI DTO.
     pub fn provider_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess> {
-        self.provider_access_inner(id, operation_id, None, false, quicksave_faststore::grant)
+        self.provider_access_inner(id, operation_id, None, false, faststore::authorize)
     }
 
     /// Request a read grant for FastStore. `ProviderAccess::read_only` still
     /// describes profile authority, not the scope of this temporary grant.
     pub fn provider_read_access(&self, id: &str, operation_id: &str) -> Result<ProviderAccess> {
-        self.provider_access_inner(id, operation_id, None, true, quicksave_faststore::grant)
+        self.provider_access_inner(id, operation_id, None, true, faststore::authorize)
     }
 
     /// Persist the folder resolved by the native Drive client under the exact
@@ -1167,13 +1169,7 @@ impl WorkspaceStore {
         operation_id: &str,
         profile: &Value,
     ) -> Result<ProviderAccess> {
-        self.provider_access_inner(
-            id,
-            operation_id,
-            Some(profile),
-            false,
-            quicksave_faststore::grant,
-        )
+        self.provider_access_inner(id, operation_id, Some(profile), false, faststore::authorize)
     }
 
     fn provider_access_inner(
@@ -1182,7 +1178,11 @@ impl WorkspaceStore {
         operation_id: &str,
         expected_setup_profile: Option<&Value>,
         read_grant: bool,
-        grant: impl FnOnce(&quicksave_faststore::Binding, bool) -> Result<quicksave_faststore::Grant>,
+        grant: impl FnOnce(
+            &quicksave_faststore::Binding,
+            bool,
+            Option<&[u8; 32]>,
+        ) -> Result<faststore::Authorization>,
     ) -> Result<ProviderAccess> {
         validate_id(id)?;
         validate_id(operation_id)?;
@@ -1206,12 +1206,18 @@ impl WorkspaceStore {
                 );
             }
             let secret = self.read_secret_with_access(vault, provider)?;
+            if secret.faststore.is_some()
+                && provider.repository_key_ref == format!("repository.managed.{id}")
+            {
+                return Ok((secret, None));
+            }
             let encoded = vault
                 .read(QUICKSAVE_VAULT_SERVICE, &provider.repository_key_ref)?
                 .context("provider repository key is missing from the native vault")?;
-            Ok((secret, decode_key(&encoded)?))
+            Ok((secret, Some(decode_key(&encoded)?)))
         };
-        let access = |secret: &SecretProfile, repository_key, session| ProviderAccess {
+        let access = |secret: &SecretProfile, repository_key, session, managed| ProviderAccess {
+            managed,
             provider_id: id.to_owned(),
             session,
             repository_key,
@@ -1219,7 +1225,12 @@ impl WorkspaceStore {
         };
         enum Access {
             Ready(ProviderAccess),
-            FastStore(quicksave_faststore::Binding, u64, bool, Zeroizing<[u8; 32]>),
+            FastStore(
+                quicksave_faststore::Binding,
+                u64,
+                bool,
+                Option<Zeroizing<[u8; 32]>>,
+            ),
         }
         let initial = self.transaction_with_secrets(|document, vault| {
             let (mut secret, key) = load(document, vault)?;
@@ -1233,8 +1244,9 @@ impl WorkspaceStore {
             }
             Ok(Access::Ready(access(
                 &secret,
-                *key,
+                *key.context("Missing provider key")?,
                 secret.session(operation_id)?,
+                None,
             )))
         })?;
         let (binding, revision, read_only, repository_key) = match initial {
@@ -1244,18 +1256,33 @@ impl WorkspaceStore {
         let read_grant = read_grant || read_only;
         // Native authorization can rotate tokens and block on the network.
         // Never hold the workspace mutex or OS file lock across it.
-        let authorization = grant(&binding, read_grant)?;
+        ensure!(
+            read_grant || repository_key.is_some(),
+            "FastStore write approval missing"
+        );
+        let authorization = grant(&binding, read_grant, repository_key.as_deref())?;
+        ensure!(
+            repository_key
+                .as_deref()
+                .is_none_or(|expected| expected == &*authorization.key),
+            "Managed key differs from approved key"
+        );
         self.transaction_with_secrets(|document, vault| {
             let (current, key) = load(document, vault)?;
             ensure!(
                 current.faststore.as_ref() == Some(&binding)
                     && current.authority_revision == revision
                     && current.read_only == read_only
-                    && *key == *repository_key,
+                    && key == repository_key,
                 "FastStore authority changed during authorization"
             );
-            let session = current.faststore_session(operation_id, authorization, read_grant)?;
-            Ok(access(&current, *key, session))
+            let session = faststore::metadata(operation_id, revision, read_grant);
+            Ok(access(
+                &current,
+                *authorization.key,
+                session,
+                authorization.access,
+            ))
         })
     }
 

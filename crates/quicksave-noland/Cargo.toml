@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license = "GPL-3.0-only"
 
+[features]
+faststore-staging = ["dep:quicksave-faststore", "quicksave-faststore/staging", "dep:async-trait", "dep:bytes", "dep:roxmltree", "dep:zeroize"]
+
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
@@ -24,6 +27,19 @@ noland-restore = { path = "../../shared-storage/crates/noland-restore" }
 noland-rclone-adapter = { path = "../../shared-storage/crates/noland-rclone-adapter" }
 noland-snapshot = { path = "../../shared-storage/crates/noland-snapshot" }
 noland-state-agent = { path = "../../shared-storage/crates/noland-state-agent", default-features = false, features = ["native-host"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+quicksave-faststore = { path = "../quicksave-faststore", optional = true }
+async-trait = { version = "0.1", optional = true }
+bytes = { version = "1.7", optional = true }
+roxmltree = { version = "0.20", optional = true }
+zeroize = { version = "1", optional = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+noland-pack = { path = "../../shared-storage/crates/noland-pack" }
+
+[build-dependencies]
+cc = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

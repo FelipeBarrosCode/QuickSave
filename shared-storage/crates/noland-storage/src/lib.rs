@@ -6,6 +6,7 @@ mod catalog_recovery;
 mod commit;
 mod deletion;
 mod fetch;
+pub mod link;
 mod local;
 mod maintenance;
 mod metadata;
@@ -239,13 +240,36 @@ pub trait DownloadObserver: Send + Sync {
 /// from an interrupted attempt may already have been accepted by the restore.
 #[async_trait]
 pub trait DownloadStreamConsumer: Send + Sync {
+    fn byte_range(&self) -> Option<(u64, u64)> {
+        None
+    }
     async fn restart(&self) -> Result<()>;
     async fn write(&self, bytes: &[u8]) -> Result<()>;
     async fn finish(&self) -> Result<()>;
 }
 
 #[async_trait]
+pub trait ServerAdmission: Send + Sync {
+    async fn acquire(&self, activity: &RepositoryActivity) -> Result<()>;
+    async fn confirm(&self, activity: &RepositoryActivity) -> Result<()>;
+    async fn release(&self, activity: &RepositoryActivity) -> Result<()>;
+}
+
+#[async_trait]
 pub trait SharedStorageProvider: Send + Sync {
+    /// Server-owned admission replaces object claims only for dedicated managed repositories.
+    fn server_admission(&self) -> Option<&dyn ServerAdmission> {
+        None
+    }
+    async fn prepare_upload(&self, _bytes: u64) -> Option<link::Profile> {
+        None
+    }
+    fn upload_feedback(&self) -> Option<link::Profile> {
+        None
+    }
+    async fn prepare_download(&self, _bytes: u64) -> Option<link::Profile> {
+        None
+    }
     /// Release upload read workers before the native publication guard requires
     /// exclusive access to the credential session.
     fn finish_upload_inventory(&self) {}
@@ -459,6 +483,7 @@ pub trait SharedStorageProvider: Send + Sync {
         None
     }
 
+    fn append_only_repository(&self) -> bool { false }
     fn storage_identity(&self) -> Option<ProviderRootIdentity> {
         None
     }

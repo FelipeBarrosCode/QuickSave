@@ -243,6 +243,7 @@ pub async fn execute_full_deletion_observed(
     if activities.len() != 1
         || activities[0].access != crate::RepositoryAccess::Exclusive
         || activities[0].operation_id != plan.operation_id
+        || activities[0].owner != plan.owner
     {
         return Err(StateError::Conflict(
             "full deletion requires exclusive repository admission".into(),
@@ -260,19 +261,77 @@ pub async fn execute_full_deletion_observed(
             return Ok(());
         }
     }
+    // A crash after saving just the plan does not authorize missing objects
+    // or a changed inventory. Only a matching pending record permits resume.
+    let resumed = if existing.is_some() {
+        match download_optional_metadata(provider, &pending_key(plan.plan_id), 16 * 1024).await? {
+            Some(bytes) => {
+                let id: Uuid =
+                    open_metadata(&derive_keys(master).catalog, b"pending-deletion-v1", bytes)?;
+                if id != plan.plan_id {
+                    return Err(StateError::Integrity(
+                        "pending deletion identity mismatch".into(),
+                    ));
+                }
+                true
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
     let (current, support) = tokio::join!(
         inventory(provider, master),
         provider.check_full_deletion_support(),
     );
     let current = current?;
     support?;
-    if existing.is_none() && crate::compact_json_hash(&current)? != plan.inventory_hash {
+    if !resumed && crate::compact_json_hash(&current)? != plan.inventory_hash {
         return Err(StateError::Conflict(
             "cloud backups changed since confirmation; preview again".into(),
         ));
     }
     let selected: BTreeSet<_> = plan.targets.iter().map(|t| t.deletion.bundle_id).collect();
-    let packs: BTreeSet<_> = plan.packs.keys().cloned().collect();
+    let packs: BTreeSet<_> = plan.packs.keys().map(String::as_str).collect();
+    // The inventory hash binds the source, not the public fields of the plan.
+    // Only the first execution still has every selected bundle available.
+    if !resumed {
+        let mut expected_packs = BTreeSet::new();
+        let mut metadata_count = 0;
+        for target in &plan.targets {
+            let bundle = find_bundle(&current, target.deletion.bundle_id)
+                .ok_or_else(|| StateError::Conflict("missing confirmed backup".into()))?;
+            if bundle.target != *target
+                || bundle
+                    .metadata
+                    .iter()
+                    .any(|(key, size)| plan.metadata.get(key) != Some(size))
+            {
+                return Err(StateError::Conflict(
+                    "confirmed backup or metadata differs from inventory".into(),
+                ));
+            }
+            metadata_count += bundle.metadata.len();
+            expected_packs.extend(bundle.packs.iter().map(String::as_str));
+        }
+        let mut retained = false;
+        for bundle in current
+            .iter()
+            .filter(|b| !selected.contains(&b.target.deletion.bundle_id))
+        {
+            for pack in &bundle.packs {
+                retained |= expected_packs.remove(pack.as_str());
+            }
+        }
+        if metadata_count != plan.metadata.len()
+            || expected_packs != packs
+            || (!plan.automatic && retained != plan.retains_shared_packs)
+        {
+            return Err(StateError::Conflict(
+                "deletion objects differ from confirmed ownership".into(),
+            ));
+        }
+    }
     for bundle in current
         .iter()
         .filter(|b| selected.contains(&b.target.deletion.bundle_id))
@@ -304,16 +363,13 @@ pub async fn execute_full_deletion_observed(
     bounded(
         preflight,
         concurrency,
-        |(key, expected)| {
-            let resumed = existing.is_some();
-            async move {
-                match provider.stat_for_deletion(&key).await? {
-                    Some(meta) if meta.key == key && meta.size == expected => Ok(()),
-                    None if resumed => Ok(()),
-                    _ => Err(StateError::Conflict(
-                        "a confirmed pack changed or disappeared; preview again".into(),
-                    )),
-                }
+        |(key, expected)| async move {
+            match provider.stat_for_deletion(&key).await? {
+                Some(meta) if meta.key == key && meta.size == expected => Ok(()),
+                None if resumed => Ok(()),
+                _ => Err(StateError::Conflict(
+                    "a confirmed pack changed or disappeared; preview again".into(),
+                )),
             }
         },
         |()| {
@@ -322,10 +378,10 @@ pub async fn execute_full_deletion_observed(
         },
     )
     .await?;
-    if current
-        .iter()
-        .any(|b| !selected.contains(&b.target.deletion.bundle_id) && !b.packs.is_disjoint(&packs))
-    {
+    if current.iter().any(|b| {
+        !selected.contains(&b.target.deletion.bundle_id)
+            && b.packs.iter().any(|id| packs.contains(id.as_str()))
+    }) {
         return Err(StateError::Conflict("an unconfirmed backup now references these packs; deletion stopped without widening consent".into()));
     }
     // Every preflight request is drained before any durable destructive state.

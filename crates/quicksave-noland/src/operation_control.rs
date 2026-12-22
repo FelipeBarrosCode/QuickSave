@@ -41,6 +41,17 @@ diagnostic_counters!(CaptureDiagnostics {
     upload_limit,
     reserved_bytes,
     reserved_byte_limit,
+    pack_file_switches,
+    records_during_plan_sync,
+    first_upload_ms,
+    capture_wait_us,
+    capture_durability_us,
+    plan_persist_duration_ms,
+    ready_wait_us,
+    codec_admission_backpressure_us,
+    upload_backpressure_us,
+    upload_slot_starvation_ms,
+    dedicated_file_records,
 });
 diagnostic_counters!(RestoreDiagnostics {
     effective_parallel_packs,
@@ -53,6 +64,21 @@ diagnostic_counters!(RestoreDiagnostics {
     estimated_working_set_bytes,
     queued_chunk_memory_bytes,
     assembly_queue_wait_us,
+    assembly_input_wait_us,
+    assembly_write_wait_us,
+    assembly_deferrals,
+    assembly_bypasses,
+    overlapped_publications,
+    pipeline_setup_us,
+    pipeline_transfer_us,
+    pipeline_finalize_us,
+    write_us,
+    inline_hash_us,
+    pack_decode_us,
+    publication_capacity_wait_us,
+    publication_drain_wait_us,
+    publication_join_us,
+    commit_database_us,
     verification_queue_wait_us,
     durability_queue_wait_us,
     file_syncs,
@@ -65,6 +91,45 @@ diagnostic_counters!(RestoreDiagnostics {
     readback_out_of_order_bytes,
     readback_hash_eviction_bytes,
     readback_missing_hash_bytes,
+    inline_verified_bytes,
+    reorder_budget_bytes,
+    reorder_peak_bytes,
+    reorder_peak_chunks,
+    reorder_recovered_bytes,
+    reorder_budget_exhaustions,
+    reorder_gap_us,
+    reorder_file_limit_hits,
+    reorder_pool_limit_hits,
+    reorder_current_bytes,
+    sequential_bytes,
+    gap_closures,
+    packs_started,
+    packs_decoded,
+    packs_assembled,
+    max_stream_us,
+    max_assembly_tail_us,
+    stream_idle_us,
+    post_delivery_us,
+    scheduling_peak_active_files,
+    scheduling_peak_blocked_files,
+    scheduling_redirects,
+    scheduling_speculative,
+    scheduling_gap_dispatches,
+    scheduling_pressure_events,
+    scheduling_decision_us,
+    scheduling_feedback_us,
+    scheduling_build_us,
+    first_byte_us,
+    last_byte_us,
+    delivery_span_us,
+    stream_active_us,
+    stream_worker_us,
+    delivered_bytes,
+    stream_restarts,
+    initial_download_limit,
+    adaptive_download_limit,
+    download_limit_reductions,
+    download_limit_increases,
 });
 
 diagnostic_counters!(RetryStorageCounters {
@@ -277,7 +342,16 @@ pub(crate) fn operation_diagnostics(detail: &serde_json::Value) -> Option<Operat
         &detail["streaming_pipeline"]
     };
     let capture = CaptureDiagnostics::project(capture_source);
-    let restore = RestoreDiagnostics::project(&detail["pipeline"]["io"]);
+    let io = &detail["pipeline"]["io"];
+    let mut restore = RestoreDiagnostics::project(io);
+    if let Some(database) = io["commit"]["database_us"]
+        .as_u64()
+        .filter(|&n| n <= 9_007_199_254_740_991)
+    {
+        restore
+            .get_or_insert_with(Default::default)
+            .commit_database_us = Some(database);
+    }
     let retry_storage = RetryStorageDiagnostics::project(&detail["retry_storage"]);
     let deletion = DeletionDiagnostics::project(&detail["deletion"]);
     let readiness = restore_readiness(&detail["native_restore_readiness"]);
@@ -333,7 +407,9 @@ mod diagnostic_tests {
             "completed_receipt_bytes":512,"durable_bytes":768,
             "active_readers":1,"reader_limit":4,"active_codecs":2,"codec_limit":3,
             "ready_packs":5,"inflight_uploads":2,"upload_limit":6,
-            "reserved_bytes":2048,"reserved_byte_limit":4096});
+            "reserved_bytes":2048,"reserved_byte_limit":4096,
+            "pack_file_switches":3,"dedicated_file_records":17,
+            "records_during_plan_sync":12,"first_upload_ms":35,"ready_wait_us":0});
         let mut source = json!({"streaming_pipeline":streaming});
         let projected = serde_json::to_value(operation_diagnostics(&source)).unwrap();
         assert_eq!(projected, json!({"capture":streaming}));
@@ -705,13 +781,17 @@ mod diagnostic_tests {
                 "completed_receipt_bytes":"12", "inherited_chunk_bytes":9007199254740992u64,
                 "secret":"credential"},
             "pipeline":{"io":{"file_syncs":3,"readback_bytes":7,
+                "commit":{"database_us":13,"private":"secret"},"assembly_bypasses":1,"pipeline_finalize_us":42,
+                "reorder_recovered_bytes":8,"delivery_span_us":0,"stream_restarts":"private",
                 "verification_pool_workers":2,"workload":"private/path", "file_sync_max_us":1.5}}
         });
         assert_eq!(
             serde_json::to_value(operation_diagnostics(&source)).unwrap(),
             json!({
                 "capture":{"read_bytes":0,"retained_bytes":12},
-                "restore":{"file_syncs":3,"readback_bytes":7,"verification_pool_workers":2}
+                "restore":{"file_syncs":3,"readback_bytes":7,"verification_pool_workers":2,
+                    "commit_database_us":13,"assembly_bypasses":1,"pipeline_finalize_us":42,
+                    "reorder_recovered_bytes":8,"delivery_span_us":0}
             })
         );
         for absent in [

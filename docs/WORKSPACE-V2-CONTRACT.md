@@ -179,7 +179,8 @@ impl WorkspaceStore {
 }
 pub struct ProviderAccess {
   pub provider_id:String,
-  pub session:Value,          // private No Land EphemeralRcloneSession JSON
+  pub managed:Option<ManagedAccess>, // native-only FastStore grant; never serialize
+  pub session:Value,          // managed: metadata only; otherwise private EphemeralRcloneSession JSON
   pub repository_key:[u8;32], // never Debug/Serialize or sent to webview
   pub read_only:bool,
 }

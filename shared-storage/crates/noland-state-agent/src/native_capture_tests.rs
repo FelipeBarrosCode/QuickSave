@@ -295,7 +295,7 @@ async fn native_custom_rpc_local_child() -> Result<()> {
 
 // No network, real rclone fallback, deletion of history/payloads, external paths,
 // environment credentials, or unsupported commands. All sizes/output are bounded.
-const LOCAL_HELPER: &str = r#"
+const LOCAL_HELPER: &str = concat!(r#"
 import json, os, shutil, sys
 from pathlib import Path
 root = Path(ROOT).resolve(strict=True)
@@ -325,6 +325,7 @@ config = within(args[1], root)
 if config.stat().st_size > 4096 or config.read_text() != "[fixture]\ntype = local\n":
     reject("config is not the exact isolated local fixture")
 method, args = args[2], args[3:]
+"#, include_str!("fixture_rcd.py"), r#"
 values = {"--files-from-raw","--checkers","--transfers","--buffer-size","--retries",
           "--low-level-retries","--stats","--log-level","--multi-thread-streams"}
 switches = {"--no-traverse","--immutable","--stats-one-line","--use-json-log",
@@ -410,4 +411,4 @@ elif method == "rmdir":
         reject("directory deletion forbidden")
     path.rmdir()
 else: reject("unsupported command")
-"#;
+"#);

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { useBatchStatus } from './BatchUpload'
 import { record } from './api'
-import { MAX_POLL_REQUESTS, POLL_INTERVAL_MS } from './useQuickSave'
+import { POLL_INTERVAL_MS } from './useQuickSave'
 import { batchPreview, batchResponse, batchStatus } from './test/fixtures'
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn(() => true) }))
@@ -22,7 +22,7 @@ async function ready() {
 }
 async function tick() { await act(async () => { await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS) }) }
 
-describe('finite actual batch status checks', () => {
+describe('native batch status checks', () => {
   it('queries only the native frozen plan ID and preserves actual job counts without catalog walks or progress estimates', async () => {
     const { result } = await ready()
     expect(result.current.status?.childCount).toBe(1)
@@ -69,11 +69,15 @@ describe('finite actual batch status checks', () => {
     expect(result.current.issue).toBeNull()
     expect(vi.mocked(invoke).mock.calls.every(([command]) => command === 'workspace_query')).toBe(true)
   })
-  it('has a 600-request cap with explicit resumption, not automatic operation retry', async () => {
+  it('observes completion after more than 600 batch checks without resubmitting the upload', async () => {
     const { result } = await ready()
-    for (let index = 0; index < MAX_POLL_REQUESTS; index += 1) await tick()
-    expect(invoke).toHaveBeenCalledTimes(MAX_POLL_REQUESTS)
-    expect(result.current.issue).toContain('600')
+    await act(async () => { await vi.advanceTimersByTimeAsync(600 * POLL_INTERVAL_MS) })
+    expect(invoke).toHaveBeenCalledTimes(601)
+    expect(result.current.issue).toBeNull()
+    vi.mocked(invoke).mockResolvedValue(batchResponse({ ...batchStatus, state: 'completed', shutdownBlocked: false, completed: 1, active: 0 }))
+    await tick()
+    expect(result.current.status?.state).toBe('completed')
+    expect(vi.mocked(invoke).mock.calls.every(([command]) => command === 'workspace_query')).toBe(true)
     expect(vi.getTimerCount()).toBe(0)
   })
   it('continues checking terminal-looking work until native workers are drained, then stops', async () => {

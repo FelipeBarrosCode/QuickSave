@@ -77,7 +77,9 @@ pub(super) async fn consume(
         slots,
     )
     .with_width(width);
-    let mut waiting = false;
+    let mut ready = 0;
+    let mut target = limits.target;
+    let mut refresh = None::<Instant>;
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -103,7 +105,7 @@ pub(super) async fn consume(
             !receiver.is_empty(),
             codecs.len(),
             uploads.len(),
-            usize::from(waiting),
+            ready,
             usize::from(runtime.pending_bytes != 0),
         );
         if before != runtime.live.counters.admission.current() {
@@ -120,14 +122,23 @@ pub(super) async fn consume(
             !closed || runtime.pending_bytes > 0 || codecs.len() > 0,
         )?;
         let upload_waiting = inventory.waiting;
-        waiting = upload_waiting;
+        ready = inventory.count.saturating_sub(uploads.len());
         let first_pack = inventory.no_uploads && inventory.count == 0 && codecs.len() == 0;
         let capture_queued = blocked.is_some() || !receiver.is_empty();
+        // Only newly assembled packs can shrink. Frozen plans and retry
+        // receipts retain their original identities and admitted bounds.
+        if refresh.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+            let feedback = provider.upload_feedback();
+            governor.provider_capacity(feedback.map_or(slots, |p| p.slots));
+            target = feedback.map_or(limits.target, |p| p.provider_pack_target(limits.target, provider.capabilities()));
+            runtime.pack_target_admitted = target;
+            refresh = Some(Instant::now());
+        }
         let targets = [
             if first_pack {
-                FIRST_PACK_BYTES.min(limits.target)
+                FIRST_PACK_BYTES.min(target)
             } else {
-                limits.target
+                target
             },
             (16 << 20).min(limits.target),
         ];

@@ -48,8 +48,19 @@ async fn inspection_rejects_cloud_connections_before_approval_or_queueing() -> R
     let service = WorkspaceService::open_isolated(&data, &home).await?;
     let before = service.query("dashboard", json!({})).await?;
     assert_eq!(before["cloudConnectionsDisabled"], true);
-    for action in ["connect_provider", "connect_oauth"] {
-        let input = json!({"kind":"s3","name":"Synthetic provider"});
+    let synthetic = json!({"kind":"s3","name":"Synthetic provider"});
+    for (action, input) in [
+        ("connect_provider", synthetic.clone()),
+        ("connect_oauth", synthetic),
+        (
+            "connect_oauth",
+            json!({"kind":"faststore","name":"FastStore (staging)"}),
+        ),
+        (
+            "use_faststore_key",
+            json!({"providerId":"fast-1","sourceProviderId":"provider-1"}),
+        ),
+    ] {
         let approval = service.approval_scope(action, &input).await.unwrap_err();
         assert!(approval.is::<crate::IsolatedProviderConnection>());
         let execution = service.execute_authorized(action, input).await.unwrap_err();

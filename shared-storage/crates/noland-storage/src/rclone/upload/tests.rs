@@ -186,6 +186,10 @@ echo '{"level":"info","object":"packs/test.pack","msg":"Copied (new)"}' >&2
         (last.attempt, last.sent_bytes, last.idle_restarts),
         (2, 11, 1)
     );
+    assert!(last.first_progress_us.is_some());
+    assert!(snapshots
+        .iter()
+        .any(|s| s.attempt == 2 && s.phase == "starting" && s.first_progress_us.is_none()));
     assert_eq!(storage.operation_metrics().bytes_uploaded, 11);
     assert_eq!(std::fs::read(&objects[0].local).unwrap(), b"12345678");
     std::fs::remove_dir_all(root).unwrap();

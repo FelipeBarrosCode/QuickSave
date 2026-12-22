@@ -1,7 +1,7 @@
 import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { MAX_POLL_REQUESTS, POLL_INTERVAL_MS, useQuickSave } from './useQuickSave'
+import { POLL_INTERVAL_MS, useQuickSave } from './useQuickSave'
 import { providerSelectable, record } from './api'
 import { activity, appTracking, dashboard, provider, respond } from './test/fixtures'
 
@@ -56,7 +56,7 @@ it('does not reread an idle dashboard in a loop for pending index rows', async (
   expect(reads()).toBe(2)
 })
 
-describe('bounded activity polling', () => {
+describe('activity polling', () => {
   it('refreshes completed inventory revisions even when the scan finished between observations', async () => {
     let revision = 1
     vi.mocked(invoke).mockImplementation(async (command, args) => {
@@ -147,25 +147,33 @@ describe('bounded activity polling', () => {
     await tick()
     expect(vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'activity')).toHaveLength(4)
   })
-  it('has a 600-request cap and requires explicit resumption', async () => {
-    vi.mocked(invoke).mockImplementation(async (command, args) =>
-      record(args)?.query === 'activity' ? { activity: [activity] }
-        : respond(command, args as Record<string, unknown>))
+  it('observes completion after more than 600 activity checks without manual resumption', async () => {
+    let state = 'running'
+    vi.mocked(invoke).mockImplementation(async (command, args) => {
+      const items = [{ ...activity, state }]
+      if (record(args)?.query === 'activity') return { activity: items }
+      if (record(args)?.query === 'dashboard') return { ...dashboard, activity: items }
+      return respond(command, args as Record<string, unknown>)
+    })
     const { result } = await ready()
-    for (let index = 0; index <= MAX_POLL_REQUESTS; index += 1) await tick()
-    expect(vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'activity')).toHaveLength(MAX_POLL_REQUESTS)
-    expect(result.current.pollIssue).toContain('600')
+    await act(async () => { await vi.advanceTimersByTimeAsync(601 * POLL_INTERVAL_MS) })
+    expect(vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'activity')).toHaveLength(601)
+    expect(result.current.pollIssue).toBeNull()
+    state = 'completed'
+    await tick()
+    expect(result.current.activity[0].state).toBe('completed')
+    await tick()
     expect(vi.getTimerCount()).toBe(0)
   })
-  it('does not exhaust an activity budget while the workspace is idle', async () => {
+  it('stops activity checks while the workspace is idle', async () => {
     const { result } = await ready()
-    for (let index = 0; index <= MAX_POLL_REQUESTS; index += 1) await tick()
+    await act(async () => { await vi.advanceTimersByTimeAsync(30 * 60_000) })
     expect(vi.mocked(invoke).mock.calls.filter(([, args]) => record(args)?.query === 'activity')).toHaveLength(1)
     expect(result.current.pollIssue).toBeNull()
     expect(vi.getTimerCount()).toBe(0)
     expect(vi.mocked(invoke).mock.calls.some(([command]) => command === 'workspace_execute')).toBe(false)
   })
-  it('resumes bounded status checks after an accepted user action in an idle workspace', async () => {
+  it('resumes status checks after an accepted user action in an idle workspace', async () => {
     const { result } = await ready()
     await tick()
     expect(vi.getTimerCount()).toBe(0)

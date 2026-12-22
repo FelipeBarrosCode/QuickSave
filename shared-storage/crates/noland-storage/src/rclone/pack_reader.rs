@@ -24,7 +24,6 @@ pub(super) struct PackReader {
     config: PathBuf,
     current: Mutex<Option<PackGeneration>>,
     handoff: Option<Arc<NativeConfigHandoff>>,
-    upload: bool,
 }
 
 struct PackGeneration {
@@ -51,7 +50,6 @@ pub(super) struct PackServer {
     socket: PathBuf,
     server: OnceCell<Option<Mutex<PackProcess>>>,
     handoff: Option<Arc<NativeConfigHandoff>>,
-    password: Option<uuid::Uuid>,
 }
 
 impl PackReader {
@@ -73,28 +71,7 @@ impl PackReader {
             config: config.to_owned(),
             current: Mutex::new(None),
             handoff,
-            upload: false,
         })
-    }
-
-    pub(super) fn for_upload(
-        config: &Path,
-        handoff: Option<Arc<NativeConfigHandoff>>,
-    ) -> Option<Self> {
-        let mut pool = Self::in_private_session(config, handoff)?;
-        pool.upload = true;
-        Some(pool)
-    }
-
-    pub(super) async fn inventory_server(
-        &self,
-        args: &[String],
-        invocations: &AtomicU64,
-    ) -> Option<Arc<PackServer>> {
-        let server = self.server_for_config()?;
-        server.password?;
-        server.ready(args, "", invocations).await?;
-        Some(server)
     }
 
     fn server_for_config(&self) -> Option<Arc<PackServer>> {
@@ -117,7 +94,6 @@ impl PackReader {
                 .join(format!("p-{}.sock", uuid::Uuid::new_v4().simple())),
             server: OnceCell::new(),
             handoff: self.handoff.clone(),
-            password: self.upload.then(uuid::Uuid::new_v4),
         });
         *current = Some(PackGeneration {
             config_identity,
@@ -173,20 +149,14 @@ impl PackReader {
                     socket,
                     server,
                     handoff: None,
-                    password: None,
                 }),
             })),
             handoff: None,
-            upload: false,
         }
     }
 }
 
 impl PackServer {
-    pub(super) fn inventory_socket(&self) -> Option<(&Path, uuid::Uuid)> {
-        Some((&self.socket, self.password?))
-    }
-
     async fn stream_command(
         &self,
         extra_args: &[String],
@@ -238,42 +208,24 @@ impl PackServer {
         let address = format!("unix://{}", self.socket.file_name()?.to_str()?);
         let mut command = crate::native_runtime::command().ok()?;
         command.args(extra_args);
-        if let Some(password) = self.password {
-            // The socket lives beside the private config. Never expose a TCP
-            // listener or put the per-generation credential on the command line.
-            command
-                .env("RCLONE_RC_USER", "quicksave")
-                .env("RCLONE_RC_PASS", password.simple().to_string())
-                .args([
-                    "rcd",
-                    "--rc-addr",
-                    &address,
-                    "--rc-no-auth=false",
-                    "--retries",
-                    "1",
-                    "--low-level-retries",
-                    "1",
-                ]);
-        } else {
-            command
-                .args(["serve", "http", packs_remote, "--addr", &address])
-                .args([
-                    "--rc=false",
-                    "--read-only",
-                    "--disable-dir-list",
-                    "--disable-zip",
-                    "--poll-interval",
-                    "0",
-                    "--vfs-cache-mode",
-                    "off",
-                    "--vfs-read-chunk-size",
-                    "0",
-                    "--vfs-handle-caching",
-                    "0s",
-                    "--server-write-timeout",
-                    "0s",
-                ]);
-        }
+        command
+            .args(["serve", "http", packs_remote, "--addr", &address])
+            .args([
+                "--rc=false",
+                "--read-only",
+                "--disable-dir-list",
+                "--disable-zip",
+                "--poll-interval",
+                "0",
+                "--vfs-cache-mode",
+                "off",
+                "--vfs-read-chunk-size",
+                "0",
+                "--vfs-handle-caching",
+                "0s",
+                "--server-write-timeout",
+                "0s",
+            ]);
         let mut process = PackProcess {
             child: ReapedChild(
                 command

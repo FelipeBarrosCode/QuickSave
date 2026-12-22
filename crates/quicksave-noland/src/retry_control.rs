@@ -864,6 +864,7 @@ impl OperationLock {
 }
 
 struct Persistent {
+    encoder: checkpoint_encoding::Encoder,
     anchor: Held,
     header_file: Option<Held>,
     header: Option<rs::Header>,
@@ -1027,6 +1028,7 @@ impl DeviceRetryAuthority {
             lease: Mutex::new(lease),
             revoked: std::sync::atomic::AtomicBool::new(false),
             persistent: Mutex::new(Persistent {
+                encoder: checkpoint_encoding::Encoder::default(),
                 anchor,
                 header_file,
                 header,
@@ -1252,7 +1254,7 @@ impl DeviceRetryAuthority {
             .context("Retry generation exhausted")?;
         let digest = hash(bytes);
         let aad = serde_json::to_vec(&(self.binding, generation))?;
-        let encoded = checkpoint_encoding::encode(bytes)?;
+        let encoded = state.encoder.encode(bytes)?;
         let sealed = noland_crypto::wrap_envelope(&self.checkpoint_secret.0, &aad, &encoded)?;
         let anchor_bytes =
             seal_anchor(&self.anchor_secret, &self.binding, generation, Some(digest))?;
@@ -1682,7 +1684,7 @@ mod never_prepared_tests {
 }
 
 #[cfg(test)]
-pub(super) use tests::install_local_fixture;
+pub(super) use tests::{install_local_fixture, rclone_fixture_engine};
 #[cfg(test)]
 #[path = "retry_control_tests.rs"]
 mod tests;

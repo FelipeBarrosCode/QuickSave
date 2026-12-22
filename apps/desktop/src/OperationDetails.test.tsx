@@ -66,11 +66,15 @@ describe('bounded operation diagnostics', () => {
     expect(screen.getByText('Source bytes read')).toBeTruthy()
     expect(screen.queryByText('Capture bytes retained')).toBeNull()
     rerender(<OperationDetails item={normalizeActivity({ ...activity, kind: 'download', diagnostics: {
-      restore: { readback_bytes: 7, file_syncs: 3, verification_queue_wait_us: 25 },
+      restore: { readback_bytes: 7, file_syncs: 3, verification_queue_wait_us: 25,
+        reorder_recovered_bytes: 8192, stream_restarts: 0, adaptive_download_limit: 4 },
     } })} />)
     expect(details.open).toBe(true)
     expect(screen.getByRole('region', { name: 'Restore diagnostics' })).toBeTruthy()
     expect(screen.getByText('25 µs')).toBeTruthy()
+    expect(screen.getByText('Out-of-order bytes hashed from memory')).toBeTruthy()
+    expect(screen.getByText('Stream restarts')).toBeTruthy()
+    expect(screen.getByText('Adaptive download limit')).toBeTruthy()
     expect(screen.queryByText('Source bytes read')).toBeNull()
     expect(screen.queryByRole('button')).toBeNull()
   })

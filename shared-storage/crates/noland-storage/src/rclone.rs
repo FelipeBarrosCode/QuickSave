@@ -27,7 +27,13 @@ async fn send_exact_read_key(mut stdin: ChildStdin, key: &RemoteKey) -> std::io:
 #[cfg(unix)]
 mod pack_reader;
 #[cfg(unix)]
-mod upload_inventory;
+mod persistent;
+mod upload_attempt;
+#[cfg(unix)]
+struct DaemonProcess {
+    child: ReapedChild,
+    _attempt: Option<crate::native_credentials::NativeCredentialAttempt>,
+}
 #[cfg(unix)]
 type PackReadLease = Arc<pack_reader::PackServer>;
 #[cfg(not(unix))]
@@ -497,7 +503,9 @@ impl RcloneCommandBuilder {
 /// Provider-specific remotes are created by `noland-rclone-adapter`.
 pub struct RcloneStorage {
     #[cfg(unix)]
-    upload_reader: std::sync::Mutex<Option<Arc<pack_reader::PackReader>>>,
+    persistent: Option<persistent::Pool>,
+    #[cfg(unix)]
+    publication_phase: std::sync::atomic::AtomicBool,
     #[cfg(unix)]
     pack_reader: Option<pack_reader::PackReader>,
     pub remote: String,
@@ -566,7 +574,9 @@ impl RcloneStorage {
             #[cfg(unix)]
             pack_reader: None,
             #[cfg(unix)]
-            upload_reader: Default::default(),
+            persistent: None,
+            #[cfg(unix)]
+            publication_phase: Default::default(),
             control_timeout: std::time::Duration::from_secs(120),
             deletion_control: false,
             #[cfg(test)]
@@ -653,7 +663,9 @@ impl RcloneStorage {
             #[cfg(unix)]
             pack_reader: None,
             #[cfg(unix)]
-            upload_reader: Default::default(),
+            persistent: None,
+            #[cfg(unix)]
+            publication_phase: Default::default(),
             control_timeout: std::time::Duration::from_secs(120),
             deletion_control: false,
             #[cfg(test)]
@@ -870,23 +882,74 @@ impl RcloneStorage {
         crate::native_runtime::command()
     }
 
-    /// One private backend for upload inventories, scoped to this operation.
-    pub fn with_reused_upload_reads(self) -> Self {
+    pub fn with_upload_session(mut self) -> Self {
         #[cfg(unix)]
-        if matches!(
-            self.provider_kind,
-            ProviderKind::GoogleDrive | ProviderKind::CloudflareR2 | ProviderKind::Local
-        ) && self.credential_handoff.is_some()
-            && self
-                .extra_args
-                .first()
-                .is_some_and(|flag| flag == "--config")
         {
-            if let Some(path) = self.extra_args.get(1) {
-                self.enable_inventory_pool(Path::new(path));
-            }
+            self.persistent = Some(persistent::Pool::default());
         }
         self
+    }
+
+    #[cfg(unix)]
+    fn upload_pool(&self) -> Option<&persistent::Pool> {
+        #[cfg(test)]
+        if self.control_executable.is_some() || self.upload_executable.is_some() {
+            return None;
+        }
+        if self.publication_phase.load(Ordering::Acquire) {
+            return None;
+        }
+        self.persistent.as_ref()
+    }
+
+    #[cfg(unix)]
+    fn check_daemon_grant(&self) -> Result<()> {
+        if let Some(guard) = &self.credential_handoff {
+            guard.with_current_grant(|| Ok(()))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn daemon_command(&self) -> Result<Command> {
+        Ok(crate::native_runtime::command()?)
+    }
+
+    #[cfg(unix)]
+    async fn start_daemon(&self, command: &mut Command) -> Result<DaemonProcess> {
+        let attempt = self.begin_native_attempt().await?;
+        let child = ReapedChild(
+            spawn_checked(command, self.credential_handoff.as_deref())?,
+            self.credential_handoff.clone(),
+        );
+        Ok(DaemonProcess {
+            child,
+            _attempt: attempt,
+        })
+    }
+
+    #[cfg(unix)]
+    fn close_inventory_pool(&self) {
+        if let Some(pool) = &self.persistent {
+            self.publication_phase.store(true, Ordering::Release);
+            pool.close();
+        }
+    }
+
+    #[cfg(unix)]
+    async fn pooled_inventory(
+        &self,
+        mode: ControlOutput<'_>,
+    ) -> Option<std::result::Result<String, RcloneFailure>> {
+        let pool = self.upload_pool()?;
+        let key = match mode {
+            ControlOutput::Stat(k) | ControlOutput::List(k) => k,
+            _ => return None,
+        };
+        Some(
+            pool.inventory(self, key, matches!(mode, ControlOutput::List(_)))
+                .await,
+        )
     }
 
     /// Source No Land pack-read pool; the credential session outlives storage.
@@ -896,7 +959,7 @@ impl RcloneStorage {
             let mut storage = self;
             if matches!(
                 storage.provider_kind,
-                ProviderKind::GoogleDrive | ProviderKind::CloudflareR2
+                ProviderKind::GoogleDrive | ProviderKind::CloudflareR2 | ProviderKind::FastStore
             ) {
                 storage.pack_reader = pack_reader::PackReader::in_private_session(
                     config,
@@ -1492,13 +1555,30 @@ impl RcloneStorage {
         observer: Option<&(dyn ImmutableUploadObserver + '_)>,
     ) -> Result<()> {
         let waiting = std::time::Instant::now();
-        let mut permit = self
-            .upload_limiter
-            .acquire_slots(stage.files.min(self.tuning.rclone_transfers))
-            .await?;
+        let size = if stage
+            .objects
+            .iter()
+            .any(|o| o.key.as_str().starts_with("packs/"))
+        {
+            stage.bytes
+        } else {
+            0
+        };
+        let profile =
+            crate::link::prepare(self.provider_kind, true, size, &self.upload_limiter).await;
+        let width = stage.files.min(self.tuning.rclone_transfers);
+        let requested = if stage.files == 1 {
+            profile.map_or(1, |p| {
+                p.upload_parts(&self.capabilities, &self.command_builder.profile().rclone_backend_args, size)
+            })
+        } else {
+            width
+        };
+        let mut permit = self.upload_limiter.acquire_slots(requested).await?;
+        let parts = if stage.files == 1 { permit.slots() } else { 1 };
         let limiter_wait = waiting.elapsed();
         let mut current_tuning = self.tuning.clone();
-        current_tuning.rclone_transfers = permit.slots();
+        current_tuning.rclone_transfers = permit.slots().min(stage.files);
         current_tuning.max_parallel_uploads = permit.slots();
         current_tuning.rclone_checkers = current_tuning.rclone_checkers.min(permit.slots());
         let mut args = self.command_builder.upload_copy_args(
@@ -1507,7 +1587,8 @@ impl RcloneStorage {
             self.root_remote(),
             immutable,
         )?;
-        args.push("--no-traverse".into());
+        // A failed probe must not let backend defaults multiply the granted slots.
+        crate::link::Profile::tune_upload(profile, &mut args, parts);
         let mut remaining = stage.files;
         let result = self
             .run_upload(
@@ -1522,7 +1603,7 @@ impl RcloneStorage {
                 limiter_wait,
                 upload::UploadPolicy {
                     io_pressure: self.stream_policy.io_pressure,
-                    transfer_slots: current_tuning.rclone_transfers,
+                    transfer_slots: current_tuning.rclone_transfers * parts,
                     ..upload::UploadPolicy::default()
                 },
             )
@@ -1607,7 +1688,9 @@ impl RcloneStorage {
         while offset < comparison.missing.len() {
             let mut end = offset;
             let mut bytes = 0u64;
-            while end < comparison.missing.len() && end - offset < tuning.max_bulk_files {
+            // rclone retains the last 100 transfer/check records per job.
+            let max_files = tuning.max_bulk_files.min(48);
+            while end < comparison.missing.len() && end - offset < max_files {
                 let size = self
                     .log_pack_stage(
                         native_pack_operation,
@@ -2059,6 +2142,10 @@ impl SharedStorageProvider for RcloneStorage {
                     };
                 }
                 self.run(self.root_mkdir_args()).await?;
+                // Native destinations have already taken the guarded path above.
+                if matches!(self.backend_type.as_str(), "s3" | "b2" | "azureblob" | "google cloud storage") {
+                    return Ok(());
+                }
                 for child in REPOSITORY_SETUP_FOLDERS {
                     let _ = self
                         .run(vec!["mkdir".into(), self.remote_path(&RemoteKey::new(child))])
@@ -2194,6 +2281,17 @@ impl SharedStorageProvider for RcloneStorage {
         Ok(())
     }
 
+    async fn prepare_upload(&self, bytes: u64) -> Option<crate::link::Profile> {
+        #[cfg(unix)]
+        self.publication_phase.store(false, Ordering::Release);
+        crate::link::prepare(self.provider_kind, true, bytes, &self.upload_limiter).await
+    }
+    fn upload_feedback(&self) -> Option<crate::link::Profile> {
+        crate::link::upload_history(self.provider_kind, self.upload_limiter.current())
+    }
+    async fn prepare_download(&self, bytes: u64) -> Option<crate::link::Profile> {
+        crate::link::prepare(self.provider_kind, false, bytes, &self.download_limiter).await
+    }
     fn supports_streaming_downloads(&self) -> bool {
         true
     }
@@ -2219,9 +2317,11 @@ impl SharedStorageProvider for RcloneStorage {
             limiter_wait_us: stream::micros(waiting.elapsed()),
             ..StreamTransferDiagnostics::default()
         };
-        let args = self
+        let mut args = self
             .command_builder
             .download_stream_args(self.root_remote());
+        let range = consumer.byte_range();
+        crate::link::range_args(&mut args, range)?;
         forbid_rclone_sync(&args)?;
         if let Some(arg) =
             self.extra_args.iter().chain(args.iter()).find(|arg| {
@@ -2258,7 +2358,11 @@ impl SharedStorageProvider for RcloneStorage {
                 observer.transfer_started()?;
             }
             let (mut child, pack_read_lease) = self
-                .spawn_pack_reader(key, &args, attempt == 1 && self.tuning.max_attempts > 1)
+                .spawn_pack_reader(
+                    key,
+                    &args,
+                    range.is_none() && attempt == 1 && self.tuning.max_attempts > 1,
+                )
                 .await?;
             let reused_client = pack_read_lease.is_some();
             diagnostics.reused_client = reused_client;
@@ -2415,6 +2519,14 @@ impl SharedStorageProvider for RcloneStorage {
                             self.download_limiter.observe_local_pressure(pressured);
                             if !pressured && consumed <= receive / 3 {
                                 self.download_limiter.record_success(bytes, receive);
+                                crate::link::observe(
+                                    self.provider_kind,
+                                    false,
+                                    bytes,
+                                    receive,
+                                    diagnostics.first_payload_wait_us,
+                                    self.download_limiter.active(),
+                                );
                                 if sample_stable.load(Ordering::Relaxed)
                                     && PeerContext::new(
                                         self.download_limiter.active(),
@@ -2547,6 +2659,11 @@ impl SharedStorageProvider for RcloneStorage {
             .fetch_add(1, Ordering::Relaxed);
         let mut stage = self.staging_tree("metadata-single", None)?;
         stage.write(key, &bytes)?;
+        #[cfg(unix)]
+        if self.upload_pool().is_some() && key.as_str()!="catalog/LATEST" && !key.as_str().ends_with("/COMMITTED") {
+            self.copy_staged(&stage,false,None).await?;
+            return Ok(RemoteMeta{key:key.clone(),size:bytes.len() as u64});
+        }
         let tmp = stage.path_for(key)?;
         let result = async {
             let permit = self.upload_limiter.acquire().await?;
@@ -2601,6 +2718,9 @@ impl SharedStorageProvider for RcloneStorage {
         Some(&self.capabilities)
     }
 
+    fn append_only_repository(&self) -> bool {
+        self.provider_kind == ProviderKind::FastStore
+    }
     fn storage_identity(&self) -> Option<ProviderRootIdentity> {
         Some(self.identity())
     }
@@ -3679,6 +3799,7 @@ mod tests {
 
     #[derive(Default)]
     struct StreamBuffer {
+        range: Option<(u64, u64)>,
         bytes: std::sync::Mutex<Vec<u8>>,
         restarts: AtomicU64,
         reject: bool,
@@ -3686,6 +3807,9 @@ mod tests {
 
     #[async_trait]
     impl DownloadStreamConsumer for StreamBuffer {
+        fn byte_range(&self) -> Option<(u64, u64)> {
+            self.range
+        }
         async fn restart(&self) -> Result<()> {
             self.restarts.fetch_add(1, Ordering::Relaxed);
             self.bytes.lock().unwrap().clear();
@@ -3701,6 +3825,31 @@ mod tests {
         async fn finish(&self) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bounded_cat_keeps_exact_key_and_range_on_retry() {
+        let fixture = StreamFixture::new("printf broken; exit 5");
+        let target = StreamBuffer {
+            range: Some((2048, 6)),
+            ..Default::default()
+        };
+        let key = RemoteKey::new("packs/ab/literal[?].pack");
+        fixture
+            .storage
+            .download_stream_observed(&key, &fixture.root.join("unused"), &target, None)
+            .await
+            .unwrap();
+        assert_eq!(target.restarts.load(Ordering::Relaxed), 2);
+        assert_eq!(&*target.bytes.lock().unwrap(), b"abcdef");
+        let args = std::fs::read_to_string(fixture.root.join("args")).unwrap();
+        assert!(args
+            .starts_with("cat\n--offset\n2048\n--count\n6\n--files-from-raw\n-\n--no-traverse\n"));
+        assert_eq!(
+            std::fs::read_to_string(fixture.root.join("key")).unwrap(),
+            format!("{}\n", key.as_str())
+        );
     }
 
     #[derive(Default)]

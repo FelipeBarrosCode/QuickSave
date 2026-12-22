@@ -35,7 +35,8 @@ fn storage_error() -> anyhow::Error {
 }
 
 fn entry(account: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(SERVICE, account).map_err(|_| storage_error())
+    let service = crate::mac_staging_profile().map_or(SERVICE, |p| p.faststore_service.as_str());
+    keyring::Entry::new(service, account).map_err(|_| storage_error())
 }
 
 impl Backend for OsBackend {

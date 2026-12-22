@@ -9,9 +9,14 @@ publish = false
 
 [features]
 default = []
-staging = ["dep:base64", "dep:chrono", "dep:keyring", "dep:libdbus-sys", "dep:rand", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:url", "dep:uuid"]
+staging = ["dep:noland-state-agent", "dep:chacha20poly1305", "dep:hkdf", "dep:ed25519-dalek", "dep:quicksave-platform", "dep:subtle", "dep:base64", "dep:chrono", "dep:keyring", "dep:libdbus-sys", "dep:rand", "dep:reqwest", "dep:serde_json", "dep:tokio", "dep:url", "dep:uuid"]
 
 [dependencies]
+chacha20poly1305 = { version = "0.10.1", optional = true }
+hkdf = { version = "0.12.4", optional = true }
+ed25519-dalek = { version = "2.2.0", features = ["zeroize"], optional = true }
+quicksave-platform = { workspace=true, features=["faststore-staging"], optional=true }
+subtle = {version="2",optional=true}
 anyhow = "1"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
@@ -27,6 +32,7 @@ url = { version = "2", optional = true }
 uuid = { version = "=1.24.1", features = ["v4"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+noland-state-agent = { path = "../../shared-storage/crates/noland-state-agent", default-features = false, features = ["native-host"], optional = true }
 keyring = { version = "3.6", default-features = false, features = ["apple-native"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -37,6 +43,7 @@ libdbus-sys = { version = "=0.2.7", features = ["vendored"], optional = true }
 keyring = { version = "3.6", default-features = false, features = ["windows-native"], optional = true }
 
 [dev-dependencies]
+http = "1"
 base64 = "0.22"
 chrono = "0.4"
 serde_json = "1"

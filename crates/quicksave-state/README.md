@@ -55,14 +55,21 @@ Additional service/tracker APIs:
 - `connect_faststore(&Binding)` is for completed native sign-in only. It saves
   a vault-only binding and a `connecting` profile, not a static provider or a
   portable connection. Disconnect before switching accounts. Reconnecting the
-  same account preserves its ID, key and position, advances authority and
+  same managed target preserves its ID, key and position, advances authority and
   revokes autosave. The caller owns browser sign-in, single-flight coordination,
   FastStore sign-out, health checks and renewal. No bucket setup is permitted.
-  `provider_read_access` and `provider_access` request new read and transfer
+  `provider_read_access` and `provider_access` request new read and backup
   grants respectively, capped at read for read-only profiles (including renewal).
-  `native_faststore_read_only` identifies the grant scope;
+  `repository.managed.<id>` selects device-vault unlock, not a workspace key.
+  Only a matching SDK-enrolled key can unlock a grant. `ProviderAccess.managed`
+  holds the native capability; `session` contains no signer material and cannot
+  initialize rclone. `native_faststore_read_only` identifies the grant scope;
   `ProviderAccess.read_only` remains the profile policy. For other providers
   both access methods return the ordinary operation session.
+- `faststore_enrollment_binding` checks the exact read-only managed profile and
+  authority revision. `ManagedAccess::enrollment_probe` lends the candidate
+  to native inventory only; no key, recovery code or grant is persisted in
+  workspace state. Enrollment does not authorize uploads.
 - After native consent, pass exact `provider_record` snapshots to
   `prepare_faststore_key(profile, source, operation_id)`. The source must be a
   saved connection-token profile, not a legacy import or a recovery file.

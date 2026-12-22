@@ -1221,8 +1221,15 @@ impl NativeConfigHandoff {
         &self,
         command: &mut tokio::process::Command,
     ) -> std::io::Result<tokio::process::Child> {
+        self.with_current_grant(|| command.spawn())
+    }
+
+    pub(crate) fn with_current_grant<T>(
+        &self,
+        action: impl FnOnce() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
         let Some(binding) = &self.r2 else {
-            return command.spawn();
+            return action();
         };
         // Observers, stream restart or setup authorization can delay a launch
         // after admission. Never start on a stale, invalidated or replaced grant.
@@ -1239,7 +1246,7 @@ impl NativeConfigHandoff {
                 if installed != Some(blake3::hash(config.as_bytes())) {
                     return Err(rejected());
                 }
-                Ok(command.spawn())
+                Ok(action())
             })
             .map_err(|_| denied())?
     }

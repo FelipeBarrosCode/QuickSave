@@ -10,6 +10,8 @@ export type Provider = {
   origin?: 'quicksave' | 'noland' | 'token'; readOnly?: boolean; error?: string | null
   repositoryRecoveryRequired?: boolean
   faststoreKeyBound?: boolean
+  managedKeySetup?: boolean
+  managedExecution?: boolean
   verifyOnUse?: boolean
 }
 export const isTokenKeySource = (provider: Provider) => provider.origin === 'token'
@@ -173,6 +175,8 @@ export type ActionParams = {
   copy_connection_token: { passphrase: string }
   import_connection_token: { passphrase: string; token: string }
   authorize_provider_writes: { providerId: string }
+  enroll_faststore: { providerId: string }
+  recover_faststore: { providerId: string }
   use_faststore_key: { providerId: string; sourceProviderId: string }
   enable_app_tracking: { enabled: boolean; defaultProviderId?: string; roles?: TrackingRole[] }
   refresh_app_tracking: Record<string, never>
@@ -320,8 +324,12 @@ function provider(item: Record<string, unknown>): Provider {
     id: requiredText(item.id), name: requiredText(item.name), kind: requiredText(item.kind),
     status: member(item.status, ['connected', 'connecting', 'disconnected', 'error']),
     origin: item.origin == null ? undefined : member(item.origin, ['quicksave', 'noland', 'token'] as const),
-    readOnly: item.readOnly == null ? item.kind === 'faststore' || item.origin === 'noland' || item.origin === 'token' : bool(item.readOnly), error: text(item.error),
+    // Saved write consent does not imply a managed upload transport.
+    readOnly: (item.readOnly == null ? item.origin === 'noland' || item.origin === 'token' : bool(item.readOnly)) || (item.kind === 'faststore' && !(item.managedExecution === true && item.faststoreKeyBound === true && item.readOnly === false && item.status === 'connected')),
+    ...(item.kind === 'faststore' && item.status === 'connected' && item.managedExecution === true ? { managedExecution: true } : {}),
+    error: text(item.error),
     ...(item.status === 'error' && item.repositoryRecoveryRequired === true ? { repositoryRecoveryRequired: true } : {}),
+    ...(item.kind === 'faststore' && typeof item.managedKeySetup === 'boolean' ? { managedKeySetup: item.managedKeySetup } : {}),
     ...(item.kind === 'faststore' && item.faststoreKeyBound != null ? { faststoreKeyBound: bool(item.faststoreKeyBound) } : {}),
     ...(item.status === 'connecting' && item.verifyOnUse === true ? { verifyOnUse: true } : {}),
   }
@@ -784,6 +792,20 @@ async function query(name: string, params: object = {}): Promise<unknown> {
 async function action<A extends Action>(name: A, params: ActionParams[A], signal?: AbortSignal): Promise<unknown> {
   // Clone the exact plan before awaiting consent. Execute receives only a one-use
   // ticket, never a replacement path, credential, subset, or dependency checkbox.
+  if (name === 'enroll_faststore' || name === 'recover_faststore') {
+    if (Object.keys(params).length !== 1 || !Object.hasOwn(params, 'providerId') || signal?.aborted) {
+      throw new Error('Managed key setup requires only the selected FastStore connection.')
+    }
+    const providerId = requiredText((params as { providerId: string }).providerId)
+    try {
+      // One native modal operation: codes are never captured, ticketed or returned to JS.
+      return await command('managed_key_setup', { providerId, mode: name })
+    } catch {
+      throw new Error(name === 'enroll_faststore'
+        ? 'Setup was canceled or could not be confirmed. Keep any saved code and try recovery before starting again. A new, verified empty repository and recent sign-in are required.'
+        : 'Recovery was canceled or could not be confirmed. Sign in again and check the original recovery code and repository.')
+    }
+  }
   const captured = captureParams(params)
   if (['migrate_vault', 'setup_local_tracking', 'authorize_tracking_storage', 'reconnect_workspace'].includes(name) && Object.keys(captured).length !== 0) {
     throw new Error('Local vault actions accept no caller-supplied parameters.')

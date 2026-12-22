@@ -38,6 +38,20 @@ pub(super) struct PackPlan {
     pub(super) max: u64,
 }
 
+// File order is a hint for NEW records only. Never reorder records inside
+// a file, mutate a frozen plan, or copy a chunk out of a committed pack.
+pub(super) use noland_restore::pack_locality as locality;
+
+pub(crate) fn file_order(left: &ManifestFile, right: &ManifestFile) -> std::cmp::Ordering {
+    noland_restore::restore_priority(left)
+        .cmp(&noland_restore::restore_priority(right))
+        .then_with(|| left.logical_root.cmp(&right.logical_root))
+        .then_with(|| {
+            locality(left.size, &left.relative_path)
+                .cmp(&locality(right.size, &right.relative_path))
+        })
+}
+
 pub(super) fn plans(
     small: Vec<(String, ChunkSource)>,
     regular: Vec<(String, ChunkSource)>,
@@ -417,7 +431,14 @@ pub(super) async fn pack_and_upload(
     _resumed: bool,
     current: preparation::Budget,
 ) -> Result<()> {
-    let session = PackUploadSession::new(provider, Some(&agent.db), Some(operation));
+    let session = PackUploadSession::new(provider, Some(&agent.db), Some(operation))
+        .with_staged_packs(
+            agent
+                .config
+                .paths
+                .packs
+                .join(prepared.manifest.bundle_id.to_string()),
+        );
     pack_and_upload_in_session(
         agent, provider, master, operation, prepared, &session, current,
     )
@@ -627,6 +648,8 @@ pub(super) async fn pack_and_upload_in_session(
     let mut uploads = RollingUploadWindow::new(upload_count, upload_bytes);
     let mut ready: Option<ReadyPack> = None;
     let mut source_closed = false;
+    let mut preparing = Box::pin(session.prepare());
+    let mut prepared_remote = count == 0;
     let mut last_progress = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -741,6 +764,10 @@ pub(super) async fn pack_and_upload_in_session(
         // Refill without waiting for a straggler. Poll transfers even while the
         // next compressor is busy, and keep cancellation responsive during IO.
         tokio::select! {
+            result = &mut preparing, if !prepared_remote => {
+                result?;
+                prepared_remote = true;
+            }
             completed = uploads.next(), if !uploads.is_empty() => {
                 let packs = completed.expect("active upload")?;
                 for pack in packs {
@@ -1288,7 +1315,7 @@ mod tests {
         // Completed retry ciphertext need not exist locally. Journal totals and
         // the completed pipeline detail must survive the transition to commit.
         for (_, path) in &prepared.pack_files {
-            std::fs::remove_file(path).unwrap();
+            assert!(!path.exists(), "completed pack retained through commit");
         }
         assert!(report_commit_progress(&agent, operation, &prepared.pack_files, true).unwrap());
         let progress = agent.db.get_operation_progress(operation).unwrap().unwrap();
@@ -1446,7 +1473,10 @@ mod tests {
             {
                 let key = pack_key(&pack.pack_id);
                 if agent.db.sync_journal_completed(operation, &key).unwrap() {
-                    std::fs::remove_file(pack.path).unwrap();
+                    assert!(
+                        !pack.path.exists(),
+                        "completed member retained on cancellation"
+                    );
                     completed.push(key);
                 }
             }

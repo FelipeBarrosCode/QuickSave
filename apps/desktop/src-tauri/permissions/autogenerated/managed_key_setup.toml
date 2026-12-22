@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-managed-key-setup"
+description = "Enables the managed_key_setup command without any pre-configured scope."
+commands.allow = ["managed_key_setup"]
+
+[[permission]]
+identifier = "deny-managed-key-setup"
+description = "Denies the managed_key_setup command without any pre-configured scope."
+commands.deny = ["managed_key_setup"]

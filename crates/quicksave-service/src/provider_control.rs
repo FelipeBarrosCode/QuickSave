@@ -79,6 +79,7 @@ pub(super) fn grant_failure(error: &anyhow::Error) -> Option<ProviderProbeFailur
     use quicksave_faststore::GrantFailure;
     match error.downcast_ref::<GrantFailure>()? {
         GrantFailure::SignIn => Some(ProviderProbeFailure::FastStoreSignIn),
+        GrantFailure::EnrolledKey => Some(ProviderProbeFailure::FastStoreEnrolledKey),
         GrantFailure::TemporaryAccess => Some(ProviderProbeFailure::FastStoreTemporaryAccess),
     }
 }
@@ -160,7 +161,8 @@ pub(super) fn faststore_authority(snapshot: &Value, action: &str, params: &Value
         json!({"action":action,"params":dto::without_native_fingerprint(params),"provider":target});
     if action == "use_faststore_key" {
         ensure!(
-            target["repositoryKeyRef"] == quicksave_state::REPOSITORY_KEY_ACCOUNT,
+            target["repositoryKeyRef"] == format!("repository.managed.{id}")
+                && target["readOnly"] == true,
             "FastStore already has a separate key"
         );
         let source_id = dto::id(params, "sourceProviderId")?;
@@ -185,6 +187,112 @@ pub(super) fn faststore_authority(snapshot: &Value, action: &str, params: &Value
 }
 
 impl WorkspaceService {
+    /// Native UI only. Approval, code display and independent re-entry never pass through JSON.
+    #[cfg(all(target_os = "macos", feature = "faststore-staging", debug_assertions))]
+    pub async fn setup_managed_key(
+        &self,
+        id: String,
+        enroll: bool,
+        approve: impl FnOnce(String) -> Result<()> + Send + 'static,
+        prompt: impl FnOnce(Option<zeroize::Zeroizing<String>>) -> Result<zeroize::Zeroizing<String>>
+            + Send
+            + 'static,
+    ) -> Result<Value> {
+        ensure!(
+            super::faststore_available()
+                && self.store.allows_live_provider_connections()
+                && super::faststore_profile(&self.snapshot()?)?["id"] == id,
+            "Inactive FastStore account"
+        );
+        let gate = self.provider_health_gate(&id)?;
+        let _flight = gate.lock().await;
+        let profile = self.store.provider_profile(&id)?;
+        ensure!(
+            profile["kind"] == "faststore"
+                && profile["readOnly"] == true
+                && profile["repositoryKeyRef"] == format!("repository.managed.{id}")
+                && profile["status"] != "disconnected",
+            "Expected read-only managed profile"
+        );
+        let revision = profile["authorityRevision"]
+            .as_u64()
+            .ok_or_else(|| anyhow!("Missing revision"))?;
+
+        let resolve = || {
+            let store = self.store.clone();
+            let profile = profile.clone();
+            async move {
+                tokio::task::spawn_blocking(move || store.managed_key_binding(&profile)).await?
+            }
+        };
+        let binding = resolve().await?;
+        let scope = format!(
+            "Account: {}\nBucket: {} ({})\nGeneration: {}",
+            binding.account_id, binding.bucket, binding.bucket_id, binding.generation
+        );
+        let (prompt, recovery) = tokio::task::spawn_blocking(move || {
+            approve(scope)?;
+            if enroll {
+                Ok::<_, anyhow::Error>((Some(prompt), None))
+            } else {
+                Ok((None, Some(prompt(None)?)))
+            }
+        })
+        .await??;
+        ensure!(resolve().await? == binding, "FastStore changed");
+        let target = binding.clone();
+        let (setup, grant) = tokio::task::spawn_blocking(move || {
+            let (draft, grant) = quicksave_faststore::begin_key_setup(target, recovery)?;
+            let setup = draft.confirm(|code| {
+                let prompt = prompt.ok_or_else(|| anyhow!("Missing native confirmation"))?;
+                prompt(Some(zeroize::Zeroizing::new(code.to_owned())))
+            })?;
+            Ok::<_, anyhow::Error>((setup, grant))
+        })
+        .await??;
+        ensure!(resolve().await? == binding, "FastStore changed");
+        let access = setup.with_probe_key(|key| {
+            quicksave_state::ManagedAccess::enrollment_probe(
+                &binding,
+                grant,
+                key,
+                revision,
+                &Uuid::new_v4().to_string(),
+            )
+        })?;
+        let report = self
+            .engine_call("health_check", Some(access), json!({}))
+            .await?;
+        dto::bounded(&report, 16 * 1024)?;
+        let approved = binding.clone();
+        let store = self.store.clone();
+        let expected = profile.clone();
+        let change = self.retry_authorities.changing(None, Some(&id))?;
+        tokio::task::spawn_blocking(move || {
+            let _change = change;
+            let _account = super::native::FASTSTORE_CHANGE
+                .try_lock()
+                .map_err(|_| anyhow!("FastStore busy"))?;
+            ensure!(
+                store.managed_key_binding(&expected)? == approved,
+                "FastStore changed"
+            );
+            setup.finish(&report)
+        })
+        .await??;
+        ensure!(resolve().await? == binding, "FastStore changed");
+        let op = Uuid::new_v4().to_string();
+        self.verify_provider_scope(
+            &id,
+            &profile,
+            &op,
+            &ProviderTrace::new(&op, "verify_provider"),
+        )
+        .await?;
+        drop(_flight);
+        self.dashboard().await
+    }
+
     pub(super) async fn bind_faststore_key(
         &self,
         params: Value,

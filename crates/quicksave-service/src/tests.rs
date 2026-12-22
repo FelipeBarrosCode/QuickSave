@@ -166,6 +166,7 @@ impl ServiceStore for FakeStore {
             json!({"private":SECRET})
         };
         Ok(ProviderAccess {
+            managed: None,
             provider_id: id.into(),
             session,
             repository_key: [0x5a; 32],
@@ -201,6 +202,7 @@ impl ServiceStore for FakeStore {
         let target = target.clone();
         Ok(interfaces::FastStoreProbe {
             access: ProviderAccess {
+                managed: None,
                 provider_id: "fast-1".into(),
                 session: json!({"native_faststore_read_only":true}),
                 read_only: true,
@@ -853,10 +855,7 @@ impl ServiceEngine for FakeEngine {
                         json!({"providerId":access.as_ref().map(|access| &access.provider_id),"canList":good,"canRead":good,"repositoryAccessible":good,"repositoryEmpty":false,"keyVerified":good,"credentials":SECRET}),
                     )
                 }
-                "preview_delete" => Ok(json!({"previewId":Uuid::new_v4(),"dependentBundles":[
-                        {"id":"dependent-1","appId":"app-1","commitId":"commit-1"},
-                        {"id":"dependent-2","appId":"app-1","commitId":"commit-2"}],
-                        "dependentBundleCount":2,"items":3,"logicalBytes":7,"physicalBytes":11,"names":["synthetic"]})),
+                "preview_delete" => Ok(synthetic_deletion_preview(&input)),
                 "preview_restore" => Ok(
                     json!({"previewId":"restore-preview-1","requiresOverwriteAcknowledgement":false,"frozenPlanFingerprint":"b".repeat(64),
                     "fileCount":1,"logicalBytes":7,"conflictCount":0,
@@ -1256,6 +1255,32 @@ async fn local_restore_recovery_never_connects_or_retries_a_disconnected_provide
         "Recovery authority must expire when the owned local recovery returns"
     );
     fixture.service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn faststore_preview_never_authorizes_a_download() {
+    let f = Fixture::new(true);
+    f.store.document.lock().unwrap()["providers"][0]["kind"] = json!("faststore");
+    let mut plan = json!({"providerId":"provider-1","bundleId":"b","appId":"a",
+        "destination":synthetic_path("/synthetic/native-target"),"mode":"replace"});
+    assert!(f.service.prepare_restore(plan.clone()).await.is_err());
+    assert_eq!(f.store.access_reads.load(Ordering::SeqCst), 0);
+    plan["mode"] = json!("create_new");
+    let preview = f.service.prepare_restore(plan).await.unwrap();
+    assert_eq!(preview["files"], 1);
+    let request = json!({"restorePreviewId":preview["previewId"],"overwriteAcknowledgement":false});
+    assert!(f
+        .service
+        .approval_scope("download", &request)
+        .await
+        .is_err());
+    assert!(f
+        .service
+        .execute_authorized("download", request)
+        .await
+        .is_err());
+    assert_eq!(f.engine.count("restore_preview_scope"), 0);
+    f.service.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2220,6 +2245,7 @@ async fn faststore_grant_failure_is_not_a_vault_or_catalog_failure() {
     let trace = provider_control::ProviderTrace::new(&operation, "check_provider");
     for (grant, expected) in [
         (GrantFailure::SignIn, Failure::FastStoreSignIn),
+        (GrantFailure::EnrolledKey, Failure::FastStoreEnrolledKey),
         (
             GrantFailure::TemporaryAccess,
             Failure::FastStoreTemporaryAccess,
@@ -3180,7 +3206,7 @@ async fn faststore_candidate_requires_exact_consent_nonempty_history_and_separat
     let f = Fixture::new(false);
     let s = &f.service;
     let action = "use_faststore_key";
-    let target = json!({"id":"fast-1","name":"FastStore","kind":"faststore","origin":"quicksave","status":"error","readOnly":false,"authorityRevision":1,"repositoryKeyRef":quicksave_state::REPOSITORY_KEY_ACCOUNT});
+    let target = json!({"id":"fast-1","name":"FastStore","kind":"faststore","origin":"quicksave","status":"error","readOnly":true,"authorityRevision":1,"repositoryKeyRef":"repository.managed.fast-1"});
     f.store.document.lock().unwrap()["providers"]
         .as_array_mut()
         .unwrap()
@@ -3244,6 +3270,15 @@ async fn faststore_candidate_requires_exact_consent_nonempty_history_and_separat
 async fn faststore_requires_exact_native_ticket_and_only_probes_the_bound_repository() {
     let fixture = Fixture::new(false);
     let service = &fixture.service;
+    let error = service
+        .access("faststore-fixture", "upload", true)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<quicksave_noland::ProviderProbeFailure>(),
+        Some(&quicksave_noland::ProviderProbeFailure::FastStoreTransferUnavailable)
+    );
     let request = json!({"kind":"faststore", "name":"FastStore (staging)"});
     for field in [
         "clientId",
@@ -3284,6 +3319,7 @@ async fn faststore_requires_exact_native_ticket_and_only_probes_the_bound_reposi
         assert!(!receipt.to_string().contains(SECRET));
         assert_eq!(fixture.engine.count("health_check"), 1);
         assert_eq!(fixture.engine.count("prepare_provider_destination"), 0);
+        assert_eq!(fixture.engine.count("preflight"), 0);
         assert!(service
             .execute_authorized("connect_oauth", approved)
             .await
@@ -3694,6 +3730,104 @@ fn watcher_enqueue_is_nonblocking_bounded_and_stopping_safe() {
     assert_eq!(queue.lifetime.queued.load(Ordering::SeqCst), AUTOSAVE_QUEUE);
 }
 
+fn synthetic_deletion_preview(input: &Value) -> Value {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let c = Uuid::new_v4();
+    let d = Uuid::new_v4();
+    json!({"previewId":Uuid::new_v4(),"providerId":input["providerId"],"planDigest":"a".repeat(64),
+        "fullDeletion":true,"packCount":1,"retainsSharedPacks":false,
+        "affectedBundles":[{"bundleId":input["bundleId"],"appId":input["appId"],"commitId":Uuid::new_v4()},
+            {"bundleId":a,"appId":"app-1","commitId":c},{"bundleId":b,"appId":"app-2","commitId":d}],
+        "dependentBundles":[{"id":a,"appId":"app-1","commitId":c},{"id":b,"appId":"app-2","commitId":d}],
+        "dependentBundleCount":2,"items":3,"logicalBytes":7,"physicalBytes":11})
+}
+
+#[test]
+fn deletion_preview_requires_exact_scope_and_complete_dependencies() {
+    let scope = json!({"providerId":"provider-1","bundleId":Uuid::new_v4(),"appId":"app-1"});
+    let raw = synthetic_deletion_preview(&scope);
+    assert_eq!(dto::deletion_dependencies(&raw, &scope).unwrap().len(), 2);
+    for key in [
+        "affectedBundles",
+        "dependentBundles",
+        "dependentBundleCount",
+        "planDigest",
+        "providerId",
+        "items",
+        "retainsSharedPacks",
+        "physicalBytes",
+    ] {
+        let mut bad = raw.clone();
+        bad.as_object_mut().unwrap().remove(key);
+        assert!(dto::deletion_dependencies(&bad, &scope).is_err(), "{key}");
+    }
+    for (path, value) in [
+        ("/dependentBundles/0", raw["dependentBundles"][1].clone()),
+        ("/dependentBundles/1/commitId", json!(Uuid::new_v4())),
+        ("/affectedBundles/0/bundleId", json!(Uuid::new_v4())),
+        ("/items", json!(2)),
+        ("/dependentBundleCount", json!(0)),
+        ("/providerId", json!("other")),
+    ] {
+        let mut bad = raw.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        assert!(dto::deletion_dependencies(&bad, &scope).is_err(), "{path}");
+    }
+    let app = json!({"providerId":"provider-1","entireApplication":true,"appId":"app-1"});
+    let mut review = raw;
+    review["dependentBundles"] = json!([]);
+    review["dependentBundleCount"] = json!(0);
+    assert!(dto::deletion_dependencies(&review, &scope).is_err());
+    assert!(dto::deletion_dependencies(&review, &app).is_err());
+    review["affectedBundles"][2]["appId"] = json!("app-1");
+    assert!(dto::deletion_dependencies(&review, &app)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn deletion_preview_replacement_and_authority_changes_invalidate_consent() {
+    let fixture = Fixture::new(false);
+    let service = &fixture.service;
+    let scope = json!({"providerId":"provider-1","bundleId":Uuid::new_v4(),"appId":"app-1"});
+    let busy = Active::acquire(&service.lifetime, true).unwrap();
+    assert!(service.prepare_delete(scope.clone()).await.is_err());
+    assert_eq!(fixture.engine.count("preview_delete"), 0);
+    drop(busy);
+    let first = service.prepare_delete(scope.clone()).await.unwrap();
+    let second = service.prepare_delete(scope.clone()).await.unwrap();
+    let request = |preview: &Value| json!({"providerId":"provider-1","previewId":preview["previewId"],"acknowledgeDependencies":true});
+    assert!(service
+        .approval_scope("delete_cloud", &request(&first))
+        .await
+        .is_err());
+    assert!(service
+        .execute_authorized("delete_cloud", request(&first))
+        .await
+        .is_err());
+    assert!(service
+        .prepare_delete(json!({"providerId":"provider-1","appId":"app-1","bundleId":"invalid"}))
+        .await
+        .is_err());
+    assert!(service
+        .execute_authorized("delete_cloud", request(&second))
+        .await
+        .is_err());
+    let latest = service.prepare_delete(scope).await.unwrap();
+    fixture.store.document.lock().unwrap()["providers"][0]["authorityRevision"] = json!("changed");
+    assert!(service
+        .approval_scope("delete_cloud", &request(&latest))
+        .await
+        .is_err());
+    assert!(service
+        .execute_authorized("delete_cloud", request(&latest))
+        .await
+        .is_err());
+    assert_eq!(fixture.engine.count("delete"), 0);
+    service.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn deletion_confirmation_uses_frozen_counts_and_never_invokes_delete() {
     let fixture = Fixture::new(false);
@@ -3701,7 +3835,7 @@ async fn deletion_confirmation_uses_frozen_counts_and_never_invokes_delete() {
         .service
         .execute_authorized(
             "preview_delete",
-            json!({"providerId":"provider-1","bundleId":"bundle-1","appId":"app-1"}),
+            json!({"providerId":"provider-1","bundleId":Uuid::new_v4(),"appId":"app-1"}),
         )
         .await
         .unwrap();

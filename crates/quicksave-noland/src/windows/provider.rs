@@ -480,6 +480,18 @@ impl<T: SharedStorageProvider> SharedStorageProvider for CheckedProvider<T> {
             .await?;
         self.read()
     }
+    async fn prepare_upload(&self, bytes: u64) -> Option<noland_storage::link::Profile> {
+        self.write().ok()?;
+        self.inner.prepare_upload(bytes).await
+    }
+    fn upload_feedback(&self) -> Option<noland_storage::link::Profile> {
+        self.write().ok()?;
+        self.inner.upload_feedback()
+    }
+    async fn prepare_download(&self, bytes: u64) -> Option<noland_storage::link::Profile> {
+        self.read().ok()?;
+        self.inner.prepare_download(bytes).await
+    }
     fn supports_streaming_downloads(&self) -> bool {
         self.inner.supports_streaming_downloads()
     }
@@ -597,6 +609,9 @@ struct CheckedConsumer<'a> {
 }
 #[async_trait]
 impl DownloadStreamConsumer for CheckedConsumer<'_> {
+    fn byte_range(&self) -> Option<(u64, u64)> {
+        self.inner.byte_range()
+    }
     async fn restart(&self) -> Result<()> {
         (self.check)()?;
         self.inner.restart().await

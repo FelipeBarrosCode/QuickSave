@@ -212,7 +212,9 @@ fn workspace_directories() -> Result<(PathBuf, PathBuf), String> {
         .ok_or_else(|| "Native QuickSave data directory is unavailable".to_owned())?;
     let home = quicksave_platform::home_directory()
         .map_err(|_| "Native account home directory is unavailable".to_owned())?;
-    let data = if quicksave_state::fresh_mac_workspace() {
+    let data = if let Some(profile) = quicksave_state::mac_staging_profile() {
+        data.with_file_name(&profile.directory)
+    } else if quicksave_state::fresh_mac_workspace() {
         data.with_file_name("QuickSave Local")
     } else {
         data
@@ -917,6 +919,57 @@ pub async fn workspace_prepare(
         Ok(json!({"ticketId":ticket_id}))
     })
     .await
+}
+
+#[cfg(all(target_os="macos",debug_assertions,feature="faststore-staging"))]
+#[path="managed_dialog.rs"]
+mod managed_dialog;
+
+// A single admitted operation owns native consent and key entry. No ticket,
+// code, grant or replacement scope makes a round trip through the renderer.
+#[tauri::command]
+pub async fn managed_key_setup(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    host: State<'_, Arc<WorkspaceHost>>,
+    provider_id: String,
+    mode: String,
+) -> Result<Value, String> {
+    #[cfg(all(target_os = "macos", debug_assertions, feature = "faststore-staging"))]
+    {
+        let enroll = match mode.as_str() {
+            "enroll_faststore" => true,
+            "recover_faststore" => false,
+            _ => return Err("Unsupported managed key action".into()),
+        };
+        if provider_id.len() != 74 || !provider_id.starts_with("faststore-") {
+            return Err("Invalid managed provider".into());
+        }
+        let host = Arc::clone(host.inner());
+        let state = Arc::clone(state.inner());
+        asynchronous(state.clone(), Lane::Dialog, async move {
+            asynchronous(state, Lane::Mutation, async move {
+                let approval = app.clone();
+                host.service()
+                    .await?
+                    .setup_managed_key(
+                        provider_id,
+                        enroll,
+                        move |scope| managed_dialog::approve(approval, scope, enroll),
+                        move |code| managed_dialog::prompt(app, code),
+                    )
+                    .await
+                    .map_err(|_| "Managed key setup not confirmed".to_owned())
+            })
+            .await
+        })
+        .await
+    }
+    #[cfg(not(all(target_os = "macos", debug_assertions, feature = "faststore-staging")))]
+    {
+        let _ = (app, state, host, provider_id, mode);
+        Err("Managed key setup requires macOS staging".into())
+    }
 }
 
 #[tauri::command]

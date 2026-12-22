@@ -41,4 +41,10 @@ quicksave-state = { path = "../../../crates/quicksave-state" }
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
-faststore-staging = ["quicksave-service/faststore-staging"]
+faststore-staging = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:zeroize", "quicksave-service/faststore-staging"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSGeometry"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAlert", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow", "NSTextField", "NSSecureTextField"], optional = true }
+zeroize = { version = "1", optional = true }

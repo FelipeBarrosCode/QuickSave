@@ -765,6 +765,7 @@ impl NativeEngine {
     pub async fn probe(&self, access: &ProviderAccess) -> Result<Value> {
         use ProviderProbeFailure as Failure;
 
+        crate::provider_lifecycle::reject_managed(access)?;
         self.preflight().await.map_err(probe_preflight_failure)?;
         let _slot = self
             .inner
@@ -1799,6 +1800,7 @@ impl NativeEngine {
         access: &ProviderAccess,
         operation: Option<Uuid>,
     ) -> Result<PrivateAccess> {
+        crate::provider_lifecycle::reject_managed(access)?;
         validate_id(&access.provider_id)?;
         ensure!(
             serde_json::to_vec(&access.session)?.len() <= MAX_SESSION,

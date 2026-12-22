@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = ["native-oauth"]
 native-oauth = ["dep:quicksave-oauth"]
-faststore-staging = ["native-oauth", "quicksave-faststore/staging", "quicksave-oauth/faststore-staging", "quicksave-platform/faststore-staging"]
+faststore-staging = ["native-oauth", "quicksave-noland/faststore-staging", "quicksave-faststore/staging", "quicksave-oauth/faststore-staging", "quicksave-platform/faststore-staging"]
 
 [dependencies]
 anyhow.workspace = true

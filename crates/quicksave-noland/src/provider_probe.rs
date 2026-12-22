@@ -104,6 +104,13 @@ impl ProviderProbeClass {
 
     #[cfg(any(unix, windows))]
     fn from_storage_message(text: &str) -> Self {
+        match text {
+            "Managed R2 access denied" => return Self::Authentication,
+            "Managed R2 rate limited" => return Self::RateLimited,
+            "Managed R2 temporary failure" => return Self::Retryable,
+            "Managed R2 read unavailable" => return Self::Transport,
+            _ => {}
+        }
         // Match the full native-withheld strings only. Never classify raw stderr.
         let class = text
             .strip_prefix("rclone failed (")
@@ -143,6 +150,8 @@ pub enum ProviderProbeFailure {
     VaultAccess,
     FastStoreSignIn,
     FastStoreTemporaryAccess,
+    FastStoreEnrolledKey,
+    FastStoreTransferUnavailable,
     TransportSetup,
     RetainedCredentialInventory,
     RetainedCredentialRecovery,
@@ -191,7 +200,10 @@ impl ProviderProbeFailure {
     pub fn stage(&self) -> &'static str {
         match self {
             Self::VaultAccess => "vault_access",
-            Self::FastStoreSignIn | Self::FastStoreTemporaryAccess => "faststore_authorization",
+            Self::FastStoreSignIn | Self::FastStoreTemporaryAccess | Self::FastStoreEnrolledKey => {
+                "faststore_authorization"
+            }
+            Self::FastStoreTransferUnavailable => "transport_setup",
             Self::TransportSetup => "transport_setup",
             Self::RetainedCredentialInventory | Self::RetainedCredentialRecovery => {
                 "credential_recovery"
@@ -220,6 +232,8 @@ impl ProviderProbeFailure {
             Self::VaultAccess => "private_provider_access_failed",
             Self::FastStoreSignIn => "faststore_sign_in_unavailable",
             Self::FastStoreTemporaryAccess => "faststore_temporary_access_failed",
+            Self::FastStoreEnrolledKey => "faststore_enrolled_key_unavailable",
+            Self::FastStoreTransferUnavailable => "faststore_transfer_unavailable",
             Self::TransportSetup => "native_transport_setup_failed",
             Self::RetainedCredentialInventory => "retained_session_inventory_failed",
             Self::RetainedCredentialRecovery => "retained_session_recovery_failed",
@@ -247,6 +261,8 @@ impl ProviderProbeFailure {
         match self {
             Self::FastStoreSignIn => "FastStore sign-in could not be restored. Sign in again with the same account.",
             Self::FastStoreTemporaryAccess => "FastStore temporary repository access is unavailable. Check your connection and try again.",
+            Self::FastStoreEnrolledKey => "FastStore requires a matching enrolled repository key on this device.",
+            Self::FastStoreTransferUnavailable => "This managed FastStore operation is unavailable. Restore execution requires repository admission; writes are disabled.",
             Self::VaultAccess => {
                 "QuickSave could not load the saved provider access from the native vault."
             }
@@ -315,6 +331,8 @@ impl ProviderProbeFailure {
             Self::VaultAccess,
             Self::FastStoreSignIn,
             Self::FastStoreTemporaryAccess,
+            Self::FastStoreEnrolledKey,
+            Self::FastStoreTransferUnavailable,
             Self::TransportSetup,
             Self::RetainedCredentialInventory,
             Self::RetainedCredentialRecovery,
@@ -377,6 +395,7 @@ fn catalog_failure(error: StateError) -> ProviderProbeFailure {
             Class::Authentication => Failure::CatalogAccessDenied,
             Class::RateLimited => Failure::CatalogRateLimited,
             Class::Retryable => Failure::CatalogTemporaryFailure,
+            Class::Transport => Failure::CatalogTransport,
             _ => Failure::CatalogReadFailed,
         },
         _ => Failure::CatalogVerification,
@@ -865,6 +884,16 @@ mod tests {
                 Failure::FastStoreTemporaryAccess,
                 "faststore_authorization",
                 "faststore_temporary_access_failed",
+            ),
+            (
+                Failure::FastStoreEnrolledKey,
+                "faststore_authorization",
+                "faststore_enrolled_key_unavailable",
+            ),
+            (
+                Failure::FastStoreTransferUnavailable,
+                "transport_setup",
+                "faststore_transfer_unavailable",
             ),
             (
                 Failure::VaultAccess,

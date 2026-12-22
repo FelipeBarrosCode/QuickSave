@@ -21,7 +21,6 @@ use std::{
 /// callback; no vault/config IO is performed per chunk or progress tick.
 pub struct NativeProviderLifecycle {
     credentials: Option<NativeCredentialSinkRegistration>,
-    renewal: Option<noland_storage::NativeR2RenewalRegistration>,
     _transfer: Option<noland_storage::NativeTransferPolicyRegistration>,
 }
 impl NativeProviderLifecycle {
@@ -34,11 +33,6 @@ impl NativeProviderLifecycle {
         Ok(())
     }
     pub fn invalidate(&self) -> Result<()> {
-        if let Some(renewal) = &self.renewal {
-            renewal
-                .invalidate()
-                .map_err(|_| anyhow::anyhow!("FastStore invalidation failed"))?;
-        }
         if let Some(credentials) = &self.credentials {
             credentials
                 .invalidate()
@@ -58,7 +52,7 @@ pub fn register_native_provider_lifecycle(
     access: &ProviderAccess,
     operation_id: &str,
 ) -> Result<NativeProviderLifecycle> {
-    let renewal = register_faststore(&store, access, operation_id)?;
+    reject_managed(access)?;
     let credentials = register_provider_access_for_operation(store, access, operation_id)?;
     let policy = access.transfer_policy();
     let _transfer = if policy.is_null()
@@ -115,57 +109,19 @@ pub fn register_native_provider_lifecycle(
     };
     Ok(NativeProviderLifecycle {
         credentials,
-        renewal,
         _transfer,
     })
 }
 
-// No Land d333875 shared_storage/faststore.rs: keep the same repository and
-// intent. The in-process host renews at guarded launches instead of remote RPC.
-fn register_faststore(
-    store: &WorkspaceStore,
-    access: &ProviderAccess,
-    operation_id: &str,
-) -> Result<Option<noland_storage::NativeR2RenewalRegistration>> {
-    let Some(intent) = access.session.get("native_faststore_read_only") else {
-        return Ok(None);
-    };
-    let read = intent.as_bool().context("Invalid FastStore intent")?;
+pub(crate) fn reject_managed(access: &ProviderAccess) -> Result<()> {
     ensure!(
-        read || !access.read_only,
-        "FastStore write authority missing"
+        access.managed.is_none()
+            && access.session["provider"].as_str().and_then(ProviderKind::parse) != Some(ProviderKind::FastStore)
+            && !access.provider_id.starts_with("faststore-")
+            && access.session.get("native_faststore_read_only").is_none(),
+        crate::ProviderProbeFailure::FastStoreTransferUnavailable
     );
-    let revision = access.session["native_authority_revision"]
-        .as_u64()
-        .context("Missing FastStore authority")?;
-    let mut initial: EphemeralRcloneSession = serde_json::from_value(access.session.clone())
-        .map_err(|_| anyhow::anyhow!("Invalid FastStore session"))?;
-    initial.operation_id = operation_id.to_owned();
-    let operation = initial.operation_id.clone();
-    let provider = access.provider_id.clone();
-    let store = store.clone();
-    let key_digest = blake3::hash(&access.repository_key);
-    let callback = Arc::new(move || {
-        let rejected = || StateError::Conflict("FastStore authorization changed or expired".into());
-        let fresh = if read {
-            store.provider_read_access(&provider, &operation)
-        } else {
-            store.provider_access(&provider, &operation)
-        }
-        .map_err(|_| rejected())?;
-        if fresh.provider_id != provider
-            || (!read && fresh.read_only)
-            || fresh.session["native_authority_revision"] != revision
-            || fresh.session["native_faststore_read_only"] != read
-            || blake3::hash(&fresh.repository_key) != key_digest
-        {
-            return Err(rejected());
-        }
-        serde_json::from_value(fresh.session.clone()).map_err(|_| rejected())
-    });
-    noland_storage::register_native_r2_renewal(&initial, callback)
-        .map(Some)
-        .map_err(|_| anyhow::anyhow!("FastStore session registration failed"))
+    Ok(())
 }
 
 /// No registration is necessary for static providers. OAuth requires matching the
@@ -198,6 +154,7 @@ fn register_access(
     operation_id: &str,
     recovery: bool,
 ) -> Result<Option<NativeCredentialSinkRegistration>> {
+    reject_managed(access)?;
     ensure!(
         !operation_id.is_empty()
             && operation_id.len() <= 255
@@ -308,6 +265,7 @@ pub fn prepare_native_provider_context(
     operation_id: &str,
     run_root: &Path,
 ) -> Result<NativeProviderContext> {
+    reject_managed(original)?;
     let original_session: EphemeralRcloneSession = serde_json::from_value(original.session.clone())
         .map_err(|_| anyhow::anyhow!("native provider session is invalid"))?;
     let kind = ProviderKind::parse(&original_session.provider)
@@ -316,6 +274,7 @@ pub fn prepare_native_provider_context(
         // Native-only local fixtures have no account/authentication to invent.
         // The explicit test runtime separately enforces its pinned sandbox.
         let mut access = ProviderAccess {
+            managed: None,
             provider_id: original.provider_id.clone(),
             session: original.session.clone(),
             repository_key: original.repository_key,
@@ -335,25 +294,13 @@ pub fn prepare_native_provider_context(
                 && fresh.transfer_policy() == original.transfer_policy()
                 && fresh.session.get("native_authority_revision")
                     == original.session.get("native_authority_revision")
-                && fresh.session.get("native_faststore_read_only")
-                    == original.session.get("native_faststore_read_only")
-                && (if original.session.get("native_faststore_read_only").is_some() {
-                    noland_storage::native_r2_same_scope(&original_session, &session)
-                } else {
-                    noland_storage::native_sessions_have_same_scope(&original_session, &session)
-                })
-                .map_err(|_| anyhow::anyhow!("native provider scope validation failed"))?,
+                && noland_storage::native_sessions_have_same_scope(&original_session, &session)
+                    .map_err(|_| anyhow::anyhow!("native provider scope validation failed"))?,
             "provider account/root/client/native authority changed; prepare a new approved request"
         );
         Ok(session)
     };
-    let mut access = if original.session["native_faststore_read_only"] == true {
-        let mut fresh = store.provider_read_access(&original.provider_id, operation_id)?;
-        fresh.read_only |= original.read_only;
-        fresh
-    } else {
-        store.provider_access(&original.provider_id, operation_id)?
-    };
+    let mut access = store.provider_access(&original.provider_id, operation_id)?;
     let session = check_scope(&access)?;
     if kind.is_oauth() {
         for retained in noland_storage::retained_credential_sessions(run_root)
@@ -477,7 +424,7 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn faststore_retry_binding_survives_grant_rotation_but_not_repository_changes() -> Result<()> {
+    fn legacy_faststore_sessions_cannot_register_or_renew() -> Result<()> {
         use crate::retry_control::retry_provider_binding;
         use noland_rclone_adapter::{
             session_from_input, AdapterCredential, AdapterInput, TokenMode,
@@ -506,6 +453,7 @@ mod tests {
             session["native_authority_revision"] = json!(1);
             session["native_faststore_read_only"] = json!(false);
             Ok(ProviderAccess {
+                managed: None,
                 provider_id: provider_id.clone(),
                 session,
                 repository_key: [7; 32],
@@ -519,14 +467,17 @@ mod tests {
         assert!(binding != retry_provider_binding(&access("changed", "b", "a", 600)?)?);
         assert!(binding != retry_provider_binding(&access("changed", "a", "b", 600)?)?);
         let operation = uuid::Uuid::new_v4().to_string();
-        let lifecycle = register_native_provider_lifecycle(store.clone(), &first, &operation)?;
-        assert!(lifecycle.renewal.is_some());
-        assert!(register_native_provider_lifecycle(store.clone(), &next, &operation).is_err());
-        lifecycle.invalidate()?;
+        let failure = register_native_provider_lifecycle(store.clone(), &first, &operation)
+            .err()
+            .unwrap();
+        assert_eq!(
+            failure.downcast_ref(),
+            Some(&crate::ProviderProbeFailure::FastStoreTransferUnavailable)
+        );
         next.read_only = true;
         assert!(register_native_provider_lifecycle(store.clone(), &next, &operation).is_err());
         next.session["native_faststore_read_only"] = json!(true);
-        let _read = register_native_provider_lifecycle(store, &next, &operation)?;
+        assert!(register_native_provider_lifecycle(store, &next, &operation).is_err());
         assert!(binding == retry_provider_binding(&next)?);
         next.repository_key = [8; 32];
         assert!(binding != retry_provider_binding(&next)?);

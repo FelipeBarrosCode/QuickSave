@@ -26,9 +26,8 @@ storage-provider/credential formats and import policy:
   validation and scoped grant issuance to `quicksave-faststore`. Its desktop
   vault holds the binding instead of exposing routing in workspace metadata;
   grant acquisition releases the native workspace locks and revalidates the
-  authority before returning a session. The shared adapter owns multipart
-  defaults; the fixture checks R2 selection and the 64 MiB per-object part
-  budget, not a separate FastStore override. No rental or provisioning code is used.
+  authority before returning managed access. Managed grants supersede the old
+  R2 adapter session; see `../quicksave-faststore/PROVENANCE.md`. No rental or provisioning code is used.
 
 Those original notices remain in their original files. No actual No Land state,
 native-vault entries, provider account, bucket, credentials, remote machine,

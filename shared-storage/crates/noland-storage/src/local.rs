@@ -289,6 +289,9 @@ impl SharedStorageProvider for LocalStorage {
         crate::fetch::read_file_bounded(file, bound)
     }
 
+    async fn prepare_download(&self, _bytes: u64) -> Option<crate::link::Profile> {
+        Some(crate::link::Profile::local())
+    }
     fn supports_streaming_downloads(&self) -> bool {
         true
     }
@@ -309,6 +312,9 @@ impl SharedStorageProvider for LocalStorage {
         let mut source = noland_snapshot::SourcePath::new(&self.abs(key))?.open_regular()?;
         #[cfg(not(windows))]
         let mut source = std::fs::File::open(self.abs(key))?;
+        let (start, len) = consumer.byte_range().unwrap_or((0, u64::MAX));
+        std::io::Seek::seek(&mut source, std::io::SeekFrom::Start(start))?;
+        let mut source = source.take(len);
         let mut buffer = vec![0; 256 * 1024];
         let mut bytes = 0;
         let mut last = std::time::Instant::now();

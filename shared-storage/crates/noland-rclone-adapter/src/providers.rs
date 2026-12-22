@@ -61,7 +61,7 @@ impl RcloneProviderAdapter for Dispatcher {
                 Ok(cfg)
             }
             (
-                ProviderKind::CloudflareR2,
+                ProviderKind::CloudflareR2 | ProviderKind::FastStore,
                 AdapterCredential::S3 {
                     access_key_id,
                     secret_access_key,

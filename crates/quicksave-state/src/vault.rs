@@ -37,6 +37,11 @@ pub fn fresh_mac_workspace() -> bool {
 
 #[cfg(any(test, target_os = "macos"))]
 fn mac_vault_service(service: &str, fresh: bool) -> &str {
+    if service == QUICKSAVE_VAULT_SERVICE {
+        if let Some(profile) = crate::mac_staging_profile() {
+            return &profile.workspace_service;
+        }
+    }
     if fresh && service == QUICKSAVE_VAULT_SERVICE {
         "quicksave.desktop-secrets.local-mac.v1"
     } else {

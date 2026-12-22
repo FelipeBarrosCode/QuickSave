@@ -68,6 +68,17 @@ pub(crate) fn key(id: Uuid) -> RemoteKey {
     RemoteKey::new(format!("maintenance/activity/{id}.enc"))
 }
 
+// Managed grants never include DeleteObject. Keep the standard claim and
+// admission ordering, and authenticate its release under a separate domain.
+fn append_only(provider: &dyn SharedStorageProvider) -> bool {
+    provider.append_only_repository()
+}
+
+fn released(master: &MasterKey, bytes: Vec<u8>) -> Result<RepositoryActivity> {
+    let (claim,): (RepositoryActivity,) = open_metadata(&derive_keys(master).catalog, b"repository-activity-released-v1", bytes)?;
+    Ok(claim)
+}
+
 pub async fn repository_activities(
     provider: &dyn SharedStorageProvider,
     master: &MasterKey,
@@ -97,6 +108,15 @@ pub async fn repository_activities(
             ));
         }
         let bytes = download_metadata(provider, &entry.key, 16 * 1024).await?;
+        if append_only(provider) {
+            if let Ok(retired) = released(master, bytes.clone()) {
+                retired.validate()?;
+                if key(retired.claim_id) != entry.key {
+                    return Err(StateError::Integrity("invalid released claim identity".into()));
+                }
+                continue;
+            }
+        }
         let activity: RepositoryActivity = open_metadata(
             &derive_keys(master).catalog,
             b"repository-activity-v1",
@@ -141,6 +161,14 @@ pub async fn clear_repository_activity(
             "repository activity belongs to another execution".into(),
         ));
     }
+    if append_only(provider) {
+        let marker = seal_metadata(&derive_keys(master).catalog, b"repository-activity-released-v1", &(&current,))?;
+        provider.put_small_versioned(Bytes::from(marker.envelope), &k).await?;
+        if released(master, download_metadata(provider, &k, 16 * 1024).await?)? != current {
+            return Err(StateError::Conflict("repository release was not confirmed".into()));
+        }
+        return Ok(());
+    }
     // The claim was just authenticated and this owner verifies absence below.
     // Use the same single-command delete as No Land's preflighted executor.
     provider
@@ -157,6 +185,7 @@ pub async fn clear_repository_activity(
 }
 
 pub struct RepositoryGuard<'a> {
+    server: Option<&'a dyn crate::ServerAdmission>,
     provider: &'a dyn SharedStorageProvider,
     master: &'a MasterKey,
     activity: RepositoryActivity,
@@ -279,6 +308,36 @@ impl<'a> RepositoryGuard<'a> {
     ) -> Result<Self> {
         let access = activity.access;
         let operation_id = activity.operation_id;
+        if let Some(server) = provider.server_admission() {
+            server.acquire(&activity).await?;
+            let admitted = async {
+                if !crate::pending_deletions(provider, master).await?.is_empty() {
+                    return Err(StateError::Conflict(
+                        "managed repository has unfinished deletion".into(),
+                    ));
+                }
+                server.confirm(&activity).await
+            }
+            .await;
+            if let Err(error) = admitted {
+                let _ = server.release(&activity).await;
+                return Err(error);
+            }
+            return Ok(Self {
+                server: Some(server),
+                provider,
+                master,
+                activity,
+            });
+        }
+        // A read grant can only consume committed immutable revisions. No
+        // destructive maintenance is available in the managed repository.
+        if access == RepositoryAccess::RestoreRead && append_only(provider) {
+            if !repository_activities(provider, master).await?.is_empty() {
+                return Err(StateError::Conflict("repository writer is active".into()));
+            }
+            return Ok(Self { server:None, provider, master, activity });
+        }
         let k = key(activity.claim_id);
         // Never check-then-overwrite an operation-named claim. A second retry
         // must see the first execution, not replace its protection in place.
@@ -297,6 +356,9 @@ impl<'a> RepositoryGuard<'a> {
             .await?;
         let admitted = async {
             let admitted = match access {
+                RepositoryAccess::Exclusive if append_only(provider) => {
+                    repository_activities(provider, master).await?.as_slice() == std::slice::from_ref(&activity)
+                }
                 RepositoryAccess::Exclusive => {
                     // The only admissible key is known before listing. Read its
                     // authenticated bytes concurrently with the full inventory.
@@ -344,6 +406,7 @@ impl<'a> RepositoryGuard<'a> {
             return Err(error);
         }
         Ok(Self {
+            server: None,
             provider,
             master,
             activity,
@@ -356,6 +419,12 @@ impl<'a> RepositoryGuard<'a> {
     }
 
     pub async fn release(self) -> Result<()> {
+        if let Some(server) = self.server {
+            return server.release(&self.activity).await;
+        }
+        if self.activity.access == RepositoryAccess::RestoreRead && append_only(self.provider) {
+            return Ok(());
+        }
         clear_repository_activity(self.provider, self.master, &self.activity).await
     }
 }

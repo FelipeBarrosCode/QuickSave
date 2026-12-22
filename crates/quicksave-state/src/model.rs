@@ -894,7 +894,10 @@ impl ProviderRecord {
         );
         ensure!(
             self.repository_key_ref == crate::REPOSITORY_KEY_ACCOUNT
-                || self.repository_key_ref == format!("repository.import.{}", self.id),
+                || self.repository_key_ref == format!("repository.import.{}", self.id)
+                || (self.kind == "faststore"
+                    && self.read_only
+                    && self.repository_key_ref == format!("repository.managed.{}", self.id)),
             "invalid repository key reference"
         );
         for value in [&self.bucket, &self.prefix].into_iter().flatten() {

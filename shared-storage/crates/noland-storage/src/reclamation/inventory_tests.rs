@@ -25,6 +25,7 @@ struct InventoryProbe {
     pair_reads: AtomicBool,
     pair: tokio::sync::Barrier,
     corrupt_index: bool,
+    omit: Option<String>,
     finish_manifest: tokio::sync::Notify,
     reads: Mutex<BTreeMap<String, usize>>,
     events: Mutex<Vec<String>>,
@@ -47,6 +48,7 @@ impl InventoryProbe {
             pair_reads: AtomicBool::new(false),
             pair: tokio::sync::Barrier::new(2),
             corrupt_index: false,
+            omit: None,
             finish_manifest: tokio::sync::Notify::new(),
             reads: Mutex::new(BTreeMap::new()),
             events: Mutex::new(Vec::new()),
@@ -108,7 +110,8 @@ impl SharedStorageProvider for InventoryProbe {
     }
 
     async fn list_prefix(&self, key: &RemoteKey) -> Result<Vec<RemoteEntry>> {
-        let entries = self.inner.list_prefix(key).await?;
+        let mut entries = self.inner.list_prefix(key).await?;
+        entries.retain(|entry| self.omit.as_deref() != Some(entry.key.as_str()));
         if key.as_str() == "bundles" {
             let pass = self.inventories.fetch_add(1, Ordering::SeqCst) + 1;
             let rewrite = {
@@ -485,6 +488,137 @@ async fn inventory_rejects_missing_forged_and_incompatible_indices() {
         .contains("committed data bundle has no pack index"));
     assert_eq!(storage.count(index_key.as_str()), 0);
     storage.assert_read_only();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn incomplete_listing_cannot_hide_a_shared_index_or_manifest() {
+    let (root, local, master) = fixture();
+    let p = pack(&root, &master, b"shared");
+    let a = bundle(&local, &master, "selected", &[&p], None).await;
+    let b = bundle(&local, &master, "other", &[&p], None).await;
+    let mut storage = InventoryProbe::new(local);
+    crate::update_catalog_with_bundle(&storage.inner, &master, &a, 0)
+        .await
+        .unwrap();
+    for name in ["index.enc", "manifest.enc", "COMMITTED"] {
+        storage.omit = Some(format!("{}/{name}", bundle_dir(&b.app.app_id, b.bundle_id)));
+        assert!(prepare_application_deletion(
+            &storage,
+            &master,
+            &BTreeSet::from([a.app.app_id.clone()]),
+            Uuid::new_v4(),
+            "fixture"
+        )
+        .await
+        .is_err());
+    }
+    storage.assert_read_only();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn saved_plan_requires_fresh_inventory_until_pending_and_never_reclaims_newly_shared_packs() {
+    let (root, local, master) = fixture();
+    let p = pack(&root, &master, b"selected");
+    let a = bundle(&local, &master, "selected", &[&p], None).await;
+    let id = Uuid::new_v4();
+    let plan = prepare_full_deletion(&local, &master, &[target(&a)], id, "fixture")
+        .await
+        .unwrap();
+    let key = derive_keys(&master);
+    local
+        .put_small_versioned(
+            Bytes::from(
+                seal_metadata(&key.catalog, b"full-deletion-plan-v1", &plan)
+                    .unwrap()
+                    .envelope,
+            ),
+            &plan_key(id),
+        )
+        .await
+        .unwrap();
+    bundle(&local, &master, "later", &[], None).await;
+    let storage = InventoryProbe::new(local);
+    let guard = RepositoryGuard::acquire(&storage.inner, &master, id, "fixture")
+        .await
+        .unwrap();
+    assert!(execute_full_deletion(&storage, &master, &plan)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("backups changed"));
+    storage.assert_read_only();
+    guard.release().await.unwrap();
+    bundle(&storage.inner, &master, "new-owner", &[&p], None).await;
+    storage
+        .inner
+        .put_small_versioned(
+            Bytes::from(
+                seal_metadata(&key.catalog, b"pending-deletion-v1", &id)
+                    .unwrap()
+                    .envelope,
+            ),
+            &pending_key(id),
+        )
+        .await
+        .unwrap();
+    let guard = RepositoryGuard::acquire(&storage.inner, &master, id, "fixture")
+        .await
+        .unwrap();
+    assert!(execute_full_deletion(&storage, &master, &plan)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("unconfirmed backup"));
+    storage.assert_read_only();
+    guard.release().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn fresh_plan_must_match_exclusive_owner_and_exact_reclaimable_objects() {
+    let (root, local, master) = fixture();
+    let p = pack(&root, &master, b"shared");
+    let q = pack(&root, &master, b"selected only");
+    let a = bundle(&local, &master, "selected", &[&p, &q], None).await;
+    bundle(&local, &master, "other", &[&p], None).await;
+    let storage = InventoryProbe::new(local);
+    let id = Uuid::new_v4();
+    let plan = prepare_application_deletion(
+        &storage,
+        &master,
+        &BTreeSet::from([a.app.app_id]),
+        id,
+        "fixture",
+    )
+    .await
+    .unwrap();
+    let guard = RepositoryGuard::acquire(&storage.inner, &master, id, "fixture")
+        .await
+        .unwrap();
+    for change in 0..7 {
+        let mut invalid = plan.clone();
+        match change {
+            0 => invalid.owner = "other".into(),
+            1 => invalid.requested_count = 0,
+            2 => invalid.metadata.clear(),
+            3 => invalid.packs.clear(),
+            4 => {
+                invalid.packs.insert(p.pack_id.clone(), p.bytes);
+            }
+            5 => invalid.targets[0].deletion.commit_id = Uuid::new_v4(),
+            _ => invalid.retains_shared_packs = false,
+        }
+        assert!(
+            execute_full_deletion(&storage, &master, &invalid)
+                .await
+                .is_err(),
+            "{change}"
+        );
+        storage.assert_read_only();
+    }
+    guard.release().await.unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 

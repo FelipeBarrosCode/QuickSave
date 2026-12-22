@@ -79,14 +79,18 @@ pub(super) async fn open_with_vault(
         }
         discovery.protect_paths(&preview_protected);
     }
-    if quicksave_state::fresh_mac_workspace() {
+    let staging = quicksave_state::mac_staging_profile().is_some();
+    if staging || quicksave_state::fresh_mac_workspace() {
         let directories = quicksave_platform::app_directories()?;
         let previous = directories["data"]
             .as_str()
             .context("The standard QuickSave data directory is unavailable")?;
         let previous = std::path::PathBuf::from(previous);
-        discovery.protect_paths(std::slice::from_ref(&previous));
+        if staging {
+            preview_protected.push(previous.with_file_name("QuickSave Local"));
+        }
         preview_protected.push(previous);
+        discovery.protect_paths(&preview_protected);
     }
     let discovery = Arc::new(discovery);
     let data = data_dir.to_path_buf();
@@ -406,7 +410,7 @@ struct StoreAdapter {
 }
 
 // Cover the workspace commit as well as the account client's token rotation.
-static FASTSTORE_CHANGE: Mutex<()> = Mutex::new(());
+pub(super) static FASTSTORE_CHANGE: Mutex<()> = Mutex::new(());
 
 impl ServiceStore for StoreAdapter {
     fn remember_placement(&self, key: &str, relative: &str) -> Result<()> {
@@ -431,6 +435,13 @@ impl ServiceStore for StoreAdapter {
             }
         }
         types
+    }
+    fn managed_key_binding(&self, profile: &Value) -> Result<quicksave_faststore::Binding> {
+        ensure!(
+            !self.isolated && super::faststore_available(),
+            "Managed key setup unavailable"
+        );
+        self.store.faststore_enrollment_binding(profile)
     }
     fn connect_faststore(&self, approved_profile: &Value) -> Result<Value> {
         ensure!(

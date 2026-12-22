@@ -25,6 +25,57 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(all(
+    debug_assertions,
+    feature = "faststore-staging",
+    any(target_os = "macos", windows)
+))]
+#[cfg_attr(windows, path = "managed_windows.rs")]
+#[cfg_attr(target_os = "macos", path = "managed_macos.rs")]
+mod managed;
+#[cfg(all(
+    debug_assertions,
+    feature = "faststore-staging",
+    any(target_os = "macos", windows)
+))]
+pub fn enrolled_faststore_key(slot: &str) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+    managed_key(slot)?
+        .ok_or_else(|| anyhow::anyhow!("FastStore requires an enrolled local repository key"))
+}
+#[cfg(all(
+    debug_assertions,
+    feature = "faststore-staging",
+    any(target_os = "macos", windows)
+))]
+pub fn create_managed_key(slot: &str, key: &[u8; 32]) -> Result<()> {
+    validate_slot(slot)?;
+    managed::create_if_missing(slot, key)
+}
+#[cfg(all(
+    debug_assertions,
+    feature = "faststore-staging",
+    any(target_os = "macos", windows)
+))]
+pub fn managed_key(slot: &str) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+    validate_slot(slot)?;
+    managed::load(slot)
+}
+#[cfg(all(
+    debug_assertions,
+    feature = "faststore-staging",
+    any(target_os = "macos", windows)
+))]
+fn validate_slot(slot: &str) -> Result<()> {
+    anyhow::ensure!(
+        slot.len() == 64
+            && slot
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')),
+        "Invalid managed key slot"
+    );
+    Ok(())
+}
+
 mod directories;
 #[cfg(windows)]
 pub use directories::known_folder;

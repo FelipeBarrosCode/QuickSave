@@ -125,10 +125,13 @@ async fn loopback_ignores_unrelated_requests_and_reads_split_headers() {
 fn account_view_has_only_the_public_fields_and_checks_binding() {
     let view: AccountView = serde_json::from_value(serde_json::json!({
         "id": "user-1", "email": "pilot@example.test", "displayName": "Pilot",
-        "deviceId": "device-1", "extra": "not forwarded"
+        "deviceId": "device-1", "extra": "not forwarded",
+        "emailVerified": true, "accountStatus": "active", "mfaSatisfied": false
     }))
     .unwrap();
     assert!(view.matches_binding(Some("device-1"), Some("user-1")));
+    let config: Repository = serde_json::from_value(config_body()).unwrap();
+    assert_eq!(config.bind(&view).unwrap().account_id, "user-1");
     assert!(!view.matches_binding(Some("device-2"), None));
     assert!(!view.matches_binding(Some("device-1"), Some("user-2")));
     assert_eq!(
@@ -138,9 +141,37 @@ fn account_view_has_only_the_public_fields_and_checks_binding() {
         })
     );
     assert!(serde_json::from_value::<AccountView>(serde_json::json!({
-        "id": "user-1", "email": "pilot@example.test", "displayName": "Pilot"
+        "id": "user-1", "email": "pilot@example.test", "displayName": "Pilot",
+        "emailVerified": true, "accountStatus": "active"
     }))
     .is_err());
+}
+
+#[test]
+fn staging_requires_verified_active_account_on_connect_and_refresh() {
+    let account = serde_json::json!({
+        "id": "user-1", "email": "pilot@example.test", "displayName": "Pilot",
+        "deviceId": "device-1", "emailVerified": true, "accountStatus": "active"
+    });
+    for key in ["emailVerified", "accountStatus"] {
+        let mut missing = account.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<AccountView>(missing).is_err());
+    }
+    for (verified, status) in [
+        (false, "active"),
+        (true, "suspended"),
+        (true, "deletion_requested"),
+        (true, "deleted"),
+        (true, "unknown"),
+    ] {
+        let mut body = account.clone();
+        body["emailVerified"] = verified.into();
+        body["accountStatus"] = status.into();
+        let view: AccountView = serde_json::from_value(body).unwrap();
+        assert!(!view.matches_binding(Some("device-1"), None));
+        assert!(!view.matches_binding(Some("device-1"), Some("user-1")));
+    }
 }
 
 #[test]
@@ -150,217 +181,234 @@ fn tokens_require_all_and_only_the_requested_scopes_and_a_new_refresh_token() {
         refresh_token: "abcdefghijklmnopqrstuvwxyzABCDEF".into(),
         token_type: "Bearer".into(),
         expires_in: 900,
-        scope: "offline_access account:write account:read".into(),
+        scope:
+            "offline_access encryption:manage storage:write storage:cleanup account:write storage:read account:read"
+                .into(),
     };
     assert!(tokens.valid(None));
     assert!(!tokens.valid(Some(&tokens.refresh_token)));
-    tokens.scope = "account:read account:read offline_access".into();
+    tokens.scope = "account:read account:write storage:read storage:write offline_access".into();
+    assert!(!tokens.valid(None));
+    assert!(!tokens.valid(Some("previous-refresh-token")));
+    tokens.scope =
+        "account:read account:read storage:read storage:write encryption:manage offline_access"
+            .into();
+    assert!(!tokens.valid(None));
+    tokens.scope = "account:read account:write offline_access".into();
     assert!(!tokens.valid(None));
     tokens.scope = format!("{SCOPES} billing:read");
     assert!(!tokens.valid(None));
 }
 
-fn repository(account: &str) -> Repository {
-    let prefix = format!(
-        "repositories/{}/v1",
-        hex::encode(Sha256::digest(account.as_bytes()))
-    );
-    Repository {
-        provider: "cloudflare-r2".into(),
-        bucket: "faststore-staging-transfers".into(),
-        repository_id: prefix.clone(),
-        prefix,
-        endpoint: format!("https://{}.r2.cloudflarestorage.com", "a".repeat(32)),
-        region: "auto".into(),
-        generation: 1,
-    }
-}
+use crate::Operation::*;
+use serde_json::{json, Value};
+use std::time::{Instant, SystemTime};
 
-#[test]
-fn repository_binding_rejects_other_accounts_and_endpoint_substitution() {
-    let mut config = repository("account-a");
-    assert!(config.validate("account-a").is_ok());
-    assert!(config.validate("account-b").is_err());
-    config.endpoint.push_str(".example.invalid");
-    assert!(config.validate("account-a").is_err());
-    config = repository("account-a");
-    config.prefix = config.prefix.replace("/v1", "/v10");
-    assert!(config.validate("account-a").is_err());
-    config = repository("account-a");
-    config.bucket = "another-bucket".into();
-    assert!(config.validate("account-a").is_err());
+pub(crate) fn config_body() -> Value {
+    json!({
+        "bucketName":"managed-bucket",
+        "bucketId": "opaque-id",
+        "generation": 3,
+        "configurationVersion": 7,"s3Endpoint":format!("https://{}.r2.cloudflarestorage.com","a".repeat(32)),
+        "provider": "cloudflare-r2",
+        "region": "auto",
+        "storageClass": "standard",
+        "localUploadsEnabled": true,
+        "cdnEndpoint": null,
+        "cdnEnabled": false,
+        "capabilities": {"multipart":true,
+        "rangeGet": true,
+        "cleanup": false,
+        "conditionalWrites": false}})
 }
-
+fn target(body: Value) -> Result<Binding> {
+    serde_json::from_value::<Repository>(body)?.target("account-a", "device-a")
+}
 pub(crate) fn binding() -> Binding {
-    repository("account-a")
-        .bind(&AccountView {
-            id: "account-a".into(),
-            device_id: "device-1".into(),
-            email: "pilot@example.test".into(),
-            display_name: "Pilot".into(),
-        })
-        .unwrap()
+    target(config_body()).unwrap()
 }
-
 #[test]
-fn binding_round_trip_and_profile_identity() {
-    let expected = binding();
-    expected.validate().unwrap();
-    let mut fields = serde_json::to_value(&expected).unwrap();
-    assert_eq!(fields.as_object().unwrap().len(), 5);
-    assert_eq!(fields["accountId"], "account-a");
-    assert_eq!(fields["deviceId"], "device-1");
+fn managed_binding() {
+    let b = binding();
     assert_eq!(
-        serde_json::from_value::<Binding>(fields.clone()).unwrap(),
-        expected
+        b.master_slot(),
+        "68b8f918ca97de1aad8f26e68caba7b7785727bafa81e0834fcc894286983aeb"
     );
-    fields["refreshToken"] = "not allowed".into();
-    assert!(serde_json::from_value::<Binding>(fields).is_err());
+    let mut extended = config_body();
+    extended["extra"] = json!(42);
+    assert_eq!(target(extended).unwrap(), b);
     assert_eq!(
-        expected.profile_id(),
-        format!("faststore-{}", expected.prefix.split('/').nth(1).unwrap())
+        serde_json::from_value::<Binding>(serde_json::to_value(&b).unwrap()).unwrap(),
+        b
     );
-    for id in [
-        "",
-        "../escape",
-        "name with spaces",
-        "trailing\n",
-        &"x".repeat(129),
+    for (name, value) in [
+        ("generation", json!(0)),
+        ("configurationVersion", json!(9007199254740992u64)),
+        ("localUploadsEnabled", json!(false)),
+        ("bucketName", json!("Upper")),
+        ("bucketName", json!("a-")),
+        ("bucketId", json!("/id")),
+        ("s3Endpoint", json!(format!("{}/", b.endpoint))),
+        ("provider", json!("s3")),
+        ("region", json!("us")),
+        ("prefix", json!("legacy")),
     ] {
-        assert!(Binding {
-            device_id: id.into(),
-            ..expected.clone()
-        }
-        .validate()
-        .is_err());
-        assert!(repository(id).validate(id).is_err());
+        let mut body = config_body();
+        body[name] = value;
+        assert!(target(body).is_err());
     }
-    assert!(Binding {
-        account_id: "account-b".into(),
-        ..expected.clone()
-    }
-    .validate()
-    .is_err());
-    for endpoint in [
-        expected.endpoint.to_uppercase(),
-        format!("{}/", expected.endpoint),
-        format!("{}:443", expected.endpoint),
-        expected.endpoint.replace("https:", "http:"),
-    ] {
-        assert!(Binding {
-            endpoint,
-            ..expected.clone()
-        }
-        .validate()
-        .is_err());
-    }
-    if !crate::available() {
-        assert!(crate::grant(&expected, true).is_err());
-    }
+    let mut other = b.clone();
+    other.device_id.push('2');
+    assert_eq!(other.profile_id(), b.profile_id());
+    other.generation += 1;
+    assert_ne!(other.master_slot(), b.master_slot());
+    assert_ne!(other.profile_id(), b.profile_id());
 }
-
-const NOW: i64 = 1_700_000_000;
-fn timestamp(delta: i64) -> String {
-    chrono::DateTime::from_timestamp(NOW + delta, 0)
-        .unwrap()
-        .to_rfc3339()
+pub(crate) fn body(ops: &[Operation], ttl: i64) -> Value {
+    let b = binding();
+    let now = chrono::Utc::now();
+    let stamp = |seconds| {
+        (now + chrono::Duration::seconds(seconds))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    json!({
+        "grantId":"grant-1",
+        "bucket": b.bucket,
+        "bucketId": b.bucket_id,
+        "generation": b.generation,
+        "configurationVersion": b.configuration_version,
+        "endpoint": b.endpoint,
+        "region": "auto",
+        "provider": "cloudflare-r2",
+        "serverTime": stamp(0),
+        "allowedOperations": ops,
+        "credentials": {"accessKeyId":"a".repeat(32),
+        "secretAccessKey": "b".repeat(64),
+        "sessionToken": "A".repeat(16),
+        "expiresAt": stamp(ttl)},
+        "storage": {"entitledBytes":100,
+        "completedBytes": 10,
+        "remainingBytes": 90,
+        "incompleteMultipartBytes": 0,
+        "pendingEstimateBytes": null,
+        "accountingStatus": "observed",
+        "observedAt": stamp(0),
+        "warningThresholdPercent": 85,
+        "overQuota": false,
+        "version": 1}})
 }
-fn response() -> serde_json::Value {
-    let expected = binding();
-    serde_json::json!({
-        "provider": "cloudflare-r2", "region": "auto", "generation": 1,
-        "bucket": expected.bucket, "prefix": expected.prefix,
-        "repositoryId": expected.prefix, "endpoint": expected.endpoint,
-        "intent": "read", "serverTime": timestamp(0),
-        "credentials": {
-            "accessKeyId": "synthetic-id", "secretAccessKey": "synthetic-key",
-            "sessionToken": "synthetic-token", "expiresAt": timestamp(900)
-        }
-    })
+pub(crate) fn validate(v: Value, ops: &[Operation]) -> Result<Grant> {
+    let b = binding();
+    let r = GrantRequest::new(&b, ops)?;
+    serde_json::from_value::<GrantResponse>(v)?.validate(&b, &r, Instant::now(), SystemTime::now())
 }
-fn validate(body: serde_json::Value, read_only: bool) -> Result<Grant> {
-    serde_json::from_value::<GrantResponse>(body)
-        .unwrap()
-        .validate(&binding(), read_only, NOW)
-}
-
 #[test]
-fn grant_is_scoped_to_exact_repository_and_requested_intent() {
-    let grant = validate(response(), true).unwrap();
-    assert_eq!(grant.expires_at, NOW + 900);
-    assert!(
-        grant.access_key_id == "synthetic-id"
-            && grant.secret_access_key == "synthetic-key"
-            && grant.session_token == "synthetic-token"
-    );
-    assert!(validate(response(), false).is_err());
-    let mut transfer = response();
-    transfer["intent"] = "transfer".into();
-    assert!(validate(transfer.clone(), true).is_err());
-    assert!(validate(transfer, false).is_ok());
-    for (key, value) in [
+fn exact_operation_lending() {
+    for ops in [
+        &[Get, List, Head][..],
+        &[
+            Put,
+            CreateMultipart,
+            UploadPart,
+            CompleteMultipart,
+            ListParts,
+        ],
+        &[Head],
+        &[Put],
+    ] {
+        let mut g = validate(body(ops, 300), ops).unwrap();
+        let session = std::sync::Arc::new(());
+        g.session = std::sync::Arc::downgrade(&session);
+        let mut wrong = binding();
+        wrong.device_id.push('x');
+        for op in [
+            Get,
+            List,
+            Head,
+            Put,
+            CreateMultipart,
+            UploadPart,
+            CompleteMultipart,
+            ListParts,
+        ] {
+            assert!(g.with_credentials(&wrong, op, |_| panic!()).is_err());
+            assert_eq!(
+                g.with_credentials(&binding(), op, |s| {
+                    assert_eq!(s.bucket, "managed-bucket");
+                    assert_eq!(s.session_token.len(), 16);
+                })
+                .is_ok(),
+                ops.contains(&op)
+            );
+        }
+    }
+    for ops in [&[][..], &[Get, Get], &[Get, Put]] {
+        assert!(GrantRequest::new(&binding(), ops).is_err());
+    }
+    let mut b = binding();
+    let transfer = [Get, Head, List, Put, CreateMultipart, UploadPart, CompleteMultipart,
+        ListParts, AbortMultipart, Delete];
+    assert!(GrantRequest::new(&b, &transfer).is_err());
+    b.capabilities.cleanup = true;
+    assert!(GrantRequest::new(&b, &transfer).is_ok());
+    assert!(GrantRequest::new(&b, &transfer[..9]).is_err());
+    b.capabilities.multipart = false;
+    assert!(GrantRequest::new(&b, &[UploadPart]).is_err());
+    assert!(GrantRequest::new(&b, &[Put]).is_ok());
+}
+#[test]
+fn wrong_target_permissions_or_credentials() {
+    for (k, v) in [
+        ("grantId", json!("")),
         (
             "endpoint",
-            format!("https://{}.r2.cloudflarestorage.com", "b".repeat(32)),
+            json!(binding().endpoint.replace(&"a".repeat(32), &"b".repeat(32))),
         ),
-        ("provider", "s3".into()),
-        ("region", "elsewhere".into()),
-        ("repositoryId", "different".into()),
-        ("bucket", "other-bucket".into()),
-        ("prefix", repository("account-b").prefix),
-        ("intent", "write".into()),
+        ("generation", json!(2)),
+        ("configurationVersion", json!(8)),
+        ("bucket", json!("other")),
+        ("bucketId", json!("other")),
+        ("region", json!("eu")),
+        ("intent", json!("transfer")),
+        ("storage", json!({})),
+        ("allowedOperations", json!(["get", "head", "list"])),
+        ("allowedOperations", json!(["get"])),
+        ("allowedOperations", json!(["head", "head"])),
+        ("allowedOperations", json!(["put", "head"])),
+        ("allowedOperations", json!(["delete", "abortMultipart"])),
     ] {
-        let mut body = response();
-        body[key] = value.into();
-        assert!(validate(body, true).is_err());
+        let mut v0 = body(&[Get, Head], 200);
+        v0[k] = v;
+        assert!(validate(v0, &[Get, Head]).is_err());
     }
-    let mut body = response();
-    body["generation"] = 2.into();
-    assert!(validate(body, true).is_err());
-}
-
-#[test]
-fn reject_malformed_times_clock_skew_and_invalid_lifetimes() {
-    for (server, expiry, valid) in [
-        (0, -1, false),
-        (0, 60, false),
-        (0, 61, true),
-        (0, 901, false),
-        (-60, 840, true),
-        (-60, 841, false),
-        (-61, 300, false),
-        (60, 960, true),
-        (61, 300, false),
+    for (k, value) in [
+        ("accessKeyId", "A".repeat(32)),
+        ("secretAccessKey", "z".repeat(64)),
+        ("sessionToken", "A".repeat(14) + "B="),
+        ("sessionToken", "a".repeat(8196)),
+        ("expiresAt", "2026-01-01T00:00:00+00:00".into()),
     ] {
-        let mut body = response();
-        body["serverTime"] = timestamp(server).into();
-        body["credentials"]["expiresAt"] = timestamp(expiry).into();
-        assert_eq!(validate(body, true).is_ok(), valid);
-    }
-    for path in ["/serverTime", "/credentials/expiresAt"] {
-        let mut body = response();
-        *body.pointer_mut(path).unwrap() = "not-a-date".into();
-        assert!(validate(body, true).is_err());
+        let mut b = body(&[Get], 100);
+        b["credentials"][k] = json!(value);
+        assert!(validate(b, &[Get]).is_err());
     }
 }
-
 #[test]
-fn reject_invalid_credentials_without_echoing_secrets() {
-    for field in ["accessKeyId", "secretAccessKey", "sessionToken"] {
-        for bad in [
-            "",
-            " ",
-            "synthetic\r\nInjected: header",
-            "synthetic\0",
-            "synthetic\u{7f}",
-        ] {
-            let mut body = response();
-            body["credentials"][field] = bad.into();
-            let error = validate(body, true).err().unwrap();
-            assert!(!format!("{error:#}").contains("synthetic"));
+fn intent_specific_expiry() {
+    for (op, ttl) in [(Get, 900), (Put, 300)] {
+        assert!(validate(body(&[op], ttl), &[op]).is_ok());
+        for bad in [ttl + 1, 60, 0, -1] {
+            assert!(validate(body(&[op], bad), &[op]).is_err());
         }
-        let mut body = response();
-        body["credentials"].as_object_mut().unwrap().remove(field);
-        assert!(serde_json::from_value::<GrantResponse>(body).is_err());
     }
+}
+
+#[test]
+fn sign_out_invalidates_issued_credentials() {
+    let mut g = validate(body(&[Get], 180), &[Get]).unwrap();
+    let session = std::sync::Arc::new(());
+    g.session = std::sync::Arc::downgrade(&session);
+    assert!(g.with_credentials(&binding(), Get, |_| ()).is_ok());
+    drop(session);
+    assert!(g.with_credentials(&binding(), Get, |_| panic!()).is_err());
 }

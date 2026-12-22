@@ -7,13 +7,18 @@ license.workspace = true
 description = "Fail-closed, native handle-anchored filesystem access for QuickSave"
 
 [features]
-faststore-staging = []
+faststore-staging = ["dep:core-foundation", "dep:security-framework-sys"]
 
 [dependencies]
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rand.workspace = true
+zeroize = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { version = "0.10", optional = true }
+security-framework-sys = { version = "2.17", default-features = false, features = ["OSX_10_15"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -21,12 +26,12 @@ libc.workspace = true
 [target.'cfg(windows)'.dependencies]
 quicksave-volume-flush = { path = "../quicksave-volume-flush" }
 url = "2"
-zeroize = "1"
 windows-sys = { version = "0.61", features = [
   "Wdk_Foundation",
   "Wdk_Storage_FileSystem",
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Security_Credentials",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",

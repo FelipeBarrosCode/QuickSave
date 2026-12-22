@@ -3,6 +3,54 @@ use super::*;
 use noland_state_core::{BackupMode, BackupPerformanceMode, OperationRecord, RestoreMode};
 use noland_storage::LocalStorage;
 
+#[tokio::test]
+async fn faststore_never_enters_private_session_preflight() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let home = root.join("home");
+    std::fs::create_dir(&home)?;
+    let engine = NativeEngine::open(&root.join("data"), &home)?;
+    for (id, session) in [
+        ("faststore-fixture", json!({})),
+        ("fixture", json!({"provider":"faststore"})),
+        ("fixture", json!({"native_faststore_read_only":false})),
+    ] {
+        let access = || ProviderAccess {
+            managed: None,
+            provider_id: id.into(),
+            session: session.clone(),
+            repository_key: [0x71; 32],
+            read_only: false,
+        };
+        let op = Uuid::new_v4().to_string();
+        let gate: restore_control::RestoreConsentGate = Arc::new(|| Ok(()));
+        for err in [
+            engine.catalog(&access()).await.unwrap_err(),
+            engine
+                .upload_guarded(access(), json!({}), gate.clone())
+                .await
+                .unwrap_err(),
+            engine.download(access(), json!({})).await.unwrap_err(),
+            engine
+                .download_guarded(access(), json!({}), gate.clone())
+                .await
+                .unwrap_err(),
+            engine.reattach(access(), &op).await.unwrap_err(),
+            engine
+                .recover_restore(access(), json!({"operationId":op}), gate)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(
+                err.downcast_ref::<ProviderProbeFailure>(),
+                Some(ProviderProbeFailure::FastStoreTransferUnavailable)
+            ));
+        }
+        assert!(engine.runtime.get().is_none());
+    }
+    Ok(())
+}
+
 #[test]
 fn registration_executable_check_is_metadata_only_and_rejects_nonfiles_and_aliases() -> Result<()> {
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -86,6 +134,15 @@ struct Fixture {
 }
 
 impl Fixture {
+    async fn with_rclone_authority() -> Result<Self> {
+        let mut fixture = Self::new().await?;
+        fixture.engine = retry_control::rclone_fixture_engine(
+            fixture.engine,
+            &fixture.root.join("quicksave-data"),
+        )?;
+        Ok(fixture)
+    }
+
     async fn new() -> Result<Self> {
         let approved =
             Path::new("/private/var/folders/bm/fyg39kl11r5crgrby4bqs4lr0000gn/T/opencode");
@@ -123,6 +180,7 @@ impl Fixture {
 
     fn access(&self, read_only: bool) -> ProviderAccess {
         ProviderAccess {
+            managed: None,
             provider_id: "synthetic-local".into(),
             session: json!({"operation_id":Uuid::new_v4(),"provider":"local","backend_type":"local",
                 "remote_name":"fixture","root":self.cloud,"config_ini":"[fixture]\ntype = local\n",
@@ -983,6 +1041,7 @@ async fn native_interrupted_restore_is_marked_without_rollback_and_cannot_retry(
     assert_eq!(operation.detail_json["resume"]["retry_available"], false);
     assert_eq!(reopened.status(&id.to_string()).await?["canRetry"], false);
     assert!(reopened.rpc_private("RetryOperation",&PrivateAccess::from_access(&ProviderAccess {
+        managed: None,
         provider_id:"synthetic".into(),session:json!({"operation_id":Uuid::new_v4(),"provider":"local",
             "backend_type":"local","remote_name":"fixture","root":root.join("unused-provider"),
             "config_ini":"[fixture]\ntype = local\n","expires_at_unix":0,"upload_concurrency":null}),
@@ -1206,7 +1265,7 @@ async fn native_database_rejects_hardlinked_or_insecure_main_without_repair() ->
 #[tokio::test]
 #[ignore = "requires verified rclone >=1.76; only synthetic local directories are accessed"]
 async fn installed_rclone_first_upload_requires_an_existing_destination() -> Result<()> {
-    let fixture = Fixture::new().await?;
+    let fixture = Fixture::with_rclone_authority().await?;
     let missing = fixture.root.join("missing-destination");
     let mut access = fixture.access(false);
     access.session["root"] = json!(missing);
@@ -1299,7 +1358,7 @@ async fn rclone_browses_committed_backup_and_executes_exact_removal() -> Result<
 #[tokio::test]
 #[ignore = "requires separately installed rclone >=1.76; uses only an isolated synthetic local provider"]
 async fn installed_rclone_full_subset_download_frozen_dependency_ack_delete() -> Result<()> {
-    let fixture = Fixture::new().await?;
+    let fixture = Fixture::with_rclone_authority().await?;
     fixture.engine.preflight().await?;
     let empty = fixture.engine.probe(&fixture.access(false)).await?;
     assert_eq!(empty["canList"], true);
@@ -1340,15 +1399,20 @@ async fn installed_rclone_full_subset_download_frozen_dependency_ack_delete() ->
     assert_eq!(verified["keyVerified"], true);
     let destination = fixture.root.join("download");
     std::fs::create_dir(&destination)?;
-    let download = fixture
+    let preview = fixture
         .engine
-        .download(
+        .preview_restore(
             fixture.access(true),
             json!({
         "appId":first_bundle["appId"],"bundleId":first_bundle["id"],"destination":destination,
         "fileIds":[file_id]}),
         )
         .await?;
+    let download = fixture.engine.download_guarded(
+        fixture.access(true),
+        json!({"restorePreviewId":preview["previewId"]}),
+        Arc::new(|| Ok(())),
+    ).await?;
     wait(&fixture.engine, download["operationId"].as_str().unwrap()).await?;
     assert_eq!(
         SafeRoot::open(&destination)?
@@ -1366,22 +1430,22 @@ async fn installed_rclone_full_subset_download_frozen_dependency_ack_delete() ->
         "appId":first_bundle["appId"],"bundleId":first_bundle["id"]}),
         )
         .await?;
-    assert!(preview["dependentBundles"].as_u64().unwrap() >= 1);
+    assert!(preview["dependentBundleCount"].as_u64().unwrap() >= 1);
     assert!(fixture
         .engine
-        .delete(
+        .delete_guarded(
             fixture.access(false),
-            json!({
-        "previewId":preview["previewId"],"acknowledgeDependencies":false})
+            json!({"previewId":preview["previewId"],"acknowledgeDependencies":false}),
+            Arc::new(|| Ok(())),
         )
         .await
         .is_err());
     let deleted = fixture
         .engine
-        .delete(
+        .delete_guarded(
             fixture.access(false),
-            json!({
-        "previewId":preview["previewId"],"acknowledgeDependencies":true}),
+            json!({"previewId":preview["previewId"],"acknowledgeDependencies":true}),
+            Arc::new(|| Ok(())),
         )
         .await?;
     wait(&fixture.engine, deleted["operationId"].as_str().unwrap()).await?;

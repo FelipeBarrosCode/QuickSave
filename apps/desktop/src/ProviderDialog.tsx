@@ -199,7 +199,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
         const fastStore = provider.kind === 'faststore'
         const keySources = fastStore ? importedProfiles.filter((source) => source.id !== provider.id) : []
         const connected = providerSelectable(provider)
-        const needsCheck = provider.status === 'error' || provider.status === 'connecting'
+        const needsCheck = (fastStore && provider.verifyOnUse) || provider.status === 'error' || provider.status === 'connecting'
         const needsRecovery = provider.repositoryRecoveryRequired === true
         const rootLabel = objectRootLabel(provider.kind)
         const canSetUp = !fastStore && needsCheck && !provider.verifyOnUse && provider.origin === 'quicksave' && provider.readOnly === false
@@ -220,9 +220,16 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
             {fastStore && fastStoreAvailable && kind !== 'faststore' && <span className="muted">{fastStoreCaution}</span>}
             {needsRecovery && !fastStore && <span className="muted">For a new backup location, connect to a different empty folder or prefix. Existing backup files will be left untouched.</span>}
           </div>
-          {fastStore && fastStoreAvailable && provider.status !== 'disconnected' && provider.faststoreKeyBound !== true && <details className="row-actions">
+          {fastStore && fastStoreAvailable && provider.status !== 'disconnected' && provider.faststoreKeyBound !== true && provider.managedKeySetup !== false && <details className="row-actions">
             <summary>Choose a FastStore backup key</summary>
-            <p className="muted">Choose a token profile with the original repository key for these backups. QuickSave will ask for native approval and use only that key. FastStore stays read-only until you separately enable uploads.</p>
+            {provider.managedKeySetup && provider.readOnly && <>
+              <p className="muted">Use a QS2 recovery code only in the native QuickSave window. Sign-in alone cannot restore your key. Setup and recovery leave uploads disabled.</p>
+              <Button variant="secondary" disabled={disabled || checkingFastStore}
+                onClick={() => { attempt.clearFeedback(); void model.run('recover_faststore', { providerId: provider.id }) }}>Recover with saved code</Button>
+              <Button variant="secondary" disabled={disabled || checkingFastStore}
+                onClick={() => { attempt.clearFeedback(); void model.run('enroll_faststore', { providerId: provider.id }) }}>Set up new empty repository</Button>
+            </>}
+            <p className="muted">Choose a token profile with the original repository key for these backups. QuickSave will ask for native approval and use only that key. Uploads require server support and separate approval.</p>
             {keySources.length > 0 ? keySources.map((source) =>
                 <Button key={source.id} variant="secondary" disabled={disabled || checkingFastStore}
                   onClick={() => { attempt.clearFeedback(); void model.run('use_faststore_key', { providerId: provider.id, sourceProviderId: source.id }) }}>
@@ -235,7 +242,7 @@ export function ProviderDialog({ model, onClose }: { model: QuickSave; onClose: 
               disabled={disabled || checkingProviderId !== null} aria-busy={checking} onClick={() => checkConnection(provider.id)}>
               {needsRecovery ? (checking ? 'Checking repository…' : 'Recheck repository') : (checking ? 'Checking connection…' : 'Check connection')}
             </Button>}
-            {provider.readOnly && (!fastStore || (fastStoreAvailable && provider.status === 'connected')) && <Button variant="secondary"
+            {provider.readOnly && (!fastStore || (provider.faststoreKeyBound && provider.managedExecution)) && <Button variant="secondary"
               disabled={disabled || checking || !connected}
               onClick={() => { void model.run('authorize_provider_writes', { providerId: provider.id }) }}>Enable uploads</Button>}
             {fastStore && fastStoreAvailable && <Button variant="secondary" icon="external"

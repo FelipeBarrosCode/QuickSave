@@ -22,6 +22,7 @@ fn main() {
         }
     }
     let manifest = tauri_build::AppManifest::new().commands(&[
+        "managed_key_setup",
         "workspace_query",
         "workspace_prepare",
         "workspace_execute",

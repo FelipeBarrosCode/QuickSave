@@ -6,7 +6,6 @@ import {
 } from './api'
 
 export const POLL_INTERVAL_MS = 2_000
-export const MAX_POLL_REQUESTS = 600
 export const MAX_TRACKING_POLL_INTERVAL_MS = 15_000
 const TRACKING_POLL_MEDIUM_INTERVAL_MS = 5_000
 const TRACKING_POLL_FAST_WINDOW_MS = 60_000
@@ -53,7 +52,6 @@ export function useQuickSave() {
   const trackingPromise = useRef<Promise<AppTracking> | null>(null)
   const activityPromise = useRef<Promise<Activity[]> | null>(null)
   const lastActivity = useRef<Activity[]>([])
-  const activityBudget = useRef({ round: -1, requests: 0, errors: 0 })
 
   const rememberBatches = useCallback((references: BatchReference[]) => {
     if (!mounted.current || !references.length) return
@@ -214,22 +212,14 @@ export function useQuickSave() {
   useEffect(() => {
     if (!native || !workspaceReady) return
     let disposed = false
-    if (activityBudget.current.round !== pollRound) {
-      activityBudget.current = { round: pollRound, requests: 0, errors: 0 }
-    }
-    const budget = activityBudget.current
+    let errors = 0
     let timer: ReturnType<typeof setTimeout> | undefined
     async function poll() {
       if (disposed) return
-      if (budget.requests >= MAX_POLL_REQUESTS) {
-        setPollIssue('Activity checks paused after 600 requests. Resume to check native work; nothing was cancelled.')
-        return
-      }
-      budget.requests += 1
       try {
         const next = await readActivity()
         if (disposed) return
-        budget.errors = 0
+        errors = 0
         setPollIssue(null)
         const completed = next.some((item) => terminal(item.state)
           && lastActivity.current.find((previous) => previous.id === item.id)?.state !== item.state)
@@ -249,14 +239,12 @@ export function useQuickSave() {
           setPollIssue('Activity exceeds the 128-row display limit. Native history is retained; no completion is inferred from omitted rows.')
           return
         }
-        // An idle/terminal workspace needs no 20-minute request countdown.
-        // Poll again only for native-reported unfinished work, a new operation,
-        // an explicit resume, or a new dashboard that discovers active work.
+        // Keep checking unfinished work regardless of how long it takes.
         if (!next.some((item) => !terminal(item.state))) return
       } catch (reason) {
         if (disposed) return
-        budget.errors += 1
-        if (budget.errors >= MAX_POLL_ERRORS) {
+        errors += 1
+        if (errors >= MAX_POLL_ERRORS) {
           setPollIssue(`Activity is unavailable after three checks. Native work may still be running. ${safeError(reason)}`)
           return
         }
@@ -320,7 +308,7 @@ export function useQuickSave() {
       if (!mounted.current) return undefined
       if (action === 'preview_delete' || action === 'preview_restore' || action === 'preview_upload_all'
         || action === 'copy_connection_token') return result
-      // A newly accepted user operation gets its own bounded status budget.
+      // Restart status checks even if the workspace was idle or paused.
       setPollIssue(null)
       setPollRound((round) => round + 1)
       if (action === 'enable_app_tracking' || action === 'refresh_app_tracking') {

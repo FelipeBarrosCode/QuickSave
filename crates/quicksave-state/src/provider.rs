@@ -310,6 +310,11 @@ impl SecretProfile {
             ensure!(
                 self.kind == "faststore"
                     && binding.profile_id() == self.provider_id
+                    && (self.repository_key_ref
+                        == format!("repository.import.{}", self.provider_id)
+                        || (self.read_only
+                            && self.repository_key_ref
+                                == format!("repository.managed.{}", self.provider_id)))
                     && self.credentials.is_null()
                     && self.provider_fields.is_empty()
                     && self.verified_drive.is_none(),
@@ -344,45 +349,6 @@ impl SecretProfile {
             prefix: self.prefix.clone(),
         });
         self.adapter_session(operation_id, input)
-    }
-
-    pub(super) fn faststore_session(
-        &self,
-        operation_id: &str,
-        mut grant: quicksave_faststore::Grant,
-        read_only: bool,
-    ) -> Result<Value> {
-        let binding = self
-            .faststore
-            .as_ref()
-            .context("missing FastStore binding")?;
-        // Binding::validate pins the exact HTTPS R2 host. The adapter needs the
-        // tenant label, not the FastStore user ID, to reconstruct that endpoint.
-        let tenant = binding
-            .endpoint
-            .strip_prefix("https://")
-            .and_then(|host| host.strip_suffix(".r2.cloudflarestorage.com"))
-            .context("invalid FastStore endpoint")?;
-        ensure!(
-            grant.expires_at > chrono::Utc::now().timestamp(),
-            "FastStore authorization expired during access"
-        );
-        let input = GuardedInput(AdapterInput {
-            provider: ProviderKind::CloudflareR2,
-            remote_name: format!("quicksave_{}", self.provider_id.replace('-', "_")),
-            credentials: AdapterCredential::S3 {
-                access_key_id: std::mem::take(&mut grant.access_key_id),
-                secret_access_key: std::mem::take(&mut grant.secret_access_key),
-                session_token: Some(std::mem::take(&mut grant.session_token)),
-            },
-            fields: BTreeMap::from([("account_id".into(), tenant.into())]),
-            bucket: Some(binding.bucket.clone()),
-            prefix: Some(binding.prefix.clone()),
-        });
-        let mut session = self.adapter_session(operation_id, input)?;
-        session["expires_at_unix"] = json!(grant.expires_at);
-        session["native_faststore_read_only"] = json!(read_only);
-        Ok(session)
     }
 
     fn adapter_session(&self, operation_id: &str, input: GuardedInput) -> Result<Value> {
@@ -509,6 +475,7 @@ pub(crate) fn parse_kind(value: &str) -> Result<ProviderKind> {
         other => ProviderKind::parse(other),
     }
     .context("unsupported storage provider kind")?;
+    ensure!(kind != ProviderKind::FastStore, "FastStore requires a managed account");
     ensure!(
         kind != ProviderKind::Local,
         "local test remotes cannot be connected as providers"
@@ -572,6 +539,7 @@ pub(crate) fn validate_fields(
         ProviderKind::AzureBlob => &[],
         ProviderKind::Sftp => &["host", "port", "host_keys", "remote_path"],
         ProviderKind::Webdav => &["url", "vendor", "remote_path"],
+        ProviderKind::FastStore => bail!("FastStore requires a managed account"),
         ProviderKind::Local => bail!("local adapter is test-only"),
     };
     ensure!(fields.len() <= 64, "too many provider fields");
@@ -774,7 +742,7 @@ pub(crate) fn validate_credentials(kind: ProviderKind, value: &Value) -> Result<
         ProviderKind::Sftp => {
             credential_type == "username_password" || credential_type == "ssh_key"
         }
-        ProviderKind::Local => false,
+        ProviderKind::Local | ProviderKind::FastStore => false,
     };
     ensure!(compatible, "provider and credential type do not match");
     for key in allowed {
@@ -891,7 +859,7 @@ pub fn provider_definitions() -> Value {
                 fields.extend([field("username", "Username", "text", true, true),field("password", "Password", "password", true, true)]);
                 "username_password"
             }
-            ProviderKind::Local => unreachable!("not in production provider list"),
+            ProviderKind::Local | ProviderKind::FastStore => unreachable!("not in manual provider list"),
         };
         if kind.uses_bucket_root() {
             fields.push(field("bucket", match kind {

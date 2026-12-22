@@ -942,7 +942,7 @@ impl Runtime {
             .map_err(|_| bad("owner lock"))?
             .release_unused_payloads()?;
         let mut o = self.owner.lock().map_err(|_| bad("owner lock"))?;
-        let mut inputs = BTreeMap::new();
+        let mut inputs = Vec::new();
         let mut actual = PACK_HEADER_BYTES;
         let mut plain = 0u64;
         let journal = self.journal.lock().map_err(|_| bad("journal lock"))?;
@@ -983,12 +983,19 @@ impl Runtime {
                 .clone();
             actual += local.object_bytes + CHUNK_RECORD_BYTES;
             plain += local.object_bytes;
-            inputs.insert(hash.clone(), (token, artifact));
+            inputs.push((hash.clone(), (token, artifact)));
         }
         drop(journal);
         if inputs.is_empty() || actual != bytes {
             return Err(bad("frozen inputs differ from builder reservation"));
         }
+        // The map already selected a single authenticated local payload per
+        // hash. Keep file runs contiguous in the new ciphertext. A resumed
+        // sealed pack never passes through this planner.
+        inputs.sort_unstable_by_key(|(_, (pin, _))| {
+            let record = pin.reference();
+            (record.file, record.file_offset, record.ordinal)
+        });
         let id = Uuid::new_v4();
         let allocation = files::allocation(bytes)?;
         o.admit_work(allocation)?;
@@ -1324,7 +1331,7 @@ fn producer(
         );
         Some(Box::new(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _capture = counters.admission.enter();
+                let mut permit = Some(counters.admission.enter());
                 let (job, identity) = &state.jobs[index];
                 if stopped.load(Ordering::Acquire) {
                     return Err(cancellation_error());
@@ -1389,6 +1396,7 @@ fn producer(
                             })
                             .map_err(|_| cancellation_error())?;
                         answer.recv().map_err(|_| cancellation_error())??;
+                        permit = permit.take().map(|lane| lane.rebalance());
                         ordinal += 1;
                         Ok(())
                     },

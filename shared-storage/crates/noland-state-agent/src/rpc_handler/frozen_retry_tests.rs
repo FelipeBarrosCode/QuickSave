@@ -27,7 +27,7 @@ const LIVE_SAVE: &[u8] = b"later live save must not be overwritten";
 
 // All operands and the explicit local-only config are checked before any I/O.
 // Unknown commands fail closed; there is no fallback to a real rclone binary.
-const FAKE_RCLONE: &str = r#"#!__FIXTURE_PYTHON__
+const FAKE_RCLONE: &str = concat!(r#"#!__FIXTURE_PYTHON__
 import json
 import os
 from pathlib import Path
@@ -76,6 +76,7 @@ if config.read_text() != "[fixture]\ntype = local\n":
     reject("configuration is not local-only")
 method = args[2]
 args = args[3:]
+"#, include_str!("../fixture_rcd.py"), r#"
 value_options = {"--files-from-raw", "--checkers", "--transfers", "--buffer-size",
                  "--retries", "--low-level-retries", "--stats", "--log-level",
                  "--multi-thread-streams"}
@@ -173,7 +174,7 @@ elif method == "rmdir":
     remote(operands[-1]).rmdir()
 else:
     reject("unsupported command " + method)
-"#;
+"#);
 
 struct OwnedRoot(PathBuf);
 

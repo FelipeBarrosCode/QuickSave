@@ -715,6 +715,14 @@ fn session_is_exact_shared_adapter_wire_shape_and_operation_scoped() {
 }
 
 #[test]
+fn faststore_cannot_be_added_as_a_manual_credentials_provider() {
+    for name in ["faststore", "FastStore"] {
+        assert_eq!(ProviderKind::parse(name), Some(ProviderKind::FastStore));
+        assert!(provider::parse_kind(name).is_err());
+    }
+}
+
+#[test]
 fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
     let (_temp, _vault, store) = fixture();
     for kind in provider::ALL_PROVIDER_KINDS {
@@ -763,7 +771,7 @@ fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
                     _ => json!({}),
                 },
             ),
-            ProviderKind::Local => unreachable!(),
+            ProviderKind::Local | ProviderKind::FastStore => unreachable!(),
         };
         let (raw_prefix, effective_prefix) = match kind {
             ProviderKind::Sftp => (Some("/srv/test-prefix///"), "/srv/test-prefix"),
@@ -872,7 +880,7 @@ fn every_production_provider_uses_real_adapter_and_exact_credential_shape() {
             ProviderKind::AzureBlob => &["account = synthetic-user"],
             ProviderKind::Sftp => &["host_keys = ssh-ed25519 SYNTHETIC-ONLY"],
             ProviderKind::Webdav => &["vendor = other"],
-            ProviderKind::Local => unreachable!(),
+            ProviderKind::Local | ProviderKind::FastStore => unreachable!(),
         } {
             assert!(
                 session.config_ini.contains(expected),

@@ -162,7 +162,10 @@ pub(super) async fn start(
             operation.detail_json["native_dependency_ack"].as_bool() == Some(true)
         });
     if agent.config.native_host
-        && plan.preview["dependentBundles"].as_u64().unwrap_or(0) > 0
+        && target == "cloud"
+        && plan.preview["dependentBundles"].as_u64().ok_or_else(|| {
+            StateError::Integrity("missing cloud deletion dependency count".into())
+        })? > 0
         && !native_acknowledged
     {
         return Err(StateError::Invalid(
